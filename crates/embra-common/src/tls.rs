@@ -22,11 +22,13 @@
 //! tonic's own TLS is not used for that reason, and because it has no hook
 //! for a verifier of ours.
 
+use std::collections::VecDeque;
+use std::future::Future as _;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -39,6 +41,7 @@ use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{ClientConfig, DigitallySignedStruct, DistinguishedName, RootCertStore, ServerConfig, SignatureScheme};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
 use tonic::transport::{Channel, Endpoint};
 
 use crate::proto::trust::{CertRole, GenerateCertRequest};
@@ -424,45 +427,83 @@ pub const ALPN_HTTP11: &[u8] = b"http/1.1";
 pub struct Accepted {
     stream: tokio_rustls::server::TlsStream<TcpStream>,
     caller: Caller,
-    /// For a caller without a certificate: what it is kept with.
+    /// For a caller that showed no certificate: what it is kept with.
     nameless: Option<Nameless>,
 }
 
-/// What a listener keeps a caller without a certificate with: one of its
-/// places for such callers, given back when the connection goes, and the
+/// What a listener keeps a caller that showed no certificate with: one of
+/// its places for such callers, until a newer caller takes it, and the
 /// moment the connection ends whatever is said on it.
 struct Nameless {
-    _place: tokio::sync::OwnedSemaphorePermit,
+    place: oneshot::Receiver<()>,
     ends: Pin<Box<tokio::time::Sleep>>,
+    over: bool,
+}
+
+/// The places a listener has for some of its callers. One caller more takes
+/// the place of the one that has had it longest, so no number of callers
+/// that say nothing keeps a new one out. In a handshake whoever is let go
+/// says nothing: one that speaks is through in a moment. A caller without a
+/// certificate may be waiting for its answer when as many newer ones have
+/// come as the listener keeps.
+struct Places {
+    most: usize,
+    /// Oldest first. A caller gives its place back by dropping its end.
+    taken: VecDeque<oneshot::Sender<()>>,
+}
+
+impl Places {
+    fn of(most: usize) -> Places {
+        Places { most, taken: VecDeque::new() }
+    }
+
+    /// A place, lost when the receiver answers.
+    fn take(&mut self) -> oneshot::Receiver<()> {
+        self.taken.retain(|place| !place.is_closed());
+        if self.taken.len() >= self.most {
+            self.taken.pop_front();
+        }
+        let (kept, place) = oneshot::channel();
+        self.taken.push_back(kept);
+        place
+    }
 }
 
 /// What bounds the callers of a listener.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bounds {
-    /// How many callers are in their handshake at once; more are not waited for.
+    /// How many callers are in their handshake at once.
     pub handshakes: usize,
-    /// How many callers without a certificate a listener that takes such
-    /// ([`Callers::OneOfOrNone`]) keeps at once, and for how long each.
+    /// How many callers that showed no certificate a listener keeps at
+    /// once, and for how long each.
     pub nameless: usize,
     pub nameless_for: Duration,
 }
 
 impl Bounds {
-    /// The OS's own. A caller without a certificate is embrad's look at a
-    /// service's health, which takes a moment: thirty seconds and eight
-    /// places leave it room, and leave nobody the means to hold a
-    /// service's descriptors by connecting and saying nothing.
-    pub const fn os() -> Bounds {
-        Bounds { handshakes: 32, nameless: 8, nameless_for: Duration::from_secs(30) }
+    /// The OS's own, for a listener that takes these callers. Nobody is left
+    /// the means to hold a service's descriptors by connecting and saying
+    /// nothing. Beside listed callers one without a certificate is embrad's
+    /// look at a service's health, which takes a moment: thirty seconds and
+    /// eight places. A listener that asks nobody for one is the trust
+    /// service's: every service comes to it, and its longest answer, the
+    /// soul's verdict, may take a minute.
+    pub const fn of(callers: &Callers) -> Bounds {
+        let (nameless, nameless_for) = match callers {
+            Callers::Anyone => (64, Duration::from_secs(120)),
+            Callers::Only(_) | Callers::OneOfOrNone(_) => (8, Duration::from_secs(30)),
+        };
+        Bounds { handshakes: 64, nameless, nameless_for }
     }
 }
 
 impl Accepted {
-    /// Whether this connection's time is over: a caller without a
+    /// Whether this connection's time is over: a caller that showed no
     /// certificate is not kept for good.
     fn over(&mut self, cx: &mut Context<'_>) -> Option<io::Error> {
         let nameless = self.nameless.as_mut()?;
-        std::future::Future::poll(nameless.ends.as_mut(), cx).is_ready().then(|| io::Error::new(io::ErrorKind::TimedOut, "a caller without a certificate is not kept this long"))
+        nameless.over = nameless.over || Pin::new(&mut nameless.place).poll(cx).is_ready() || nameless.ends.as_mut().poll(cx).is_ready();
+        nameless.over.then(|| io::Error::new(io::ErrorKind::TimedOut, "a caller without a certificate is not kept this long"))
     }
 }
 
@@ -490,10 +531,16 @@ impl AsyncWrite for Accepted {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(over) = self.over(cx) {
+            return Poll::Ready(Err(over));
+        }
         Pin::new(&mut self.stream).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(over) = self.over(cx) {
+            return Poll::Ready(Err(over));
+        }
         Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
@@ -511,28 +558,28 @@ impl tonic::transport::server::Connected for Accepted {
 /// stalls holds up no other caller, and one that fails is closed and
 /// yields nothing. `callers` is the server's list (the one its config was
 /// built with), to name who called. The callers are bounded as the OS
-/// bounds them ([`Bounds::os`]).
+/// bounds them ([`Bounds::of`]).
 pub fn incoming(listener: TcpListener, config: Arc<ServerConfig>, callers: Callers) -> tokio_stream::wrappers::ReceiverStream<io::Result<Accepted>> {
-    incoming_within(listener, config, callers, Bounds::os())
+    let bounds = Bounds::of(&callers);
+    incoming_within(listener, config, callers, bounds)
 }
 
-/// [`incoming`] under `bounds`. More callers in their handshake than the
-/// bound are closed and not waited for. On a listener that takes a caller
-/// without a certificate beside its listed ones, such a caller takes one of
-/// a few places and is kept a short time: nothing but a connection is
-/// asked of it, so without both it held the service's descriptors for as
-/// long as it liked. A caller that shows a listed certificate is bounded by
-/// neither.
+/// [`incoming`] under `bounds`. So many callers are in their handshake at
+/// once, and one more takes the place of the oldest of them. A caller that
+/// showed no certificate has one of so many places as well, and for so long
+/// at most: nothing but a connection is asked of it, so without both it held
+/// the service's descriptors for as long as it liked. Once its handshake is
+/// done, a caller that showed a listed certificate is bounded by neither.
 pub fn incoming_within(listener: TcpListener, config: Arc<ServerConfig>, callers: Callers, bounds: Bounds) -> tokio_stream::wrappers::ReceiverStream<io::Result<Accepted>> {
     let (accepted, stream) = tokio::sync::mpsc::channel(64);
     let acceptor = tokio_rustls::TlsAcceptor::from(config);
-    let places = matches!(callers, Callers::OneOfOrNone(_)).then(|| Arc::new(tokio::sync::Semaphore::new(bounds.nameless)));
+    let mut handshakes = Places::of(bounds.handshakes);
+    let places = Arc::new(Mutex::new(Places::of(bounds.nameless)));
     let services = match callers {
         Callers::Anyone => Vec::new(),
         Callers::Only(services) | Callers::OneOfOrNone(services) => services,
     };
     let services = Arc::new(services);
-    let handshakes = Arc::new(tokio::sync::Semaphore::new(bounds.handshakes));
     tokio::spawn(async move {
         loop {
             let (tcp, remote) = match listener.accept().await {
@@ -545,21 +592,24 @@ pub fn incoming_within(listener: TcpListener, config: Arc<ServerConfig>, callers
             if accepted.is_closed() {
                 return;
             }
-            let Ok(handshake) = handshakes.clone().try_acquire_owned() else { continue };
+            let mut place = handshakes.take();
             let _ = tcp.set_nodelay(true);
             let (acceptor, accepted, services, places) = (acceptor.clone(), accepted.clone(), services.clone(), places.clone());
             tokio::spawn(async move {
-                let shook = tokio::time::timeout(HANDSHAKE_WITHIN, acceptor.accept(tcp)).await;
-                drop(handshake);
-                let Ok(Ok(stream)) = shook else { return };
-                let service = stream.get_ref().1.peer_certificates().and_then(|chain| chain.first()).and_then(|leaf| service_of(leaf, &services));
-                let nameless = match (&service, places) {
-                    (None, Some(places)) => {
-                        let Ok(place) = places.try_acquire_owned() else { return };
-                        Some(Nameless { _place: place, ends: Box::pin(tokio::time::sleep(bounds.nameless_for)) })
-                    }
-                    _ => None,
+                let stream = tokio::select! {
+                    shook = tokio::time::timeout(HANDSHAKE_WITHIN, acceptor.accept(tcp)) => match shook {
+                        Ok(Ok(stream)) => stream,
+                        _ => return,
+                    },
+                    _ = &mut place => return,
                 };
+                drop(place);
+                let service = stream.get_ref().1.peer_certificates().and_then(|chain| chain.first()).and_then(|leaf| service_of(leaf, &services));
+                let nameless = service.is_none().then(|| Nameless {
+                    place: places.lock().unwrap_or_else(PoisonError::into_inner).take(),
+                    ends: Box::pin(tokio::time::sleep(bounds.nameless_for)),
+                    over: false,
+                });
                 let _ = accepted.send(Ok(Accepted { stream, caller: Caller { service, remote: Some(remote) }, nameless })).await;
             });
         }
@@ -1080,6 +1130,7 @@ mod tests {
     use crate::proto::trust::trust_service_server::{TrustService, TrustServiceServer};
     use crate::proto::trust::*;
     use rustls::client::danger::ServerCertVerifier as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     async fn listener() -> (TcpListener, SocketAddr) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1132,52 +1183,131 @@ mod tests {
     /// listed ones (the swarm service's loopback port, for embrad's look at
     /// its health) keeps few such callers at once and none for long: a
     /// connection is all that is asked of one, and a program that made many
-    /// and said nothing held the service's descriptors. A caller that shows
-    /// a listed certificate is bounded by neither.
+    /// and said nothing held the service's descriptors. One more takes the
+    /// place of the oldest, so those that say nothing keep nobody out. A
+    /// caller that shows a listed certificate is bounded by neither. The
+    /// trust service's listener asks nobody for one, and keeps its callers
+    /// in the same way.
     #[tokio::test]
     async fn callers_without_a_certificate_are_kept_a_few_at_a_time_and_not_for_long() {
+        let ca = TestCa::new();
+        let nameless = client_config(&ca.authority(), None, ALPN_H2).unwrap();
+        let named = client_config(&ca.authority(), Some(&ca.service("embra-brain", Usage::Client)), ALPN_H2).unwrap();
+        for callers in [Callers::OneOfOrNone(vec!["embra-brain".to_string()]), Callers::Anyone] {
+            let (address, served) = kept(&ca, callers.clone(), Bounds { handshakes: 32, nameless: 2, nameless_for: Duration::from_secs(600) }).await;
+            let ask = || async { connect(nameless.clone(), address, "embra-swarmd").await.unwrap() };
+            let (mut first, mut second, mut third) = (ask().await, ask().await, ask().await);
+            assert!(closed(&mut first).await, "a third takes the place of the first");
+            assert!(up(&mut second).await && up(&mut third).await, "the two that are left are there");
+            // The place of one that left is free: a fourth takes nobody's.
+            drop(third);
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while served.load(Ordering::SeqCst) > 1 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the service sees that the third left");
+            let mut fourth = ask().await;
+            assert!(up(&mut second).await && up(&mut fourth).await, "a place that was given back is taken first");
+            if matches!(callers, Callers::OneOfOrNone(_)) {
+                let mut brain = [connect(named.clone(), address, "embra-swarmd").await.unwrap(), connect(named.clone(), address, "embra-swarmd").await.unwrap(), connect(named.clone(), address, "embra-swarmd").await.unwrap()];
+                assert!(up(&mut brain[0]).await && up(&mut second).await && up(&mut fourth).await, "a listed caller takes no place of theirs and has no such bound");
+            }
+
+            let (address, _) = kept(&ca, callers, Bounds { handshakes: 32, nameless: 2, nameless_for: Duration::from_millis(300) }).await;
+            let mut alone = connect(nameless.clone(), address, "embra-swarmd").await.unwrap();
+            assert!(closed(&mut alone).await, "one alone is closed when its time is over");
+        }
+        // The OS's own figures leave the longest request to the trust
+        // service its time.
+        let os = Bounds::of(&Callers::Anyone);
+        assert!(os.nameless_for >= Duration::from_secs(90) && os.nameless >= 32, "{os:?}");
+    }
+
+    type Stream = tokio_rustls::client::TlsStream<TcpStream>;
+
+    /// Whether the service closed the connection; the wait ends when it
+    /// does, and its deadline is only for a run that would never end.
+    async fn closed(stream: &mut Stream) -> bool {
+        use tokio::io::AsyncReadExt;
+        let mut byte = [0u8; 1];
+        tokio::time::timeout(Duration::from_secs(60), stream.read(&mut byte)).await.is_ok_and(|read| read.unwrap_or(0) == 0)
+    }
+
+    /// Whether it is still there a moment later.
+    async fn up(stream: &mut Stream) -> bool {
+        use tokio::io::AsyncReadExt;
+        let mut byte = [0u8; 1];
+        tokio::time::timeout(Duration::from_millis(100), stream.read(&mut byte)).await.is_err()
+    }
+
+    /// A service under these bounds that reads each connection it is handed
+    /// until it ends, and how many of them it reads.
+    async fn kept(ca: &TestCa, callers: Callers, bounds: Bounds) -> (SocketAddr, Arc<AtomicUsize>) {
         use tokio::io::AsyncReadExt;
         use tokio_stream::StreamExt;
-        let ca = TestCa::new();
-        let callers = Callers::OneOfOrNone(vec!["embra-brain".to_string()]);
         let config = server_config(&ca.authority(), &ca.service("embra-swarmd", Usage::Server), &callers, ALPN_H2).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let mut connections = incoming_within(listener, config, callers, Bounds { handshakes: 32, nameless: 2, nameless_for: Duration::from_secs(3) });
-        // The service reads every connection it is handed until it ends.
+        let (listener, address) = listener().await;
+        let mut connections = incoming_within(listener, config, callers, bounds);
+        let served = Arc::new(AtomicUsize::new(0));
+        let count = served.clone();
         tokio::spawn(async move {
             while let Some(Ok(mut connection)) = connections.next().await {
+                let count = count.clone();
+                count.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(async move {
                     let mut bytes = [0u8; 64];
                     while connection.read(&mut bytes).await.is_ok_and(|count| count > 0) {}
+                    drop(connection);
+                    count.fetch_sub(1, Ordering::SeqCst);
                 });
             }
         });
-        let nameless = client_config(&ca.authority(), None, ALPN_H2).unwrap();
-        let named = client_config(&ca.authority(), Some(&ca.service("embra-brain", Usage::Client)), ALPN_H2).unwrap();
-        type Stream = tokio_rustls::client::TlsStream<TcpStream>;
-        // Whether the service closed the connection; the wait ends when it
-        // does, and its deadline is only for a run that would never end.
-        async fn closed(stream: &mut Stream) -> bool {
-            let mut byte = [0u8; 1];
-            tokio::time::timeout(Duration::from_secs(60), stream.read(&mut byte)).await.is_ok_and(|read| read.unwrap_or(0) == 0)
+        (address, served)
+    }
+
+    /// A caller without a certificate is kept no longer where the service
+    /// waits for it to take what it was sent. A gRPC connection that is
+    /// closing, or owes the answer to a ping, reads nothing more while its
+    /// socket is full: it only asks whether it can be flushed.
+    #[tokio::test]
+    async fn a_caller_that_takes_nothing_is_kept_no_longer_than_another() {
+        use tokio::io::AsyncWriteExt;
+        use tokio_stream::StreamExt;
+        let ca = TestCa::new();
+        let (listener, address) = listener().await;
+        let config = server_config(&ca.authority(), &ca.service("embra-trustd", Usage::Server), &Callers::Anyone, ALPN_H2).unwrap();
+        let bounds = Bounds { handshakes: 4, nameless: 4, nameless_for: Duration::from_secs(1) };
+        let mut callers = incoming_within(listener, config, Callers::Anyone, bounds);
+        for closes in [false, true] {
+            let nameless = client_config(&ca.authority(), None, ALPN_H2).unwrap();
+            let (_takes_nothing, taken) = tokio::join!(connect(nameless, address, "embra-trustd"), callers.next());
+            let mut taken = taken.unwrap().unwrap();
+            while let Ok(Ok(_)) = tokio::time::timeout(Duration::from_millis(50), taken.write(&[7u8; 65_536])).await {}
+            let ended = async { if closes { taken.shutdown().await } else { taken.flush().await } };
+            let ended = tokio::time::timeout(Duration::from_secs(60), ended).await.expect("its time is over");
+            assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::TimedOut, "closes: {closes}");
         }
-        // Whether it is still there a moment later.
-        async fn up(stream: &mut Stream) -> bool {
-            let mut byte = [0u8; 1];
-            tokio::time::timeout(Duration::from_millis(100), stream.read(&mut byte)).await.is_err()
-        }
-        let mut first = connect(nameless.clone(), address, "embra-swarmd").await.unwrap();
-        let mut second = connect(nameless.clone(), address, "embra-swarmd").await.unwrap();
-        let mut third = connect(nameless.clone(), address, "embra-swarmd").await.unwrap();
-        assert!(closed(&mut third).await, "a third at once is closed");
-        assert!(up(&mut first).await && up(&mut second).await, "the two that were taken are there");
-        let mut brain = connect(named, address, "embra-swarmd").await.unwrap();
-        assert!(up(&mut brain).await, "a listed caller is taken beside them");
-        assert!(closed(&mut first).await && closed(&mut second).await, "each is closed when its time is over");
-        assert!(up(&mut brain).await, "a listed caller is kept");
-        let mut next = connect(nameless, address, "embra-swarmd").await.unwrap();
-        assert!(up(&mut next).await, "and the places are free again");
+    }
+
+    /// Callers that connect and say nothing take every place a listener has
+    /// for handshakes, and one that speaks is taken all the same, at once
+    /// and before any of them has had its time: the oldest makes room. It
+    /// was closed at once before, so a program that kept enough silent
+    /// connections kept every service away.
+    #[tokio::test]
+    async fn a_caller_beside_silent_ones_is_taken_at_once() {
+        use tokio::io::AsyncReadExt;
+        let ca = TestCa::new();
+        let (address, _) = kept(&ca, Callers::Anyone, Bounds { handshakes: 2, nameless: 8, nameless_for: Duration::from_secs(600) }).await;
+        let mut silent = [TcpStream::connect(address).await.unwrap(), TcpStream::connect(address).await.unwrap()];
+        let caller = client_config(&ca.authority(), None, ALPN_H2).unwrap();
+        let mut taken = connect(caller, address, "embra-swarmd").await.expect("it is taken");
+        let mut byte = [0u8; 1];
+        assert_eq!(silent[0].read(&mut byte).await.unwrap_or(0), 0, "the oldest is let go");
+        assert!(tokio::time::timeout(Duration::from_millis(100), silent[1].read(&mut byte)).await.is_err(), "and the other is there");
+        assert!(up(&mut taken).await);
     }
 
     /// TLS 1.3 alone, and no session resumed on either side: a client that

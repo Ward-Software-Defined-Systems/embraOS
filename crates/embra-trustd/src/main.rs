@@ -256,6 +256,10 @@ async fn main() -> anyhow::Result<()> {
     serve(listener, service).await
 }
 
+/// How old a caller's connection grows before the caller is asked to make a
+/// new one.
+const CONNECTION_AGE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The service over TLS on `listener`. Its own certificate is minted here,
 /// in its own process, for its name under `localhost` and from 1970 to 9999
 /// (`tls::IDENTITIES`' first row), and no certificate is asked of a caller:
@@ -270,7 +274,11 @@ async fn serve(listener: TcpListener, service: TrustServiceImpl) -> anyhow::Resu
         (tls::Authority::from_pem(&ca)?, tls::Identity::from_pem(&own.cert_pem, &own.key_pem)?)
     };
     let connections = tls::serving(listener, &authority, &identity, tls::Callers::Anyone)?;
+    // A caller that keeps its connection (the gateway) is asked to make a new
+    // one well before the listener ends the old (`tls::Bounds::of`), and
+    // between two requests.
     Server::builder()
+        .max_connection_age(CONNECTION_AGE)
         .add_service(TrustServiceServer::new(service))
         .serve_with_incoming(connections)
         .await?;
