@@ -66,6 +66,11 @@ pub(crate) const PAIRINGS_MAX: u32 = 3;
 fn paired_too_often() -> String {
     format!("its pairing was begun {PAIRINGS_MAX} times and never finished: the link between the two machines does not hold, or someone sits between them")
 }
+/// What an invitation ends with when that many pairings were begun in one
+/// opening and none was finished, and the opening with it.
+fn opened_too_often() -> String {
+    format!("{PAIRINGS_MAX} pairings were begun since this instance was opened and none was finished: the links to it do not hold, or someone sits between the two machines. It is closed to invitations until its operator opens it again")
+}
 const RECALL_EVERY_MS: u64 = 3_000;
 /// What another machine said as it ended a pairing or an invitation is
 /// kept to this many characters.
@@ -585,6 +590,9 @@ pub struct Lobby {
     entropy: Box<dyn Entropy + Send>,
     known: BTreeMap<KeyFp, Known>,
     open_until: Option<Time>,
+    /// How many pairings with machines this one did not know were begun
+    /// since it was opened and not finished ([`PAIRINGS_MAX`]).
+    begun_since_opened: u32,
     links: BTreeMap<LinkId, Candidate>,
     draft: Option<Draft>,
     invited: Option<Invited>,
@@ -629,6 +637,7 @@ impl Lobby {
             entropy,
             known: BTreeMap::new(),
             open_until: None,
+            begun_since_opened: 0,
             links: BTreeMap::new(),
             draft: None,
             invited: None,
@@ -753,6 +762,7 @@ impl Lobby {
     /// The operator opens this instance to an invitation, for a while.
     pub fn open(&mut self, now: Time) {
         self.open_until = Some(now.after(PAIRING_WINDOW_MS));
+        self.begun_since_opened = 0;
     }
 
     /// Forms an epoch: the machines named are called.
@@ -1233,6 +1243,7 @@ impl Lobby {
         match frame.frame {
             Some(link_frame::Frame::PairHello(hello)) => self.greeted(now, link, hello, out),
             Some(link_frame::Frame::PairCommit(commit)) => {
+                let stranger = !self.knows(&fp);
                 let Some(invited) = &mut self.invited else { return };
                 if invited.inviter.link != Some(link) || !matches!(invited.inviter.pair, Pair::New) {
                     return;
@@ -1242,8 +1253,17 @@ impl Lobby {
                     self.drop_invitation(&paired_too_often(), out);
                     return;
                 }
+                // And it counts them over the opening: a caller that ends a
+                // pairing can begin the next as another invitation, or as
+                // another machine.
+                if stranger && self.begun_since_opened >= PAIRINGS_MAX {
+                    self.open_until = None;
+                    self.drop_invitation(&opened_too_often(), out);
+                    return;
+                }
                 match pairing::Invited::answer(&commit, self.entropy.as_mut()) {
                     Ok((part, nonce)) => {
+                        self.begun_since_opened += u32::from(stranger);
                         invited.inviter.pairings += 1;
                         invited.inviter.pair = Pair::Answered(part);
                         // It stands as pairing again, as at the invitation's
@@ -1449,7 +1469,11 @@ impl Lobby {
         relation.standing = Standing::Paired;
         out.push(LobbyOut::Event(LobbyEvent::Paired { fp: *peer, name: identity.instance.clone(), ca_certificate: identity.ca_certificate.clone() }));
         out.push(LobbyOut::Event(LobbyEvent::Invitation(relation.row())));
-        self.known.insert(*peer, Known { name: identity.instance, ca_certificate: identity.ca_certificate });
+        // A pairing that is finished takes one off, where it was counted: at
+        // the invited machine.
+        if self.known.insert(*peer, Known { name: identity.instance, ca_certificate: identity.ca_certificate }).is_none() && self.invited.is_some() {
+            self.begun_since_opened = self.begun_since_opened.saturating_sub(1);
+        }
         self.propose_when_all_are_paired(wall_ms, out);
     }
 
@@ -2514,6 +2538,54 @@ mod tests {
         assert_eq!(room.lobbies[1].phase(), LobbyPhase::Idle, "the invited machine ended it");
         assert!(room.events[1].iter().any(|event| matches!(event, LobbyEvent::Dropped(why) if *why == said)), "{:?}", room.events[1].last());
         assert!(room.events[0].iter().any(|event| matches!(event, LobbyEvent::Invitation(row) if row.standing == Standing::Failed && row.why.contains("its pairing was begun 3 times"))), "and its inviter is told why: {:?}", room.events[0].last());
+    }
+
+    /// A caller that ends a pairing whose code it does not want can begin the
+    /// next as another invitation. The invited machine counts over its
+    /// opening, and ends the opening with the count.
+    #[test]
+    fn an_opening_answers_three_pairings_that_are_not_finished_and_no_more() {
+        let mut room = Room::new(2);
+        // An invitation that is paired as far as its code, and given up: its
+        // caller named no place to be called at, so nothing is kept of it.
+        fn begun(room: &mut Room) -> bool {
+            let asked = room.form(&[1]).is_ok();
+            let answered = asked && room.lobbies[0].rows().iter().any(|row| !row.code.is_empty());
+            if let Some(invited) = &mut room.lobbies[1].invited {
+                invited.inviter.reach = None;
+            }
+            room.cut(1);
+            assert_eq!(room.lobbies[1].phase(), LobbyPhase::Idle, "nothing is before the invited machine");
+            let _ = room.with(0, |lobby, _, _, outs| lobby.void(WALL, "", outs));
+            answered
+        }
+        room.with(1, |lobby, _, now, _| lobby.open(now));
+        for _ in 0..PAIRINGS_MAX {
+            assert!(begun(&mut room) && room.lobbies[1].is_open(room.time()));
+        }
+        assert!(!begun(&mut room), "the fourth is not answered");
+        assert!(!room.lobbies[1].is_open(room.time()), "and the opening is over");
+        assert!(room.events[1].iter().any(|event| matches!(event, LobbyEvent::Dropped(why) if why.starts_with("3 pairings were begun since this instance was opened"))), "{:?}", room.events[1].last());
+        assert!(!begun(&mut room), "nor is a later one");
+        // Its operator opens it again. A pairing that is finished does not count.
+        room.with(1, |lobby, _, now, _| lobby.open(now));
+        assert!(begun(&mut room) && begun(&mut room));
+        room.form(&[1]).unwrap();
+        room.confirm_both(0, 1);
+        assert_eq!((room.row(0, 1).standing, room.lobbies[1].begun_since_opened), (Standing::Proposed, 2));
+
+        // Nor does one that this instance begins and finishes itself take
+        // one off: it was not counted.
+        let mut room = Room::new(3);
+        for machine in [1, 2] {
+            room.with(machine, |lobby, _, now, _| lobby.open(now));
+        }
+        assert!(begun(&mut room) && begun(&mut room));
+        let form = Form { name: "borealis".into(), goal: "Another.".into(), bound: 6, frame: Frame::default(), invite: vec![Invite::Machine(room_fp(2))] };
+        room.with(1, |lobby, found, now, outs| lobby.form(now, found, form, outs)).unwrap();
+        room.confirm_both(1, 2);
+        assert!(room.lobbies[1].knows(&room_fp(2)));
+        assert_eq!(room.lobbies[1].begun_since_opened, 2);
     }
 
     /// A charter that names an epoch this machine held before and put away
