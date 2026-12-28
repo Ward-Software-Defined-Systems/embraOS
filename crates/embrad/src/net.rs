@@ -130,6 +130,8 @@ pub(crate) trait Host: crate::wifi::Radio {
     fn stop_client(&mut self, pid: u32);
     /// Every record, best route first.
     fn leases(&mut self) -> Vec<Lease>;
+    /// What a DHCP server offered the card and the lease script did not take.
+    fn refused(&mut self, card: &str) -> Option<String>;
     /// A card's record and addresses are removed.
     fn forget(&mut self, card: &str);
     /// The operator's settings, when they changed since this was last asked
@@ -388,6 +390,11 @@ impl Net {
                     slot.client = host.start_client(&slot.card, &request_name);
                     slot.started = Some(now);
                 }
+                let note = host.refused(&slot.card.name).map(|offered| format!("the DHCP server offers {offered}, which no machine can have; it is not taken"));
+                if let Some(reason) = note.as_ref().filter(|_| slot.note != note) {
+                    warn!("{}: {reason}", slot.card.name);
+                }
+                slot.note = note;
             }
             let was_up = slot.link == Some(true);
             let is_up = link == Some(true);
@@ -978,6 +985,10 @@ mod this_machine {
             net_lease::read()
         }
 
+        fn refused(&mut self, card: &str) -> Option<String> {
+            net_lease::read_refused(Path::new(net_lease::NET_DIR), card)
+        }
+
         fn forget(&mut self, card: &str) {
             let _ = std::fs::remove_file(net_lease::lease_path(Path::new(net_lease::NET_DIR), card));
             // A stopped client runs no `deconfig`, so the card is cleared
@@ -1008,8 +1019,10 @@ mod this_machine {
 
         fn apply_static(&mut self, card: &Card, setting: &StaticCard) -> Result<(), String> {
             let address = format!("{}/{}", setting.ip, setting.prefix);
-            // `replace`, not `add`: the card may hold it already.
-            if self.run(IP, &["addr", "replace", &address, "dev", &card.name]) != Some(0) {
+            // `replace`, not `add`: the card may hold it already. The route
+            // to its network is set below, with the card's metric, as the
+            // lease script sets a leased one's.
+            if self.run(IP, &["addr", "replace", &address, "dev", &card.name, "noprefixroute"]) != Some(0) {
                 return Err(format!("the address {address} could not be set; it is tried again every minute"));
             }
             let metric = cards::route_metric(card);
@@ -1026,8 +1039,12 @@ mod this_machine {
                 source: net_lease::Source::Static,
             };
             write_whole(&net_lease::lease_path(Path::new(net_lease::NET_DIR), &card.name), &record.to_text());
+            let (network, own, metric) = (format!("{}/{}", setting.network(), setting.prefix), setting.ip.to_string(), metric.to_string());
+            if setting.prefix < 32 && self.run(IP, &["route", "replace", &network, "dev", &card.name, "src", &own, "metric", &metric]) != Some(0) {
+                return Err(format!("the address {address} is set, the route to its network could not be; it is tried again every minute"));
+            }
             if let Some(gateway) = setting.gateway
-                && self.run(IP, &["route", "replace", "default", "via", &gateway.to_string(), "dev", &card.name, "metric", &metric.to_string()]) != Some(0)
+                && self.run(IP, &["route", "replace", "default", "via", &gateway.to_string(), "dev", &card.name, "metric", &metric]) != Some(0)
             {
                 return Err(format!("the address {address} is set, the route through {gateway} could not be; it is tried again every minute"));
             }
@@ -1075,6 +1092,8 @@ mod tests {
         cards: Vec<Card>,
         links: Vec<(String, Option<bool>)>,
         leases: Vec<Lease>,
+        /// What the lease script refused, a card.
+        refused: Vec<(String, String)>,
         /// A lease that arrives once the records have been read this often.
         arrives: Option<(usize, Lease)>,
         reads: usize,
@@ -1157,6 +1176,9 @@ mod tests {
         }
         fn stop_client(&mut self, pid: u32) {
             self.stopped.push(pid);
+        }
+        fn refused(&mut self, card: &str) -> Option<String> {
+            self.refused.iter().find(|(c, _)| c == card).map(|(_, offered)| offered.clone())
         }
         fn leases(&mut self) -> Vec<Lease> {
             self.reads += 1;
@@ -1724,6 +1746,22 @@ mod tests {
         host.new_settings = Some(settings);
         net.tick(&mut host, t + KEEPER_TICK * 2);
         assert_eq!((host.asked.len(), host.applied.len()), (2, 1), "an address that stands is left alone");
+    }
+
+    /// A lease that was refused is said where the card's address would
+    /// stand, for as long as the script's note of it is there.
+    #[test]
+    fn a_lease_that_was_refused_is_said_at_its_card() {
+        let mut host = Fake { cards: vec![card("eth0", 2)], refused: vec![("eth0".into(), "10.0.2.9/1".into())], ..Fake::default() };
+        host.link("eth0", Some(true));
+        let mut net = Net::new("embraos");
+        let t = Instant::now();
+        net.tick(&mut host, t);
+        assert_eq!(note(&host, "eth0").as_deref(), Some("the DHCP server offers 10.0.2.9/1, which no machine can have; it is not taken"));
+        host.refused.clear();
+        host.leases = vec![lease("eth0", "10.0.2.9", "10.0.2.3", 102)];
+        net.tick(&mut host, t + KEEPER_TICK);
+        assert_eq!(note(&host, "eth0"), None);
     }
 
     #[test]

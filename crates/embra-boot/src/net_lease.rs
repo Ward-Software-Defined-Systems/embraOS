@@ -15,7 +15,7 @@ use std::fmt;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
-use crate::net::{card_name_ok, domain_ok, hostname_ok};
+use crate::net::{card_name_ok, domain_ok, hostname_ok, leased_ok};
 
 /// Where the records, embrad's status and the clients' other files are.
 pub const NET_DIR: &str = "/embra/ephemeral/net";
@@ -111,7 +111,8 @@ fn addresses(text: &str, max: usize) -> Vec<String> {
 
 /// Parses a record. `None` when it names no card, no address or no prefix:
 /// the file is the script's, and a half-written or foreign one reads as no
-/// lease. Every other value is kept only when it is what its key says.
+/// lease; so does a lease no server may give ([`leased_ok`]). Every other
+/// value is kept only when it is what its key says.
 pub fn parse(text: &str) -> Option<Lease> {
     let mut interface = None;
     let mut ip = None;
@@ -133,8 +134,8 @@ pub fn parse(text: &str) -> Option<Lease> {
         let v = v.trim();
         match k.trim() {
             "interface" => interface = card_name_ok(v).then(|| v.to_string()),
-            "ip" => ip = v.parse::<Ipv4Addr>().ok().filter(|a| !a.is_unspecified()).map(|a| a.to_string()),
-            "mask" => prefix = v.parse::<u8>().ok().filter(|p| (1..=32).contains(p)).map(|p| p.to_string()),
+            "ip" => ip = v.parse::<Ipv4Addr>().ok().filter(|a| !a.is_unspecified()),
+            "mask" => prefix = v.parse::<u8>().ok().filter(|p| (1..=32).contains(p)),
             "router" => lease.router = addresses(v, 1).into_iter().next(),
             "dns" => lease.dns = addresses(v, RESOLVERS_MAX),
             "hostname" => lease.hostname = hostname_ok(v).then(|| v.to_string()),
@@ -145,15 +146,30 @@ pub fn parse(text: &str) -> Option<Lease> {
             _ => {}
         }
     }
+    let (ip, prefix) = (ip?, prefix?);
+    if lease.source == Source::Dhcp && !leased_ok(ip, prefix) {
+        return None;
+    }
     lease.interface = interface?;
-    lease.ip = ip?;
-    lease.prefix = prefix?;
+    lease.ip = ip.to_string();
+    lease.prefix = prefix.to_string();
     Some(lease)
 }
 
 /// Where a card's record is.
 pub fn lease_path(dir: &Path, card: &str) -> PathBuf {
     dir.join(format!("{card}.lease"))
+}
+
+/// What a DHCP server offered a card and the lease script did not take, as
+/// the script wrote it: an address and a prefix ([`crate::net::leased_ok`]
+/// says which are none). `None` when nothing was refused, and for a text the
+/// script does not write.
+pub fn read_refused(dir: &Path, card: &str) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join(format!("{card}.refused"))).ok()?;
+    let offered = text.trim_end();
+    let known = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | ' ' | '-');
+    (!offered.is_empty() && offered.len() <= 48 && offered.chars().all(known)).then(|| offered.to_string())
 }
 
 /// Every record under `dir`, the card with the best route first. A record
@@ -306,6 +322,88 @@ mod tests {
 
     const LEASED: &str = "interface=eth1\nip=192.168.1.42\nmask=24\nrouter=192.168.1.1 192.168.1.2\ndns=192.168.1.1 9.9.9.9\nhostname=axiom\ndomain=lan\nntp=192.168.1.1 192.168.1.5\nmetric=103\nsource=dhcp\n";
 
+    /// The lease script of the image, run by this host's `sh` with an `ip`
+    /// that writes down what it is asked: the calls, and the record.
+    #[cfg(unix)]
+    fn lease_script(tag: &str, event: &str, lease: &[(&str, &str)]) -> (Vec<String>, Option<String>) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("embra-boot-lease-script-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("net")).unwrap();
+        std::fs::write(dir.join("net/eth1.lease"), "interface=eth1\nip=10.0.2.9\nmask=24\n").unwrap();
+        std::fs::write(dir.join("ip"), format!("#!/bin/sh\necho \"$*\" >> {}/asked\n", dir.display())).unwrap();
+        std::fs::set_permissions(dir.join("ip"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../buildroot/board/embraos/rootfs_overlay/usr/share/embra/udhcpc.script")).unwrap();
+        let here = script
+            .replacen("PATH=/sbin:", &format!("PATH={}:/sbin:", dir.display()), 1)
+            .replacen("NET=/embra/ephemeral/net\n", &format!("NET={}\n", dir.join("net").display()), 1);
+        assert_eq!(here.matches(&dir.display().to_string()).count(), 2, "the two places the script names");
+        std::fs::write(dir.join("script"), here).unwrap();
+        let ran = std::process::Command::new("sh").arg(dir.join("script")).arg(event).env("interface", "eth1").env("EMBRA_METRIC", "103").envs(lease.iter().copied()).output().unwrap();
+        assert!(ran.status.success() && ran.stderr.is_empty(), "{}", String::from_utf8_lossy(&ran.stderr));
+        let mut asked: Vec<String> = std::fs::read_to_string(dir.join("asked")).unwrap_or_default().lines().map(str::to_string).collect();
+        asked.extend(read_refused(&dir.join("net"), "eth1").map(|offered| format!("refused: {offered}")));
+        let record = std::fs::read_to_string(dir.join("net/eth1.lease")).ok();
+        std::fs::remove_dir_all(&dir).unwrap();
+        (asked, record)
+    }
+
+    /// The address without the kernel's route, the network's route and the
+    /// default route with the card's metric, the record; and nothing of a
+    /// lease no server may give, with the lease before it gone.
+    #[cfg(unix)]
+    #[test]
+    fn the_lease_script_sets_a_leases_routes_with_the_cards_metric_and_takes_no_impossible_lease() {
+        let given = [("ip", "203.0.113.200"), ("mask", "26"), ("router", "203.0.113.193"), ("dns", "203.0.113.194"), ("domain", "lan")];
+        let (asked, record) = lease_script("taken", "bound", &given);
+        assert_eq!(
+            asked,
+            [
+                "-4 addr show dev eth1",
+                "-4 addr flush dev eth1",
+                "addr add 203.0.113.200/26 dev eth1 noprefixroute",
+                "route replace 203.0.113.192/26 dev eth1 src 203.0.113.200 metric 103",
+                "route replace default via 203.0.113.193 dev eth1 metric 103",
+            ]
+        );
+        let lease = parse(&record.unwrap()).unwrap();
+        assert_eq!((lease.summary(), lease.metric), ("203.0.113.200/26 on eth1 via 203.0.113.193, dns 203.0.113.194 (dhcp)".to_string(), 103));
+        // Every size of network, and one address without a network.
+        for (mask, network) in [("8", "198.0.0.0/8"), ("11", "198.32.0.0/11"), ("18", "198.51.64.0/18"), ("24", "198.51.100.0/24"), ("25", "198.51.100.0/25"), ("31", "198.51.100.76/31")] {
+            let (asked, _) = lease_script("sizes", "renew", &[("ip", "198.51.100.77"), ("mask", mask)]);
+            assert_eq!(asked[3..], [format!("route replace {network} dev eth1 src 198.51.100.77 metric 103")], "/{mask}");
+        }
+        let (alone, _) = lease_script("alone", "bound", &[("ip", "198.51.100.77"), ("mask", "32")]);
+        assert_eq!(alone.len(), 3, "{alone:?}");
+        // Refused: the card is cleared, as when its lease is lost.
+        for (ip, mask) in [("198.51.100.77", "7"), ("198.51.100.77", "1"), ("198.51.100.77", "0"), ("198.51.100.77", ""), ("0.51.100.77", "24"), ("127.0.0.5", "24"), ("224.0.0.5", "24"), ("240.0.0.5", "24"), ("", "24")] {
+            let (asked, record) = lease_script("refused", "bound", &[("ip", ip), ("mask", mask), ("router", "198.51.100.1")]);
+            let offered = if mask.is_empty() { format!("refused: {ip}/no subnet mask") } else { format!("refused: {ip}/{mask}") };
+            assert_eq!((asked, record), (vec!["-4 addr flush dev eth1".to_string(), offered], None), "{ip}/{mask}");
+        }
+        assert_eq!(lease_script("lost", "deconfig", &[]), (vec!["-4 addr flush dev eth1".to_string()], None));
+    }
+
+    /// What was refused is shown to the operator: the script's own words for
+    /// it, and no other text.
+    #[test]
+    fn what_was_refused_is_an_address_and_a_prefix() {
+        let dir = std::env::temp_dir().join(format!("embra-net-refused-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(read_refused(&dir, "eth0"), None, "nothing was");
+        for (text, said) in [("10.0.2.9/1
+", Some("10.0.2.9/1")), ("10.0.2.9/no subnet mask
+", Some("10.0.2.9/no subnet mask")), ("
+", None), ("10.0.2.9/1
+and a line
+", None), ("<b>
+", None), (&"1".repeat(49), None)] {
+            std::fs::write(dir.join("eth0.refused"), text).unwrap();
+            assert_eq!(read_refused(&dir, "eth0").as_deref(), said, "{text:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_record_carries_the_hostname_the_domain_and_the_time_servers() {
         let lease = parse(LEASED).unwrap();
@@ -326,6 +424,22 @@ mod tests {
         let bare = parse("interface=eth0\nip=10.1.1.5\nmask=16\nrouter=\ndns=\nhostname=\nsource=dhcp\n").unwrap();
         assert_eq!((bare.router, bare.hostname, bare.domain), (None, None, None));
         assert!(bare.dns.is_empty() && bare.ntp.is_empty());
+        // A lease no server may give is none: a network that is most of the
+        // Internet, or an address no machine holds. An operator may set one
+        // the kernel takes.
+        for (ip, mask, taken) in [
+            ("10.0.2.5", "8", true),
+            ("223.1.1.5", "32", true),
+            ("10.0.2.5", "7", false),
+            ("10.0.2.5", "1", false),
+            ("0.1.1.5", "24", false),
+            ("127.1.1.5", "24", false),
+            ("224.1.1.5", "24", false),
+            ("250.1.1.5", "24", false),
+        ] {
+            assert_eq!(parse(&format!("interface=eth0\nip={ip}\nmask={mask}\nsource=dhcp\n")).is_some(), taken, "{ip}/{mask}");
+        }
+        assert!(parse("interface=eth0\nip=10.0.2.5\nmask=7\nsource=static\n").is_some());
         // An address the operator set says so.
         assert_eq!(parse("interface=eth0\nip=10.1.1.5\nmask=16\nsource=static\n").unwrap().source, Source::Static);
     }

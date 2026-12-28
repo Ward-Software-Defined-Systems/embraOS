@@ -149,6 +149,11 @@ impl StaticCard {
         Ok(StaticCard { mac, ip, prefix, gateway, dns: servers })
     }
 
+    /// The network the address is in.
+    pub fn network(&self) -> Ipv4Addr {
+        Ipv4Addr::from(u32::from(self.ip) & mask(self.prefix))
+    }
+
     /// The value of a `static=` line.
     fn parse(value: &str) -> Result<Self, String> {
         let mut words = value.split_whitespace();
@@ -312,6 +317,8 @@ mod tests {
         assert_eq!(card.dns.len(), 2);
         // No gateway and no resolver: an address on a network of its own.
         assert!(StaticCard::new(MAC, "10.0.0.9/8", None, &[]).is_ok());
+        assert_eq!(StaticCard::new(MAC, "198.51.100.77/18", None, &[]).unwrap().network().to_string(), "198.51.64.0");
+        assert_eq!(StaticCard::new(MAC, "198.51.100.77/32", None, &[]).unwrap().network().to_string(), "198.51.100.77");
         // A /31 and a /32 have no network or broadcast address to refuse.
         assert!(StaticCard::new(MAC, "10.0.0.0/31", None, &[]).is_ok());
         assert!(StaticCard::new(MAC, "10.0.0.7/32", None, &[]).is_ok());

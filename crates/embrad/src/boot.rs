@@ -258,6 +258,25 @@ pub fn protect_links() {
     }
 }
 
+/// The kernel's switch that passes a route by whose card has no link, for
+/// IPv4 and for IPv6, under `/proc/sys`; `all` is every card, one that
+/// comes later among them. Off, which is the kernel's default, the route of
+/// a card whose cable was pulled goes on taking what the next best card
+/// would carry.
+pub const DEAD_LINK_SWITCHES: [&str; 2] = ["net/ipv4/conf/all/ignore_routes_with_linkdown", "net/ipv6/conf/all/ignore_routes_with_linkdown"];
+
+/// Both turned on under `proc_sys`; each that could not be, with the reason.
+pub fn pass_dead_links_by_in(proc_sys: &Path) -> Vec<(&'static str, io::Error)> {
+    DEAD_LINK_SWITCHES.iter().filter_map(|name| std::fs::write(proc_sys.join(name), "1\n").err().map(|e| (*name, e))).collect()
+}
+
+/// PID 1's own call, once at boot, before any card is set up.
+pub fn pass_dead_links_by() {
+    for (name, e) in pass_dead_links_by_in(Path::new("/proc/sys")) {
+        warn!("routes over a card without a link: /proc/sys/{name} could not be set ({e})");
+    }
+}
+
 /// PID 1's own call, once at boot, before any service: the display
 /// console's renderer died on a machine and nothing on it said of what
 /// (the kernel's log is where the tools read it, `system_logs`).
@@ -584,6 +603,37 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         // A kernel without the file: an error, which the boot logs and goes on.
         assert!(reserve_listened_ports_in(&dir).is_err());
+    }
+
+    /// A card whose cable was pulled leaves its traffic to the next best
+    /// one: the kernel is told once, by PID 1, before any card is set up.
+    #[test]
+    fn a_route_over_a_card_without_a_link_is_passed_by() {
+        let dir = std::env::temp_dir().join(format!("embrad-dead-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for name in DEAD_LINK_SWITCHES {
+            let file = dir.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "0
+").unwrap();
+        }
+        assert!(pass_dead_links_by_in(&dir).is_empty());
+        for name in DEAD_LINK_SWITCHES {
+            assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), "1
+", "{name}");
+        }
+        std::fs::remove_dir_all(dir.join("net/ipv6")).unwrap();
+        assert_eq!(pass_dead_links_by_in(&dir).iter().map(|(name, _)| *name).collect::<Vec<_>>(), [DEAD_LINK_SWITCHES[1]], "a kernel without the file: said, and the boot goes on");
+        std::fs::remove_dir_all(&dir).unwrap();
+        let main = include_str!("main.rs");
+        let at = |text: &str| main.find(text).unwrap_or_else(|| panic!("{text}"));
+        assert!(at("    if pid == 1 {
+        supervisor::scrub_boot_environment();
+") < at("        boot::pass_dead_links_by();
+"));
+        assert!(at("        boot::pass_dead_links_by();
+") < at("    let cmdline = Cmdline::read();
+"), "in PID 1's block of the early boot");
     }
 
     /// The record is turned on by PID 1 alone (a development host's kernel

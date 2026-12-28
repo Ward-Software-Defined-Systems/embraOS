@@ -9,7 +9,7 @@
 //! The root is a path so a test builds a tree; on a machine it is
 //! [`SYS_CLASS_NET`].
 
-use std::net::Ipv6Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
 /// Where the kernel lists its network interfaces.
@@ -214,6 +214,17 @@ fn label_ok(name: &str) -> bool {
 /// signs for nothing under the machine's name.
 pub fn hostname_ok(name: &str) -> bool {
     label_ok(name) && !name.bytes().all(|b| b.is_ascii_digit()) && !["localhost", "local"].iter().any(|taken| name.eq_ignore_ascii_case(taken))
+}
+
+/// Whether a DHCP server may give a card this address with this prefix: an
+/// address one machine holds (not 0/8, not 127/8, nothing from 224 on) in a
+/// network of 8 bits or more. The kernel takes the longest prefix before it
+/// looks at a metric: a network of one bit on a card is half the Internet
+/// through it, whichever card has the best default route. The lease script
+/// asks the same (`leased_ok`, `usr/share/embra/udhcpc.script`).
+pub fn leased_ok(ip: Ipv4Addr, prefix: u8) -> bool {
+    let first = ip.octets()[0];
+    (1..=223).contains(&first) && first != 127 && (8..=32).contains(&prefix)
 }
 
 /// A domain a lease may name for the resolver's search list: labels

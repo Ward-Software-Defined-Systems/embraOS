@@ -14,15 +14,51 @@
 PATH=/sbin:/usr/sbin:/bin:/usr/bin
 NET=/embra/ephemeral/net
 record="$NET/$interface.lease"
+refused="$NET/$interface.refused"
 metric="${EMBRA_METRIC:-1000}"
 
+clear_card() {
+    ip -4 addr flush dev "$interface" 2>/dev/null
+    rm -f "$record" "$record.tmp" "$refused"
+}
+
+# What a server may give: an address one machine holds, with a prefix of 8 or
+# more (leased_ok in crates/embra-boot/src/net.rs says why). A lease without
+# a subnet mask is none.
+leased_ok() {
+    first="${ip%%.*}"
+    [ "$first" -ge 1 ] && [ "$first" -le 223 ] && [ "$first" -ne 127 ] && [ "$mask" -ge 8 ] && [ "$mask" -le 32 ]
+} 2>/dev/null
+
+# The network of $ip/$mask; in a shell of its own, for the IFS.
+network() (
+    IFS=.
+    set -- $ip
+    bits=$(( ($1 << 24 | $2 << 16 | $3 << 8 | $4) >> (32 - mask) << (32 - mask) ))
+    echo "$(( bits >> 24 & 255 )).$(( bits >> 16 & 255 )).$(( bits >> 8 & 255 )).$(( bits & 255 ))/$mask"
+)
+
 apply_lease() {
+    # A lease no server may give is no lease. The client takes it for one
+    # all the same and asks that server again when half of it is over; what
+    # was refused is left for embrad, which says so.
+    if ! leased_ok; then
+        clear_card
+        mkdir -p "$NET"
+        echo "$ip/${mask:-no subnet mask}" > "$refused"
+        return
+    fi
+    rm -f "$refused"
     # The address, once: a renewal of the same lease leaves the interface
     # and its connections alone; a new address replaces the old ones.
     if ! ip -4 addr show dev "$interface" 2>/dev/null | grep -q "inet ${ip}/${mask} "; then
         ip -4 addr flush dev "$interface" 2>/dev/null
-        ip addr add "${ip}/${mask}" dev "$interface"
+        ip addr add "${ip}/${mask}" dev "$interface" noprefixroute
     fi
+    # The card's network, with this card's metric like the default route
+    # below. The kernel's own route for it has none, and of two cards on one
+    # network the one that had its address first would carry its traffic.
+    [ "$mask" -eq 32 ] || ip route replace "$(network)" dev "$interface" src "$ip" metric "$metric"
     # The default route with this card's metric: the lowest one carries the
     # traffic, and every card keeps a route of its own.
     if [ -n "$router" ]; then
@@ -54,8 +90,7 @@ case "$1" in
     deconfig)
         # At the client's start, on a release, when a lease is lost and
         # after a refusal: the card has no address of the client's now.
-        ip -4 addr flush dev "$interface" 2>/dev/null
-        rm -f "$record" "$record.tmp"
+        clear_card
         ;;
     leasefail|nak)
         # No answer this round, or a refusal: the client asks again.
