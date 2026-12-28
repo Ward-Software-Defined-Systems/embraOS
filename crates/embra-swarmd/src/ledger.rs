@@ -343,9 +343,10 @@ fn heads_json(heads: &[Head]) -> Value {
 pub struct HttpDb {
     ca: PathBuf,
     at: At,
-    /// Made at the first call that finds the CA's certificate and the
-    /// key: the database's files are embrad's to write, and may come after
-    /// this service started.
+    /// Made at the first call that finds the CA's certificate, which may
+    /// come after this service started. The database's key is not in it:
+    /// embrad makes another before each start of the database, and starts
+    /// one that ended again without a word to this service.
     client: tokio::sync::OnceCell<reqwest::Client>,
 }
 
@@ -356,8 +357,7 @@ impl HttpDb {
 
     fn client(&self) -> Result<reqwest::Client, String> {
         let authority = embra_common::tls::Authority::from_file(&self.ca).map_err(|e| e.to_string())?;
-        let key = std::fs::read_to_string(&self.at.key_file).map_err(|e| format!("the ledger database's key could not be read at {} ({e})", self.at.key_file.display()))?;
-        embra_common::tls::ledger_client(&authority, self.at.address.ip(), Some(key.trim()))
+        embra_common::tls::ledger_client(&authority, self.at.address.ip())
             .map_err(|e| e.to_string())?
             .timeout(CALL_WITHIN)
             .connect_timeout(CALL_WITHIN)
@@ -365,11 +365,18 @@ impl HttpDb {
             .map_err(|e| format!("the ledger database's client could not be made ({e})"))
     }
 
+    /// The key of the database that runs now, as a request carries it.
+    fn bearer(&self) -> Result<reqwest::header::HeaderValue, String> {
+        let key = std::fs::read_to_string(&self.at.key_file).map_err(|e| format!("the ledger database's key could not be read at {} ({e})", self.at.key_file.display()))?;
+        embra_common::tls::database_bearer(key.trim()).map_err(|e| e.to_string())
+    }
+
     /// One call: the answer's `data` and `meta`.
     async fn call(&self, method: reqwest::Method, path: &str, body: Option<&Value>) -> Result<(Value, Value), Fault> {
         let client = self.client.get_or_try_init(|| async { self.client() }).await.map_err(Fault::Unreached)?;
+        let bearer = self.bearer().map_err(Fault::Unreached)?;
         let base = format!("https://{}.localhost:{}", embra_common::tls::LEDGER_SERVICE, self.at.address.port());
-        let mut request = client.request(method, format!("{base}{path}"));
+        let mut request = client.request(method, format!("{base}{path}")).header(reqwest::header::AUTHORIZATION, bearer);
         if let Some(body) = body {
             request = request.json(body);
         }
@@ -2215,6 +2222,40 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "not within its time: {what}");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// embrad makes the ledger's database another key before each of its
+    /// starts, and starts it again by itself while this service goes on: a
+    /// call goes with the key that stands in the file then.
+    #[tokio::test]
+    async fn a_database_that_was_started_again_is_asked_with_its_new_key() {
+        use embra_common::tls::test_support::{StandInDatabase, TestCa};
+        use embra_common::tls::{LEDGER_SERVICE, name_of};
+
+        let dir = std::env::temp_dir().join(format!("embra-swarmd-ledger-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ca_file, key_file) = (dir.join("ca.crt"), dir.join("api.key"));
+        let ca = TestCa::new();
+        std::fs::write(&ca_file, &ca.pem).unwrap();
+        let in_force = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let key = in_force.clone();
+        let database = StandInDatabase::start(&ca, &name_of(LEDGER_SERVICE), move |_, shown| match shown == Some(key.lock().unwrap().as_str()) {
+            true => (200, r#"{"ok":true,"data":[],"meta":{}}"#.to_string()),
+            false => (401, r#"{"ok":false,"error":{"code":"UNAUTHORIZED","message":"no key"}}"#.to_string()),
+        })
+        .await;
+        let address = database.address;
+
+        let db = HttpDb::new(ca_file, At { address, key_file: key_file.clone(), replication_port: 3348 });
+        for start in ["0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210"] {
+            *in_force.lock().unwrap() = start.to_string();
+            std::fs::write(&key_file, format!("{start}\n")).unwrap();
+            assert_eq!(db.collections().await.expect("the key of this start"), Vec::<String>::new());
+        }
+        // Between two starts there is a moment without one.
+        std::fs::remove_file(&key_file).unwrap();
+        assert!(matches!(db.collections().await, Err(Fault::Unreached(why)) if why.contains("key could not be read")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The database's own program, twice, each started as embrad starts the

@@ -123,10 +123,12 @@ pub fn database_client(authority: &Authority, address: std::net::IpAddr, api_key
 
 /// A client of the ledger's database: as [`database_client`], under the
 /// ledger's own name. Each database shows a certificate for its own name,
-/// so a client of one is refused by the other, whatever port it dials.
+/// so a client of one is refused by the other, whatever port it dials. It
+/// carries no key: that database gets another at each of its starts, and a
+/// request brings the one in force ([`database_bearer`]).
 #[cfg(feature = "database-client")]
-pub fn ledger_client(authority: &Authority, address: std::net::IpAddr, api_key: Option<&str>) -> Result<reqwest::ClientBuilder, TlsError> {
-    client_of_a_database(LEDGER_SERVICE, authority, address, api_key)
+pub fn ledger_client(authority: &Authority, address: std::net::IpAddr) -> Result<reqwest::ClientBuilder, TlsError> {
+    client_of_a_database(LEDGER_SERVICE, authority, address, None)
 }
 
 #[cfg(feature = "database-client")]
