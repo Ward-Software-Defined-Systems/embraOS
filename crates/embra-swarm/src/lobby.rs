@@ -17,7 +17,7 @@
 //! back what is to be done. A machine takes an invitation from a machine
 //! it does not know only while its operator opened it to one.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use prost::Message as _;
 
@@ -29,8 +29,8 @@ use crate::frame;
 use crate::id::{EpochId, KeyFp, StartId};
 use crate::pairing::{self, EXPORT_LEN, INVITE_ID_LEN};
 use crate::proto::{
-    Acceptance, AcceptanceBody, Beacon, Bye, Charter, CharterProposal, Clearance, Endpoint, Frame, KeyRecord, LinkFrame, Member as Machine_, PairAnswer,
-    PairHello, PairVerdict, PeerEndpoints, Pending, SealedCharter, SealedSet, Signed, Verdict as SoulVerdict, link_frame,
+    Acceptance, AcceptanceBody, Beacon, Bye, Charter, CharterProposal, Clearance, DeclinedInvitation, Endpoint, Frame, KeyRecord, LinkFrame, Member as Machine_,
+    PairAnswer, PairHello, PairVerdict, PeerEndpoints, Pending, SealedCharter, SealedSet, Signed, Verdict as SoulVerdict, link_frame,
 };
 use crate::time::{BEACON_EVERY_MS, PAIRING_WINDOW_MS, Time};
 use crate::wire::{self, CTX_BEACON};
@@ -560,6 +560,21 @@ pub enum LobbyPhase {
     Invited,
 }
 
+/// An invitation that was declined here: the machine that sent it, its id,
+/// and the answer, where its charter had come.
+struct Decline {
+    machine: KeyFp,
+    invite_id: Vec<u8>,
+    answer: Option<Acceptance>,
+}
+
+/// How many declines are given again.
+const DECLINES_KEPT: usize = 8;
+
+/// What a machine that invites is told where the invitation was declined
+/// before its charter came.
+const DECLINED_EARLY: &str = "its operator declined";
+
 pub struct Lobby {
     machine: Machine,
     me: KeyFp,
@@ -573,11 +588,11 @@ pub struct Lobby {
     links: BTreeMap<LinkId, Candidate>,
     draft: Option<Draft>,
     invited: Option<Invited>,
-    /// The last answer that declined an invitation: the machine that sent
-    /// it, the invitation's id and the answer. Nothing says that an answer
-    /// arrived, so it is given again when that machine calls for that
-    /// invitation again: it still waits for one.
-    declined: Option<(KeyFp, Vec<u8>, Acceptance)>,
+    /// The invitations declined here last, oldest first, [`DECLINES_KEPT`]
+    /// at most. Nothing says that a decline arrived, so it is given again
+    /// when that machine calls for that invitation again: it still waits
+    /// for one.
+    declined: VecDeque<Decline>,
     next_token: u64,
     /// The epochs this machine held before and put away, by their ids: a
     /// charter that names one of them is refused ([`Self::held_before`]).
@@ -617,7 +632,7 @@ impl Lobby {
             links: BTreeMap::new(),
             draft: None,
             invited: None,
-            declined: None,
+            declined: VecDeque::new(),
             next_token: 1,
             put_away: BTreeSet::new(),
         })
@@ -853,15 +868,21 @@ impl Lobby {
     /// This instance's answer to the charter before it: its soul's
     /// judgment and its operator's word, signed by its certificate's key.
     pub fn answer(&mut self, accept: bool, clearance: Clearance, out: &mut Vec<LobbyOut>) -> Result<(), String> {
-        let (view, member, answered) = match (&self.draft, &self.invited) {
-            (Some(draft), _) => (draft.charter.as_ref(), 0, draft.own.is_some()),
-            (None, Some(invited)) => (invited.charter.as_ref(), invited.member, invited.own.is_some()),
-            (None, None) => (None, 0, false),
-        };
-        let Some(view) = view else { return Err("no charter is before this instance".to_string()) };
-        if answered {
+        if self.charter().is_some() && self.answered() {
             return Err("this instance answered the charter already".to_string());
         }
+        self.give(accept, clearance, out)
+    }
+
+    /// Seals an answer and gives it. An invited instance's decline is given
+    /// after its acceptance too ([`Self::void`]): it takes that back.
+    fn give(&mut self, accept: bool, clearance: Clearance, out: &mut Vec<LobbyOut>) -> Result<(), String> {
+        let (view, member) = match (&self.draft, &self.invited) {
+            (Some(draft), _) => (draft.charter.as_ref(), 0),
+            (None, Some(invited)) => (invited.charter.as_ref(), invited.member),
+            (None, None) => (None, 0),
+        };
+        let Some(view) = view else { return Err("no charter is before this instance".to_string()) };
         // What is sealed here the inviting machine reads, and every member
         // once the epoch begins. A note that no judgment was had is this
         // machine's own, for its page: no answer is sealed with it,
@@ -903,19 +924,27 @@ impl Lobby {
             if !accept {
                 // The inviter is told, now or when it calls again; nothing
                 // more is kept of it here.
-                self.declined = invited.inviter.fp.map(|fp| (fp, invited.inviter.invite_id.clone(), acceptance));
+                let declined = invited.inviter.fp.map(|machine| Decline { machine, invite_id: invited.inviter.invite_id.clone(), answer: Some(acceptance) });
                 if let Some(link) = invited.inviter.link {
                     out.push(LobbyOut::LinkClose { link, reason: "declined".to_string() });
                     self.links.remove(&link);
                 }
                 self.invited = None;
-                out.push(LobbyOut::Keep(None));
+                self.keep_decline(declined);
+                out.push(LobbyOut::Keep(self.pending()));
                 out.push(LobbyOut::Event(LobbyEvent::Dropped("this instance declined the invitation".to_string())));
                 return Ok(());
             }
         }
         out.push(LobbyOut::Keep(self.pending()));
         Ok(())
+    }
+
+    fn keep_decline(&mut self, declined: Option<Decline>) {
+        self.declined.extend(declined);
+        while self.declined.len() > DECLINES_KEPT {
+            self.declined.pop_front();
+        }
     }
 
     /// The operator starts the epoch: the charter and the answers are
@@ -955,7 +984,7 @@ impl Lobby {
         }
         self.draft = None;
         self.links.clear();
-        out.push(LobbyOut::Keep(None));
+        out.push(LobbyOut::Keep(self.pending()));
         out.push(LobbyOut::Sealed { sealed, read: Box::new(read), owed });
         Ok(())
     }
@@ -969,7 +998,10 @@ impl Lobby {
     }
 
     /// The operator ends what is being formed: the inviter drops its
-    /// draft, an invited instance declines.
+    /// draft, an invited instance declines, its acceptance given or not.
+    /// One that accepted had no way out otherwise while its inviter began
+    /// nothing, or was gone for good. An epoch that is begun with an
+    /// acceptance that was taken back meanwhile has a member that is away.
     /// `note` is the operator's words: an invited instance's decline is
     /// sealed with them (`declined_by_its_operator`).
     pub fn void(&mut self, wall_ms: u64, note: &str, out: &mut Vec<LobbyOut>) -> Result<(), String> {
@@ -978,18 +1010,18 @@ impl Lobby {
             return Ok(());
         }
         let Some(invited) = &self.invited else { return Err("nothing is being formed here".to_string()) };
-        if invited.own.is_some() {
-            return Err("this instance accepted and waits for the epoch to begin: it leaves it once it has".to_string());
-        }
         if invited.charter.is_some() {
             let clearance = declined_by_its_operator(invited.inviter.clearance.clone(), note, wall_ms);
-            return self.answer(false, clearance, out);
+            return self.give(false, clearance, out);
         }
+        let declined = invited.inviter.fp.map(|machine| Decline { machine, invite_id: invited.inviter.invite_id.clone(), answer: None });
         if let Some(link) = invited.inviter.link {
-            bye(link, "its operator declined", out);
+            bye(link, DECLINED_EARLY, out);
             self.links.remove(&link);
         }
         self.invited = None;
+        self.keep_decline(declined);
+        out.push(LobbyOut::Keep(self.pending()));
         out.push(LobbyOut::Event(LobbyEvent::Dropped("this instance declined the invitation".to_string())));
         Ok(())
     }
@@ -1107,6 +1139,16 @@ impl Lobby {
         };
         relation.dial = None;
         let other_machine = relation.fp.is_some_and(|expected| expected != fp);
+        // Another machine at that place (an address that changed hands,
+        // someone in the way) says nothing for the one that was called: what
+        // the two settled stands, and it is called again. An invited machine
+        // that took it for the end was called by nobody any more and took no
+        // epoch's charter, though it had accepted it.
+        if other_machine && (!leads || !matches!(relation.standing, Standing::Calling | Standing::Pairing)) {
+            bye(link, "another machine was called", out);
+            self.links.remove(&link);
+            return;
+        }
         if other_machine || twice {
             let why = if twice { "it was invited twice" } else { "another machine answers where it was found" };
             relation.standing = Standing::Failed;
@@ -1341,7 +1383,12 @@ impl Lobby {
         }
 
         // An invitation; one that was declined here is answered again.
-        if let Some((_, _, answer)) = self.declined.as_ref().filter(|(machine, invite_id, _)| *machine == fp && *invite_id == hello.invite_id) {
+        if let Some(declined) = self.declined.iter().find(|declined| declined.machine == fp && declined.invite_id == hello.invite_id) {
+            let Some(answer) = &declined.answer else {
+                bye(link, DECLINED_EARLY, out);
+                self.links.remove(&link);
+                return;
+            };
             let answer = frame_of(link_frame::Frame::Acceptance(answer.clone()));
             let reply = self.hello(&hello.invite_id, "", false);
             out.push(LobbyOut::LinkSend { link, frame: reply });
@@ -1538,12 +1585,20 @@ impl Lobby {
         let Some(place) = draft.invited.iter().position(|relation| relation.link == Some(link)) else { return };
         let (Some(view), Some(member)) = (&draft.charter, draft.places[place]) else { return };
         let relation = &mut draft.invited[place];
-        if relation.answer.is_some() {
+        if relation.answer.as_ref() == Some(acceptance) {
             return;
         }
-        match read_acceptance(view, acceptance, self.trust.as_ref()) {
+        let read = read_acceptance(view, acceptance, self.trust.as_ref());
+        // The answer that came first stands, but for one thing: an
+        // acceptance is taken back by a decline until the epoch begins.
+        let taken_back = relation.standing == Standing::Accepted && read.as_ref().is_ok_and(|answer| answer.member == member && !answer.accepted);
+        if relation.answer.is_some() && !taken_back {
+            return;
+        }
+        match read {
             Ok(answer) if answer.member == member => {
                 relation.standing = if answer.accepted { Standing::Accepted } else { Standing::Declined };
+                relation.why.clear();
                 relation.clearance = Some(answer.clearance);
                 relation.answer = Some(acceptance.clone());
                 out.push(LobbyOut::Event(LobbyEvent::Invitation(relation.row())));
@@ -1573,10 +1628,9 @@ impl Lobby {
             return;
         }
         let Some(invited) = &self.invited else { return };
+        // An answer that is kept beside an invitation is an acceptance: a
+        // decline ends it.
         let (Some(view), Some(own)) = (&invited.charter, &invited.own) else { return };
-        if invited.inviter.standing != Standing::Accepted {
-            return;
-        }
         // It is taken on any link, not the inviter's alone: the inviter may
         // have started again since and forgotten whom it owed, and another
         // member hands it. The charter is the one accepted here, with this
@@ -1595,7 +1649,7 @@ impl Lobby {
                 self.invited = None;
                 self.links.remove(&link);
                 out.push(LobbyOut::LinkClose { link, reason: "the epoch began".to_string() });
-                out.push(LobbyOut::Keep(None));
+                out.push(LobbyOut::Keep(self.pending()));
                 out.push(LobbyOut::Sealed { sealed, read: Box::new(read), owed: Vec::new() });
             }
             Err(why) => self.fail(fp, &format!("the sealed charter it sent does not hold: {why}"), out),
@@ -1614,11 +1668,17 @@ impl Lobby {
         relation.why = why.to_string();
         relation.pair = Pair::Done;
         relation.dial = None;
+        // Its answer goes with it: an epoch begins with the machines whose
+        // rows say that they accepted, and this one may have gone into
+        // another meanwhile. One that stands by its answer gives it again
+        // when it calls.
+        relation.answer = None;
         if let Some(link) = relation.link.take() {
             bye(link, why, out);
             self.links.remove(&link);
         }
         out.push(LobbyOut::Event(LobbyEvent::Invitation(relation.row())));
+        out.push(LobbyOut::Keep(self.pending()));
     }
 
     /// An invitation with `peer` failed: on the inviter that machine is
@@ -1643,7 +1703,7 @@ impl Lobby {
         invited.inviter.standing = Standing::Failed;
         invited.inviter.why = why.to_string();
         out.push(LobbyOut::Event(LobbyEvent::Invitation(invited.inviter.row())));
-        out.push(LobbyOut::Keep(None));
+        out.push(LobbyOut::Keep(self.pending()));
         out.push(LobbyOut::Event(LobbyEvent::Dropped(why.to_string())));
     }
 
@@ -1661,15 +1721,26 @@ impl Lobby {
                 self.links.remove(&link);
             }
         }
-        out.push(LobbyOut::Keep(None));
+        out.push(LobbyOut::Keep(self.pending()));
         out.push(LobbyOut::Event(LobbyEvent::Dropped(note)));
     }
 
     // ----- across a restart
 
-    /// What is kept for a restart of the service: nothing before a charter
-    /// is proposed, since what comes before it needs the links.
+    /// What is kept for a restart of the service: what is formed here, once
+    /// its charter is proposed, and the last declines.
     pub fn pending(&self) -> Option<Pending> {
+        let given = |declined: &Decline| DeclinedInvitation { machine: declined.machine.0.to_vec(), invite_id: declined.invite_id.clone(), answer: declined.answer.clone() };
+        let declined: Vec<DeclinedInvitation> = self.declined.iter().map(given).collect();
+        match self.formed() {
+            None if declined.is_empty() => None,
+            formed => Some(Pending { declined, ..formed.unwrap_or_default() }),
+        }
+    }
+
+    /// What is formed here, or was accepted: nothing before a charter is
+    /// proposed, since what comes before it needs the links.
+    fn formed(&self) -> Option<Pending> {
         let reach_of = |member: usize, relation: &Relation| PeerEndpoints { member: member as u32, endpoints: relation.reach.iter().cloned().collect() };
         if let Some(draft) = &self.draft {
             let view = draft.charter.as_ref()?;
@@ -1682,7 +1753,7 @@ impl Lobby {
                 reach.push(reach_of(member, relation));
                 answers.extend(relation.answer.clone());
             }
-            return Some(Pending { leads: true, charter: view.bytes.clone(), member: 0, acceptance: draft.own.clone(), answers, reach, invite_ids });
+            return Some(Pending { leads: true, charter: view.bytes.clone(), member: 0, acceptance: draft.own.clone(), answers, reach, invite_ids, declined: Vec::new() });
         }
         let invited = self.invited.as_ref()?;
         let view = invited.charter.as_ref()?;
@@ -1697,12 +1768,19 @@ impl Lobby {
             answers: Vec::new(),
             reach: vec![reach_of(leader, &invited.inviter)],
             invite_ids,
+            declined: Vec::new(),
         })
     }
 
     /// Takes up what was kept before the service was restarted. The links
     /// are gone: the machines are called again.
     pub fn resume(&mut self, pending: &Pending, now: Time) -> Result<(), String> {
+        for declined in &pending.declined {
+            self.keep_decline(KeyFp::from_slice(&declined.machine).map(|machine| Decline { machine, invite_id: declined.invite_id.clone(), answer: declined.answer.clone() }));
+        }
+        if pending.charter.is_empty() {
+            return Ok(());
+        }
         let view = CharterView::read(&pending.charter, self.trust.as_ref()).map_err(|fault| fault.0)?;
         let member = pending.member as usize;
         if view.fps.get(member) != Some(&self.me) {
@@ -1755,6 +1833,8 @@ impl Lobby {
             let mut inviter = relation_of(view.leader_of(1), member);
             if pending.acceptance.is_some() {
                 inviter.standing = Standing::Accepted;
+                // What its soul said goes with a decline, now too.
+                inviter.clearance = pending.acceptance.as_ref().and_then(clearance_of);
             }
             self.invited = Some(Invited { inviter, epoch_name: view.charter.name.clone(), member, own: pending.acceptance.clone(), charter: Some(view) });
         }
@@ -2711,8 +2791,8 @@ mod tests {
     }
 
     /// The operator ends what is being formed: the inviter's machines are
-    /// told, an invited instance declines. One that accepted waits for the
-    /// epoch and leaves it there.
+    /// told, an invited instance declines, and one that accepted takes its
+    /// acceptance back.
     #[test]
     fn what_is_being_formed_is_ended_by_either_operator() {
         let mut room = Room::new(3);
@@ -2726,13 +2806,213 @@ mod tests {
         assert_eq!(room.lobbies[1].phase(), LobbyPhase::Idle);
         assert_eq!(room.row(0, 1).standing, Standing::Declined, "a void at an invited instance is its decline");
         room.with(2, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap();
-        assert_eq!(room.with(2, |lobby, _, _, outs| lobby.void(WALL, "", outs)).unwrap_err(), "this instance accepted and waits for the epoch to begin: it leaves it once it has");
+        assert_eq!(room.with(2, |lobby, _, _, outs| lobby.answer(false, allow(), outs)).unwrap_err(), "this instance answered the charter already", "a judgment that comes late changes no answer");
+        room.with(0, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap();
+        assert!(room.lobbies[0].startable());
+        room.with(2, |lobby, _, _, outs| lobby.void(WALL, "not this week", outs)).unwrap();
+        assert_eq!(room.lobbies[2].phase(), LobbyPhase::Idle);
+        let row = room.row(0, 2);
+        assert_eq!((row.standing, row.clearance.map(|clearance| clearance.rationale)), (Standing::Declined, Some("Its operator declined: not this week. Its soul had said: Within what this soul allows.".to_string())));
+        assert!(!room.lobbies[0].startable(), "nobody accepted any more");
 
         room.with(0, |lobby, _, _, outs| lobby.void(WALL, "", outs)).unwrap();
-        assert_eq!((room.lobbies[0].phase(), room.lobbies[2].phase()), (LobbyPhase::Idle, LobbyPhase::Idle));
-        assert!(room.events[2].iter().any(|event| matches!(event, LobbyEvent::Dropped(why) if why.contains("its operator ended it before it began"))));
-        assert!(room.links.is_empty() && room.kept.iter().all(Option::is_none));
+        assert_eq!(room.lobbies[0].phase(), LobbyPhase::Idle);
+        assert!(room.links.is_empty() && room.kept[0].is_none(), "nothing of it is kept");
+        assert!([1, 2].iter().all(|machine| room.kept[*machine].as_ref().is_some_and(|kept| kept.charter.is_empty() && kept.declined.len() == 1)), "but the declines, where they were given");
         assert_eq!(room.with(0, |lobby, _, _, outs| lobby.void(WALL, "", outs)).unwrap_err(), "nothing is being formed here");
+    }
+
+    /// What the inviter ends its machines are told: one that waits for its
+    /// judgment, and one that accepted.
+    #[test]
+    fn a_machine_that_accepted_is_told_when_its_inviter_ends_it() {
+        let mut room = Room::new(2);
+        room.with(1, |lobby, _, now, _| lobby.open(now));
+        room.form(&[1]).unwrap();
+        room.confirm_both(0, 1);
+        room.with(1, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap();
+        room.with(0, |lobby, _, _, outs| lobby.void(WALL, "", outs)).unwrap();
+        assert_eq!((room.lobbies[0].phase(), room.lobbies[1].phase()), (LobbyPhase::Idle, LobbyPhase::Idle));
+        assert!(room.events[1].iter().any(|event| matches!(event, LobbyEvent::Dropped(why) if why.contains("its operator ended it before it began"))));
+        assert!(room.links.is_empty() && room.kept.iter().all(Option::is_none));
+    }
+
+    /// An acceptance has a way out while its inviter begins nothing. The
+    /// inviter is gone for good, or it comes back: then it reads that the
+    /// acceptance was taken back, and no epoch begins with it.
+    #[test]
+    fn an_acceptance_is_taken_back_though_its_inviter_is_away() {
+        let mut room = Room::new(2);
+        room.with(1, |lobby, _, now, _| lobby.open(now));
+        room.form(&[1]).unwrap();
+        room.confirm_both(0, 1);
+        room.with(1, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap();
+        room.with(0, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap();
+        room.cut(0);
+        room.down[0] = true;
+        room.run(60 * 60_000);
+        assert_eq!(room.lobbies[1].phase(), LobbyPhase::Invited, "no time ends an acceptance: its leader may begin hours later");
+        room.with(1, |lobby, _, _, outs| lobby.void(WALL, "", outs)).unwrap();
+        assert!(room.lobbies[1].phase() == LobbyPhase::Idle && room.kept[1].as_ref().is_some_and(|kept| kept.charter.is_empty() && kept.declined.len() == 1), "the decline alone is kept");
+        room.down[0] = false;
+        room.run(RECALL_EVERY_MS + 200);
+        assert_eq!((room.row(0, 1).standing, room.lobbies[1].phase()), (Standing::Declined, LobbyPhase::Idle));
+        assert!(!room.lobbies[0].startable());
+    }
+
+    /// The inviter began the epoch while the acceptance was taken back: the
+    /// charter that arrives begins nothing here.
+    #[test]
+    fn a_charter_sealed_with_an_acceptance_that_was_taken_back_begins_nothing_here() {
+        let mut room = Room::new(2);
+        room.with(1, |lobby, _, now, _| lobby.open(now));
+        room.form(&[1]).unwrap();
+        room.confirm_both(0, 1);
+        room.with(1, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap();
+        room.with(0, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap();
+        let mut sealed = Vec::new();
+        room.lobbies[0].start(&mut sealed).unwrap();
+        room.with(1, |lobby, _, _, outs| lobby.void(WALL, "", outs)).unwrap();
+        room.act(0, sealed);
+        assert_eq!((room.lobbies[1].phase(), room.sealed[1].is_none()), (LobbyPhase::Idle, true));
+    }
+
+    /// An address that changed hands says nothing for the machine that had
+    /// it: a machine that accepted and is answered by another one calls
+    /// again, and takes the epoch's charter when it comes.
+    #[test]
+    fn another_machine_at_the_inviters_place_ends_no_acceptance() {
+        let mut room = Room::new(3);
+        room.with(1, |lobby, _, now, _| lobby.open(now));
+        room.form(&[1]).unwrap();
+        room.confirm_both(0, 1);
+        room.with(1, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap();
+        let place = room.lobbies[1].invited.as_ref().unwrap().inviter.reach.clone();
+        room.cut(1);
+        room.lobbies[1].invited.as_mut().unwrap().inviter.reach = Some(reach_of(2));
+        room.run(RECALL_EVERY_MS + 200);
+        assert_eq!((room.row(1, 0).standing, room.lobbies[1].phase()), (Standing::Accepted, LobbyPhase::Invited));
+        room.lobbies[1].invited.as_mut().unwrap().inviter.reach = place;
+        room.run(RECALL_EVERY_MS + 200);
+        room.with(0, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap();
+        room.with(0, |lobby, _, _, outs| lobby.start(outs)).unwrap();
+        assert!(room.sealed[1].is_some(), "the epoch began there too");
+    }
+
+    /// Declines are given again each: a second invitation that was declined
+    /// does not make the first one new, nor does one that was declined
+    /// before its charter came.
+    #[test]
+    fn every_invitation_that_was_declined_stays_declined() {
+        let mut room = Room::new(3);
+        room.with(2, |lobby, _, now, _| lobby.open(now));
+        // The first one's charter had come.
+        room.form(&[2]).unwrap();
+        room.confirm_both(0, 2);
+        room.down[0] = true;
+        room.with(2, |lobby, _, _, outs| lobby.void(WALL, "", outs)).unwrap();
+        // The second is declined before its code was compared.
+        let fps = vec![room.lobbies[2].me()];
+        let form = Form { name: "atlas".into(), goal: "Map the archives.".into(), bound: 12, frame: Frame::default(), invite: fps.into_iter().map(Invite::Machine).collect() };
+        room.with(1, |lobby, found, now, outs| lobby.form(now, found, form, outs)).unwrap();
+        assert_eq!(room.lobbies[2].phase(), LobbyPhase::Invited);
+        room.down[1] = true;
+        room.with(2, |lobby, _, _, outs| lobby.void(WALL, "", outs)).unwrap();
+        for machine in [0, 1] {
+            room.cut(machine);
+            room.down[machine] = false;
+        }
+        room.run(CALL_EVERY_MS + RECALL_EVERY_MS + 200);
+        assert_eq!(room.lobbies[2].phase(), LobbyPhase::Idle, "neither is an invitation anew");
+        assert_eq!(room.row(0, 2).standing, Standing::Declined);
+        assert!(room.events[1].iter().any(|event| matches!(event, LobbyEvent::Invitation(row) if row.standing == Standing::Failed && row.why.contains(DECLINED_EARLY))), "{:?}", room.events[1].last());
+    }
+
+    /// An epoch begins with the machines whose rows say that they accepted.
+    /// One that is out was sealed in by the acceptance it had given before:
+    /// a member that never came, and in an epoch of two no majority without
+    /// it.
+    #[test]
+    fn a_machine_that_is_out_is_sealed_in_by_no_answer_it_gave_before() {
+        let mut room = Room::new(3);
+        for machine in [1, 2] {
+            room.with(machine, |lobby, _, now, _| lobby.open(now));
+        }
+        room.form(&[1, 2]).unwrap();
+        for machine in [1, 2] {
+            room.confirm_both(0, machine);
+        }
+        for machine in [1, 2, 0] {
+            room.with(machine, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap();
+        }
+        let (first, second) = (room.lobbies[1].me(), room.lobbies[2].me());
+        // The first is gone, and what answers in its name says that it is in another epoch.
+        room.cut(1);
+        room.down[1] = true;
+        room.with(0, |lobby, _, _, outs| lobby.fail(&first, "the other machine ended it, saying: this instance is in an epoch already", outs));
+        assert_eq!(room.row(0, 1).standing, Standing::Failed);
+        assert_eq!(room.kept[0].as_ref().unwrap().answers.len(), 1, "nor is its answer there after a restart");
+        // One that stands by its answer after all gives it again.
+        room.down[1] = false;
+        room.run(RECALL_EVERY_MS + 200);
+        let row = room.row(0, 1);
+        assert_eq!((row.standing, row.why.as_str()), (Standing::Accepted, ""));
+        room.cut(1);
+        room.down[1] = true;
+        room.with(0, |lobby, _, _, outs| lobby.fail(&first, "it is out again", outs));
+        room.with(0, |lobby, _, _, outs| lobby.start(outs)).unwrap();
+        let sealed = Sealed::read(room.sealed[0].as_ref().unwrap(), &FakeTrust).unwrap();
+        assert_eq!(sealed.members().map(|member| sealed.view.fps[member]).collect::<Vec<_>>(), [room.lobbies[0].me(), second]);
+
+        // With nobody left there is no epoch to begin.
+        let mut room = Room::new(2);
+        room.with(1, |lobby, _, now, _| lobby.open(now));
+        room.form(&[1]).unwrap();
+        room.confirm_both(0, 1);
+        for machine in [1, 0] {
+            room.with(machine, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap();
+        }
+        room.cut(1);
+        room.down[1] = true;
+        room.with(0, |lobby, _, _, outs| lobby.fail(&first, "it is out", outs));
+        assert_eq!(room.with(0, |lobby, _, _, outs| lobby.start(outs)).unwrap_err(), "1 machine accepted; an epoch has 2 members at the least");
+    }
+
+    /// A decline that found nobody is given when that machine calls, over a
+    /// restart of the service too: an operator who declined and updated the
+    /// OS had the invitation back, without a code and without a charter that
+    /// would follow. It carries what the soul said of the charter.
+    #[test]
+    fn a_decline_that_reached_nobody_outlasts_a_restart() {
+        for answered_first in [true, false] {
+            let mut room = Room::new(2);
+            room.with(1, |lobby, _, now, _| lobby.open(now));
+            room.form(&[1]).unwrap();
+            room.confirm_both(0, 1);
+            room.with(0, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap();
+            if answered_first {
+                room.with(1, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap();
+            }
+            room.cut(0);
+            room.down[0] = true;
+            let restart = |room: &mut Room, start: u64| {
+                let (mut lobby, bus) = Room::lobby_of(1, start);
+                lobby.resume(room.kept[1].as_ref().unwrap(), room.time()).unwrap();
+                (room.lobbies[1], room.bus[1]) = (lobby, bus);
+            };
+            // Restarted before it declines, and after it.
+            restart(&mut room, 2);
+            room.with(1, |lobby, _, _, outs| lobby.void(WALL, "Not this week.", outs)).unwrap();
+            restart(&mut room, 3);
+            assert_eq!(room.lobbies[1].phase(), LobbyPhase::Idle);
+            room.down[0] = false;
+            room.run(RECALL_EVERY_MS + 200);
+            let row = room.row(0, 1);
+            assert_eq!((row.standing, room.lobbies[1].phase()), (Standing::Declined, LobbyPhase::Idle));
+            let said = row.clearance.unwrap().rationale;
+            assert!(said.contains("Not this week."), "{said}");
+            assert_eq!(said.contains("Within what this soul allows."), answered_first, "{said}");
+        }
     }
 
     /// An answer that was given outlasts a restart of the service on

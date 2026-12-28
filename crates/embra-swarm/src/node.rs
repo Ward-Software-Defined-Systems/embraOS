@@ -512,7 +512,7 @@ impl Node {
         } else if let Some(pending) = &stored.pending {
             // What cannot be taken up is forgotten: the operator forms again.
             if node.lobby.resume(pending, now).is_err() {
-                out.push(Do::Keep(None));
+                out.push(Do::Keep(node.lobby.pending()));
             }
         }
         Ok((node, out))
@@ -1401,7 +1401,7 @@ impl Node {
                 .and_then(|()| self.lobby.answer(answer.accept, answer.clearance.unwrap_or_default(), &mut lobby_outs))
                 .map(|()| (if answer.accept { "This instance accepted the charter." } else { "This instance declined." }.to_string(), None)),
             (Control::Start(_), None) => self.lobby.start(&mut lobby_outs).map(|()| ("The epoch began.".to_string(), None)),
-            (Control::Void(note), None) => self.lobby.void(wall_ms, &note, &mut lobby_outs).map(|()| ("What was being formed here is ended.".to_string(), None)),
+            (Control::Withdraw(note), None) => self.lobby.void(wall_ms, &note, &mut lobby_outs).map(|()| ("What was being formed here is ended.".to_string(), None)),
             // The brain formed nothing after all (its turn that drafts the
             // frame was stopped, cut, or could not be run): why is the note of
             // what was last formed here, which the page and /swarm say.
@@ -1413,7 +1413,7 @@ impl Node {
                     Err("an epoch is being formed here, or an invitation taken".to_string())
                 }
             }
-            (Control::Open(_) | Control::Form(_) | Control::Confirm(_) | Control::Note(_) | Control::Answer(_) | Control::Start(_) | Control::NotFormed(_), Some(_)) => Err(in_epoch),
+            (Control::Open(_) | Control::Form(_) | Control::Confirm(_) | Control::Note(_) | Control::Answer(_) | Control::Start(_) | Control::NotFormed(_) | Control::Withdraw(_), Some(_)) => Err(in_epoch),
             (Control::Void(note), Some(run)) => run.member.void(wall_ms, &note, &mut member_outs).map(|at| ("The epoch is ended for every member.".to_string(), Some(at))),
             (Control::Leave(reason), Some(run)) => {
                 run.member.leave(wall_ms, &reason, &mut member_outs).map(|at| ("This instance leaves the epoch: its leader removes it.".to_string(), Some(at)))
@@ -1425,7 +1425,16 @@ impl Node {
             (Control::Promote(_), Some(run)) => run.member.promote(wall_ms, &mut member_outs).map(|at| ("This instance claims the lead on its operator's word.".to_string(), Some(at))),
             (Control::Expel(expel), Some(run)) => {
                 let name = run.member.sealed().view.name(expel.member as usize).to_string();
-                run.member.expel(expel.member as usize, &expel.reason).map(|()| (format!("{name} is removed once the removal is settled."), None))
+                let view = run.member.state().current();
+                let of_two = (0..run.fps.len()).filter(|member| view.is_member(*member)).count() == 2;
+                run.member.expel(expel.member as usize, &expel.reason).map(|()| {
+                    let said = if of_two {
+                        format!("{name} is removed once a majority of the members holds the removal. In an epoch of two that is both: while {name} is away the epoch is not left but by a void.")
+                    } else {
+                        format!("{name} is removed once the removal is settled.")
+                    };
+                    (said, None)
+                })
             }
             (Control::Declare(declare), Some(run)) => {
                 let outcome = Outcome::try_from(declare.outcome).unwrap_or(Outcome::Unspecified);
@@ -1469,7 +1478,7 @@ impl Node {
                 self.let_go.clone_from(&self.named);
                 Ok(("The epoch is let go: nothing of it is held here, and it is taken back from no member.".to_string(), None))
             }
-            (Control::Leave(_) | Control::Pause(_) | Control::Promote(_) | Control::Expel(_) | Control::Declare(_) | Control::Ratify(_) | Control::Dismiss(_), None) => Err(no_epoch),
+            (Control::Void(_) | Control::Leave(_) | Control::Pause(_) | Control::Promote(_) | Control::Expel(_) | Control::Declare(_) | Control::Ratify(_) | Control::Dismiss(_), None) => Err(no_epoch),
         };
         self.lobby_did(lobby_outs, now, wall_ms, out);
         self.member_did(member_outs, now, wall_ms, out);
@@ -1729,11 +1738,8 @@ impl Node {
                             can.push("start");
                         }
                     }
-                    LobbyPhase::Invited => {
-                        if !self.lobby.answered() {
-                            can.push("decline");
-                        }
-                    }
+                    // Its acceptance is taken back until the epoch begins.
+                    LobbyPhase::Invited => can.push("decline"),
                 }
                 if before {
                     can.push("accept");
@@ -2528,7 +2534,7 @@ mod tests {
         let note = |of: &[u8]| Control::Note(NoteOnCharter { clearance: Some(allow.clone()), charter_sha256: of.to_vec() });
 
         let first = invited_by(&mut town, 0);
-        town.control(0, Control::Void(String::new())).unwrap();
+        town.control(0, Control::Withdraw(String::new())).unwrap();
         for control in [answer(true, &first), answer(false, &first), note(&first)] {
             assert_eq!(town.control(1, control).unwrap_err(), "no charter is before this instance");
         }
@@ -2916,12 +2922,39 @@ mod tests {
         let (leader, invited) = (town.node(0).me().0.to_vec(), town.node(1).me().0.to_vec());
         town.control(0, Control::Confirm(crate::proto::ConfirmCode { peer: invited, same: true })).unwrap();
         town.control(1, Control::Confirm(crate::proto::ConfirmCode { peer: leader, same: true })).unwrap();
-        assert_eq!(town.control(1, Control::Void("not this week".into())).unwrap().0, "What was being formed here is ended.");
+        assert_eq!(town.control(1, Control::Void("not this week".into())).unwrap_err(), "this instance is in no epoch", "a void is an epoch's");
+        assert_eq!(town.control(1, Control::Withdraw("not this week".into())).unwrap().0, "What was being formed here is ended.");
         town.run(1_000);
         let row = town.snapshot(0).invitations.into_iter().next().expect("the invitation's row");
         assert_eq!(row.standing(), InviteStanding::Declined);
         let clearance = row.clearance.expect("the decline's clearance");
         assert_eq!((clearance.verdict(), clearance.rationale.as_str()), (SoulVerdict::Unjudged, "Its operator declined: not this week."));
+    }
+
+    /// A machine that accepted is offered the decline still, and one typed
+    /// as the epoch begins ends no epoch: it is the instance's own answer
+    /// that is taken back, and never the others' work.
+    #[test]
+    fn a_decline_typed_as_the_epoch_begins_ends_no_epoch() {
+        let mut town = Town::new(2);
+        town.run(BEACON_EVERY_MS);
+        town.control(1, Control::Open(true)).unwrap();
+        let invite = vec![InviteWhom { whom: Some(invite_whom::Whom::Machine(town.node(1).me().0.to_vec())) }];
+        town.control(0, Control::Form(FormEpoch { name: "atlas".into(), goal: "Map the archives.".into(), bound: 12, frame: None, invite })).unwrap();
+        let (leader, invited) = (town.node(0).me().0.to_vec(), town.node(1).me().0.to_vec());
+        town.control(0, Control::Confirm(crate::proto::ConfirmCode { peer: invited, same: true })).unwrap();
+        town.control(1, Control::Confirm(crate::proto::ConfirmCode { peer: leader, same: true })).unwrap();
+        let allow = Clearance { verdict: SoulVerdict::Allow as i32, rationale: "Within what this soul allows.".into(), ..Clearance::default() };
+        for machine in [1, 0] {
+            let charter_sha256 = town.before(machine);
+            town.control(machine, Control::Answer(AnswerCharter { accept: true, clearance: Some(allow.clone()), charter_sha256 })).unwrap();
+        }
+        assert!(town.snapshot(1).can.contains(&"decline".to_string()), "{:?}", town.snapshot(1).can);
+        town.control(0, Control::Start(true)).unwrap();
+        town.run(2_000);
+        assert_eq!(town.control(1, Control::Withdraw("not this week".into())).unwrap_err(), IN_AN_EPOCH);
+        town.run(2_000);
+        assert!((0..2).all(|machine| town.node(machine).member().is_some_and(|member| member.state().ended().is_none())));
     }
 
     /// The leader's change of the frame is answered with the version the
@@ -3130,7 +3163,7 @@ mod tests {
         assert_eq!(town.phase(2), Phase::Forming);
         town.hand(0, 2, Some(sealed.clone()));
         assert!(town.node(2).member().is_none(), "it forms an epoch");
-        town.control(2, Control::Void(String::new())).unwrap();
+        town.control(2, Control::Withdraw(String::new())).unwrap();
         town.control(2, Control::Open(true)).unwrap();
         let invite = vec![InviteWhom { whom: Some(invite_whom::Whom::Machine(town.node(2).me().0.to_vec())) }];
         town.control(3, Control::Form(FormEpoch { name: "third".into(), goal: "Yet another.".into(), bound: 6, frame: None, invite })).unwrap();

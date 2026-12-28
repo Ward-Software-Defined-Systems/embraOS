@@ -28,7 +28,7 @@ pub(crate) const USAGE: &str = "/swarm                      Where the swarm stan
   /swarm form <name> <goal>  Form an epoch with this instance as its leader: the intelligence drafts the frame, then the machines are called.\n\
   /swarm code confirm|reject [<machine>]   The pairing code is the same on both machines' pages, or it is not.\n\
   /swarm charter | frame     The charter before this instance or of its epoch; the epoch's frame.\n\
-  /swarm accept | decline    Answer the charter: accept joins what this instance's soul allowed, and asks the soul where no judgment is in. accept confirm joins after the soul was unsure; accept unjudged joins where a native model was asked and gave no usable verdict.\n\
+  /swarm accept | decline    Answer the charter: accept joins what this instance's soul allowed, and asks the soul where no judgment is in. accept confirm joins after the soul was unsure; accept unjudged joins where a native model was asked and gave no usable verdict. decline takes an acceptance back until the epoch begins.\n\
   /swarm start               Begin the epoch with the machines that accepted.\n\
   /swarm pause | resume      The leader: the epoch's work. A member: this instance's own swarm turns, which gives its consoles back.\n\
   /swarm leave [<reason>]    A member leaves the epoch.\n\
@@ -684,7 +684,7 @@ pub(crate) fn plan(action: &Action, facts: &Facts) -> Result<Planned, Reply> {
             _ => Err(not_run("accept", "No charter is before this instance.")),
         },
         Action::Decline(reason) => match standing {
-            Invited => ask(Control::Void(reason.clone())),
+            Invited => ask(Control::Withdraw(reason.clone())),
             Forming => Err(not_run("decline", "This instance forms the epoch: /swarm void ends what is being formed.")),
             _ => Err(not_run("decline", "No invitation is before this instance.")),
         },
@@ -734,7 +734,7 @@ pub(crate) fn plan(action: &Action, facts: &Facts) -> Result<Planned, Reply> {
             _ => Err(not_run("expel", "This instance leads no epoch that goes on.")),
         },
         Action::Void { confirmed, note } => match standing {
-            Forming | Invited => ask(Control::Void(note.clone())),
+            Forming | Invited => ask(Control::Withdraw(note.clone())),
             Running(_) | Paused(..) if *confirmed => ask(Control::Void(note.clone())),
             Running(_) | Paused(..) => Err(not_run("void", format!("It ends {} for every member, at once and for good. /swarm void confirm does it.", epoch_words(standing)))),
             Ended(_) => Err(not_run("void", "The epoch is over already: /swarm dismiss puts it away.")),
@@ -1110,7 +1110,7 @@ mod tests {
         }
         assert!(refusal("code reject", &idle).starts_with("Not run: /swarm code. No pairing code waits to be compared"));
         assert_eq!(refusal("accept confirm", &works), "Not run: /swarm accept. No charter is before this instance.");
-        assert_eq!(step("decline its goal is not mine", &invited), ask(Control::Void("its goal is not mine".into())));
+        assert_eq!(step("decline its goal is not mine", &invited), ask(Control::Withdraw("its goal is not mine".into())));
         assert!(refusal("decline", &forming).starts_with("Not run: /swarm decline. This instance forms the epoch"));
         assert_eq!(refusal("decline", &idle), "Not run: /swarm decline. No invitation is before this instance.");
         assert_eq!(step("start", &forming), ask(Control::Start(true)));
@@ -1150,7 +1150,7 @@ mod tests {
 
         // void and dismiss
         for standing in [&forming, &invited] {
-            assert_eq!(step("void", standing), ask(Control::Void(String::new())), "what is being formed is ended without a second word");
+            assert_eq!(step("void", standing), ask(Control::Withdraw(String::new())), "what is being formed is ended without a second word, and by no word that ends an epoch");
         }
         for standing in [&leads, &works, &paused_here] {
             assert_eq!(step("void confirm the goal changed", standing), ask(Control::Void("the goal changed".into())));

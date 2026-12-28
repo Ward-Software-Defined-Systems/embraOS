@@ -1064,7 +1064,7 @@ mod tests {
         fourth.control(Control::Confirm(ConfirmCode { peer: theirs.invitations[0].peer.clone(), same: true })).await.unwrap();
         machines[0].control(Control::Confirm(ConfirmCode { peer: asked.invitations[0].peer.clone(), same: true })).await.unwrap();
         fourth.until("the charter is before the fourth machine", |s| s.can.iter().any(|can| can == "accept")).await;
-        machines[0].control(Control::Void("no epoch after all".to_string())).await.unwrap();
+        machines[0].control(Control::Withdraw("no epoch after all".to_string())).await.unwrap();
         machines[0].until("nothing is formed", |s| s.phase == Phase::Idle as i32).await;
         fourth.until("nothing is formed there", |s| s.phase == Phase::Idle as i32).await;
 

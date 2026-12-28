@@ -5,7 +5,7 @@
 
 use embra_tools_core::swarm::{Epoch, InviteStanding, Invitation, Phase, REASON_MAX, Role, Text, VerdictView, VerdictWord};
 use embra_tools_core::swarm_page::{
-    Control, accept_controls, code_ask, controls, judgment_line, judgment_word, leader_judgment_line, opening, short_id, shortened, spelled, standing_word, start_waits_for, verdict_word,
+    Control, accept_controls, accepted_line, code_ask, controls, judgment_line, judgment_word, leader_judgment_line, opening, short_id, shortened, spelled, standing_word, start_waits_for, verdict_word,
 };
 use leptos::prelude::*;
 
@@ -203,7 +203,7 @@ pub fn Invited() -> impl IntoView {
     let epoch = Memo::new(move |_| page.with(|feed| feed.state.epoch.clone()).flatten());
     let can = Memo::new(move |_| page.with(|feed| feed.state.can.clone()).unwrap_or_default());
     let verdict = Memo::new(move |_| row.with(|row| row.as_ref().and_then(|row| row.verdict.clone())));
-    let answered = move || can.with(|can| !can.iter().any(|word| word == "accept" || word == "decline"));
+    let accepted = move || row.with(|row| accepted_line(row.as_ref()));
     view! {
         <div class="sw-cols">
             <div class="sw-col">
@@ -232,9 +232,9 @@ pub fn Invited() -> impl IntoView {
             <div class="sw-col">
                 <section class="sw-card">
                     <h2>"This instance's soul and the charter"</h2>
-                    {move || epoch.get().is_some().then(|| view! { <p>{judgment_line(verdict.get().as_ref())}</p> })}
-                    {move || verdict.get().as_ref().map(|verdict| verdict_block(verdict, answered()))}
-                    {move || answered().then(|| view! { <p class="sw-note">"This instance answered. The epoch begins when its leader starts it."</p> })}
+                    {move || (epoch.get().is_some() && accepted().is_none()).then(|| view! { <p>{judgment_line(verdict.get().as_ref())}</p> })}
+                    {move || verdict.get().as_ref().map(|verdict| verdict_block(verdict, accepted().is_some()))}
+                    {move || accepted().map(|line| view! { <p class="sw-note">{line}</p> })}
                     <div class="sw-acts">
                         {move || accept_controls(&can.get(), verdict.get().as_ref(), false).into_iter().map(|control| { let row = control.label; view! { <Act control=control row=row /> } }).collect_view()}
                         {move || controls(&can.get(), Phase::Invited, Role::None).into_iter().map(|control| view! { <Act control=control /> }).collect_view()}

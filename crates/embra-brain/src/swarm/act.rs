@@ -353,7 +353,7 @@ pub(crate) fn standing_text(hub: &Hub, cards: &[Card]) -> String {
                 } else if view.can.iter().any(|can| can == "accept") {
                     text.push_str("\nIts charter is before this instance (/swarm charter). /swarm accept joins what this instance's soul allowed, and asks the soul where no judgment is in or the brain started again since; /swarm decline declines.");
                 } else {
-                    text.push_str("\nThis instance answered its charter (/swarm charter), and the epoch begins when its leader starts it.");
+                    text.push_str("\nThis instance answered its charter (/swarm charter), and the epoch begins when its leader starts it. Until then /swarm decline takes the answer back.");
                 }
                 text
             })

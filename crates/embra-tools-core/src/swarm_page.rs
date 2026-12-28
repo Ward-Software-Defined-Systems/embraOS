@@ -326,6 +326,14 @@ pub fn accept_controls(can: &[String], verdict: Option<&VerdictView>, leads: boo
     }
 }
 
+/// What the page says of an invitation this instance accepted, and nothing
+/// of any other. The invitation says which it is: what the instance may
+/// still do does not, since an answer is taken back until the epoch begins.
+pub fn accepted_line(invitation: Option<&Invitation>) -> Option<&'static str> {
+    let accepted = invitation.is_some_and(|invitation| invitation.standing == InviteStanding::Accepted);
+    accepted.then_some("This instance accepted. The epoch begins when its leader starts it; until then a decline takes the answer back.")
+}
+
 /// What the page says of a charter that waits for this instance's
 /// answer, by what its soul made of it.
 pub fn judgment_line(verdict: Option<&VerdictView>) -> &'static str {
@@ -1123,6 +1131,19 @@ mod tests {
         // A word of a later release is drawn as nothing, and a word the service does not list as nothing either.
         assert_eq!(of(&["teleport"], Phase::Running, Role::Leader), []);
         assert!(of(&["pause"], Phase::Running, Role::Leader).iter().all(|control| control.0 == "pause"));
+    }
+
+    /// An invitation that was accepted says so for as long as the epoch has
+    /// not begun, whatever else its operator may still do: a decline takes
+    /// the answer back.
+    #[test]
+    fn an_invitation_this_instance_accepted_says_so_until_the_epoch_begins() {
+        let of = |standing| Invitation { standing, ..Invitation::default() };
+        assert!(accepted_line(Some(&of(InviteStanding::Accepted))).is_some_and(|line| line.starts_with("This instance accepted.") && line.contains("a decline takes the answer back")));
+        for standing in [InviteStanding::Calling, InviteStanding::Pairing, InviteStanding::Paired, InviteStanding::Proposed, InviteStanding::Declined, InviteStanding::Failed] {
+            assert_eq!(accepted_line(Some(&of(standing))), None, "{standing:?}");
+        }
+        assert_eq!(accepted_line(None), None);
     }
 
     /// What an invited operator may answer with follows the soul's

@@ -447,6 +447,18 @@ message Pending {
   repeated Acceptance answers = 5;    // the leader's: the answers it was given
   repeated PeerEndpoints reach = 6;   // where each machine was reached
   repeated bytes invite_ids = 7;      // by machine, in the charter's order; empty for the machine itself
+  // The invitations that were declined here last: kept beside what is
+  // formed, and without it too (the charter is empty then).
+  repeated DeclinedInvitation declined = 8;
+}
+
+// An invitation that was declined here. Nothing says that a decline
+// arrived: it is given again when the machine that sent the invitation
+// calls for it.
+message DeclinedInvitation {
+  bytes machine = 1;                  // that machine's id
+  bytes invite_id = 2;
+  Acceptance answer = 3;              // the signed decline; absent where no charter had come
 }
 
 // ---------------------------------------------------------------------------
@@ -924,7 +936,7 @@ message ControlRequest {
     NoteOnCharter note = 4;     // the soul's judgment, shown while the operator decides
     AnswerCharter answer = 5;
     bool start = 6;
-    string void = 7;            // end what is formed, or the epoch: the note
+    string void = 7;            // end the epoch for every member: the note
     string leave = 8;
     bool pause = 9;             // the leader pauses the epoch's work (true) or resumes it
     bool promote = 10;
@@ -933,6 +945,7 @@ message ControlRequest {
     RatifyFrame ratify = 13;
     bool dismiss = 14;          // an epoch that ended is put away
     string not_formed = 15;     // the brain formed nothing: why, kept as the note of what was last formed here
+    string withdraw = 16;       // end what is being formed here, or decline the invitation, its acceptance given or not: the note. Refused in an epoch: one may have begun since the operator typed it
   }
 }
 
