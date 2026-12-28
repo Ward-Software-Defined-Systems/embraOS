@@ -852,7 +852,7 @@ mod this_machine {
             // The supplicant's own lines, from this start on: what it
             // joined and what refused it, for `/network wifi`. No key is in
             // them at its default verbosity.
-            let log = std::fs::File::create(log_dir.join(format!("{card}.log"))).ok();
+            let log = crate::supervisor::new_log(&log_dir.join(format!("{card}.log"))).ok();
             let (out, err) = match log.and_then(|f| f.try_clone().ok().map(|g| (f, g))) {
                 Some((f, g)) => (Stdio::from(f), Stdio::from(g)),
                 None => (Stdio::null(), Stdio::null()),
@@ -885,6 +885,11 @@ mod this_machine {
 
         fn reload_supplicant(&mut self, pid: u32) {
             self.signal(pid, libc::SIGHUP);
+        }
+
+        fn trim_log(&mut self, card: &str) {
+            let log = Path::new(embra_boot::wifi::LOG_DIR).join(format!("{card}.log"));
+            crate::native_model::cut_back(&log, embra_boot::wifi::LOG_MAX, embra_boot::wifi::LOG_END);
         }
 
         fn stop_supplicant(&mut self, pid: u32, card: &str) {

@@ -546,21 +546,27 @@ fn last_log_line(log: &Path) -> Option<String> {
     String::from_utf8_lossy(&tail).lines().rev().map(str::trim).find(|line| !line.is_empty()).map(str::to_string)
 }
 
-/// Cut the log back to its end when it passed [`LOG_MAX`]. The server
-/// appends, so what it writes next follows what is kept.
+/// Cut the log back to its end when it passed [`LOG_MAX`].
 pub(crate) fn trim_log(log: &Path) {
+    cut_back(log, LOG_MAX, LOG_KEEP);
+}
+
+/// A log that passed `max` bytes cut back to its last `keep`. Its program
+/// appends, so what it writes next follows what is kept.
+pub(crate) fn cut_back(log: &Path, max: u64, keep: u64) {
     use std::io::{Read, Seek, SeekFrom, Write};
     let Ok(len) = std::fs::metadata(log).map(|m| m.len()) else { return };
-    if len <= LOG_MAX {
+    if len <= max {
         return;
     }
     let Ok(mut file) = crate::supervisor::log_again().read(true).append(true).open(log) else { return };
     let mut kept = Vec::new();
-    if file.seek(SeekFrom::Start(len - LOG_KEEP)).is_err() || file.read_to_end(&mut kept).is_err() {
+    if file.seek(SeekFrom::Start(len.saturating_sub(keep))).is_err() || file.read_to_end(&mut kept).is_err() {
         return;
     }
     if file.set_len(0).is_ok() {
-        let _ = writeln!(file, "[embrad] the log passed {} MiB; its last {} MiB follows", LOG_MAX >> 20, LOG_KEEP >> 20);
+        let size = |bytes: u64| if bytes >= 1 << 20 { format!("{} MiB", bytes >> 20) } else { format!("{} KiB", bytes >> 10) };
+        let _ = writeln!(file, "[embrad] the log passed {}; its last {} follows", size(max), size(keep));
         let _ = file.write_all(&kept);
     }
 }
@@ -2616,6 +2622,14 @@ mod tests {
         assert!(kept.starts_with(b"[embrad] the log passed 8 MiB; its last 1 MiB follows\n"));
         assert_eq!(last_log_line(&log).as_deref(), Some("the last line"));
         assert_eq!(last_log_line(&dir.join("none")), None);
+
+        // A log with limits of its own.
+        let small = dir.join("wlan0.log");
+        std::fs::write(&small, [vec![b'a'; 300 * 1024], b"\nthe end\n".to_vec()].concat()).unwrap();
+        cut_back(&small, 256 * 1024, 64 * 1024);
+        let kept = std::fs::read(&small).unwrap();
+        assert!(kept.starts_with(b"[embrad] the log passed 256 KiB; its last 64 KiB follows\n") && kept.ends_with(b"\nthe end\n"));
+        assert!((64 * 1024..65 * 1024).contains(&kept.len()), "{}", kept.len());
 
         // A link at the log's place is not followed: the file it names is not cut back.
         let elsewhere = dir.join("elsewhere");

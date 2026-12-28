@@ -420,8 +420,7 @@ fn show(env: &NetEnv) -> Reply {
             }
         };
         text.push_str(&format!("  {} ({}): {line}\n", card.name, card.mac));
-        let log = std::fs::read_to_string(env.wifi_logs.join(format!("{}.log", card.name))).unwrap_or_default();
-        if let Some(ssid) = wifi::wrong_key_in_log(&log) {
+        if let Some(ssid) = wifi::wrong_key_in_log(&wifi::log_end(&env.wifi_logs, &card.name)) {
             text.push_str(&format!(
                 "           {} refused the passphrase that is stored for it: /network wifi join {} --key <passphrase> stores another\n",
                 wifi::ssid_shown(&ssid),
@@ -991,7 +990,10 @@ mod tests {
         // This supplicant never announces a scan's end: what it had before
         // the scan was asked for is shown, as that.
         let _asked = supplicant(&env, &[("SCAN", "OK\n"), ("STATUS", "wpa_state=SCANNING\naddress=02:00:00:00:00:00\n"), ("SCAN_RESULTS", "bssid / frequency / signal level / flags / ssid\n02:00:00:00:04:00\t2462\t-80\t[ESS]\tguest\n")], None);
-        std::fs::write(env.wifi_logs.join("wlan0.log"), "wlan0: CTRL-EVENT-SSID-TEMP-DISABLED id=0 ssid=\"Home Net\" auth_failures=1 duration=10 reason=WRONG_KEY\n").unwrap();
+        // A long log is read from its end, and a byte that is no text in it
+        // does not hide what it says.
+        let refused = format!("wlan0: CTRL-EVENT-SSID-TEMP-DISABLED id=0 {}=\"Home Net\" auth_failures=1 duration=10 reason=WRONG_KEY\n", "ssid");
+        std::fs::write(env.wifi_logs.join("wlan0.log"), [b"wlan0: \xff scanning\n".repeat(8000), refused.into_bytes()].concat()).unwrap();
         let shown = answer("", &env).text;
         assert!(shown.contains("  wlan0 (02:00:00:00:00:00): on no network yet (scanning)\n           Home Net refused the passphrase that is stored for it: /network wifi join Home Net --key <passphrase> stores another\n"), "{shown}");
         assert!(shown.contains("  In range, as the scan before found (a new scan has not ended yet; ask again for it):\n    guest  weak, -80 dBm  open\n"), "{shown}");

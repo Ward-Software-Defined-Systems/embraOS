@@ -107,6 +107,8 @@ pub(crate) trait Radio {
     }
     /// The supplicant reads its configuration again.
     fn reload_supplicant(&mut self, _pid: u32) {}
+    /// The supplicant's log is cut back when it has grown long.
+    fn trim_log(&mut self, _card: &str) {}
     /// The supplicant is stopped and collected, its configuration removed.
     fn stop_supplicant(&mut self, _pid: u32, _card: &str) {}
     /// Every soft block on a Wi-Fi radio is lifted; whether a hard block (a
@@ -311,6 +313,7 @@ impl Keeper {
                 entry.pid = radio.start_supplicant(card);
                 entry.started = Some(now);
             }
+            radio.trim_log(card);
         }
     }
 
@@ -349,6 +352,8 @@ mod tests {
         configs: Vec<(String, String)>,
         started: Vec<(String, u32)>,
         exited: Vec<u32>,
+        /// The cards whose supplicant's log was held to its limit.
+        trimmed: Vec<String>,
         reloaded: Vec<u32>,
         stopped: Vec<(u32, String)>,
         unblocked: usize,
@@ -410,6 +415,9 @@ mod tests {
         }
         fn reload_supplicant(&mut self, pid: u32) {
             self.reloaded.push(pid);
+        }
+        fn trim_log(&mut self, card: &str) {
+            self.trimmed.push(card.to_string());
         }
         fn stop_supplicant(&mut self, pid: u32, card: &str) {
             self.stopped.push((pid, card.to_string()));
@@ -567,6 +575,7 @@ mod tests {
         // Nothing changed: nothing is written, reloaded or started again.
         wifi.keep_supplicants(&mut radio, &["wlan0"], t + Duration::from_secs(2), false);
         assert_eq!((radio.configs.len(), radio.started.len(), radio.reloaded.len()), (1, 1, 0));
+        assert_eq!(radio.trimmed, ["wlan0", "wlan0"], "its log is looked at each time: it is on a tmpfs");
         // No wired card is this module's business.
         assert_eq!(wifi.note("eth0"), None);
     }

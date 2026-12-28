@@ -4547,7 +4547,11 @@ mod display_console_tests {
         assert_eq!(std::fs::metadata(dir.join("embra-kiosk.log.prev")).unwrap().permissions().mode() & 0o777, 0o600, "the run before, kept");
         // The logs embrad opens by their path, each without following a
         // link: the model server's, which it makes; the same log cut back;
-        // the swarm service's, opened again to append.
+        // the swarm service's, opened again to append. A Wi-Fi card's
+        // supplicant has its own, made as a service's is.
+        let network = include_str!("net.rs");
+        assert!(network.contains("crate::supervisor::new_log(&log_dir.join(format!(\"{card}.log\")))"), "a supplicant's log");
+        assert!(!network.contains("File::create("), "and nothing of the network's is made another way");
         let keeper = include_str!("native_model.rs");
         assert!(keeper.contains("crate::supervisor::log_again().create(true).append(true).mode(0o600).open(&self.paths.log)"), "the model server's log");
         assert!(keeper.contains("crate::supervisor::log_again().read(true).append(true).open(log)"), "the log that is cut back");

@@ -26,6 +26,11 @@ pub const CTRL_DIR: &str = "/embra/ephemeral/net/wpa";
 /// The supplicant's own lines, a file a card (`<card>.log`): what it joined,
 /// what refused it. No key is in them at its default verbosity.
 pub const LOG_DIR: &str = "/embra/ephemeral/net/wpa-log";
+/// A supplicant's log is on a tmpfs: embrad cuts it back to its last
+/// [`LOG_END`] bytes when it passes this.
+pub const LOG_MAX: u64 = 256 * 1024;
+/// The end of a supplicant's log that is read and kept.
+pub const LOG_END: u64 = 64 * 1024;
 /// The modules embrad may load, with the device patterns that ask for each:
 /// the lines of `modules.alias` whose module is a wireless driver
 /// (`post_build.sh`).
@@ -465,6 +470,18 @@ pub fn signal_words(dbm: i32) -> String {
     format!("{word}, {dbm} dBm")
 }
 
+/// The end of a card's supplicant's log in `dir`; empty without one.
+pub fn log_end(dir: &Path, card: &str) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut end = Vec::new();
+    if let Ok(mut log) = std::fs::File::open(dir.join(format!("{card}.log"))) {
+        let len = log.metadata().map(|m| m.len()).unwrap_or(0);
+        let _ = log.seek(SeekFrom::Start(len.saturating_sub(LOG_END)));
+        let _ = log.take(LOG_END).read_to_end(&mut end);
+    }
+    String::from_utf8_lossy(&end).into_owned()
+}
+
 /// The last refusal in a supplicant's log: the network's name when its
 /// passphrase was refused (`CTRL-EVENT-SSID-TEMP-DISABLED … reason=WRONG_KEY`)
 /// and nothing since says it joined.
@@ -740,6 +757,18 @@ mod tests {
         assert_eq!(wrong_key_in_log(&later), None);
         // Another reason for the pause is no refused passphrase.
         assert_eq!(wrong_key_in_log("wlan0: CTRL-EVENT-SSID-TEMP-DISABLED id=0 ssid=\"x\" auth_failures=2 duration=20 reason=CONN_FAILED\n"), None);
+        // Of a long log the end alone is read, whatever bytes stand in it.
+        let dir = std::env::temp_dir().join(format!("embra-wifi-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(log_end(&dir, "wlan0"), "", "no log yet");
+        let mut long = b"wlan0: \xff\xfe scanning\n".repeat(8000);
+        long.extend_from_slice(log.as_bytes());
+        assert!(long.len() as u64 > 2 * LOG_END);
+        std::fs::write(dir.join("wlan0.log"), &long).unwrap();
+        let end = log_end(&dir, "wlan0");
+        assert!(end.ends_with(log) && end.lines().count() < 5000, "{} lines", end.lines().count());
+        assert_eq!(wrong_key_in_log(&end).as_deref(), Some(b"Home Net".as_slice()));
+        std::fs::remove_dir_all(&dir).unwrap();
         // A name with a quote in it, as the supplicant escapes it.
         assert_eq!(wrong_key_in_log("wlan0: CTRL-EVENT-SSID-TEMP-DISABLED id=1 ssid=\"a\\\"b\" auth_failures=1 duration=10 reason=WRONG_KEY\n").as_deref(), Some(b"a\"b".as_slice()));
         assert_eq!(wrong_key_in_log(""), None);
