@@ -616,8 +616,8 @@ async fn secret_cmd(db: &Arc<WardsonDbClient>, rest: &str) -> String {
     }
 }
 
-/// A revocation reaches a live connection: the WebSocket connections to
-/// `host` are closed, and the reply says how many.
+/// A secret that is removed reaches a live connection: the WebSocket
+/// connections to its `host` are closed, and the reply says how many.
 fn with_closed(reply: String, host: Option<&str>, why: &str) -> String {
     closing_note(reply, host.map_or(0, |host| ws::registry().close_host(host, why)))
 }
@@ -702,6 +702,22 @@ fn fetch_budget(input: &Value) -> std::time::Duration {
         .map(std::time::Duration::from_millis)
         .map(|asked| asked.clamp(default, embra_guardian::caps::HTTP_TIMEOUT_MAX))
         .unwrap_or(default)
+}
+
+/// The transport of one call's requests. It takes the operator's CA drop-ins,
+/// the ones every client of the brain carries, as last read (an internal host
+/// on the allowlist behind an internal CA), and asks before each request what
+/// was taken away since the call began.
+fn http_for(standing: ws::Standing) -> Result<Arc<dyn embra_guardian::caps::HttpTransport>, String> {
+    let transport = embra_guardian::caps::ReqwestTransport::with_roots(crate::net::roots().certs.clone())?;
+    Ok(Arc::new(ws::WhileItStands { transport, standing }))
+}
+
+/// The searches of one call, sent with the operator's key: asked in the
+/// same way whether the tool still stands.
+fn search_for(standing: ws::Standing, key: &str) -> Result<Arc<dyn embra_guardian::caps::SearchProvider>, String> {
+    let transport = embra_guardian::caps::BraveSearch::new(key)?;
+    Ok(Arc::new(ws::WhileItStands { transport, standing }))
 }
 
 fn secrets_from(cfg: &SystemConfig) -> Vec<embra_guardian::SecretHeader> {
@@ -808,9 +824,15 @@ async fn egress_cmd(db: &Arc<WardsonDbClient>, rest: &str) -> String {
             format!("guardian: {host} removed from the egress allowlist")
         }
     };
+    let still = hosts.clone();
     cfg.guardian_private_hosts = if hosts.is_empty() { None } else { Some(hosts) };
     match crate::config::save_config(db, &cfg).await {
-        Ok(()) => with_closed(reply, revoked.as_deref(), "the operator removed the host from the egress allowlist"),
+        Ok(()) => {
+            let closed = revoked.map_or(0, |entry| {
+                ws::registry().close_entry(&entry, &still, "the operator removed the host from the egress allowlist")
+            });
+            closing_note(reply, closed)
+        }
         Err(e) => format!("guardian: could not save config — {e}"),
     }
 }
@@ -2107,6 +2129,9 @@ pub async fn guardian_call(
             let rt = embra_guardian::runtime().ok_or_else(|| {
                 DispatchError::Handler("guardian: runtime not initialized".into())
             })?;
+            // Made first: what the operator takes away after this, the call
+            // opens nothing by.
+            let standing = ws::Standing::of(ws::registry(), tool);
             let compiled = match rt.get(tool) {
                 Some(t) => t,
                 None => {
@@ -2148,15 +2173,11 @@ pub async fn guardian_call(
                 None
             };
             if wants_http || wants_request {
-                // The transport takes the operator's CA drop-ins, the ones
-                // every client of the brain carries, as last read (an
-                // internal host on the allowlist behind an internal CA); the
-                // policy takes the allowlist, and a tool with http_request
-                // the secrets.
-                let roots = crate::net::roots().certs.clone();
-                match embra_guardian::caps::ReqwestTransport::with_roots(roots) {
-                    Ok(tr) => {
-                        caps.http = Some(Arc::new(tr));
+                // The policy takes the allowlist, and a tool with
+                // http_request the secrets.
+                match http_for(standing.clone()) {
+                    Ok(http) => {
+                        caps.http = Some(http);
                         caps.http_policy = embra_guardian::EgressPolicy {
                             private_hosts: cfg
                                 .as_ref()
@@ -2185,8 +2206,8 @@ pub async fn guardian_call(
                 }
             }
             if wants_search && let Some(key) = read_brave_key() {
-                match embra_guardian::caps::BraveSearch::new(&key) {
-                    Ok(bs) => caps.search = Some(Arc::new(bs)),
+                match search_for(standing.clone(), &key) {
+                    Ok(search) => caps.search = Some(search),
                     Err(e) => {
                         return Err(DispatchError::Handler(format!(
                             "guardian: web_search capability init failed: {e}"
@@ -2207,9 +2228,8 @@ pub async fn guardian_call(
                     DispatchError::Handler(format!("guardian: websocket capability init failed: {e}"))
                 })?;
                 caps.websocket = Some(Arc::new(ws::CallBroker::new(
-                    ws::registry(),
+                    standing,
                     tokio::runtime::Handle::current(),
-                    tool,
                     Arc::new(tls),
                     ws_budget,
                     stop.clone(),

@@ -24,6 +24,8 @@ lives on the host:
    private one only when the operator listed the host with
    `/guardian egress allow <host>` (a name with its subdomains, or an IP
    literal); loopback, link-local, multicast and reserved addresses never.
+   The addresses the guard classified are the ones the request goes to: the
+   name is not resolved a second time, and no proxy is used.
 2. **The operator's secrets, host-side** — `/guardian secret <host> <header>
    <value>` stores a credential; the host adds it to a hop whose host and port
    match and to no other, so a redirect to another host never carries it. A
@@ -36,6 +38,10 @@ lives on the host:
    value of a credential-shaped one (`Authorization`, `Proxy-Authorization`, `Cookie`, `X-API-Key`,
    `Api-Key`, `X-Auth-Token`, `Private-Token`) as `[masked]`, and a stored
    secret anywhere in an input is replaced by its kind.
+   What the operator takes away while a call runs, the host's entry on the
+   allowlist, a secret of it or the tool, holds for the call's next request
+   to that host as well, a redirect's included: it is not sent, and the call
+   is told to call the tool again.
 3. **The user agent** — every hop carries `User-Agent: embraOS/<version>`,
    the workspace version, so it moves with
    a release; a `User-Agent` in the request's `headers` is sent instead.

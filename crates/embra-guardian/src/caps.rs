@@ -78,6 +78,10 @@ impl Method {
 pub struct HttpRequest {
     pub method: Method,
     pub url: String,
+    /// The addresses the guard classified for the URL's host. The transport
+    /// connects to these and looks no name up itself: a second answer could
+    /// be another one.
+    pub addrs: Vec<SocketAddr>,
     /// Lowercase names.
     pub headers: Vec<(String, String)>,
     pub body: Option<Vec<u8>>,
@@ -95,6 +99,7 @@ impl HttpRequest {
         Self {
             method: Method::Get,
             url: url.to_string(),
+            addrs: Vec::new(),
             headers: Vec::new(),
             body: None,
             timeout,
@@ -105,10 +110,9 @@ impl HttpRequest {
 }
 
 /// Raw transport. Implementations perform the request and nothing else —
-/// **all policy is enforced by the guards**, never here. `get` is what
-/// the fetch guard calls; `request` what the request guard calls, and a
-/// transport that answers plain GETs only (the test stubs) keeps the
-/// default.
+/// **all policy is enforced by the guards**, never here. Both guards call
+/// `request`; a transport that answers plain GETs only (the test stubs)
+/// implements `get` and keeps the default.
 pub trait HttpTransport: Send + Sync {
     fn get(&self, url: &str, timeout: Duration, max_bytes: usize)
         -> Result<HttpResponse, String>;
@@ -274,7 +278,10 @@ pub enum AddressClass {
     Multicast,
     /// 0/8, 240/4 with the broadcast address, the documentation ranges
     /// (192.0.2/24, 198.51.100/24, 203.0.113/24), the benchmark range
-    /// 198.18/15, and the IPv6 transition forms (64:ff9b::/96, 2002::/16,
+    /// 198.18/15, and in IPv6 what no public host is numbered from: every
+    /// address outside 2000::/3 that is none of the above, and in that range
+    /// Teredo's 2001::/32 and 6to4's 2002::/16. Most of them stand for
+    /// another address (NAT64's prefixes, the translated `::ffff:0:a.b.c.d`,
     /// the deprecated `::a.b.c.d`).
     Reserved,
 }
@@ -295,19 +302,17 @@ pub fn classify(ip: &IpAddr) -> AddressClass {
                 return AddressClass::Multicast;
             }
             let s = v.segments();
-            if s[..6] == [0, 0, 0, 0, 0, 0] {
-                // IPv4-compatible `::a.b.c.d`, deprecated.
-                return AddressClass::Reserved;
-            }
-            if (s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0]) || s[0] == 0x2002 {
-                // NAT64 well-known prefix, 6to4.
-                return AddressClass::Reserved;
-            }
             if (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfec0 {
                 return AddressClass::Private;
             }
             if (s[0] & 0xffc0) == 0xfe80 {
                 return AddressClass::LinkLocal;
+            }
+            // Public hosts are numbered from 2000::/3 alone; two prefixes in
+            // it, Teredo's and 6to4's, stand for an IPv4 address.
+            let teredo = s[0] == 0x2001 && s[1] == 0;
+            if (s[0] & 0xe000) != 0x2000 || teredo || s[0] == 0x2002 {
+                return AddressClass::Reserved;
             }
             AddressClass::Public
         }
@@ -345,7 +350,7 @@ pub fn is_blocked_ip(ip: &IpAddr) -> bool {
 /// An IP literal, as the host or as the entry, matches only itself: an
 /// address has no subdomains, and a partial entry like `0.0.5` must not
 /// stand for every address that ends in it.
-fn host_matches(host: &str, entry: &str) -> bool {
+pub fn host_matches(host: &str, entry: &str) -> bool {
     let entry = entry.trim().to_ascii_lowercase();
     if entry.is_empty() {
         return false;
@@ -388,9 +393,9 @@ fn refuse_class(class: AddressClass, private_ok: bool, verb: &str) -> Result<(),
 pub const MAX_REDIRECTS: usize = 3;
 
 /// A destination the guard passed: the URL, and the addresses DNS gave for
-/// its host, each one classified. A capability that dials by itself
-/// connects to these and to nothing else, so the name is not resolved a
-/// second time between the check and the connection.
+/// its host, each one classified. What dials connects to these and to
+/// nothing else, so the name is not resolved a second time between the
+/// check and the connection.
 #[derive(Debug)]
 pub(crate) struct Destination {
     pub(crate) url: url::Url,
@@ -410,14 +415,9 @@ fn wrong_scheme(wanted: &str, found: &str) -> String {
     }
 }
 
-/// The policy on one URL: https only, no userinfo, a host, the allowlist,
-/// and no private or loopback address, as a literal or as DNS resolves it.
-fn check_url(caps: &Capabilities, url: &str) -> Result<url::Url, String> {
-    check_destination(caps, url, "https").map(|destination| destination.url)
-}
-
-/// [`check_url`] for a capability of scheme `scheme`, with the addresses
-/// that were classified.
+/// The policy on one URL: the capability's scheme (`https`, `wss`), no
+/// userinfo, a host, the allowlist, and no private or loopback address, as
+/// a literal or as DNS resolves it.
 pub(crate) fn check_destination(caps: &Capabilities, url: &str, scheme: &str) -> Result<Destination, String> {
     let parsed = url::Url::parse(url).map_err(|e| format!("invalid url: {e}"))?;
     if parsed.scheme() != scheme {
@@ -474,7 +474,7 @@ fn is_redirect(status: u16) -> bool {
 /// The guard. Returns the JSON string handed back to the guest (always
 /// well-formed JSON — success or a structured error; never panics). A
 /// redirect is followed up to [`MAX_REDIRECTS`] times, every hop through
-/// `check_url` again, so a chain cannot land where a first request could
+/// `check_destination` again, so a chain cannot land where a first request could
 /// not; `url` in the envelope is the URL that answered, `redirects` the
 /// hops taken, and a redirect past the limit is returned as it came, with
 /// its target under `redirect`.
@@ -490,15 +490,16 @@ pub fn guarded_http_get(caps: &Capabilities, url: &str) -> String {
     let budget = caps.http_policy.timeout;
     let started = Instant::now();
     loop {
-        let parsed = match check_url(caps, &current) {
-            Ok(u) => u,
+        let Destination { url: parsed, addrs } = match check_destination(caps, &current, "https") {
+            Ok(d) => d,
             Err(e) => return err_json(&e),
         };
         let remaining = match budget.checked_sub(started.elapsed()) {
             Some(r) if !r.is_zero() => r,
             _ => return err_json(&format!("fetch budget of {budget:?} spent")),
         };
-        let resp = match http.get(&current, remaining, caps.http_policy.max_bytes) {
+        let hop = HttpRequest { addrs, ..HttpRequest::get(&current, remaining, caps.http_policy.max_bytes) };
+        let resp = match http.request(&hop) {
             Ok(r) => r,
             Err(e) => return err_json(&e),
         };
@@ -723,6 +724,8 @@ fn parse_http_request(input: &str, policy: &EgressPolicy) -> Result<HttpRequest,
         .map(|ms| Duration::from_millis(ms).clamp(Duration::from_millis(1), policy.timeout))
         .unwrap_or(policy.timeout);
     Ok(HttpRequest {
+        // The guard's to fill, for each hop.
+        addrs: Vec::new(),
         method,
         url: parsed.to_string(),
         headers,
@@ -776,8 +779,8 @@ pub(crate) fn guest_headers(headers: &[(String, String)]) -> serde_json::Map<Str
     out
 }
 
-/// The port of a secret stored without one: the guard takes `https` alone
-/// (`check_url`).
+/// The port of a secret stored without one: the guard takes `https` and
+/// `wss` alone (`check_destination`), and both default to it.
 const SECRET_DEFAULT_PORT: u16 = 443;
 
 /// The host and the port a stored secret is for. The operator stores
@@ -810,7 +813,7 @@ pub(crate) fn secret_is_for(stored: &str, hop: &url::Url) -> bool {
 
 /// The request guard. Returns the JSON string handed back to the guest
 /// (always well-formed JSON — success or a structured error). Every hop
-/// goes through `check_url`; the operator's secrets stored for the hop's
+/// goes through `check_destination`; the operator's secrets stored for the hop's
 /// host and port ride that hop and no other, over any header of the same
 /// name; a GET or HEAD follows up to [`MAX_REDIRECTS`] redirects within
 /// the budget, the other methods get the 3xx back with its target under
@@ -856,8 +859,8 @@ pub fn guarded_http_request(caps: &Capabilities, input: &str) -> String {
     let mut current = req.url.clone();
     let mut hops = 0usize;
     loop {
-        let parsed = match check_url(caps, &current) {
-            Ok(u) => u,
+        let Destination { url: parsed, addrs } = match check_destination(caps, &current, "https") {
+            Ok(d) => d,
             Err(e) => return err_json(&e),
         };
         let remaining = match budget.checked_sub(started.elapsed()) {
@@ -872,6 +875,7 @@ pub fn guarded_http_request(caps: &Capabilities, input: &str) -> String {
         let hop = HttpRequest {
             method: req.method,
             url: current.clone(),
+            addrs,
             headers,
             body: req.body.clone(),
             timeout: remaining,
@@ -1375,9 +1379,35 @@ fn trim_infobox(v: &serde_json::Value) -> Option<serde_json::Value> {
 /// links this stack for the WardSONDB client). Redirects are
 /// **not** followed here — an auto-followed 3xx is an SSRF bypass; the
 /// guard follows them itself, each hop checked (`MAX_REDIRECTS`), from the
-/// `location` this transport reports.
+/// `location` this transport reports. Its client has one way to an address:
+/// what the guard classified for the request's host ([`Checked`]). It asks
+/// no name server and goes through no proxy, which would look the name up
+/// at its own end.
 pub struct ReqwestTransport {
     client: reqwest::blocking::Client,
+    checked: Arc<Checked>,
+}
+
+/// The addresses the guard classified, by host, for the client's connector.
+/// A name it holds nothing for has no address.
+#[derive(Default)]
+struct Checked(std::sync::Mutex<std::collections::HashMap<String, Vec<SocketAddr>>>);
+
+impl Checked {
+    fn hosts(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, Vec<SocketAddr>>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl reqwest::dns::Resolve for Checked {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let addrs = self.hosts().get(name.as_str()).cloned().unwrap_or_default();
+        Box::pin(std::future::ready(if addrs.is_empty() {
+            Err(format!("no address was checked for {}", name.as_str()).into())
+        } else {
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        }))
+    }
 }
 
 impl ReqwestTransport {
@@ -1392,14 +1422,17 @@ impl ReqwestTransport {
         // The shared user agent is a client default: reqwest fills it into a
         // request that names none, so a `user-agent` the guard passes through
         // from an `http_request` input replaces it (`transport_tests`).
+        let checked = Arc::new(Checked::default());
         let mut builder = reqwest::blocking::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .dns_resolver(checked.clone())
             .user_agent(embra_tools_core::USER_AGENT);
         for cert in roots {
             builder = builder.add_root_certificate(cert);
         }
         let client = builder.build().map_err(|e| e.to_string())?;
-        Ok(Self { client })
+        Ok(Self { client, checked })
     }
 }
 
@@ -1413,7 +1446,11 @@ impl HttpTransport for ReqwestTransport {
         use std::io::Read;
         let method = reqwest::Method::from_bytes(req.method.as_str().as_bytes())
             .map_err(|e| e.to_string())?;
-        let mut builder = self.client.request(method, &req.url).timeout(req.timeout);
+        let url = reqwest::Url::parse(&req.url).map_err(|e| format!("invalid url: {e}"))?;
+        if let Some(host) = url.host_str() {
+            self.checked.hosts().insert(host.to_string(), req.addrs.clone());
+        }
+        let mut builder = self.client.request(method, url).timeout(req.timeout);
         for (name, value) in &req.headers {
             let n = reqwest::header::HeaderName::from_bytes(name.as_bytes())
                 .map_err(|e| format!("header '{name}': {e}"))?;
@@ -1785,6 +1822,27 @@ mod tests {
         assert!(!host_matches("anything", " "));
     }
 
+    /// An IPv6 address that stands for another one, an IPv4 address in most
+    /// of the forms, is no public host's: NAT64's prefix and a site's own
+    /// (RFC 8215), the translated and the compatible form, Teredo and 6to4.
+    /// Nor is any address outside 2000::/3, the one range public hosts are
+    /// numbered from.
+    #[test]
+    fn an_address_that_stands_for_another_is_reserved() {
+        for text in [
+            "64:ff9b::a00:5", "64:ff9b:1::a00:5", "64:ff9b:1:ffff::1", "::ffff:0:a00:5", "::10.0.2.5",
+            "2002:a00:5::1", "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "64:ff9c::1", "100::1", "1fff::1", "4000::1", "5f00::1",
+        ] {
+            let ip: IpAddr = text.parse().unwrap();
+            assert_eq!(classify(&ip), AddressClass::Reserved, "{text}");
+        }
+        for text in ["2606:4700:4700::1111", "2001:4860:4860::8888", "2a00:1450:4001::1"] {
+            let ip: IpAddr = text.parse().unwrap();
+            assert_eq!(classify(&ip), AddressClass::Public, "{text}");
+        }
+    }
+
     #[test]
     fn ipv4_mapped_v6_private_is_blocked() {
         let mapped: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
@@ -1863,6 +1921,27 @@ mod request_tests {
         known.add("the GitHub token", "ghp_0123456789abcdefghij");
         caps.outbound_secrets = Arc::new(known);
         caps
+    }
+
+    /// The transport is handed the addresses the guard classified, at every
+    /// hop, by both guards: it looks no name up again.
+    #[test]
+    fn the_transport_is_given_the_addresses_that_were_checked() {
+        let at = |text: &str| vec![text.parse::<SocketAddr>().unwrap()];
+        let routes = || {
+            Recorder::new(vec![
+                ("https://1.1.1.1/old", 301, Some("https://1.0.0.1:8443/new"), "", "text/html"),
+                ("https://1.0.0.1:8443/new", 200, None, "here", "text/html"),
+            ])
+        };
+        let rec = routes();
+        let v = parse(&guarded_http_get(&caps_with(&rec), "https://1.1.1.1/old"));
+        assert_eq!(v["body"], "here", "{v}");
+        assert_eq!(rec.seen().iter().map(|r| r.addrs.clone()).collect::<Vec<_>>(), [at("1.1.1.1:443"), at("1.0.0.1:8443")]);
+        let rec = routes();
+        let v = parse(&guarded_http_request(&caps_with(&rec), r#"{"url":"https://1.1.1.1/old"}"#));
+        assert_eq!(v["body"], "here", "{v}");
+        assert_eq!(rec.seen().iter().map(|r| r.addrs.clone()).collect::<Vec<_>>(), [at("1.1.1.1:443"), at("1.0.0.1:8443")]);
     }
 
     #[test]
@@ -2223,6 +2302,32 @@ mod transport_tests {
         assert_eq!(resp.status, 200);
         let head = String::from_utf8_lossy(&resp.body);
         assert_eq!(user_agents(&head), vec![embra_tools_core::USER_AGENT.to_string()], "{head}");
+    }
+
+    /// The name is the guard's to look up: the transport connects to the
+    /// addresses it is handed for the URL's host, whatever a second lookup
+    /// would say, and to none for a name that came without any.
+    #[test]
+    fn a_name_is_connected_to_where_it_was_checked_and_nowhere_else() {
+        let (url, server) = echo_server();
+        let addr: SocketAddr = url.trim_start_matches("http://").trim_end_matches("/echo").parse().unwrap();
+        let named = format!("http://checked.invalid:{}/echo", addr.port());
+        let transport = ReqwestTransport::new().expect("a client");
+        let mut req = HttpRequest::get(&named, Duration::from_secs(5), 64 * 1024);
+        let unchecked = transport.request(&req).map(|resp| resp.status).expect_err("nobody checked an address for it");
+        assert!(!unchecked.contains("127.0.0.1"), "{unchecked}");
+        req.addrs = vec![addr];
+        let resp = transport.request(&req).expect("a reply");
+        server.join().unwrap();
+        assert_eq!(resp.status, 200);
+        assert!(String::from_utf8_lossy(&resp.body).contains("checked.invalid"), "the request still names its host");
+        // What was checked for one name says nothing of another, and a name
+        // this machine knows is looked up no more than one it does not.
+        let known = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        known.set_nonblocking(true).unwrap();
+        let local = format!("http://localhost:{}/", known.local_addr().unwrap().port());
+        transport.request(&HttpRequest::get(&local, Duration::from_secs(5), 1024)).map(|resp| resp.status).expect_err("not checked");
+        assert_eq!(known.accept().map(|_| ()).map_err(|e| e.kind()), Err(std::io::ErrorKind::WouldBlock), "a connection was made to an address nobody checked");
     }
 
     #[test]

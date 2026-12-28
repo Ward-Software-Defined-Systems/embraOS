@@ -262,9 +262,13 @@ fn err(msg: &str) -> String {
   ([BROWSER-SERVICE.md](./BROWSER-SERVICE.md)), not through a frame.
 - **The operator's hold.** `/guardian connections` lists the open
   connections and `/guardian connections close <id>` (or `all`) ends them.
-  `/guardian egress deny <host>` and the removal of a host's secret close
-  the connections to that host; `/guardian delete` and a rebuild close the
-  tool's.
+  `/guardian egress deny <host>` closes the connections to that host and to
+  the names under it, but for one that another entry still admits; the
+  removal of a host's secret closes those to that host on the secret's
+  port, and `/guardian delete` and a rebuild the tool's. A call that runs
+  at that moment opens nothing more by what was taken away, sends no
+  request over HTTPS by it and no search either, and is told to call the
+  tool again.
 
 ## Try it
 

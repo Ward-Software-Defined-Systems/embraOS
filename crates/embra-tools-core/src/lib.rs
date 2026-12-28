@@ -267,8 +267,11 @@ mod output_tests {
 
 /// The operator's stored secrets, held so a text that is about to leave the
 /// OS can be checked for one. Each secret is kept in the forms it could take
-/// on the wire (as stored, percent-encoded, base64 in both alphabets), and a
-/// match answers the KIND of secret, never its value. The brain fills one
+/// on the wire (as stored, as JSON text writes it, either with a plus for a
+/// blank, base64 in both alphabets, alone or inside a longer text), and a
+/// text is searched as it stands and with its percent escapes read, so in
+/// any of these forms percent-encoded too. A match answers the KIND of
+/// secret, never its value. The brain fills one
 /// from its configuration and STATE before an outbound dispatch; the
 /// Guardian broker checks every request against it before the transport.
 #[derive(Default)]
@@ -301,12 +304,16 @@ impl SecretSet {
         }
         let mut forms: Vec<String> = Vec::new();
         for v in std::iter::once(value).chain(bare_bearer_token(value)) {
-            for form in [
-                v.to_string(),
-                percent_encode(v),
-                base64_standard_unpadded(v.as_bytes()),
-                base64_url_unpadded(v.as_bytes()),
-            ] {
+            // The whole base64 stands before its inner parts: `redact` goes
+            // through the forms in order.
+            let written = [v.to_string(), in_json(v), in_json(&in_json(v))];
+            // An HTML form writes a blank so.
+            let mut taken: Vec<String> = written.iter().map(|text| text.replace(' ', "+")).collect();
+            taken.splice(0..0, written);
+            taken.extend([base64_standard_unpadded(v.as_bytes()), base64_url_unpadded(v.as_bytes())]);
+            taken.extend(base64_inside(v.as_bytes(), STANDARD));
+            taken.extend(base64_inside(v.as_bytes(), URL_SAFE));
+            for form in taken {
                 if form.len() >= SECRET_MIN_BYTES && !forms.contains(&form) {
                     forms.push(form);
                 }
@@ -322,10 +329,9 @@ impl SecretSet {
     /// The kind of the first stored secret that appears in `text` in any of
     /// its forms. The value itself is never returned.
     pub fn found_in(&self, text: &str) -> Option<&'static str> {
-        self.entries
-            .iter()
-            .find(|e| e.forms.iter().any(|f| text.contains(f.as_str())))
-            .map(|e| e.kind)
+        let unescaped = Unescaped::of(text);
+        let stands = |form: &str| text.contains(form) || unescaped.as_ref().is_some_and(|it| it.text.contains(form));
+        self.entries.iter().find(|e| e.forms.iter().any(|form| stands(form))).map(|e| e.kind)
     }
 
     /// `text` with every occurrence of every stored secret, in any of its
@@ -341,8 +347,88 @@ impl SecretSet {
                 }
             }
         }
+        let mut unescaped = Unescaped::of(out.as_deref().unwrap_or(text));
+        for e in &self.entries {
+            for form in &e.forms {
+                let Some(there) = &unescaped else { return out };
+                let current = out.as_deref().unwrap_or(text);
+                if let Some(clean) = there.without(current, form, &format!("[{} redacted]", e.kind)) {
+                    unescaped = Unescaped::of(&clean);
+                    out = Some(clean);
+                }
+            }
+        }
         out
     }
+}
+
+/// A text with its percent escapes read. Encoders differ in what they
+/// escape (JavaScript leaves `!'()*` alone, an HTML form's encoding `*`, a
+/// path's `/`), and here all of them have written the same. A `%` that begins
+/// no escape stays as it is, and so does an escape that is part of no
+/// character.
+struct Unescaped {
+    text: String,
+    /// The places in `text` of the bytes that were an escape of three.
+    escapes: Vec<usize>,
+}
+
+impl Unescaped {
+    /// `None`: nothing in it is escaped.
+    fn of(text: &str) -> Option<Self> {
+        let mut it = Self { text: String::new(), escapes: Vec::new() };
+        let mut read = 0;
+        while let Some(at) = text[read..].find('%').map(|next| read + next) {
+            it.text.push_str(&text[read..at]);
+            // The four bytes a character has at most.
+            let bytes: Vec<u8> = (0..4).map_while(|nth| escape_at(text.as_bytes(), at + 3 * nth)).collect();
+            let character = bytes.utf8_chunks().next().and_then(|chunk| chunk.valid().chars().next());
+            it.text.push(character.unwrap_or('%'));
+            read = match character {
+                Some(character) => {
+                    it.escapes.extend(it.text.len() - character.len_utf8()..it.text.len());
+                    at + 3 * character.len_utf8()
+                }
+                None => at + 1,
+            };
+        }
+        it.text.push_str(&text[read..]);
+        (!it.escapes.is_empty()).then_some(it)
+    }
+
+    /// The place in the text this was read from.
+    fn place(&self, at: usize) -> usize {
+        at + 2 * self.escapes.partition_point(|escape| *escape < at)
+    }
+
+    /// `text`, the one this was read from, with `said` in the place of every
+    /// `form`; `None` when none stands in it.
+    fn without(&self, text: &str, form: &str, said: &str) -> Option<String> {
+        let mut out = String::new();
+        let mut read = 0;
+        for (at, _) in self.text.match_indices(form) {
+            out.push_str(&text[read..self.place(at)]);
+            out.push_str(said);
+            read = self.place(at + form.len());
+        }
+        out.push_str(&text[read..]);
+        (read > 0).then_some(out)
+    }
+}
+
+/// The byte a percent escape at `at` stands for.
+fn escape_at(bytes: &[u8], at: usize) -> Option<u8> {
+    let digit = |at: usize| bytes.get(at).and_then(|b| char::from(*b).to_digit(16));
+    (bytes.get(at) == Some(&b'%')).then_some(())?;
+    Some((digit(at + 1)? * 16 + digit(at + 2)?) as u8)
+}
+
+/// `value` as it stands inside a JSON string: a quote, a backslash and a
+/// control character escaped, as the dispatcher's own serializer writes a
+/// tool's input.
+fn in_json(value: &str) -> String {
+    let quoted = serde_json::Value::from(value).to_string();
+    quoted[1..quoted.len() - 1].to_string()
 }
 
 fn bare_bearer_token(value: &str) -> Option<&str> {
@@ -357,31 +443,48 @@ fn bare_bearer_token(value: &str) -> Option<&str> {
 pub fn percent_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
         }
     }
     out
 }
 
+/// What a percent-encoded text stands for. A `%` that begins no escape stays
+/// as it is.
+pub fn percent_decode(s: &str) -> String {
+    Unescaped::of(s).map_or_else(|| s.to_string(), |it| it.text)
+}
+
+/// The alphabets of base64 (RFC 4648 §4) and of its URL-safe form (§5).
+const STANDARD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const URL_SAFE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// What of `value`'s base64 stands in the encoded form of any text it is a
+/// part of, whatever stands before and behind it there, for each of the
+/// three places its first byte can have in a group. HTTP's Basic form
+/// encodes `user:secret`.
+fn base64_inside(value: &[u8], alphabet: &[u8; 64]) -> [String; 3] {
+    [0, 1, 2].map(|before| {
+        let mut bytes = vec![0; before];
+        bytes.extend_from_slice(value);
+        // A character is six bits: the ones that are the value's alone.
+        let (first, end) = ((8 * before).div_ceil(6), 8 * bytes.len() / 6);
+        base64_with(&bytes, alphabet)[first..end].to_string()
+    })
+}
+
 /// Standard base64 (RFC 4648 §4) without padding: the padded form has it
 /// as a prefix, so the one form matches both.
 pub fn base64_standard_unpadded(bytes: &[u8]) -> String {
-    base64_with(
-        bytes,
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
-    )
+    base64_with(bytes, STANDARD)
 }
 
 /// URL-safe base64 (RFC 4648 §5) without padding.
 pub fn base64_url_unpadded(bytes: &[u8]) -> String {
-    base64_with(
-        bytes,
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_",
-    )
+    base64_with(bytes, URL_SAFE)
 }
 
 fn base64_with(bytes: &[u8], alphabet: &[u8; 64]) -> String {
@@ -447,6 +550,121 @@ mod secret_set_tests {
         }
         assert_eq!(set.found_in("nothing of the sort"), None);
         assert_eq!(set.found_in("ghp_abc/DEF"), None, "a prefix is not the secret");
+    }
+
+    /// A tool's input is searched as JSON text, where a quote and a
+    /// backslash stand escaped, and a file a tool reads may be JSON.
+    #[test]
+    fn a_secret_with_a_quote_or_a_backslash_is_found_in_json_text() {
+        let mut set = SecretSet::new();
+        let value = "p@ss\"word\\with\ttabs";
+        set.add("a stored password", value);
+        let input = serde_json::json!({ "body": format!("log in with {value} please") }).to_string();
+        assert!(!input.contains(value), "escaped, it is another text");
+        assert_eq!(set.found_in(&input), Some("a stored password"));
+        assert_eq!(set.found_in(value), Some("a stored password"));
+        assert_eq!(set.redact(&input).as_deref(), Some(r#"{"body":"log in with [a stored password redacted] please"}"#));
+        // A body that is JSON itself is a string in the input: escaped twice.
+        let nested = serde_json::json!({ "body": serde_json::json!({ "password": value }).to_string() }).to_string();
+        assert_eq!(set.found_in(&nested), Some("a stored password"), "{nested}");
+        assert!(set.redact(&nested).is_some_and(|clean| !clean.contains("p@ss") && set.found_in(&clean).is_none()));
+    }
+
+    /// HTTP's Basic form encodes the user's name and the secret as one, so
+    /// the secret's own base64 stands nowhere in it: it is found whatever
+    /// stands before and behind it. Percent escapes are found with small
+    /// letters too, as some clients write them.
+    #[test]
+    fn a_secret_is_found_inside_an_encoded_text() {
+        let mut set = SecretSet::new();
+        let token = "glpat-01?3456789>abcdef";
+        set.add("a git host token", token);
+        for user in ["", "a", "ab", "abc", "oauth2", "x-access-token"] {
+            for behind in ["", "\n", "@h"] {
+                let plain = format!("{user}:{token}{behind}");
+                for encoded in [base64_standard_unpadded(plain.as_bytes()), base64_url_unpadded(plain.as_bytes())] {
+                    assert_eq!(set.found_in(&format!("Authorization: Basic {encoded}")), Some("a git host token"), "{plain:?}");
+                }
+            }
+        }
+        assert_eq!(set.found_in("t=glpat-01%3f3456789%3eabcdef"), Some("a git host token"));
+        assert_eq!(set.found_in("t=GLPAT-01%3f3456789%3eabcdef"), None, "the letters of the secret itself are its own");
+        let near = base64_standard_unpadded(b"oauth2:glpat-01?3456789>abcdeX");
+        assert_eq!(set.found_in(&near), None, "another secret");
+        // A redacted header has nothing of the secret left in it.
+        let whole = base64_standard_unpadded(token.as_bytes());
+        assert_eq!(set.redact(&format!("k={whole}&x")).as_deref(), Some("k=[a git host token redacted]&x"));
+    }
+
+    /// Encoders differ in what they escape and in how they write a blank:
+    /// the secret is found and taken out whatever they left.
+    #[test]
+    fn a_secret_is_found_however_an_encoder_wrote_it() {
+        let mut set = SecretSet::new();
+        let value = "Basic a/b+c*d!e'f(g)~h=ü";
+        set.add("a /guardian secret", value);
+        for (encoder, written) in [
+            ("encodeURIComponent", "Basic%20a%2Fb%2Bc*d!e'f(g)~h%3D%C3%BC"),
+            ("encodeURI", "Basic%20a/b+c*d!e'f(g)~h=%C3%BC"),
+            ("an HTML form", "Basic+a%2Fb%2Bc*d%21e%27f%28g%29%7Eh%3D%C3%BC"),
+            ("a path's", "Basic%20a/b%2Bc%2Ad%21e%27f%28g%29~h%3D%C3%BC"),
+            ("RFC 3986", &percent_encode(value)),
+            ("small letters", "Basic%20a%2fb%2bc%2ad%21e%27f%28g%29~h%3d%c3%bc"),
+            ("every byte that is no letter", "%42asic%20a%2Fb%2Bc%2Ad%21e%27f%28g%29%7Eh%3D%C3%BC"),
+        ] {
+            assert_eq!(set.found_in(written), Some("a /guardian secret"), "{encoder}");
+            let text = format!("GET /x%2Fy?é=1%25&t={written}&u={written}%0A2%");
+            assert_eq!(
+                set.redact(&text).as_deref(),
+                Some("GET /x%2Fy?é=1%25&t=[a /guardian secret redacted]&u=[a /guardian secret redacted]%0A2%"),
+                "{encoder}: the rest of the text is as it was"
+            );
+        }
+        // JSON in a field of an HTML form, and JSON in a string of that JSON:
+        // the quotes are escaped as JSON has it, the blanks are pluses.
+        let mut quoted = SecretSet::new();
+        quoted.add("a /guardian secret", "two \"quoted\" words");
+        let json = serde_json::json!({ "key": "two \"quoted\" words" }).to_string();
+        for written in [json.clone(), serde_json::json!({ "body": json }).to_string()] {
+            let field = percent_encode(&written).replace("%20", "+");
+            let clean = quoted.redact(&field).unwrap_or_else(|| panic!("not found in {field}"));
+            assert!(clean.contains("[a /guardian secret redacted]") && !clean.contains("quoted%"), "{clean}");
+        }
+
+        let another = "Basic%20a%2Fb%2Bc*d!e'f(g)~h%3D%C3%BD";
+        assert_eq!(set.found_in(another), None);
+        assert_eq!(set.redact(another), None);
+
+        // Base64 in a URL has its own signs escaped, and a text may be
+        // encoded as a whole.
+        let mut set = SecretSet::new();
+        set.add("a git host token", "~~~>>>???token");
+        let base64 = base64_standard_unpadded(b"~~~>>>???token");
+        assert!(base64.contains('+') && base64.contains('/'), "{base64}");
+        let query = format!("b={}%3D", percent_encode(&base64));
+        assert_eq!(set.redact(&query).as_deref(), Some("b=[a git host token redacted]%3D"));
+        let body = serde_json::json!({ "key": "~~~>>>???token" }).to_string();
+        assert_eq!(
+            set.redact(&percent_encode(&body)).as_deref(),
+            Some("%7B%22key%22%3A%22[a git host token redacted]%22%7D")
+        );
+    }
+
+    #[test]
+    fn a_text_reads_back_with_its_escapes_and_their_places() {
+        for plain in ["no escape: 100%, %zz, %4, é%", "%FF%c3", "%"] {
+            assert!(Unescaped::of(plain).is_none(), "{plain}");
+        }
+        let text = "é%41%C3%A9%2f%c3%F0%9F%90%99%";
+        let it = Unescaped::of(text).unwrap();
+        assert_eq!(it.text, "éAé/%c3🐙%");
+        for (sign, stands) in [("é", "é"), ("A", "%41"), ("Aé", "%41%C3%A9"), ("/", "%2f"), ("%c3", "%c3"), ("🐙%", "%F0%9F%90%99%")] {
+            let at = it.text.find(sign).unwrap();
+            assert_eq!(&text[it.place(at)..it.place(at + sign.len())], stands);
+        }
+        assert_eq!(it.without(text, "éA", "x").as_deref(), Some("x%C3%A9%2f%c3%F0%9F%90%99%"));
+        assert_eq!(it.without(text, "é", "x").as_deref(), Some("x%41x%2f%c3%F0%9F%90%99%"));
+        assert_eq!(it.without(text, "nothing", "x"), None);
     }
 
     #[test]

@@ -16,11 +16,12 @@
 //! table is memory, and an id is random, so one from before a restart
 //! names no new connection.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use embra_guardian::caps::{HttpRequest, HttpResponse, HttpTransport, SearchProvider, SearchRequest, SearchResponse};
 use embra_guardian::ws::{
     WebSocketBroker, WsBatch, WsBuffer, WsClosed, WsConnInfo, WsOpen, WsOpenError, WsOpened, WsPayload, WsTake,
     WS_IDLE, WS_IO_BUDGET, WS_LIFETIME, WS_MESSAGE_MAX, WS_PER_PROCESS, WS_PER_TOOL,
@@ -162,9 +163,58 @@ impl Conn {
     }
 }
 
-/// The table of open connections. The lock is never held across an await.
+/// Something the operator took away that calls go by.
+#[derive(Clone)]
+enum Taken {
+    /// An entry of the egress allowlist, with the entries left on it.
+    Entry { entry: String, still: Vec<String> },
+    /// A secret, by the place it was stored for: a host on its port, 443
+    /// where none was named.
+    Secret(String),
+    /// A tool: deleted, or built again.
+    Tool(String),
+}
+
+impl Taken {
+    /// Whether a call of `tool` to this place goes by it. An entry stands
+    /// for its host and the names under it, but the ones an entry that is
+    /// left stands for as well.
+    fn is_gone_by(&self, tool: &str, host: &str, port: u16) -> bool {
+        use embra_guardian::caps::{host_matches, secret_place};
+        let host = host.to_ascii_lowercase();
+        match self {
+            Self::Entry { entry, still } => host_matches(&host, entry) && !still.iter().any(|other| host_matches(&host, other)),
+            Self::Secret(of) => (host.as_str(), port) == secret_place(of),
+            Self::Tool(name) => name == tool,
+        }
+    }
+
+    fn said(&self) -> String {
+        match self {
+            Self::Entry { entry, .. } => format!("{entry} was taken off the egress allowlist"),
+            Self::Secret(of) => format!("a secret of {of} was removed"),
+            Self::Tool(name) => format!("{name} was deleted or built again"),
+        }
+    }
+}
+
+/// How many of the things taken away are kept for the calls that run. A
+/// call lasts minutes at the most.
+const TAKEN_KEPT: usize = 64;
+
+#[derive(Default)]
+struct TakenAway {
+    /// How many there were in all.
+    count: usize,
+    /// The last of them, the newest at the end.
+    last: VecDeque<Taken>,
+}
+
+/// The table of open connections, and what was taken away from the tools.
+/// No lock is held across an await.
 pub(crate) struct Registry {
     conns: Mutex<HashMap<String, Arc<Conn>>>,
+    taken: Mutex<TakenAway>,
     limits: Limits,
 }
 
@@ -176,7 +226,11 @@ pub(crate) fn registry() -> Arc<Registry> {
 
 impl Registry {
     pub(crate) fn new(limits: Limits) -> Self {
-        Self { conns: Mutex::new(HashMap::new()), limits }
+        Self { conns: Mutex::new(HashMap::new()), taken: Mutex::default(), limits }
+    }
+
+    fn taken(&self) -> std::sync::MutexGuard<'_, TakenAway> {
+        self.taken.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn conns(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Conn>>> {
@@ -213,6 +267,21 @@ impl Registry {
         closing.len()
     }
 
+    /// Closes what is open by something that is taken away. It is put on
+    /// record first, so a connection that is being opened by it is closed
+    /// here or is not kept by [`CallBroker::open`].
+    fn take_away(&self, what: Taken, why: &str) -> usize {
+        {
+            let mut taken = self.taken();
+            taken.count += 1;
+            taken.last.push_back(what.clone());
+            if taken.last.len() > TAKEN_KEPT {
+                taken.last.pop_front();
+            }
+        }
+        self.close_where(why, |conn| what.is_gone_by(&conn.tool, &conn.host, conn.port))
+    }
+
     /// The operator's close of one connection.
     pub(crate) fn close_id(&self, id: &str, why: &str) -> bool {
         self.close_where(why, |conn| conn.id == id) > 0
@@ -220,21 +289,95 @@ impl Registry {
 
     /// A tool that was deleted or replaced takes its connections with it.
     pub(crate) fn close_tool(&self, tool: &str, why: &str) -> usize {
-        self.close_where(why, |conn| conn.tool == tool)
+        self.take_away(Taken::Tool(tool.to_string()), why)
     }
 
-    /// A host the operator denied, or whose secret was removed.
+    /// An entry the operator took off the egress allowlist, which holds
+    /// `still` by now.
+    pub(crate) fn close_entry(&self, entry: &str, still: &[String], why: &str) -> usize {
+        self.take_away(Taken::Entry { entry: entry.to_string(), still: still.to_vec() }, why)
+    }
+
+    /// The host, or `<host>:<port>`, whose secret was removed.
     pub(crate) fn close_host(&self, host: &str, why: &str) -> usize {
-        let host = host.to_ascii_lowercase();
-        let (name, port) = embra_guardian::caps::secret_place(&host);
-        let with_port = name != host;
-        self.close_where(why, |conn| {
-            conn.host.eq_ignore_ascii_case(name) && (!with_port || conn.port == port)
-        })
+        self.take_away(Taken::Secret(host.to_ascii_lowercase()), why)
     }
 
     pub(crate) fn close_all(&self, why: &str) -> usize {
         self.close_where(why, |_| true)
+    }
+}
+
+/// What a running call goes by was read when it began: its tool, the
+/// allowlist, the secrets. This is asked before each connection it opens,
+/// each request it sends, a redirect's too, and each search: whether the
+/// operator took away any of it since that the call would go by.
+#[derive(Clone)]
+pub(crate) struct Standing {
+    registry: Arc<Registry>,
+    tool: String,
+    /// How much had been taken away when the call began.
+    began: usize,
+}
+
+impl Standing {
+    /// Made before the call looks up its tool and reads the operator's
+    /// allowlist and secrets.
+    pub(crate) fn of(registry: Arc<Registry>, tool: &str) -> Self {
+        let began = registry.taken().count;
+        Self { registry, tool: tool.to_string(), began }
+    }
+
+    /// Whether nothing that `gone` picks was taken away since the call
+    /// began; else an error that ends in what it does no more.
+    fn still(&self, gone: impl Fn(&Taken) -> bool, no_more: &str) -> Result<(), String> {
+        let taken = self.registry.taken();
+        let since = taken.count - self.began;
+        let why = if since > taken.last.len() {
+            "much was taken away from the tools".to_string()
+        } else {
+            match taken.last.iter().rev().take(since).find(|what| gone(what)) {
+                Some(what) => what.said(),
+                None => return Ok(()),
+            }
+        };
+        Err(format!("{why} while this call ran, so it {no_more}: call the tool again"))
+    }
+
+    fn holds(&self, host: &str, port: u16) -> Result<(), String> {
+        self.still(|what| what.is_gone_by(&self.tool, host, port), &format!("opens nothing more to {host}"))
+    }
+
+    /// A search goes by the tool alone: no entry and no host's secret stands
+    /// for it.
+    fn may_search(&self) -> Result<(), String> {
+        self.still(|what| matches!(what, Taken::Tool(name) if *name == self.tool), "searches no more")
+    }
+}
+
+/// The transport of one call's requests, or its search: what [`Standing`]
+/// refuses is not sent.
+pub(crate) struct WhileItStands<T> {
+    pub(crate) transport: T,
+    pub(crate) standing: Standing,
+}
+
+impl<T: HttpTransport> HttpTransport for WhileItStands<T> {
+    fn get(&self, url: &str, timeout: Duration, max_bytes: usize) -> Result<HttpResponse, String> {
+        self.request(&HttpRequest::get(url, timeout, max_bytes))
+    }
+
+    fn request(&self, request: &HttpRequest) -> Result<HttpResponse, String> {
+        let url = reqwest::Url::parse(&request.url).map_err(|e| format!("invalid url: {e}"))?;
+        self.standing.holds(url.host_str().unwrap_or_default(), url.port_or_known_default().unwrap_or_default())?;
+        self.transport.request(request)
+    }
+}
+
+impl<T: SearchProvider> SearchProvider for WhileItStands<T> {
+    fn search(&self, req: &SearchRequest, timeout: Duration) -> Result<SearchResponse, String> {
+        self.standing.may_search()?;
+        self.transport.search(req, timeout)
     }
 }
 
@@ -293,26 +436,22 @@ pub(crate) struct CallBroker {
     tls: Arc<rustls::ClientConfig>,
     until: Instant,
     stop: Arc<StopFlag>,
+    standing: Standing,
     /// The connections this call opened: a stopped call's are closed.
     opened_here: Mutex<Vec<String>>,
 }
 
 impl CallBroker {
-    pub(crate) fn new(
-        registry: Arc<Registry>,
-        handle: Handle,
-        tool: &str,
-        tls: Arc<rustls::ClientConfig>,
-        budget: Duration,
-        stop: Arc<StopFlag>,
-    ) -> Self {
+    /// The connections of the call that `standing` is of.
+    pub(crate) fn new(standing: Standing, handle: Handle, tls: Arc<rustls::ClientConfig>, budget: Duration, stop: Arc<StopFlag>) -> Self {
         Self {
-            registry,
+            registry: standing.registry.clone(),
             handle,
-            tool: tool.to_string(),
+            tool: standing.tool.clone(),
             tls,
             until: Instant::now() + budget,
             stop,
+            standing,
             opened_here: Mutex::new(Vec::new()),
         }
     }
@@ -673,6 +812,7 @@ impl WebSocketBroker for CallBroker {
         if self.stop.is_stopped() {
             return Err(failed("the call was stopped".to_string()));
         }
+        self.standing.holds(&request.host, request.port).map_err(failed)?;
         self.registry.sweep();
         let limits = self.registry.limits;
         {
@@ -741,7 +881,11 @@ impl WebSocketBroker for CallBroker {
             shutdown: Notify::new(),
             outgoing,
         });
-        self.registry.conns().insert(conn.id.clone(), conn.clone());
+        {
+            let mut conns = self.registry.conns();
+            self.standing.holds(&conn.host, conn.port).map_err(failed)?;
+            conns.insert(conn.id.clone(), conn.clone());
+        }
         self.opened_here.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(conn.id.clone());
         info!(
             target: "guardian",
@@ -893,7 +1037,7 @@ mod tests {
         ca_params.distinguished_name.push(DnType::CommonName, DnValue::Utf8String("Browser Service CA".to_string()));
         let ca = ca_params.self_signed(&ca_key).unwrap();
         let leaf_key = KeyPair::generate().unwrap();
-        let leaf = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap().signed_by(&leaf_key, &ca, &ca_key).unwrap();
+        let leaf = CertificateParams::new(vec!["127.0.0.1".to_string(), "browser.lab.example".to_string()]).unwrap().signed_by(&leaf_key, &ca, &ca_key).unwrap();
         let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -990,7 +1134,7 @@ mod tests {
     /// One call's broker, as the invoke arm makes it.
     fn call(registry: &Arc<Registry>, tool: &str, tls: &Arc<rustls::ClientConfig>, budget: Duration) -> (Arc<CallBroker>, Arc<StopFlag>) {
         let stop = Arc::new(StopFlag::default());
-        let broker = CallBroker::new(registry.clone(), Handle::current(), tool, tls.clone(), budget, stop.clone());
+        let broker = CallBroker::new(Standing::of(registry.clone(), tool), Handle::current(), tls.clone(), budget, stop.clone());
         (Arc::new(broker), stop)
     }
 
@@ -1264,20 +1408,229 @@ mod tests {
         assert_eq!(registry.list_all().iter().map(|(tool, _)| tool.as_str()).collect::<Vec<_>>(), vec!["cdp_helper", "websocket", "websocket"]);
 
         assert_eq!(registry.close_host("browser.example.lan", "the host was denied"), 0);
-        assert_eq!(registry.close_host(&format!("127.0.0.1:{}", addr.port() + 1), "another port"), 0);
+        // A secret is for one port, 443 where it was stored without one.
+        for of in ["127.0.0.1".to_string(), format!("127.0.0.1:{}", addr.port() + 1)] {
+            assert_eq!(registry.close_host(&of, "its secret was removed"), 0, "{of}");
+        }
         assert!(registry.close_id(&first, "closed by the operator"));
         assert!(!registry.close_id(&first, "twice"));
         assert_eq!(registry.close_tool("cdp_helper", "the tool was deleted"), 1);
         assert_eq!(registry.list_all().len(), 1);
-        assert_eq!(registry.close_host("127.0.0.1", "the host was denied"), 1);
+        assert_eq!(registry.close_entry("127.0.0.1", &[], "the host was denied"), 1);
         assert!(registry.list_all().is_empty());
         assert!(send_text(&one, &first, "x").await.unwrap_err().contains("no open connection"));
 
-        open(&one, addr).await;
-        open(&other, addr).await;
+        // A call that was running then opens nothing more there: the next ones do.
+        let next = |tool: &str| call(&registry, tool, &tls, BUDGET).0;
+        open(&next("websocket"), addr).await;
+        open(&next("cdp_helper"), addr).await;
         assert_eq!(registry.close_host(&format!("127.0.0.1:{}", addr.port()), "its secret was removed"), 2);
-        open(&one, addr).await;
+        open(&next("websocket"), addr).await;
         assert_eq!(registry.close_all("closed by the operator"), 1);
+    }
+
+    /// An entry of the egress allowlist admits its name and every name
+    /// under it, so taking the entry away closes the connections to all of
+    /// them; the ones another entry still admits stay open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_entry_that_is_denied_closes_the_connections_to_the_names_under_it() {
+        let pki = pki();
+        let addr = serve(&pki, echo()).await;
+        let registry = Arc::new(Registry::new(Limits::default()));
+        let tls = client_tls(Some(&pki.ca_der));
+        let (broker, _) = call(&registry, "websocket", &tls, BUDGET);
+        let mut under = request(addr);
+        under.host = "browser.lab.example".into();
+        for _ in 0..2 {
+            let (broker, req) = (broker.clone(), under.clone());
+            blocking(move || broker.open(&req)).await.expect("open");
+        }
+        let still = |list: &[&str]| list.iter().map(|e| e.to_string()).collect::<Vec<_>>();
+        assert_eq!(registry.close_entry("example.com", &still(&[]), "denied"), 0, "another name");
+        assert_eq!(registry.close_entry("lab.example", &still(&["browser.lab.example"]), "denied"), 0, "its own entry still admits it");
+        assert_eq!(registry.close_entry("lab.example", &still(&["other.example"]), "denied"), 2);
+        assert!(registry.list_all().is_empty());
+    }
+
+    /// A call goes by the policy it read when it began. What the operator
+    /// takes away while it runs, a host, a secret or the tool, leaves no
+    /// connection behind that was being opened by it at that moment, and
+    /// none is opened by it after that; the next call goes by what stands
+    /// then. What the call does not go by does not touch it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_connection_that_was_being_opened_is_not_kept_when_its_host_is_denied() {
+        let pki = pki();
+        let registry = Arc::new(Registry::new(Limits::default()));
+        let tls = client_tls(Some(&pki.ca_der));
+        // A server whose handshake waits for a word: when one came in, and the word.
+        let held = || async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (came_in, reached) = oneshot::channel();
+            let (go_on, word) = oneshot::channel::<()>();
+            let acceptor = pki.acceptor.clone();
+            tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let _ = came_in.send(());
+                let _ = word.await;
+                let Ok(tls) = acceptor.accept(tcp).await else { return };
+                let Ok(mut socket) = tokio_tungstenite::accept_async(tls).await else { return };
+                while let Some(Ok(_)) = socket.next().await {}
+            });
+            (addr, reached, go_on)
+        };
+        // The call stands at the server, unless it ended before that.
+        async fn on_its_way(reached: oneshot::Receiver<()>, opening: &mut tokio::task::JoinHandle<Result<WsOpened, WsOpenError>>) {
+            tokio::select! {
+                came = reached => came.unwrap(),
+                ended = opening => panic!("the server was asked nothing: {:?}", ended.unwrap().err()),
+            }
+        }
+        type TakenAway = fn(&Registry, u16) -> usize;
+        let taken_away: [(&str, TakenAway); 3] = [
+            ("an entry", |r, _| r.close_entry("127.0.0.1", &[], "denied")),
+            ("a secret", |r, port| r.close_host(&format!("127.0.0.1:{port}"), "its secret was removed")),
+            ("the tool", |r, _| r.close_tool("websocket", "the tool was deleted")),
+        ];
+        for (what, take_away) in taken_away {
+            let (addr, reached, go_on) = held().await;
+            let (broker, _) = call(&registry, "websocket", &tls, BUDGET);
+            let dialing = broker.clone();
+            let mut opening = tokio::spawn(blocking(move || dialing.open(&request(addr))));
+            on_its_way(reached, &mut opening).await;
+            assert_eq!(take_away(&registry, addr.port()), 0, "{what}: nothing is open yet");
+            let _ = go_on.send(());
+            let refused = opening.await.unwrap().expect_err(what);
+            assert!(matches!(&refused, WsOpenError::Failed(why) if why.contains("call the tool again")), "{what}: {refused:?}");
+            assert!(registry.list_all().is_empty(), "{what}");
+            // The same call opens nothing more by it, and asks no server.
+            // A secret is for its own port.
+            let (again, mut reached, _go_on) = held().await;
+            let addr = if what == "a secret" { addr } else { again };
+            let refused = blocking(move || broker.open(&request(addr))).await.expect_err(what);
+            assert!(matches!(&refused, WsOpenError::Failed(why) if why.contains("call the tool again")), "{what}: {refused:?}");
+            assert!(reached.try_recv().is_err(), "{what}: the server was reached");
+        }
+        let (addr, reached, go_on) = held().await;
+        let (next, _) = call(&registry, "websocket", &tls, BUDGET);
+        let mut opening = tokio::spawn(blocking(move || next.open(&request(addr))));
+        on_its_way(reached, &mut opening).await;
+        for untouched in [
+            registry.close_entry("lab.example", &[], "denied"),
+            registry.close_entry("127.0.0.1", &["127.0.0.1".to_string()], "denied"),
+            registry.close_host("lab.example", "its secret was removed"),
+            registry.close_host("127.0.0.1", "the secret of its port 443 was removed"),
+            registry.close_host(&format!("127.0.0.1:{}", addr.port() + 1), "another port's secret was removed"),
+            registry.close_tool("cdp_helper", "the tool was deleted"),
+        ] {
+            assert_eq!(untouched, 0);
+        }
+        let _ = go_on.send(());
+        opening.await.unwrap().expect("opened, for nothing of it was taken away");
+        assert_eq!(registry.list_all().len(), 1);
+    }
+
+    /// The requests of a running call are held to the same question, each
+    /// of them.
+    #[test]
+    fn a_running_call_sends_no_request_by_what_was_taken_away() {
+        struct Sent(Arc<Mutex<Vec<String>>>);
+        impl HttpTransport for Sent {
+            fn get(&self, url: &str, _: Duration, _: usize) -> Result<HttpResponse, String> {
+                self.0.lock().unwrap().push(url.to_string());
+                Err("sent".to_string())
+            }
+        }
+        let registry = Arc::new(Registry::new(Limits::default()));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let call = || WhileItStands { transport: Sent(sent.clone()), standing: Standing::of(registry.clone(), "http_request") };
+        let ask = |call: &WhileItStands<Sent>, url: &str| match call.request(&HttpRequest::get(url, BUDGET, 100)) {
+            Err(said) if said == "sent" => None,
+            refused => refused.err(),
+        };
+        let running = call();
+        assert_eq!(ask(&running, "https://api.lab.example/first"), None);
+        registry.close_tool("websocket", "deleted");
+        registry.close_host("other.example", "removed");
+        registry.close_host("api.lab.example:8443", "removed");
+        registry.close_entry("other.example", &[], "denied");
+        registry.close_entry("lab.example", &["api.lab.example".to_string()], "denied");
+        assert_eq!(ask(&running, "https://api.lab.example/second"), None, "nothing of it was taken away");
+
+        registry.close_host("api.lab.example", "removed");
+        assert_eq!(
+            ask(&running, "https://API.lab.example/not-sent").as_deref(),
+            Some("a secret of api.lab.example was removed while this call ran, so it opens nothing more to api.lab.example: call the tool again")
+        );
+        assert_eq!(ask(&running, "https://elsewhere.example/"), None, "the call goes on elsewhere");
+        assert_eq!(ask(&running, "https://api.lab.example:9443/another-port"), None, "the secret was for port 443");
+        assert_eq!(ask(&call(), "https://api.lab.example/next-call"), None);
+
+        let running = call();
+        registry.close_entry("lab.example", &["other.example".to_string()], "denied");
+        assert!(ask(&running, "https://api.lab.example/").unwrap().starts_with("lab.example was taken off the egress allowlist while this call ran"));
+        let running = call();
+        registry.close_tool("http_request", "built again");
+        assert!(ask(&running, "https://elsewhere.example/").unwrap().starts_with("http_request was deleted or built again"));
+
+        // A call that has seen more go than the record keeps cannot tell.
+        let running = call();
+        for _ in 0..TAKEN_KEPT {
+            registry.close_host("other.example", "removed");
+        }
+        assert_eq!(ask(&running, "https://elsewhere.example/still"), None);
+        registry.close_host("other.example", "removed");
+        assert!(ask(&running, "https://elsewhere.example/").unwrap().contains("call the tool again"));
+        let went: Vec<String> = sent.lock().unwrap().iter().map(|url| url.rsplit('/').next().unwrap().to_string()).collect();
+        assert_eq!(went, ["first", "second", "", "another-port", "next-call", "still"]);
+    }
+
+    /// A search goes by its tool: the key it is sent with is the
+    /// operator's, and no host's secret or entry stands for it.
+    #[test]
+    fn a_running_call_searches_no_more_once_its_tool_is_gone() {
+        struct Asked(Arc<Mutex<Vec<String>>>);
+        impl SearchProvider for Asked {
+            fn search(&self, req: &SearchRequest, _: Duration) -> Result<SearchResponse, String> {
+                self.0.lock().unwrap().push(req.q.clone());
+                Ok(SearchResponse::default())
+            }
+        }
+        let registry = Arc::new(Registry::new(Limits::default()));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let call = || WhileItStands { transport: Asked(asked.clone()), standing: Standing::of(registry.clone(), "web_search") };
+        let ask = |call: &WhileItStands<Asked>, q: &str| {
+            let request = SearchRequest { q: q.into(), freshness: None, offset: 0, count: 10, exclude: Vec::new(), extra_snippets: false };
+            call.search(&request, BUDGET).err()
+        };
+        let running = call();
+        registry.close_tool("websocket", "deleted");
+        registry.close_host("search.example", "removed");
+        registry.close_entry("search.example", &[], "denied");
+        assert_eq!(ask(&running, "first"), None, "nothing of it was taken away");
+        registry.close_tool("web_search", "deleted");
+        assert_eq!(
+            ask(&running, "not sent").as_deref(),
+            Some("web_search was deleted or built again while this call ran, so it searches no more: call the tool again")
+        );
+        assert_eq!(ask(&call(), "next call"), None);
+        assert_eq!(*asked.lock().unwrap(), ["first", "next call"]);
+    }
+
+    /// What `guardian_call` sends its requests and its searches through asks
+    /// it.
+    #[test]
+    fn the_transport_of_a_call_asks_what_was_taken_away() {
+        let search = super::super::search_for(Standing::of(registry(), "taken-away"), "no key").unwrap();
+        registry().close_tool("taken-away", "deleted");
+        let request = SearchRequest { q: "x".into(), freshness: None, offset: 0, count: 1, exclude: Vec::new(), extra_snippets: false };
+        let refused = search.search(&request, BUDGET).err().unwrap();
+        assert!(refused.contains("taken-away was deleted or built again while this call ran"), "{refused}");
+
+        let http = super::super::http_for(Standing::of(registry(), "http_request")).unwrap();
+        registry().close_host("taken-away.example", "removed");
+        let refused = http.get("https://taken-away.example/", BUDGET, 100).err().unwrap();
+        assert!(refused.contains("a secret of taken-away.example was removed while this call ran"), "{refused}");
     }
 
     /// The operator's command on the table: the open connections with
@@ -1570,8 +1923,7 @@ mod tests {
         async fn call_with(&self, input: serde_json::Value, with_secret: bool) -> serde_json::Value {
             let budget = embra_guardian::ws::call_budget(&input);
             let stop = Arc::new(StopFlag::default());
-            let broker =
-                CallBroker::new(self.registry.clone(), Handle::current(), "websocket", self.tls.clone(), budget, stop);
+            let broker = CallBroker::new(Standing::of(self.registry.clone(), "websocket"), Handle::current(), self.tls.clone(), budget, stop);
             let caps = embra_guardian::Capabilities {
                 websocket: Some(Arc::new(broker)),
                 http_policy: embra_guardian::EgressPolicy {
