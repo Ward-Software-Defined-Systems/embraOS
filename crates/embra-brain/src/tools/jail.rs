@@ -174,9 +174,11 @@ pub(crate) fn fence_git_dir(path: &Path) -> Result<(), String> {
 pub(crate) const SSH_DIR: &str = ".ssh";
 
 /// The git configuration directory under `$HOME`, which is the workspace:
-/// `attributes` and `ignore` there are read by every git the OS runs. The
-/// global config file itself is under STATE (`GIT_CONFIG_GLOBAL`), out of
-/// reach; this closes the directory beside it the same way as `.ssh`.
+/// where a git looks for its user's `attributes` and `ignore`. Every git the
+/// brain runs is told to look elsewhere (`XDG_CONFIG_HOME`,
+/// `engineering::git`), and the global config file itself is under STATE
+/// (`GIT_CONFIG_GLOBAL`), out of reach; this closes the directory beside it
+/// the same way as `.ssh`.
 pub(crate) const GIT_CONFIG_DIR: &str = ".config/git";
 
 /// The Guardian's build tree under the workspace: the scaffolded projects
@@ -202,7 +204,7 @@ pub(crate) fn fence_owned_dirs(root: &Path, path: &Path) -> Result<(), String> {
     }
     if path.starts_with(root.join(GIT_CONFIG_DIR)) {
         return Err(format!(
-            "Denied: path '{}' is inside the workspace git configuration directory (~/.config/git), which every git the OS runs reads; nothing is written there",
+            "Denied: path '{}' is inside the workspace git configuration directory (~/.config/git), where a git looks for its user's attributes and ignore rules; nothing is written there",
             path.display()
         ));
     }
@@ -525,8 +527,8 @@ mod tests {
         assert!(err.contains(".git directory"), "{err}");
     }
 
-    /// `$HOME` is the workspace, so `~/.config/git` would be read by every
-    /// git the OS runs (`attributes`, `ignore`); it is fenced like `.ssh`.
+    /// `$HOME` is the workspace, so `~/.config/git` is where a git looks for
+    /// its user's `attributes` and `ignore`; it is fenced like `.ssh`.
     /// `.config` itself and a `.config/git` inside a repository are not.
     #[test]
     fn the_fence_refuses_the_workspace_git_config_directory() {

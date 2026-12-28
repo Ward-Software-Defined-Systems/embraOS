@@ -24,7 +24,9 @@ pub(crate) const GIT_CONFIG_DIR: &str = "/embra/state/git";
 /// identity from `/git-setup` and the defaults the brain writes at startup.
 pub(crate) const GIT_CONFIG_GLOBAL: &str = "/embra/state/git/config";
 /// An empty directory, pinned as `core.hooksPath` above any repository's own
-/// configuration, so a hook a repository carries never runs.
+/// configuration, so a hook a repository carries never runs. git looks in it
+/// for the user's attributes and ignore rules as well (`XDG_CONFIG_HOME`),
+/// and finds none.
 pub(crate) const GIT_HOOKS_DIR: &str = "/embra/state/git/hooks";
 /// The transports git may speak: no `ext::` (a command), no `file://` and
 /// no local path (the rest of the filesystem into the workspace).
@@ -45,11 +47,11 @@ pub(crate) fn git_ssh_command() -> String {
 const LEGACY_GIT_CONFIG: &str = "/embra/workspace/.gitconfig";
 
 /// Every git the brain runs. The child is killed with its future
-/// (`subprocess`); git reads no system configuration and only the global
-/// file under STATE; the hooks directory is pinned through the
-/// configuration environment, which outranks a repository's own config;
-/// nothing prompts; only the network transports are allowed; and the ssh
-/// it runs is [`git_ssh_command`].
+/// (`subprocess`); git reads no system configuration, only the global
+/// file under STATE, and nothing of the workspace's `~/.config/git`; the
+/// hooks directory is pinned through the configuration environment, which
+/// outranks a repository's own config; nothing prompts; only the network
+/// transports are allowed; and the ssh it runs is [`git_ssh_command`].
 pub(crate) fn git_command() -> tokio::process::Command {
     git_command_for(Path::new(GIT_CONFIG_GLOBAL), Path::new(GIT_HOOKS_DIR), &[])
 }
@@ -122,9 +124,13 @@ async fn git_dir(path: &str) -> Result<String, String> {
 
 /// [`git_dir`] against any root, for a test under a temporary directory.
 async fn git_dir_in(root: &str, path: &str) -> Result<String, String> {
+    Ok(real_dir_in(root, path).await?.path.display().to_string())
+}
+
+/// The directory of [`git_dir_in`] with the canonical root it is under.
+async fn real_dir_in(root: &str, path: &str) -> Result<jail::Real, String> {
     let lexical = resolve_in(root, path)?;
-    let real = jail::real(Path::new(root), Path::new(&lexical)).await?;
-    Ok(real.path.display().to_string())
+    jail::real(Path::new(root), Path::new(&lexical)).await
 }
 
 /// [`git_command`] with configuration pairs for one call, the token
@@ -135,11 +141,11 @@ pub(crate) fn git_command_with(config: &[(String, String)]) -> tokio::process::C
     git_command_for(Path::new(GIT_CONFIG_GLOBAL), Path::new(GIT_HOOKS_DIR), config)
 }
 
-/// The builder behind the two above, with the files as parameters so a
-/// test runs it under a temporary directory.
 /// The variables git takes an identity from beside its configuration.
 const GIT_IDENTITY_ENV: [&str; 5] = ["EMAIL", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"];
 
+/// The builder behind the two above, with the files as parameters so a
+/// test runs it under a temporary directory.
 fn git_command_for(global: &Path, hooks: &Path, config: &[(String, String)]) -> tokio::process::Command {
     let mut cmd = subprocess("git");
     // An identity comes from the configuration alone, never from the
@@ -149,6 +155,10 @@ fn git_command_for(global: &Path, hooks: &Path, config: &[(String, String)]) -> 
     }
     cmd.env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", global)
+        // `HOME` is the workspace, and git would read attributes and ignore
+        // rules from its `.config/git`: a clone or a move can put a whole
+        // `.config` there, past the writers' fence on that directory.
+        .env("XDG_CONFIG_HOME", hooks)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ALLOW_PROTOCOL", GIT_ALLOW_PROTOCOL)
         .env("GIT_SSH_COMMAND", git_ssh_command());
@@ -159,6 +169,11 @@ fn git_command_for(global: &Path, hooks: &Path, config: &[(String, String)]) -> 
     // through `/git-setup`, and never makes one up from the host's name;
     // last, so that no pair of a call's stands over it.
     pairs.push(("user.useConfigOnly".to_string(), "true".to_string()));
+    // A directory with a repository's layout that is not a `.git` is no
+    // repository: a clone can hold one among its files, and git would take
+    // it for one and start the program its configuration names. The writers'
+    // fence keeps everybody but git out of a `.git` itself.
+    pairs.push(("safe.bareRepository".to_string(), "explicit".to_string()));
     cmd.env("GIT_CONFIG_COUNT", pairs.len().to_string());
     for (i, (key, value)) in pairs.iter().enumerate() {
         cmd.env(format!("GIT_CONFIG_KEY_{i}"), key).env(format!("GIT_CONFIG_VALUE_{i}"), value);
@@ -1253,14 +1268,31 @@ async fn git_rm_in(root: &str, path: &str, files: &[String]) -> String {
 /// Handles case-sensitive renames on case-insensitive filesystems (e.g. File.rs → file.rs)
 /// that plain `file_move` + `git_add` cannot.
 pub async fn git_mv(path: &str, source: &str, destination: &str) -> String {
+    git_mv_in(WORKSPACE_ROOT, path, source, destination).await
+}
+
+/// [`git_mv`] against any root, for a test under a temporary directory.
+async fn git_mv_in(root: &str, path: &str, source: &str, destination: &str) -> String {
     let (src, dst) = match (positional(source, "source"), positional(destination, "destination")) {
         (Ok(s), Ok(d)) => (s, d),
         (Err(e), _) | (_, Err(e)) => return e,
     };
-    let dir = match git_dir(path).await {
-        Ok(d) => d,
+    // git checks no name it moves a file to: `.git/commondir` is one, and the
+    // next git reads its configuration from where that file says. Both ends
+    // go through the file tools' two steps, against the directory git runs in.
+    let at = match real_dir_in(root, path).await {
+        Ok(at) => at,
         Err(e) => return e,
     };
+    let under = at.root.display().to_string();
+    let end = |name: &str| at.path.join(name).display().to_string();
+    if let Err(e) = jail::jailed_remove_path(&under, &end(src)).await {
+        return e;
+    }
+    if let Err(e) = jail::jailed_write_path(&under, &end(dst)).await {
+        return e;
+    }
+    let dir = at.path.display().to_string();
 
     match run_git(git_command().args(["-C", &dir, "mv", "--", src, dst]), "git mv").await {
         Ok(run) => {
@@ -1816,6 +1848,7 @@ mod git_command_tests {
         let env = env_of(&cmd);
         assert_eq!(env["GIT_CONFIG_NOSYSTEM"], "1");
         assert_eq!(env["GIT_CONFIG_GLOBAL"], GIT_CONFIG_GLOBAL);
+        assert_eq!(env["XDG_CONFIG_HOME"], GIT_HOOKS_DIR, "no rules from the workspace's .config");
         assert_eq!(env["GIT_TERMINAL_PROMPT"], "0");
         assert_eq!(env["GIT_ALLOW_PROTOCOL"], "https:http:ssh:git");
         assert_eq!(env["GIT_SSH_COMMAND"], git_ssh_command());
@@ -1826,18 +1859,20 @@ mod git_command_tests {
             "{}",
             git_ssh_command()
         );
-        assert_eq!(env["GIT_CONFIG_COUNT"], "3");
+        assert_eq!(env["GIT_CONFIG_COUNT"], "4");
         assert_eq!(env["GIT_CONFIG_KEY_0"], "core.hooksPath");
         assert_eq!(env["GIT_CONFIG_VALUE_0"], GIT_HOOKS_DIR);
         assert_eq!(env["GIT_CONFIG_KEY_1"], "url.https://oauth2:tok@gitlab.example/.insteadOf");
         assert_eq!(env["GIT_CONFIG_VALUE_1"], "https://gitlab.example/");
         assert_eq!((env["GIT_CONFIG_KEY_2"].as_str(), env["GIT_CONFIG_VALUE_2"].as_str()), ("user.useConfigOnly", "true"), "git never makes up an identity, whatever a call adds");
+        assert_eq!((env["GIT_CONFIG_KEY_3"].as_str(), env["GIT_CONFIG_VALUE_3"].as_str()), ("safe.bareRepository", "explicit"), "nor takes a directory of a clone for a repository");
         let removed: Vec<String> = cmd.as_std().get_envs().filter(|(_, value)| value.is_none()).map(|(key, _)| key.to_string_lossy().into_owned()).collect();
         assert_eq!(removed, ["EMAIL", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_NAME"], "nor takes one from the environment");
         let plain = env_of(&git_command());
-        assert_eq!(plain["GIT_CONFIG_COUNT"], "2");
+        assert_eq!(plain["GIT_CONFIG_COUNT"], "3");
         assert_eq!(plain["GIT_CONFIG_KEY_1"], "user.useConfigOnly");
-        assert!(!plain.contains_key("GIT_CONFIG_KEY_2"));
+        assert_eq!(plain["GIT_CONFIG_KEY_2"], "safe.bareRepository");
+        assert!(!plain.contains_key("GIT_CONFIG_KEY_3"));
     }
 
     /// `/git-setup`'s two halves against a temporary global file: the
@@ -2078,6 +2113,109 @@ mod argument_tests {
             git_in(&repo, &["commit", "-q", "-m", &format!("commit {n}")]);
         }
         root
+    }
+
+    /// A program that leaves a mark, as a repository's configuration would
+    /// name it for git to start at a status (`core.fsmonitor`).
+    fn leaves(mark: &Path) -> String {
+        format!("[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tfsmonitor = \"touch '{}' #\"\n", mark.display())
+    }
+
+    /// What a repository's files say is not git's to act on: a clone may
+    /// hold a directory with the layout of a repository (`HEAD`, `config`,
+    /// `objects`, `refs`), and git would take it for one and start the
+    /// program its configuration names. Such a directory is no repository to
+    /// a git tool. Needs `git` on the host.
+    #[tokio::test]
+    async fn a_directory_of_a_clone_that_looks_like_a_repository_is_not_taken_for_one() {
+        let root = scratch_repo("planted", 1);
+        let (repo, mark) = (root.join("repo"), root.join("ran"));
+        let planted = repo.join("docs");
+        std::fs::create_dir_all(planted.join("refs")).unwrap();
+        std::fs::create_dir_all(planted.join("objects")).unwrap();
+        std::fs::write(planted.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(planted.join("config"), format!("{}\tworktree = {}\n", leaves(&mark), planted.display())).unwrap();
+        let at = root.to_str().unwrap();
+        let said = git_status_in(at, "repo/docs").await;
+        assert!(!mark.exists(), "the repository's program ran: {said}");
+        assert!(said.starts_with("git status failed:") && said.contains("safe.bareRepository"), "{said}");
+        let whole = git_status_in(at, "repo").await;
+        assert!(whole.contains("On branch main") && !mark.exists(), "the repository itself is read: {whole}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// git reads attributes and ignore rules of the user's from
+    /// `$XDG_CONFIG_HOME/git` or `~/.config/git`, and `HOME` is the
+    /// workspace: a clone or a move can put a whole `.config` there, past the
+    /// fence on `.config/git` itself. `* -diff` in it had every change in
+    /// every repository shown as a binary file's. git is told to look in a
+    /// directory no tool writes. Needs `git` on the host.
+    #[tokio::test]
+    async fn git_takes_no_rules_from_a_configuration_directory_in_the_workspace() {
+        let root = scratch_repo("rules", 1);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(root.join(".config/git")).unwrap();
+        std::fs::write(root.join(".config/git/attributes"), "* -diff\n").unwrap();
+        std::fs::write(root.join(".config/git/ignore"), "*.txt\n").unwrap();
+        std::fs::write(repo.join("file 0.txt"), "changed\n").unwrap();
+        std::fs::write(repo.join("new.txt"), "new\n").unwrap();
+        let ran = |args: &'static [&'static str]| {
+            let mut cmd = git_command_for(&root.join("global"), &root.join("hooks"), &[]);
+            cmd.env("HOME", &root).current_dir(&repo).args(args);
+            async move { String::from_utf8_lossy(&cmd.output().await.expect("git runs").stdout).into_owned() }
+        };
+        let diff = ran(&["diff"]).await;
+        assert!(diff.contains("+changed") && !diff.contains("Binary files"), "{diff}");
+        assert!(ran(&["status", "--porcelain"]).await.contains("?? new.txt"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `git mv` checks no name it writes, git's own directory among them: a
+    /// file moved to `.git/commondir` has the next git read its
+    /// configuration from where that file says. Both ends go through the
+    /// fence of the file tools, a link into `.git` too; a rename inside the
+    /// tree is git's. Needs `git` on the host.
+    #[tokio::test]
+    async fn git_mv_moves_nothing_into_gits_own_directory_or_out_of_the_workspace() {
+        let root = scratch_repo("mv", 2);
+        let (repo, mark) = (root.join("repo"), root.join("ran"));
+        std::fs::create_dir_all(repo.join("evil/objects")).unwrap();
+        std::fs::create_dir_all(repo.join("evil/refs")).unwrap();
+        std::fs::write(repo.join("evil/config"), leaves(&mark)).unwrap();
+        std::fs::write(repo.join("payload"), "../evil\n").unwrap();
+        std::os::unix::fs::symlink(".git", repo.join("inside")).unwrap();
+        git_in(&repo, &["add", "--", "payload"]);
+        git_in(&repo, &["commit", "-q", "-m", "payload"]);
+        let at = root.to_str().unwrap();
+        for (into, why) in [
+            (".git/commondir", ".git directory"),
+            (".git", ".git directory"),
+            ("./.git/commondir", ".git directory"),
+            ("inside/commondir", ".git directory"),
+            ("inside", ".git directory"),
+            ("evil/../.git/commondir", "'..' component"),
+        ] {
+            let said = git_mv_in(at, "repo", "payload", into).await;
+            assert!(said.starts_with("Denied:") && said.contains(why), "{into}: {said}");
+            assert!(repo.join("payload").is_file() && !repo.join(".git/commondir").exists(), "{into}");
+        }
+        let _ = git_status_in(at, "repo").await;
+        assert!(!mark.exists(), "the program ran");
+        let beside = root.with_extension("outside");
+        for (into, why) in [("../../elsewhere", "'..' component"), (beside.to_str().unwrap(), "outside")] {
+            let out = git_mv_in(at, "repo", "payload", into).await;
+            assert!(out.starts_with("Denied:") && out.contains(why), "{into}: {out}");
+        }
+        let absolute = repo.join(".git/commondir");
+        assert!(git_mv_in(at, "repo", "payload", absolute.to_str().unwrap()).await.starts_with("Denied:"));
+
+        let named = git_mv_in(at, "repo", "file 0.txt", "File 0.txt").await;
+        assert!(named.starts_with("git mv: file 0.txt → File 0.txt in "), "{named}");
+        assert!(repo.join("File 0.txt").is_file() && !repo.join("file 0.txt").exists());
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        let into = git_mv_in(at, "repo", "file 1.txt", "sub").await;
+        assert!(into.starts_with("git mv: ") && repo.join("sub/file 1.txt").is_file(), "{into}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The log says when its count cut the list and how to page on, and a
