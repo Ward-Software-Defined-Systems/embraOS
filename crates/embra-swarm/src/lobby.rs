@@ -484,6 +484,25 @@ impl Relation {
         }
     }
 
+    /// The machine is spoken to on `link` from now on; the link before it,
+    /// when there was one, whose pairing went with it.
+    fn moves_to(&mut self, link: LinkId) -> Option<LinkId> {
+        let before = self.link.replace(link);
+        if before.is_some() {
+            self.pairing_ends();
+        }
+        before
+    }
+
+    /// A pairing that was not finished ends with the link it was on, whose
+    /// session its code is made from: it begins again with the next.
+    fn pairing_ends(&mut self) {
+        if self.standing == Standing::Pairing {
+            self.standing = Standing::Calling;
+            self.pair = Pair::New;
+        }
+    }
+
     fn row(&self) -> Row {
         let (code, asks_code) = match &self.pair {
             Pair::Code { code, mine, .. } => (code.clone(), !mine),
@@ -1251,7 +1270,7 @@ impl Lobby {
         }
         relation.fp = Some(fp);
         relation.called_up = Some(now);
-        let before = relation.link.replace(link);
+        let before = relation.moves_to(link);
         let invite_id = relation.invite_id.clone();
         let standing = relation.standing;
         let answer = if leads { None } else { relation.answer.clone() };
@@ -1312,11 +1331,7 @@ impl Lobby {
         if let Some(relation) = self.relation_of_link(link) {
             relation.link = None;
             relation.called_up = None;
-            // A pairing that was not finished starts again with the call.
-            if matches!(relation.standing, Standing::Pairing) {
-                relation.standing = Standing::Calling;
-                relation.pair = Pair::New;
-            }
+            relation.pairing_ends();
         }
         if self.invited.as_ref().is_some_and(|invited| invited.inviter.standing == Standing::Calling && invited.inviter.reach.is_none()) {
             // The inviter hung up before the two were paired, and this
@@ -1493,7 +1508,7 @@ impl Lobby {
                 return;
             }
             relation.called_up = None;
-            if let Some(old) = relation.link.replace(link) {
+            if let Some(old) = relation.moves_to(link) {
                 out.push(LobbyOut::LinkClose { link: old, reason: "the machine called again".to_string() });
                 self.links.remove(&old);
             }
@@ -1544,7 +1559,7 @@ impl Lobby {
                 return;
             }
             // The inviter calls again.
-            if let Some(old) = invited.inviter.link.replace(link) {
+            if let Some(old) = invited.inviter.moves_to(link) {
                 out.push(LobbyOut::LinkClose { link: old, reason: "the machine called again".to_string() });
                 self.links.remove(&old);
             }
@@ -3409,6 +3424,66 @@ mod tests {
         tokens[0]
     }
 
+    /// The two machines of a link that ended call each other at one moment;
+    /// the goodbyes that were said. `order`, 0 to 3: which call comes about
+    /// first, and whether the other's begins before anything that was said on
+    /// the first is read.
+    fn crossed(room: &mut Room, order: usize) -> Vec<String> {
+        room.now += RECALL_EVERY_MS + 100;
+        let (forming, invited) = (dialled(room, 0), dialled(room, 1));
+        let calls = if order.is_multiple_of(2) { [(0, forming, 1), (1, invited, 0)] } else { [(1, invited, 0), (0, forming, 1)] };
+        let (mut outs, mut goodbyes) = (VecDeque::new(), Vec::new());
+        for (a, token, b) in calls {
+            linked(room, a, token, b, &mut outs);
+            if order >= 2 && let Some((machine, first)) = outs.pop_front() {
+                // Its greeting alone arrives before the other call.
+                let rest = std::mem::take(&mut outs);
+                goodbyes.extend(carried(room, VecDeque::from([(machine, first)])));
+                outs = rest;
+            }
+        }
+        goodbyes.extend(carried(room, outs));
+        goodbyes
+    }
+
+    /// The link between two machines goes down before their codes are
+    /// compared, and the two call each other at one moment. The pairing is
+    /// begun on the link that is left, and both show its code. It was begun
+    /// on the one that was closed for it: neither machine called again, and
+    /// no code was shown until the invitation's time ran out. The same where
+    /// a machine calls again whose old link nobody saw end.
+    #[test]
+    fn a_pairing_is_begun_again_on_the_link_that_takes_anothers_place() {
+        let one_code = |room: &Room| {
+            let (at_one, at_other) = (room.row(0, 1), room.row(1, 0));
+            (!at_one.code.is_empty() && at_one.code == at_other.code).then_some(at_one.code)
+        };
+        for order in 0..4 {
+            let mut room = Room::new(2);
+            room.with(1, |lobby, _, now, _| lobby.open(now));
+            room.form(&[1]).unwrap();
+            let before = one_code(&room).expect("a code before the link goes down");
+            room.cut(0);
+            assert_eq!(crossed(&mut room, order), Vec::<String>::new(), "order {order}");
+            let after = one_code(&room);
+            assert!(after.as_ref().is_some_and(|code| *code != before), "order {order}: {:?} and {:?}", room.row(0, 1), room.row(1, 0));
+            room.confirm_both(0, 1);
+            assert!(room.charter_before(1).is_some(), "order {order}: paired, and the charter came");
+        }
+        // The invited machine's link ended, and the other end has not seen it.
+        let mut room = Room::new(2);
+        room.with(1, |lobby, _, now, _| lobby.open(now));
+        room.form(&[1]).unwrap();
+        let link = room.links.keys().next().copied().unwrap();
+        room.lobbies[1].link_down(link);
+        room.now += RECALL_EVERY_MS + 100;
+        let token = dialled(&mut room, 1);
+        let mut outs = VecDeque::new();
+        linked(&mut room, 1, token, 0, &mut outs);
+        carried(&mut room, outs);
+        assert!(one_code(&room).is_some(), "{:?} and {:?}", room.row(0, 1), room.row(1, 0));
+    }
+
     /// The machine that forms an epoch and one that accepted call each other
     /// at one moment, as they do where a link between them ends at both ends
     /// together. One link is left, the forming machine's, whichever order
@@ -3424,23 +3499,7 @@ mod tests {
             room.confirm_both(0, 1);
             room.with(1, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap();
             room.cut(0);
-            room.now += RECALL_EVERY_MS + 100;
-            let (forming, invited) = (dialled(&mut room, 0), dialled(&mut room, 1));
-            let mut outs = VecDeque::new();
-            // Which call comes about first, and whether the other's begins
-            // before anything that was said on the first is read.
-            let calls = if order % 2 == 0 { [(0, forming, 1), (1, invited, 0)] } else { [(1, invited, 0), (0, forming, 1)] };
-            let mut goodbyes = Vec::new();
-            for (a, token, b) in calls {
-                linked(&mut room, a, token, b, &mut outs);
-                if order >= 2 && let Some((machine, first)) = outs.pop_front() {
-                    // Its greeting alone arrives before the other call.
-                    let rest = std::mem::take(&mut outs);
-                    goodbyes.extend(carried(&mut room, VecDeque::from([(machine, first)])));
-                    outs = rest;
-                }
-            }
-            goodbyes.extend(carried(&mut room, outs));
+            let goodbyes = crossed(&mut room, order);
             assert_eq!(goodbyes, Vec::<String>::new(), "order {order}");
             assert_eq!(room.links.len(), 1, "order {order}: {:?}", room.links);
             assert_eq!((room.row(0, 1).standing, room.row(1, 0).standing), (Standing::Accepted, Standing::Accepted), "order {order}");
