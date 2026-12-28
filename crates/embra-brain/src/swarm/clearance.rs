@@ -80,7 +80,7 @@ impl Checked {
         } else {
             Verdict::Allow
         };
-        Checked::Judged { verdict: word, lines: sealed_lines(&verdict.touched_lines), rationale: sealed_reason(&verdict.rationale), judge, at_ms }
+        Checked::Judged { verdict: word, lines: sealed_lines(&verdict.touched_lines), rationale: sealed_reason(&verdict.rationale), judge: sealed_judge(judge), at_ms }
     }
 
     /// No judgment came of asking `judge`. A native model that had the
@@ -148,6 +148,16 @@ fn sealed_reason(rationale: &str) -> String {
     let mut sealed: String = rationale.chars().take(max - 1).collect();
     sealed.push('\u{2026}');
     sealed
+}
+
+/// The judge as an acceptance seals it: a model's name is its server's, of
+/// any length, and an answer carries one up to the protocol's bound.
+fn sealed_judge(mut judge: String) -> String {
+    let max = embra_swarm::charter::JUDGE_MAX_BYTES;
+    if judge.len() > max {
+        judge.truncate((0..=max).rev().find(|at| judge.is_char_boundary(*at)).unwrap_or(0));
+    }
+    judge
 }
 
 /// The most characters of one soul line a judgment seals: what a console
@@ -334,6 +344,20 @@ mod tests {
         }
         assert_eq!(judge_for(&config("", None)), None);
         assert_eq!(judge_for(&config("", Some("gemini"))), Some(ProviderKind::Gemini));
+    }
+
+    /// The longest judgment this instance seals, every character as wide as
+    /// one can be and the longest words of an operator before it, is one the
+    /// protocol takes in an answer.
+    #[test]
+    fn the_longest_judgment_is_one_an_answer_carries() {
+        let wide = |characters: usize| "\u{1f70c}".repeat(characters);
+        let verdict = crate::guardian::replicant::ReplicantVerdict { verdict: "escalate".into(), touched_lines: vec![wide(5_000); 40], rationale: wide(50_000) };
+        let record = Checked::judged(&verdict, wide(500), 1).record(2).unwrap();
+        embra_swarm::charter::judgment_fits(&record).unwrap();
+        let declined = wire::Clearance { rationale: format!("{} {}", "w".repeat(1_100), record.rationale), ..record };
+        embra_swarm::charter::judgment_fits(&declined).unwrap();
+        assert!(embra_swarm::charter::judgment_fits(&wire::Clearance { rationale: wide(20_000), ..declined }).is_err(), "and there is a bound");
     }
 
     /// Only a native model that had the question and gave no verdict leaves

@@ -162,10 +162,15 @@ pub fn framed(message: &[u8]) -> Vec<u8> {
 #[derive(Debug, Default)]
 pub struct Frames {
     buffer: Vec<u8>,
+    /// How much of the buffer's front was handed out as frames.
+    read: usize,
 }
 
 impl Frames {
+    /// What was handed out goes here, once a read: a read holds thousands of
+    /// small frames, and the rest was moved to the front for each.
     pub fn push(&mut self, bytes: &[u8]) {
+        self.buffer.drain(..std::mem::take(&mut self.read));
         self.buffer.extend_from_slice(bytes);
     }
 
@@ -173,18 +178,19 @@ impl Frames {
     /// whole. A length over the bound is an error before a byte of the
     /// frame is kept for it: the link is to be closed.
     pub fn next_frame(&mut self) -> Result<Option<Vec<u8>>, WireError> {
-        if self.buffer.len() < 4 {
+        let held = &self.buffer[self.read..];
+        if held.len() < 4 {
             return Ok(None);
         }
-        let length = u32::from_be_bytes(array(&self.buffer[..4])) as usize;
+        let length = u32::from_be_bytes(array(&held[..4])) as usize;
         if length > LINK_FRAME_MAX {
             return Err(WireError::FrameTooLong(length));
         }
-        if self.buffer.len() < 4 + length {
+        if held.len() < 4 + length {
             return Ok(None);
         }
-        let frame = self.buffer[4..4 + length].to_vec();
-        self.buffer.drain(..4 + length);
+        let frame = held[4..4 + length].to_vec();
+        self.read += 4 + length;
         Ok(Some(frame))
     }
 }
@@ -226,6 +232,24 @@ mod tests {
         assert_eq!(read(b"ESW1\x07\x00\x00\x00...."), Err(WireError::Type(7)));
         assert_eq!(read(&vec![0u8; DATAGRAM_MAX + 1]), Err(WireError::Long));
         assert_eq!(read(&beacon_datagram(b"signed bytes")), Ok(Datagram::Beacon(b"signed bytes")));
+    }
+
+    /// A read that holds many frames is cut without moving what is left of
+    /// it for each: what was handed out goes with the next read.
+    #[test]
+    fn a_read_of_many_frames_is_moved_once() {
+        let mut frames = Frames::default();
+        let many: Vec<u8> = (0..5_000u32).flat_map(|n| framed(&n.to_be_bytes())).collect();
+        frames.push(&many);
+        for n in 0..5_000u32 {
+            assert_eq!(frames.next_frame().unwrap().unwrap(), n.to_be_bytes());
+            assert_eq!(frames.buffer.len(), many.len(), "nothing is moved for frame {n}");
+        }
+        assert_eq!(frames.next_frame(), Ok(None));
+        frames.push(&framed(b"next")[..6]);
+        assert_eq!((frames.buffer.len(), frames.next_frame()), (6, Ok(None)), "what was handed out is gone");
+        frames.push(&framed(b"next")[6..]);
+        assert_eq!(frames.next_frame(), Ok(Some(b"next".to_vec())));
     }
 
     /// A link is a stream: a frame arrives in pieces, and several in one

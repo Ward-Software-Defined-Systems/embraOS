@@ -271,12 +271,12 @@ pub struct Member {
     /// Where each vouched start stands among its member's starts: the
     /// place of the start's first entry in that member's log.
     vouched_at: Vec<HashMap<u64, u64>>,
-    greeted_keys: Vec<HashMap<u64, Vec<u8>>>,
+    greeted_keys: Vec<Option<(u64, Vec<u8>)>>,
     /// The newest pulse the bus brought of each member: its start, and its
     /// time in that start.
     bus_pulses: Vec<Option<(u64, u64)>>,
-    /// Each member's starts that were met over a link.
-    met: Vec<HashSet<u64>>,
+    /// The start of each member that was met over a link last.
+    met: Vec<Option<u64>>,
     heard: Vec<Option<Heard>>,
     heard_on_bus: Vec<Option<Time>>,
     was_heard: Vec<bool>,
@@ -407,9 +407,9 @@ impl Member {
             two_histories: vec![None; n],
             vouched: vec![HashMap::new(); n],
             vouched_at: vec![HashMap::new(); n],
-            greeted_keys: vec![HashMap::new(); n],
+            greeted_keys: vec![None; n],
             bus_pulses: vec![None; n],
-            met: vec![HashSet::new(); n],
+            met: vec![None; n],
             heard: (0..n).map(|_| None).collect(),
             heard_on_bus: vec![None; n],
             was_heard: vec![false; n],
@@ -1191,7 +1191,9 @@ impl Member {
     /// (`over_its_link`). A pulse counts for who is heard when it is newer
     /// than the last one of its start.
     fn take_pulse(&mut self, now: Time, signed: &Signed, author: usize, over_its_link: bool) -> Pulsed {
-        let Ok(pulse) = Pulse::decode(signed.body.as_slice()) else { return Pulsed::NotTheirs };
+        let Ok(mut pulse) = Pulse::decode(signed.body.as_slice()) else { return Pulsed::NotTheirs };
+        // It is kept, and told to whoever watches: a log a machine of the epoch.
+        pulse.heads.truncate(self.n());
         let member = pulse.member as usize;
         if pulse.epoch_id != self.epoch.0 || member != author || member == self.me || !self.view().is_member(member) {
             return Pulsed::NotTheirs;
@@ -1204,7 +1206,7 @@ impl Member {
         let known = self.heard[member].as_ref().is_some_and(|last| {
             if last.pulse.start_id == pulse.start_id { pulse.session_ms <= last.pulse.session_ms } else { self.start_place(member, pulse.start_id) < self.start_place(member, last.pulse.start_id) }
         });
-        let Some(key) = self.vouched[member].get(&pulse.start_id).or_else(|| self.greeted_keys[member].get(&pulse.start_id)) else {
+        let Some(key) = self.vouched[member].get(&pulse.start_id).or_else(|| self.greeted_keys[member].as_ref().filter(|(start, _)| *start == pulse.start_id).map(|(_, key)| key)) else {
             return Pulsed::NotTheirs;
         };
         if !crypto::verify(key, CTX_PULSE, &signed.body, &signed.signature) {
@@ -1224,12 +1226,12 @@ impl Member {
             return Pulsed::Known;
         }
         if over_its_link {
-            self.met[member].insert(pulse.start_id);
+            self.met[member] = Some(pulse.start_id);
         }
         for (log, head) in pulse.heads.iter().enumerate().take(self.n()) {
             self.want[log] = self.want[log].max(*head);
         }
-        let counts = self.met[member].contains(&pulse.start_id);
+        let counts = self.met[member] == Some(pulse.start_id);
         // Its clock against this machine's: shown to the operator, never
         // an order of anything.
         let ahead_ms = match (pulse.wall_ms, self.wall_at(now)) {
@@ -1339,8 +1341,11 @@ impl Member {
         }
         // The link is the member's own: what it says of its start here is
         // the member's word, and its pulses are verified with it.
-        self.greeted_keys[member].entry(hello.start_id).or_insert(hello.bus_public_key);
-        self.met[member].insert(hello.start_id);
+        // One start of a machine greets, its newest: no other's word is kept.
+        if hello.bus_public_key.len() == crypto::PUBLIC_KEY_LEN {
+            self.greeted_keys[member] = Some((hello.start_id, hello.bus_public_key));
+        }
+        self.met[member] = Some(hello.start_id);
         for (log, head) in hello.heads.iter().enumerate().take(self.n()) {
             self.want[log] = self.want[log].max(*head);
         }
@@ -2135,7 +2140,7 @@ impl Member {
         }
         let term = self.state.term();
         let Some(next) = next_term_of(self.me, term.max(self.claiming), self.n(), |term| self.state.leader_of(term)) else { return };
-        let says = |of: usize| self.gone_by[of].as_ref().filter(|(_, gone)| gone.upto + 1 >= next);
+        let says = |of: usize| self.gone_by[of].as_ref().filter(|(_, gone)| gone.upto.saturating_add(1) >= next);
         if !(0..self.n()).any(|of| says(of).is_some()) {
             return;
         }
@@ -2728,6 +2733,36 @@ impl Member {
         pulse.heads[of] += 1_000;
         let body = pulse.encode_to_vec();
         Signed { signature: self.bus.sign(CTX_PULSE, &body), body }
+    }
+
+    /// This member's pulse at `now` as a service sends it that names more
+    /// logs than the epoch has.
+    pub(crate) fn pulse_that_names_more_logs(&self, now: Time, logs: usize) -> Signed {
+        let mut pulse = Pulse::decode(self.signed_pulse(now).body.as_slice()).expect("its own pulse reads");
+        pulse.heads.resize(logs, 1);
+        let body = pulse.encode_to_vec();
+        Signed { signature: self.bus.sign(CTX_PULSE, &body), body }
+    }
+
+    /// This member's greeting, as another start of it would say it.
+    pub(crate) fn greeting_of_another_start(&self, now: Time, start_id: u64) -> Hello {
+        Hello {
+            epoch_id: self.epoch.0.to_vec(),
+            charter_sha256: self.sealed.view.sha256.to_vec(),
+            start_id,
+            bus_public_key: self.bus.public().to_vec(),
+            voucher: self.key_record.voucher.clone(),
+            session_ms: now.0,
+            term: self.state.term(),
+            heads: self.durable.clone(),
+            key_term: 0,
+            key_generation: 0,
+        }
+    }
+
+    /// The start whose greeting's key is kept of `member`.
+    pub(crate) fn greeted_starts(&self, member: usize) -> Option<u64> {
+        self.greeted_keys[member].as_ref().map(|(start, _)| *start)
     }
 
     /// A pulse of `author` that arrived over its link; how far this member

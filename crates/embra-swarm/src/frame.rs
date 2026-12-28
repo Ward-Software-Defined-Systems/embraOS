@@ -113,6 +113,8 @@ pub const BUILT_IN: &[(&str, Rule)] = &[
 pub const FRAME_MAX_BYTES: usize = 8 << 10;
 pub const FRAME_MAX_TERMS: usize = 64;
 pub const FRAME_MAX_KINDS: usize = 16;
+/// A kind's number: an epoch gives them one after another, each once.
+pub const ORDINAL_MAX: u32 = 1 << 20;
 pub const TERM_MAX_BYTES: usize = 64;
 pub const MEANING_MAX_BYTES: usize = 512;
 pub const KIND_NAME_MAX_BYTES: usize = 32;
@@ -203,6 +205,9 @@ pub fn check(frame: &Frame) -> Result<(), FrameFault> {
         if frame.kinds[..index].iter().any(|earlier| earlier.ordinal == kind.ordinal) {
             return fault(format!("kind \"{}\" has the number of another kind", kind.name));
         }
+        if kind.ordinal > ORDINAL_MAX {
+            return fault(format!("kind \"{}\": its number is {ORDINAL_MAX} at most", kind.name));
+        }
         if Sender::try_from(kind.may_send).is_err() {
             return fault(format!("kind \"{}\": who may send it is the leader, or anyone", kind.name));
         }
@@ -261,7 +266,7 @@ pub fn numbered_after(frame: &Frame, mut next: Frame, mut used: u32) -> Frame {
         match frame.kinds.iter().find(|have| have.name == kind.name) {
             Some(have) => kind.ordinal = have.ordinal,
             None => {
-                used += 1;
+                used = used.saturating_add(1);
                 kind.ordinal = used;
             }
         }
@@ -408,6 +413,19 @@ mod tests {
             ordinal,
             by: 1,
         }
+    }
+
+    /// A kind's number is bounded, so the next one can always be given: a
+    /// frame whose kind has the highest number there is would leave no
+    /// number after it.
+    #[test]
+    fn a_kinds_number_leaves_room_for_the_next() {
+        let frame = Frame { version: 1, kinds: vec![kind("census", ORDINAL_MAX)], ..Frame::default() };
+        assert_eq!(check(&frame), Ok(()));
+        let past = Frame { kinds: vec![kind("census", ORDINAL_MAX + 1)], ..frame.clone() };
+        assert!(check(&past).unwrap_err().to_string().contains("its number is"), "{:?}", check(&past));
+        let next = numbered_after(&frame, Frame { kinds: vec![kind("census", 0), kind("tally", 0)], ..Frame::default() }, u32::MAX);
+        assert_eq!(next.kinds.iter().map(|kind| kind.ordinal).collect::<Vec<_>>(), [ORDINAL_MAX, u32::MAX]);
     }
 
     fn term(term: &str) -> FrameTerm {

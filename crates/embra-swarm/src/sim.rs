@@ -2179,6 +2179,24 @@ mod tests {
         no_two_histories(&world);
     }
 
+    /// What a member says is kept to the epoch's own size: a pulse names a
+    /// log a machine, and of the starts a member greets as the last alone is
+    /// kept.
+    #[test]
+    fn what_a_member_says_is_kept_to_the_epochs_own_size() {
+        let mut world = settled_world(65, 3);
+        let now = world.time();
+        let pulse = world.member(1).pulse_that_names_more_logs(Time(now.0 + 10_000), 5_000);
+        world.with(2, |member, _, _| member.hears_over_its_link(now, &pulse, 1));
+        assert_eq!(world.member(2).pulse_of(1).unwrap().heads.len(), 3);
+        let link = link_between(&world, 1, 2);
+        for start in 0..200u64 {
+            let hello = world.member(1).greeting_of_another_start(now, 7_000_000 + start);
+            world.with(2, |member, _, outs| member.link_frame(now, link, LinkFrame { frame: Some(crate::proto::link_frame::Frame::Hello(hello)) }, outs));
+        }
+        assert_eq!(world.member(2).greeted_starts(1), Some(7_000_199));
+    }
+
     /// Five machines; the leader's last task reached the second machine
     /// alone, the leader is gone, and the second machine claims the next
     /// term, naming that task in its fence. Its entries reach the others

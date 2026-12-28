@@ -10,6 +10,7 @@
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
+use crate::crypto::SIGNATURE_LEN;
 use crate::proto::{Envelope, EnvelopeBody};
 use crate::wire::ENVELOPE_MAX;
 
@@ -54,6 +55,11 @@ impl Entry {
         let size = envelope.body.len() + envelope.signature.len();
         if size > ENVELOPE_MAX {
             return Err(LogFault::TooLarge(size));
+        }
+        // Entries are kept before their signature can be read, while the
+        // ones before them are fetched.
+        if envelope.signature.len() != SIGNATURE_LEN {
+            return Err(LogFault::NotAnEntry(format!("its signature is {} bytes and not {SIGNATURE_LEN}", envelope.signature.len())));
         }
         let body = EnvelopeBody::decode(envelope.body.as_slice()).map_err(|e| LogFault::NotAnEntry(e.to_string()))?;
         if body.seq == 0 {
@@ -165,6 +171,17 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::entry;
     use super::*;
+
+    /// An entry that lies ahead is kept before its signature can be read:
+    /// one with a signature of another length is no entry.
+    #[test]
+    fn an_entrys_signature_is_as_long_as_a_signature_is() {
+        let body = EnvelopeBody { seq: 1, ..EnvelopeBody::default() }.encode_to_vec();
+        assert!(Entry::read(Envelope { body: body.clone(), signature: vec![0; 64] }).is_ok());
+        for length in [0, 63, 65, 100_000] {
+            assert_eq!(Entry::read(Envelope { body: body.clone(), signature: vec![0; length] }), Err(LogFault::NotAnEntry(format!("its signature is {length} bytes and not 64"))));
+        }
+    }
 
     /// A log takes its author's entries in the order they were written,
     /// each naming the one before; an entry that is held is no news, and

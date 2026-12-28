@@ -28,6 +28,18 @@ pub const GOAL_MAX_BYTES: usize = 8 << 10;
 pub const INSTANCE_MAX_BYTES: usize = 32;
 /// An epoch has its leader and one member more, at the least.
 pub const MIN_MEMBERS: usize = 2;
+/// An answer to a charter: its signed bytes and its signature.
+pub const ANSWER_MAX_BYTES: usize = 56 << 10;
+/// Of the judgment in it: the judge's reason with the operator's words before
+/// it, the lines of the soul it names, one of those lines, and the judge.
+const REASON_MAX_BYTES: usize = 40 << 10;
+const SOUL_LINES_MAX: usize = 12;
+const SOUL_LINE_MAX_BYTES: usize = 1 << 10;
+pub const JUDGE_MAX_BYTES: usize = 256;
+
+// A sealed charter carries every machine's answer in one frame of a link,
+// beside the charter itself: its goal, its frame, a certificate a machine.
+const _: () = assert!(crate::MAX_MEMBERS * ANSWER_MAX_BYTES + (128 << 10) <= crate::wire::LINK_FRAME_MAX);
 
 /// Why a charter or an answer to one is not taken: a sentence that names
 /// what is wrong.
@@ -50,6 +62,22 @@ pub fn charter_hash(bytes: &[u8]) -> Hash {
     hash.update(b"embra-swarm charter v1");
     hash.update(bytes);
     hash.finalize().into()
+}
+
+/// Whether a judgment is of the size an answer may carry. Every member keeps
+/// the answers of its epoch, and hands them on in one frame.
+pub fn judgment_fits(clearance: &Clearance) -> Result<(), String> {
+    let lines = clearance.soul_lines.len();
+    if clearance.rationale.len() > REASON_MAX_BYTES {
+        return Err(format!("its reason is {} bytes; it may be {REASON_MAX_BYTES} at most", clearance.rationale.len()));
+    }
+    if lines > SOUL_LINES_MAX || clearance.soul_lines.iter().any(|line| line.len() > SOUL_LINE_MAX_BYTES) {
+        return Err(format!("it names {lines} lines of its soul; it may name {SOUL_LINES_MAX} at most, each of {SOUL_LINE_MAX_BYTES} bytes"));
+    }
+    if clearance.judge.len() > JUDGE_MAX_BYTES {
+        return Err(format!("its judge's name is {} bytes; it may be {JUDGE_MAX_BYTES} at most", clearance.judge.len()));
+    }
+    Ok(())
 }
 
 pub fn instance_name_ok(name: &str) -> bool {
@@ -194,6 +222,10 @@ pub struct Answer {
 /// certificate that had ended by then.
 pub fn read_acceptance(view: &CharterView, acceptance: &Acceptance, trust: &dyn Trust) -> Result<Answer, CharterFault> {
     let formed_secs = view.charter.formed_wall_ms / 1000;
+    let size = acceptance.signed.len() + acceptance.signature.len();
+    if size > ANSWER_MAX_BYTES {
+        return fault(format!("an answer is {size} bytes; it may be {ANSWER_MAX_BYTES} at most"));
+    }
     let body = AcceptanceBody::decode(acceptance.signed.as_slice()).map_err(|e| CharterFault(format!("an answer does not read: {e}")))?;
     let member = body.member as usize;
     let Some(machine) = view.charter.members.get(member) else {
@@ -206,6 +238,9 @@ pub fn read_acceptance(view: &CharterView, acceptance: &Acceptance, trust: &dyn 
     let (Some(key), Some(clearance)) = (body.key, body.clearance) else {
         return fault(format!("{name}'s answer lacks its key or its clearance"));
     };
+    if let Err(why) = judgment_fits(&clearance) {
+        return fault(format!("{name}'s answer: {why}"));
+    }
     if key.bus_public_key.len() != PUBLIC_KEY_LEN || key.charter_sha256 != view.sha256 {
         return fault(format!("{name}'s key record is not of this charter"));
     }
@@ -376,6 +411,18 @@ pub(crate) mod test_support {
     /// The answer of machine `member` to `view`, signed as the fake trust
     /// signs: its start is its number, its bus key that of its seed.
     pub(crate) fn answer_of(view: &CharterView, member: usize, accepted: bool, verdict: Verdict) -> Acceptance {
+        let clearance = Clearance {
+            verdict: verdict as i32,
+            rationale: "The goal is within what this soul allows.".to_string(),
+            soul_lines: Vec::new(),
+            judge: "anthropic fable-5.2".to_string(),
+            judged_wall_ms: 1_784_505_601_000,
+        };
+        answer_with(view, member, accepted, clearance)
+    }
+
+    /// The same with a judgment of the test's.
+    pub(crate) fn answer_with(view: &CharterView, member: usize, accepted: bool, clearance: Clearance) -> Acceptance {
         let name = view.name(member);
         let start = member as u64 + 1;
         let leaf = fake::leaf(name, start);
@@ -386,13 +433,6 @@ pub(crate) mod test_support {
             voucher: fake::sign(&leaf, &voucher_message(&view.epoch, StartId(start), &bus)),
             leaf_certificate: leaf.clone(),
             charter_sha256: view.sha256.to_vec(),
-        };
-        let clearance = Clearance {
-            verdict: verdict as i32,
-            rationale: "The goal is within what this soul allows.".to_string(),
-            soul_lines: Vec::new(),
-            judge: "anthropic fable-5.2".to_string(),
-            judged_wall_ms: 1_784_505_601_000,
         };
         let signed = AcceptanceBody {
             charter_sha256: view.sha256.to_vec(),
@@ -409,10 +449,38 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{NAMES, answer_of, charter_of};
+    use super::test_support::{NAMES, answer_of, answer_with, charter_of};
     use super::*;
     use crate::chain::fake::{self, FakeTrust};
     use crate::proto::KindDecl;
+
+    /// An answer is held to a size before it is kept. A sealed charter
+    /// carries every answer in one frame, and one answer as large as a frame
+    /// made a charter no link took: the epoch began at its leader alone.
+    #[test]
+    fn an_answer_is_held_to_its_size() {
+        let view = CharterView::read(&charter_of(&["Embra", "Aspen"]).encode_to_vec(), &FakeTrust).unwrap();
+        let largest = Clearance {
+            verdict: Verdict::Allow as i32,
+            rationale: "r".repeat(REASON_MAX_BYTES),
+            soul_lines: vec!["l".repeat(SOUL_LINE_MAX_BYTES); SOUL_LINES_MAX],
+            judge: "j".repeat(JUDGE_MAX_BYTES),
+            ..Clearance::default()
+        };
+        assert_eq!(judgment_fits(&largest), Ok(()));
+        let why = |clearance: Clearance| judgment_fits(&clearance).unwrap_err();
+        assert!(why(Clearance { rationale: "r".repeat(REASON_MAX_BYTES + 1), ..largest.clone() }).starts_with("its reason is"));
+        assert!(why(Clearance { soul_lines: vec!["l".into(); SOUL_LINES_MAX + 1], ..largest.clone() }).starts_with("it names 13 lines"));
+        assert!(why(Clearance { soul_lines: vec!["l".repeat(SOUL_LINE_MAX_BYTES + 1)], ..largest.clone() }).starts_with("it names 1 lines"));
+        assert!(why(Clearance { judge: "j".repeat(JUDGE_MAX_BYTES + 1), ..largest.clone() }).starts_with("its judge's name is"));
+
+        let whole = answer_with(&view, 1, true, largest.clone());
+        assert!(read_acceptance(&view, &whole, &FakeTrust).is_ok(), "the largest judgment there is fits an answer");
+        let long = answer_with(&view, 1, true, Clearance { rationale: "r".repeat(REASON_MAX_BYTES + 1), ..Clearance { verdict: Verdict::Allow as i32, ..Clearance::default() } });
+        assert!(read_acceptance(&view, &long, &FakeTrust).unwrap_err().0.starts_with("Aspen's answer: its reason is"));
+        let huge = Acceptance { signed: vec![0; ANSWER_MAX_BYTES], signature: vec![0; 72] };
+        assert!(read_acceptance(&view, &huge, &FakeTrust).unwrap_err().0.starts_with("an answer is"), "before it is read at all");
+    }
 
     fn view() -> CharterView {
         CharterView::read(&charter_of(&NAMES).encode_to_vec(), &FakeTrust).unwrap()

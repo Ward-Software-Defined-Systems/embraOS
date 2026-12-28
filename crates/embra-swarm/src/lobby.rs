@@ -1035,6 +1035,10 @@ impl Lobby {
         };
         let sealed = SealedCharter { charter: view.bytes.clone(), acceptances, set: Some(set) };
         let read = Sealed::read(&sealed, self.trust.as_ref()).map_err(|fault| fault.0)?;
+        let size = frame_of(link_frame::Frame::SealedCharter(sealed.clone())).encoded_len();
+        if size > wire::LINK_FRAME_MAX {
+            return Err(format!("the sealed charter is {size} bytes, and a link takes {} at most: name fewer machines", wire::LINK_FRAME_MAX));
+        }
         let mut owed = Vec::new();
         for (place, relation) in draft.invited.iter().enumerate().filter(|(_, relation)| relation.standing == Standing::Accepted) {
             if let Some(link) = relation.link {

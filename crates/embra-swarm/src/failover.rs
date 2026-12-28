@@ -281,7 +281,7 @@ pub fn judge_claim(ground: &Ground<'_>, author: usize, seq: u64, claim: &Claim, 
             let Some(gone) = gone else {
                 return refused(format!("it rests on an entry of machine {of} that says nobody is gone"));
             };
-            if gone.upto + 1 < claim.term {
+            if gone.upto.saturating_add(1) < claim.term {
                 return refused(format!("machine {of} finds the leaders gone up to term {}; the claim needs term {}", gone.upto, claim.term - 1));
             }
             if said & (1 << of) != 0 {
