@@ -235,8 +235,8 @@ pub(crate) fn ended(charter: &CharterView, leads: bool) -> String {
 
 /// What the consoles are told where the service did not take an answer the
 /// soul's judgment gave: what they were told follows from it did not.
-/// `away`: the stream to the service is down, and the answer is given again
-/// once it is back (`Hub::told`).
+/// `away`: the stream to the service is down, or the service is starting, and
+/// the answer is given again once it is there (`Hub::told`).
 pub(crate) fn not_taken(charter: &CharterView, why: &str, away: bool) -> String {
     let again = if away { " It is given again once the service is back." } else { "" };
     format!("The answer to the charter of {} was not taken: {}.{again} /swarm shows where it stands.", epoch_named(charter), shown(why.trim().trim_end_matches('.'), 400))
