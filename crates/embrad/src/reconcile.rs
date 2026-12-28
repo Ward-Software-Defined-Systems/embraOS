@@ -1,14 +1,14 @@
 //! Reconciliation loop for embrad.
 //!
-//! Continuously monitors service health and restarts failed services,
-//! answers the operator's request for a new web console token
-//! (`Supervisor::rotate_web_token`),
-//! follows the settings of the model server (`native_model::Keeper`) and
-//! the swarm's and mDNS's switches (`swarm::Keeper`),
-//! reaps the orphans that reparent to PID 1 (#18), and handles the signals
-//! that stop the machine — SIGTERM and SIGINT for a restart, SIGUSR2 for a
-//! power-off (`Stop`) — during a restart's backoff and health wait as well,
-//! not after them (#63).
+//! Looks every few seconds at whether each service runs and starts again
+//! one that does not (its check is asked at a start, never of a service
+//! that runs), answers the operator's request for a new web console token
+//! (`Supervisor::rotate_web_token`), follows the settings of the model
+//! server (`native_model::Keeper`) and the swarm's and mDNS's switches
+//! (`swarm::Keeper`), reaps the orphans that reparent to PID 1 (#18), and
+//! handles the signals that stop the machine — SIGTERM and SIGINT for a
+//! restart, SIGUSR2 for a power-off (`Stop`) — during a restart's backoff
+//! and health wait as well, not after them (#63).
 
 use std::future::Future;
 use std::pin::pin;
@@ -50,10 +50,10 @@ pub(crate) async fn run_until(
     mut sigchld: Option<Signal>,
 ) -> Stop {
     let mut shutdown = pin!(shutdown);
-    let health_interval = tokio::time::Duration::from_secs(5);
-    let mut health_tick = tokio::time::interval(health_interval);
+    let look_every = tokio::time::Duration::from_secs(5);
+    let mut look = tokio::time::interval(look_every);
 
-    info!("Reconciliation loop started (health check every {:?})", health_interval);
+    info!("Reconciliation loop started (a look at the services every {look_every:?})");
 
     loop {
         tokio::select! {
@@ -64,7 +64,7 @@ pub(crate) async fn run_until(
             _ = recv_or_pending(&mut sigchld) => {
                 reap(supervisor.child_pids());
             }
-            _ = health_tick.tick() => {
+            _ = look.tick() => {
                 tokio::select! {
                     (name, stop) = &mut shutdown => {
                         info!("Received {name} during a restart — initiating shutdown ({stop})");

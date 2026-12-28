@@ -361,7 +361,8 @@ async fn health_details(port: u16, ca: &Path) -> Option<std::collections::HashMa
     let config = tls::Authority::from_file(ca).and_then(|authority| tls::client_config(&authority, None, tls::ALPN_H2)).ok()?;
     let ask = async {
         let channel = tls::channel(config, std::net::SocketAddr::from(([127, 0, 0, 1], port)), swarm::SERVICE_NAME, Some(PROBE_TIMEOUT));
-        let mut client = SwarmServiceClient::new(channel);
+        // A few short lines, from a program that runs as another user.
+        let mut client = SwarmServiceClient::new(channel).max_decoding_message_size(64 * 1024);
         Some(client.health_check(embra_common::HealthCheckRequest {}).await.ok()?.into_inner().details)
     };
     tokio::time::timeout(PROBE_TIMEOUT, ask).await.ok().flatten()

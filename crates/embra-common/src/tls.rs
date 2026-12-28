@@ -724,8 +724,13 @@ pub fn trust_channel(ca: &Path, address: SocketAddr, request_within: Option<Dura
     Ok(channel(config, address, TRUST_SERVICE, request_within))
 }
 
+/// How much of an answer [`http_get`] reads: its callers want the status,
+/// and PID 1 is one of them.
+const ANSWER_MAX: u64 = 8 * 1024;
+
 /// One plain HTTP request over a verified link (the database's health and
-/// its refusal without its key): the status code and the body.
+/// its refusal without its key): the status code and the body, as much of
+/// it as stands in the answer's first [`ANSWER_MAX`] bytes.
 pub async fn http_get(config: Arc<ClientConfig>, address: SocketAddr, service: &str, path: &str, headers: &[(&str, &str)]) -> io::Result<(u16, String)> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut stream = connect(config, address, service).await?;
@@ -736,7 +741,7 @@ pub async fn http_get(config: Arc<ClientConfig>, address: SocketAddr, service: &
     request.push_str("\r\n");
     stream.write_all(request.as_bytes()).await?;
     let mut answer = Vec::new();
-    stream.read_to_end(&mut answer).await.or_else(|e| if answer.is_empty() { Err(e) } else { Ok(0) })?;
+    stream.take(ANSWER_MAX).read_to_end(&mut answer).await.or_else(|e| if answer.is_empty() { Err(e) } else { Ok(0) })?;
     let text = String::from_utf8_lossy(&answer).into_owned();
     let code = text.lines().next().and_then(|line| line.split_whitespace().nth(1)).and_then(|code| code.parse().ok());
     let code = code.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no status line"))?;
@@ -1177,6 +1182,17 @@ mod tests {
     async fn ask(ca: &TestCa, identity: Option<&Identity>, address: SocketAddr, service: &str) -> io::Result<(u16, String)> {
         let config = client_config(&ca.authority(), identity, ALPN_HTTP11).unwrap();
         http_get(config, address, service, "/", &[]).await
+    }
+
+    /// Who asks for a status keeps a few kibibytes of the answer, however
+    /// long a service makes it: PID 1 asks, and holds what it reads.
+    #[tokio::test]
+    async fn an_answer_that_does_not_end_is_read_no_further_than_its_first_part() {
+        let ca = TestCa::new();
+        let long = test_support::StandInDatabase::start(&ca, "wardsondb.localhost", |_, _| (200, "x".repeat(1 << 20))).await;
+        let (code, body) = ask(&ca, None, long.address, "wardsondb").await.unwrap();
+        assert_eq!(code, 200);
+        assert!(body.len() as u64 <= ANSWER_MAX, "{} bytes", body.len());
     }
 
     /// A client reaches a service by the service's name under `localhost`

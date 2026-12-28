@@ -104,6 +104,8 @@ struct ServiceState {
     def: ServiceDef,
     child: Option<Child>,
     pid: Option<u32>,
+    /// When it was started, and once it has passed its check, when it did:
+    /// the time a slow start took is no time it ran stably.
     started_at: Option<Instant>,
     restart_count: u32,
     status: ServiceStatus,
@@ -847,7 +849,7 @@ impl Supervisor {
             prepare_kiosk_dirs();
             // The display's VT is parked while the kiosk draws: fbcon off
             // the framebuffer, the keyboard out of the VT layer (no
-            // Ctrl+Alt+Fn, SysRq or Ctrl+Alt+Del). Given back when it stops.
+            // Ctrl+Alt+Fn, no Ctrl+Alt+Del). Given back when it stops.
             if let Err(e) = embra_boot::vt::take_graphics() {
                 warn!("the display's VT could not be parked ({e}); the kernel console may draw over the display console");
             }
@@ -910,37 +912,51 @@ impl Supervisor {
                     Err(e2) => crate::console::emit(&format!("[embrad] DIAG: {} could not check process status: {}", name, e2)),
                 }
             }
-            // A database that did not pass its check is not left running:
-            // its key was not proven in force, and without its key it
-            // answers every program of the machine. At boot this error
-            // halts the boot; at a later start it was logged, the process
-            // went on, and the next look took the live process for the
-            // database. Ended in place (a tick that is dropped here leaves
-            // the child the supervisor's), it stands as failed and is
-            // started and checked again under its budget.
-            if matches!(self.services[index].def.health_check, HealthCheck::Database { .. }) {
-                if let Some(child) = self.services[index].child.as_mut() {
-                    stop_one(child, &name, STOP_GRACE).await;
-                }
-                let svc = &mut self.services[index];
-                svc.child = None;
-                svc.pid = None;
-                svc.status = ServiceStatus::Failed(e.to_string());
+            // A service that did not pass its check is not left running. At
+            // boot this error halts the boot (an essential service); at a
+            // later start it was logged, the process went on, and the next
+            // look took the live process for the service: one that hung
+            // stayed so, and a database whose key was not proven in force
+            // answered every program of the machine. Ended in place (a tick
+            // that is dropped here leaves the child the supervisor's), it
+            // stands as failed and is started and checked again under its
+            // budget.
+            if let Some(child) = self.services[index].child.as_mut() {
+                stop_one(child, &name, STOP_GRACE).await;
             }
+            let svc = &mut self.services[index];
+            svc.child = None;
+            svc.pid = None;
+            svc.status = ServiceStatus::Failed(e.to_string());
             return Err(e);
         }
 
         self.services[index].status = ServiceStatus::Running;
+        self.services[index].started_at = Some(Instant::now());
         info!("Service {} is healthy", self.services[index].def.name);
         Ok(())
     }
 
+    /// Waits until a service has passed its check, and no longer than it
+    /// runs: nothing else is looked at meanwhile, and one that has ended is
+    /// not waited for until the check's time is over.
     async fn wait_for_health(&self, index: usize) -> Result<()> {
         let svc = &self.services[index];
+        let Some(pid) = svc.pid else { return self.passes_its_check(index).await };
+        tokio::select! {
+            checked = self.passes_its_check(index) => checked,
+            () = until_it_ended(pid) => bail!("{} ended before it passed its check", svc.def.name),
+        }
+    }
+
+    async fn passes_its_check(&self, index: usize) -> Result<()> {
+        let svc = &self.services[index];
         let check = &svc.def.health_check;
+        let within = |timeout: &Duration| check_within(*timeout, svc.restart_count);
 
         match check {
             HealthCheck::Database { address, timeout } => {
+                let timeout = within(timeout);
                 // Over TLS, the database's own name verified under the copy of
                 // the machine's CA certificate: its health, and then a
                 // request without its key, which it must refuse. The
@@ -948,7 +964,7 @@ impl Supervisor {
                 // warning there and no authentication), so one that answers
                 // without the key is not waited for: the boot stops there.
                 use embra_common::tls;
-                let deadline = Instant::now() + *timeout;
+                let deadline = Instant::now() + timeout;
                 let config = tls::Authority::from_file(&self.trust_dir.join(tls::CA_FILE))
                     .and_then(|authority| tls::client_config(&authority, None, tls::ALPN_HTTP11))
                     .map_err(|e| anyhow::anyhow!("{} cannot be asked: {e}", svc.def.name))?;
@@ -971,7 +987,8 @@ impl Supervisor {
                     svc.def.name, address, timeout);
             }
             HealthCheck::Grpc { port, timeout } => {
-                let deadline = Instant::now() + *timeout;
+                let timeout = within(timeout);
+                let deadline = Instant::now() + timeout;
 
                 while Instant::now() < deadline {
                     // Simple TCP connect check — full gRPC health check can come later
@@ -994,7 +1011,8 @@ impl Supervisor {
                     svc.def.name, port, timeout);
             }
             HealthCheck::Door { port, timeout } => {
-                let deadline = Instant::now() + *timeout;
+                let timeout = within(timeout);
+                let deadline = Instant::now() + timeout;
                 let address = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, *port));
                 // One connection waits at the door for as long as nobody
                 // serves it, so the console is seen the moment it serves;
@@ -2167,6 +2185,40 @@ async fn seed_udev() {
     info!("udev seeded with the input devices");
 }
 
+/// Returns once this process's child `pid` has ended.
+async fn until_it_ended(pid: u32) {
+    while !has_ended(pid) {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// Whether this process's child `pid` has ended. It is not collected: that
+/// is its owner's ([`Child::try_wait`]).
+fn has_ended(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: waitid(2) writes the one siginfo it is given; WNOHANG
+        // has it return at once and WNOWAIT leaves the child as it is.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) == 0 && info.si_pid() != 0
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// How long a service has to pass its check: the time its definition gives
+/// it at the boot, three times that at a restart. The machine is at work by
+/// then, and a service that is ended for being slow costs a try of its
+/// budget.
+fn check_within(boots: Duration, restarts: u32) -> Duration {
+    if restarts == 0 { boots } else { boots * 3 }
+}
+
 /// The stdio of the boot, for the serial console's restarts. The copies are
 /// closed at an exec, as the standard library makes them: `dup` alone made
 /// two that every program started afterwards held, and each was the
@@ -2178,21 +2230,40 @@ fn keep_boot_stdio() -> Option<(std::fs::File, std::fs::File)> {
     Some((stdin.into(), stdout.into()))
 }
 
+/// The time zone the stored text names, `None` for an empty one. A zone's
+/// name in the tz database is letters, digits, `/`, `_`, `+` and `-`, and
+/// begins with a letter; the C library reads a `TZ` that begins otherwise as
+/// a file's path or as a rule of its own, and one with a NUL in it can stand
+/// in no environment (`set_var` panics). What is none comes back escaped and
+/// cut, for a log line.
+fn zone_in(stored: &[u8]) -> Result<Option<String>, String> {
+    let name = stored.trim_ascii();
+    let is_zone = name.len() <= 64
+        && name.first().is_some_and(u8::is_ascii_alphabetic)
+        && name.iter().all(|b| b.is_ascii_alphanumeric() || b"/_+-".contains(b));
+    match std::str::from_utf8(name) {
+        _ if name.is_empty() => Ok(None),
+        Ok(name) if is_zone => Ok(Some(name.to_string())),
+        _ => Err(name[..name.len().min(64)].escape_ascii().to_string()),
+    }
+}
+
 /// The environment every service inherits, set before the tokio runtime is
 /// built: `TZ` from STATE (the config wizard writes it) and the operator CA
 /// trust (`ca_bundle`). One thread runs at this point, which is what makes
 /// the `set_var` calls sound (#29); nothing after the runtime exists touches
 /// the environment.
 pub fn prepare_environment() {
-    let tz = std::fs::read_to_string("/embra/state/timezone")
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    if !tz.is_empty() {
-        // SAFETY: one thread runs — `main` calls this before it builds the
-        // runtime — so no other thread reads the environment meanwhile.
-        unsafe { std::env::set_var("TZ", &tz) };
-        info!("System timezone set: TZ={}", tz);
+    match zone_in(&std::fs::read("/embra/state/timezone").unwrap_or_default()) {
+        Ok(Some(tz)) => {
+            // SAFETY: one thread runs — `main` calls this before it builds
+            // the runtime — so no other thread reads the environment
+            // meanwhile.
+            unsafe { std::env::set_var("TZ", &tz) };
+            info!("System timezone set: TZ={}", tz);
+        }
+        Ok(None) => {}
+        Err(text) => warn!("/embra/state/timezone names no time zone ({text}); the services' logs are in UTC this boot"),
     }
     // Merge operator CA certs (STATE drop-in) with the stock bundle and
     // export GIT_SSL_CAINFO/SSL_CERT_FILE for all child processes.
@@ -3861,6 +3932,104 @@ mod launch_argument_tests {
         assert!(matches!(&sup.services[0].status, ServiceStatus::Failed(why) if why.contains("its key file is not in force")), "and the service stands as failed");
         assert!(!sup.check_service(0).await, "the next look finds no database to take for one");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every service that is up as a process and fails its check is ended
+    /// and stands as failed, so the next look starts it again. Left to
+    /// itself it was taken for a running one from then on: a service that
+    /// hung at a restart stayed so, and got its restart budget back.
+    #[tokio::test]
+    async fn a_service_that_fails_its_check_is_ended_and_started_again() {
+        let _children = test_support::CHILDREN.lock().await;
+        let mut sup = Supervisor::new();
+        sup.services.push(ServiceState {
+            def: ServiceDef {
+                name: "embra-apid".into(),
+                binary: "/bin/sh".into(),
+                args: vec!["-c".into(), "exec sleep 600".into()],
+                env: vec![],
+                // Nothing listens on tcpmux's port.
+                health_check: HealthCheck::Grpc { port: 1, timeout: Duration::from_millis(100) },
+                restart_policy: RestartPolicy::default(),
+                essential: true,
+            },
+            child: None,
+            pid: None,
+            started_at: None,
+            restart_count: 0,
+            status: ServiceStatus::Stopped,
+        });
+        let why = sup.start_service(0).await.expect_err("it opens no port");
+        assert!(why.to_string().contains("gRPC port 1 did not open"), "{why}");
+        assert!(sup.services[0].child.is_none(), "the process was ended");
+        assert!(matches!(&sup.services[0].status, ServiceStatus::Failed(why) if why.contains("did not open")), "and the service stands as failed");
+        assert!(!sup.check_service(0).await, "the next look starts it again");
+    }
+
+    /// A service that ended is not waited for until its check's time is
+    /// over, and one that was slow to pass its check has run stably for no
+    /// longer than since then.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_service_that_ended_is_not_waited_for() {
+        let _children = test_support::CHILDREN.lock().await;
+        let service = |script: &str, health_check: HealthCheck| ServiceState {
+            def: ServiceDef { name: "embra-apid".into(), binary: "/bin/sh".into(), args: vec!["-c".into(), script.into()], env: vec![], health_check, restart_policy: RestartPolicy::default(), essential: true },
+            child: None,
+            pid: None,
+            started_at: None,
+            restart_count: 0,
+            status: ServiceStatus::Stopped,
+        };
+        let mut sup = Supervisor::new();
+        // It is there for the look after half a second, and ends then. Its
+        // check would wait for twenty.
+        sup.services.push(service("sleep 1; exit 3", HealthCheck::Grpc { port: 1, timeout: Duration::from_secs(20) }));
+        let why = sup.start_service(0).await.expect_err("it ended");
+        assert!(why.to_string().contains("embra-apid ended before it passed its check"), "{why}");
+        assert!(sup.services[0].child.is_none());
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        sup.services.push(service("exec sleep 600", HealthCheck::Grpc { port: listener.local_addr().unwrap().port(), timeout: Duration::from_secs(60) }));
+        let begun = Instant::now();
+        sup.start_service(1).await.unwrap();
+        assert!(sup.services[1].started_at.unwrap() >= begun + Duration::from_millis(500), "it counts from the check it passed");
+        let mut child = sup.services[1].child.take().unwrap();
+        child.kill().await.unwrap();
+    }
+
+    /// At a restart the machine is at work, and a service that is ended
+    /// for being slow costs a try of its budget: its check has longer.
+    #[test]
+    fn a_check_at_a_restart_has_longer_than_the_boots() {
+        let boots = Duration::from_secs(30);
+        assert_eq!(check_within(boots, 0), boots);
+        assert_eq!(check_within(boots, 1), Duration::from_secs(90));
+        assert_eq!(check_within(boots, 5), Duration::from_secs(90));
+        let code = include_str!("supervisor.rs").split("\n#[cfg(test)]\nmod ").next().unwrap();
+        assert_eq!(code.matches("let timeout = within(timeout);").count(), 3, "the database's, a gRPC port's and a door's");
+    }
+
+    /// The zone every service inherits is a zone's name or nothing: any
+    /// other text in the file reaches no environment. A NUL in it was a
+    /// panic of PID 1 at every boot, the maintenance boots among them.
+    #[test]
+    fn the_stored_time_zone_is_a_zones_name_or_none() {
+        for name in ["UTC", "Etc/UTC", "Etc/GMT+5", "America/Port-au-Prince", "America/Argentina/ComodRivadavia", "EST5EDT", "GB-Eire", "Asia/Ust-Nera", "America/North_Dakota/New_Salem"] {
+            assert_eq!(zone_in(name.as_bytes()), Ok(Some(name.to_string())), "{name}");
+            assert_eq!(zone_in(format!("{name}\n").as_bytes()), Ok(Some(name.to_string())), "{name}");
+        }
+        for empty in ["", "\n", "  "] {
+            assert_eq!(zone_in(empty.as_bytes()), Ok(None));
+        }
+        let long = "A".repeat(65);
+        for text in ["UTC\0", "\0", "/etc/shadow", ":/etc/shadow", "../../embra/state/x", "Europe/../x", "<UTC>0", "UTC0,M3.2.0", "a b", long.as_str()] {
+            assert!(zone_in(text.as_bytes()).is_err(), "{text:?}");
+        }
+        assert!(zone_in(b"UTC\xff").is_err());
+        // No other text of the file is put into the environment.
+        let code = include_str!("supervisor.rs").split("\n#[cfg(test)]\nmod ").next().unwrap();
+        assert_eq!(code.matches("set_var(\"TZ\"").count(), 1);
+        assert!(code.contains("match zone_in(&std::fs::read("), "the file is read through the check");
     }
 
     /// A database whose key is not in force (its key file fails open: one

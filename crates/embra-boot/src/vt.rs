@@ -5,12 +5,13 @@
 //! DRM device) draws past it, and the VT keeps its two habits: fbcon
 //! repaints the text console over the kiosk's frame on its next kernel
 //! message, and the keyboard driver still reads the keys for itself —
-//! Ctrl+Alt+Fn switches to an empty terminal, SysRq and Ctrl+Alt+Del reach
-//! the kernel and PID 1. `take_graphics` parks both: `KD_GRAPHICS` keeps
-//! fbcon off the framebuffer, `K_OFF` takes the keyboard out of the VT
-//! layer (libinput reads the event devices on its own). `release` gives
-//! both back, which embrad does when the display console stops and before a
-//! halt reason is written to the display. Every ioctl here is from
+//! Ctrl+Alt+Fn switches to an empty terminal, Ctrl+Alt+Del reaches PID 1.
+//! `take_graphics` parks both: `KD_GRAPHICS` keeps fbcon off the
+//! framebuffer, `K_OFF` takes the keyboard out of the VT layer (libinput
+//! reads the event devices on its own). The kernel's SysRq reads the
+//! keyboard beside the VT layer, and neither mode keeps it away. `release`
+//! gives both back, which embrad does when the display console stops and
+//! before a halt reason is written to the display. Every ioctl here is from
 //! `<linux/kd.h>`; `libc` carries none of them.
 
 use std::fs::OpenOptions;

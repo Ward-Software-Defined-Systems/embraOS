@@ -49,8 +49,11 @@ async fn database_up(ca: &std::path::Path, address: std::net::SocketAddr) -> boo
     matches!(tokio::time::timeout(PROBE_TIMEOUT, tls::http_get(config, address, tls::DATABASE_SERVICE, "/_health", &[])).await, Ok(Ok((200, _))))
 }
 
-/// Raw HTTP/1.0 GET. Returns the full response text if the status line
-/// carried 200.
+/// How much of an answer is read. The one that is asked for here is a line.
+const ANSWER_MAX: u64 = 8 * 1024;
+
+/// Raw HTTP/1.0 GET. Returns the response's text, its first [`ANSWER_MAX`]
+/// bytes at most, if the status line carried 200.
 async fn http_get(addr: &str, path: &str) -> Option<String> {
     let fut = async {
         let mut stream = TcpStream::connect(addr).await.ok()?;
@@ -58,7 +61,7 @@ async fn http_get(addr: &str, path: &str) -> Option<String> {
         stream.write_all(req.as_bytes()).await.ok()?;
         let mut buf = Vec::with_capacity(4096);
         // HTTP/1.0 + Connection: close → server closes after the body.
-        stream.read_to_end(&mut buf).await.ok()?;
+        stream.take(ANSWER_MAX).read_to_end(&mut buf).await.ok()?;
         Some(String::from_utf8_lossy(&buf).into_owned())
     };
     match tokio::time::timeout(PROBE_TIMEOUT, fut).await {
@@ -402,6 +405,26 @@ mod database_probe_tests {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Whoever holds the health port while the gateway is away may write on
+    /// and on: the first part is read, and no more.
+    #[tokio::test]
+    async fn an_answer_that_does_not_end_is_read_no_further_than_its_first_part() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move {
+            let (mut caller, _) = listener.accept().await.unwrap();
+            let _ = caller.write_all(b"HTTP/1.0 200 OK\r\n\r\n").await;
+            for _ in 0..64 {
+                let _ = caller.write_all(&[b'x'; 4096]).await;
+            }
+            // It does not close: a reader that waits for the end waits on.
+            std::future::pending::<()>().await;
+        });
+        let answer = http_get(&address, "/health").await.expect("its first part");
+        assert_eq!(answer.len() as u64, ANSWER_MAX);
+        server.abort();
+    }
 
     #[test]
     fn only_the_status_line_says_whether_a_probe_passed() {

@@ -17,10 +17,14 @@ use tracing::{info, debug};
 /// (`boot::protect_links`). A tmpfs mounted without a mode is 1777.
 pub const TMPFS_ROOTS: [(&str, u32); 4] = [("/run", 0o755), ("/embra/ephemeral", 0o755), ("/tmp", 0o1777), ("/dev/shm", 0o1777)];
 
-/// The mount option that gives `root` its mode.
-fn mode_option(root: &str) -> String {
+/// The options `root` is mounted with: its mode, and how much of the memory
+/// (a quarter) and how many files it may hold. A tmpfs that names no size
+/// takes half of the memory, and what a program left there stays in memory
+/// when the program is ended. The initramfs mounts `/run` with the same in
+/// the boots that need it there (`embra-init`, `ROOTS_ALONE`).
+fn mount_options(root: &str) -> String {
     let mode = TMPFS_ROOTS.iter().find(|(path, _)| *path == root).map_or(0o755, |(_, mode)| *mode);
-    format!("mode={mode:04o}")
+    format!("size=25%,nr_inodes=64k,mode={mode:04o}")
 }
 
 /// Every root of [`TMPFS_ROOTS`] under `base` given its mode, whoever
@@ -65,12 +69,12 @@ pub fn mount_pseudofs() -> Result<()> {
     mount_if_needed("devpts", "/dev/pts", "devpts", MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC, None)?;
 
     // /dev/shm (the display console: GLib and WebKit use shm_open), /tmp
-    // and /run: each a tmpfs, with the mode [`TMPFS_ROOTS`] gives its root.
-    // A tmpfs that names none is every user's to write.
+    // and /run: each a tmpfs, with the mode [`TMPFS_ROOTS`] gives its root
+    // (one that names none is every user's to write) and with a limit.
     std::fs::create_dir_all("/dev/shm")?;
-    mount_if_needed("tmpfs", "/dev/shm", "tmpfs", MsFlags::MS_NOSUID | MsFlags::MS_NODEV, Some(&mode_option("/dev/shm")))?;
-    mount_if_needed("tmpfs", "/tmp", "tmpfs", MsFlags::MS_NOSUID | MsFlags::MS_NODEV, Some(&mode_option("/tmp")))?;
-    mount_if_needed("tmpfs", "/run", "tmpfs", MsFlags::MS_NOSUID | MsFlags::MS_NODEV, Some(&mode_option("/run")))?;
+    mount_if_needed("tmpfs", "/dev/shm", "tmpfs", MsFlags::MS_NOSUID | MsFlags::MS_NODEV, Some(&mount_options("/dev/shm")))?;
+    mount_if_needed("tmpfs", "/tmp", "tmpfs", MsFlags::MS_NOSUID | MsFlags::MS_NODEV, Some(&mount_options("/tmp")))?;
+    mount_if_needed("tmpfs", "/run", "tmpfs", MsFlags::MS_NOSUID | MsFlags::MS_NODEV, Some(&mount_options("/run")))?;
 
     // Bring up loopback interface (required for 127.0.0.1 connectivity)
     bring_up_loopback();
@@ -165,7 +169,7 @@ pub fn verify_partitions() -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         use nix::mount::MsFlags;
-        mount_if_needed("tmpfs", "/embra/ephemeral", "tmpfs", MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC, Some(&mode_option("/embra/ephemeral")))?;
+        mount_if_needed("tmpfs", "/embra/ephemeral", "tmpfs", MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC, Some(&mount_options("/embra/ephemeral")))?;
     }
 
     // Create workspace directory on DATA partition (persistent, writable)
@@ -271,10 +275,15 @@ mod tests {
         assert_eq!(mounts.len(), 4, "/dev/shm, /tmp, /run and the ephemeral tmpfs");
         for line in mounts {
             let root = line.split('"').nth(3).unwrap();
-            assert!(line.contains(&format!("Some(&mode_option(\"{root}\"))")), "{line}");
+            assert!(line.contains(&format!("Some(&mount_options(\"{root}\"))")), "{line}");
             assert!(TMPFS_ROOTS.iter().any(|(path, _)| *path == root), "{root} has its mode in the table");
         }
-        assert_eq!((mode_option("/run"), mode_option("/tmp")), ("mode=0755".to_string(), "mode=1777".to_string()));
+        // Each says how much memory and how many files it may hold: a tmpfs
+        // that says nothing takes half the memory, and what a program left
+        // there stays when the program is ended.
+        assert_eq!(mount_options("/run"), "size=25%,nr_inodes=64k,mode=0755");
+        assert_eq!(mount_options("/tmp"), "size=25%,nr_inodes=64k,mode=1777");
+        assert_eq!(mount_options("/dev/shm"), "size=25%,nr_inodes=64k,mode=1777");
 
         let main = include_str!("main.rs");
         let at = |text: &str| main.find(text).unwrap_or_else(|| panic!("main.rs has no `{text}`"));

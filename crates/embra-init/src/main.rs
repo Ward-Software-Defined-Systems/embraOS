@@ -92,20 +92,22 @@ fn early_mounts() -> Result<(), String> {
 #[cfg(target_os = "linux")]
 const NEWROOT: &str = "/mnt/root";
 
+/// What `/run` is mounted with in the boots that need it here: the limit
+/// embrad's own mount of it has (`mount.rs::mount_options`), and the mode
+/// every tmpfs of the initramfs gets, its root being root's alone to write.
+/// A tmpfs mounted without a mode is 1777, and root writes fixed names into
+/// each of these: a program of another user that could make a name there
+/// made the one root would write next (embrad sets the modes again,
+/// `mount::TMPFS_ROOTS`).
+#[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "the mounts are the initramfs's, on Linux"))]
+const ROOTS_ALONE: &str = "size=25%,nr_inodes=64k,mode=0755";
+
 /// STATE and DATA hold files, never programs: `nosuid,nodev,noexec` (#6,
 /// #29). The Guardian's build writes under DATA and executes nothing there
 /// (rustc and rust-lld run from the rootfs), wasmtime runs a tool from
 /// memory, and git runs no hook (the hooks path is pinned to an empty
 /// directory under STATE).
 #[cfg(target_os = "linux")]
-/// The mode every tmpfs of the initramfs is mounted with: its root is
-/// root's alone to write. A tmpfs mounted without a mode is 1777, and root
-/// writes fixed names into each of these: a program of another user that
-/// could make a name there made the one root would write next (embrad
-/// sets the modes again, `mount::TMPFS_ROOTS`).
-#[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "the mounts are the initramfs's, on Linux"))]
-const ROOTS_ALONE: &str = "mode=0755";
-
 const DATA_FLAGS: nix::mount::MsFlags = nix::mount::MsFlags::MS_NOSUID.union(nix::mount::MsFlags::MS_NODEV).union(nix::mount::MsFlags::MS_NOEXEC);
 
 #[cfg(target_os = "linux")]
@@ -843,12 +845,14 @@ mod view_tests {
         assert_eq!(code.matches("Some(\"tmpfs\"),").count(), 10, "five mounts, each naming tmpfs as its source and its type");
         let without = code.lines().filter(|line| line.contains("Some(\"tmpfs\")") && line.contains("None::<&str>")).count();
         assert_eq!(without, 0, "none is mounted without its options");
-        assert_eq!(code.matches("\"size=").count(), 5, "STATE and DATA twice, and the ephemeral tmpfs");
-        assert_eq!(code.matches(",mode=0755\"").count(), 5, "every size comes with the mode");
+        assert_eq!(code.matches("\"size=").count(), 6, "STATE and DATA twice, the ephemeral tmpfs, and /run");
+        assert_eq!(code.matches(",mode=0755\"").count(), 6, "every size comes with the mode");
         assert_eq!(code.matches("Some(ROOTS_ALONE))").count(), 2, "/run, in the install boot and in the view");
         assert_eq!(code.matches("DATA_FLAGS, Some(size))?;").count(), 2);
         assert!(code.contains("Some(\"size=512M,mode=0755\"),"), "the ephemeral tmpfs");
-        assert_eq!(crate::ROOTS_ALONE, "mode=0755");
+        // The same limits as embrad's own mount of it (`mount.rs`).
+        assert_eq!(crate::ROOTS_ALONE, "size=25%,nr_inodes=64k,mode=0755");
+        assert!(include_str!("../../embrad/src/mount.rs").contains("assert_eq!(mount_options(\"/run\"), \"size=25%,nr_inodes=64k,mode=0755\");"));
     }
 
     /// An encryption boot puts tmpfs where STATE and DATA go, mounts no

@@ -1,9 +1,9 @@
 //! embrad — PID 1 init for embraOS.
 //!
 //! Boot sequence:
-//! 1. Install the panic hook (PID 1 only); a clock earlier than the image's
-//!    build time resumes from the last time this machine saved, or from the
-//!    build time (PID 1 only, `clock.rs`)
+//! 1. Install the panic hook and have the kernel hand Ctrl+Alt+Del over; a
+//!    clock earlier than the image's build time resumes from the last time
+//!    this machine saved, or from the build time (`clock.rs`). PID 1 only
 //! 2. Mount pseudo-filesystems
 //! 3. Verify partition mounts
 //! 4. Scrub the environment the kernel handed over (PID 1 only), read the
@@ -62,6 +62,7 @@ fn main() -> Result<()> {
     let pid = std::process::id();
     if pid == 1 {
         install_panic_hook();
+        boot::take_ctrl_alt_del();
     }
 
     // Step 1.5: the clock's floor, before anything is dated. The kernel

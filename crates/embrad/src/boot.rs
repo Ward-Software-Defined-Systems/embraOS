@@ -258,6 +258,23 @@ pub fn protect_links() {
     }
 }
 
+/// Ctrl+Alt+Del at the machine's keyboard comes to PID 1. Left to itself
+/// the kernel restarts the machine on the spot, whatever is being written.
+/// With this call it sends PID 1 a SIGINT, which is an orderly restart once
+/// the services run (`reconcile`): they are stopped first. Until then,
+/// and in a maintenance boot, nothing waits for that signal and the kernel
+/// drops it, so no job is cut.
+pub fn take_ctrl_alt_del() {
+    if std::process::id() != 1 {
+        return;
+    }
+    // SAFETY: reboot(2) with the command that switches the keys over and
+    // nothing else; it takes no argument and returns.
+    if unsafe { libc::reboot(libc::LINUX_REBOOT_CMD_CAD_OFF) } != 0 {
+        warn!("Ctrl+Alt+Del still restarts the machine at once ({})", io::Error::last_os_error());
+    }
+}
+
 /// The kernel's switch that passes a route by whose card has no link, for
 /// IPv4 and for IPv6, under `/proc/sys`; `all` is every card, one that
 /// comes later among them. Off, which is the kernel's default, the route of
@@ -522,6 +539,20 @@ mod tests {
         assert_eq!(protect_links_in(&dir).iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["fs/protected_fifos"]);
         assert_eq!(read("fs/protected_regular"), "2\n");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Ctrl+Alt+Del is a signal to PID 1 and no reset by the kernel, asked
+    /// for before embrad mounts, runs or starts anything.
+    #[test]
+    fn ctrl_alt_del_is_handed_to_pid_1_before_anything_runs() {
+        let code = include_str!("boot.rs").split("\n#[cfg(test)]\n").next().unwrap();
+        let body = code.split("\npub fn take_ctrl_alt_del() {\n").nth(1).and_then(|rest| rest.split("\n}\n").next()).expect("its body");
+        assert!(body.contains("if std::process::id() != 1 {\n        return;\n    }"), "no other process asks the kernel for it");
+        assert!(body.contains("libc::reboot(libc::LINUX_REBOOT_CMD_CAD_OFF)"));
+        let main = include_str!("main.rs");
+        let at = |text: &str| main.find(text).unwrap_or_else(|| panic!("main.rs has no `{text}`"));
+        assert!(at("boot::take_ctrl_alt_del();") < at("prepare(pid)"), "before the mounts, the maintenance jobs and the services");
+        assert_eq!(main.matches("boot::take_ctrl_alt_del();").count(), 1);
     }
 
     /// Both of the kernel's switches are turned on, each in its own file;
