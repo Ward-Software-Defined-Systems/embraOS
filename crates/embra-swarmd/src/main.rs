@@ -522,6 +522,51 @@ mod tests {
         (cas, machines)
     }
 
+    /// The ledger of the epoch a machine is in is sealed by the epoch's end,
+    /// whatever its database's list of fetched ledgers names. A ledger that
+    /// was fetched is sealed as its holder's database says, unasked; an
+    /// epoch's id is its former's to choose, and one with the id of a ledger
+    /// a member had fetched was sealed there on any one member's word.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_epochs_own_ledger_is_not_sealed_as_one_that_was_fetched() {
+        use crate::ledger::{Db as _, FETCHED, collection_of};
+        use serde_json::json;
+        let net = crate::ledger::fake::Net::default();
+        let (cas, mut machines) = formed_with_ledgers("ledger-own", &net).await;
+        let ders: Vec<Vec<u8>> = cas.iter().map(Ca::der).collect();
+        let epoch = machines[0].snapshot().await.epoch.unwrap();
+        let own = collection_of(&epoch.id);
+        eventually("the epoch's ledger is there", || ders.iter().all(|der| net.of(der, |db| db.collections.contains_key(&own)))).await;
+
+        // The second machine's list names the epoch's ledger, and one of
+        // another epoch, which it fetches from the first now.
+        let (first, second) = (net.db(&ders[0]), net.db(&ders[1]));
+        second.make(FETCHED).await.unwrap();
+        second.insert(FETCHED, json!({"collection": own})).await.unwrap();
+        let another = vec![0xff; 16];
+        let fetched = collection_of(&another);
+        first.make(&fetched).await.unwrap();
+        first.insert(&fetched, json!({"kind": "finding", "title": "What was found"})).await.unwrap();
+        // The first machine's database says both are sealed.
+        for collection in [&own, &fetched] {
+            let heads = first.replica(collection).await.unwrap().streams;
+            first.seal(collection, &heads, &json!({"said": "by its holder"})).await.unwrap();
+        }
+        let share = |machine: &str| LedgerShare { epoch_id: another.clone(), machine: machine.to_string(), at: None };
+        let granted = machines[0].ledger(ledger_ask::Ask::Grant(share("Aspen"))).await;
+        assert!(granted.ok, "{}", granted.said);
+        let asked = machines[1].ledger(ledger_ask::Ask::Fetch(share("Embra"))).await;
+        assert!(asked.ok, "{}", asked.said);
+
+        // The one it fetched is sealed as its holder sealed it, in the same
+        // look that reads the seal of the epoch's own.
+        eventually("the ledger that was fetched is sealed", || net.of(&ders[1], |db| db.collections.get(&fetched).is_some_and(|held| held.sealed.is_some()))).await;
+        net.of(&ders[1], |db| {
+            let held = &db.collections[&own];
+            assert!(held.sealed.is_none() && held.sealing.is_none(), "the epoch goes on, and so does its ledger here");
+        });
+    }
+
     /// The three machines whose services keep the ledger, started and in no
     /// epoch yet: a test that sets a database up before the epoch begins
     /// forms it itself.

@@ -1088,15 +1088,18 @@ impl<D: Db> Worker<D> {
     /// then takes the changes the seal names and no other, and shows the
     /// holder's digest when it has them all. Only a ledger the database's
     /// list names as fetched is sealed so: an epoch's own is sealed by the
-    /// epoch's end, which is the protocol's to take.
+    /// epoch's end, which is the protocol's to take. That one stays out
+    /// though the list names it: an epoch's id is its former's to choose, and
+    /// it can be the id of one whose ledger was fetched here before.
     async fn seal_what_was_fetched(&mut self, peers: &[Peer]) {
         let seals: Vec<(&String, &Seal)> = peers.iter().flat_map(|peer| peer.shares.iter()).filter_map(|(collection, (_, _, link))| Some((collection, link.as_ref()?.sealed.as_ref()?))).collect();
         if seals.iter().all(|(collection, _)| self.fetched_sealed.contains(collection)) {
             return;
         }
         let Ok(fetched) = self.fetched().await else { return };
+        let epochs_own = self.epoch.as_ref().map(|epoch| collection_of(&epoch.id));
         for (collection, seal) in seals {
-            if !fetched.contains(collection) || self.fetched_sealed.contains(collection) {
+            if !fetched.contains(collection) || self.fetched_sealed.contains(collection) || epochs_own.as_ref() == Some(collection) {
                 continue;
             }
             match self.db.replica(collection).await {
