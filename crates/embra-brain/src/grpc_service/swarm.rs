@@ -422,6 +422,19 @@ async fn sessions_of(store: &SessionStore, place: &Place) -> Result<Vec<String>,
     Ok(found)
 }
 
+/// Those of them that say no end yet: the epoch's own, where one before it
+/// began with the same digits and its end was seen to.
+async fn open_sessions_of(store: &SessionStore, place: &Place) -> Result<Vec<(String, EpochTag)>, String> {
+    let mut open = Vec::new();
+    for name in sessions_of(store, place).await? {
+        let meta = store.get_meta(&name).await.map_err(|why| format!("session '{name}' could not be read ({why})"))?;
+        if let Some(tag) = meta.and_then(|meta| meta.epoch).filter(|tag| tag.ended.is_none()) {
+            open.push((name, tag));
+        }
+    }
+    Ok(open)
+}
+
 /// The session of `place`'s epoch that its turns are saved in now, and
 /// whether it is there.
 async fn newest_session(store: &SessionStore, place: &Place) -> Result<(String, bool), String> {
@@ -429,6 +442,11 @@ async fn newest_session(store: &SessionStore, place: &Place) -> Result<(String, 
         Some(newest) => (newest, true),
         None => (place.session(), false),
     })
+}
+
+/// The session after every one the epoch has: the first number that is free.
+async fn next_session(store: &SessionStore, place: &Place) -> Result<String, String> {
+    Ok(place.session_no(sessions_of(store, place).await?.len() as u32 + 1))
 }
 
 /// The pause before a move that could not be made is tried again.
@@ -541,8 +559,14 @@ impl Mover {
             let mgr = self.sessions.read().await;
             (mgr.store(), mgr.active_session.clone())
         };
-        let (session, exists) = newest_session(&store, place).await?;
-        let tag = if exists { store.get_meta(&session).await.map_err(|why| format!("session '{session}' could not be read ({why})"))?.and_then(|meta| meta.epoch) } else { None };
+        let (mut session, mut exists) = newest_session(&store, place).await?;
+        let mut tag = if exists { store.get_meta(&session).await.map_err(|why| format!("session '{session}' could not be read ({why})"))?.and_then(|meta| meta.epoch) } else { None };
+        // One that says its epoch ended is not gone on in. Another epoch
+        // whose id begins the same would run on that one's history, and at
+        // its end find it seen to: no closing turn, and no record.
+        if tag.as_ref().is_some_and(|tag| tag.ended.is_some()) {
+            (session, exists, tag) = (next_session(&store, place).await?, false, None);
+        }
         // Its operator paused this instance, and a brain before this one
         // was told: the pause holds. The standing follows, and that is
         // settled next.
@@ -592,7 +616,8 @@ impl Mover {
             store.reattach(&session).await.map_err(|why| format!("session '{session}' could not be attached ({why})"))?
         } else {
             let tag = EpochTag { id: place.epoch.clone(), role: place.role, came_from, ended: None, paused: false, led: None };
-            store.create_for_epoch(tag).await.map_err(|why| format!("session '{session}' could not be made ({why})"))?;
+            let made = if session == place.session() { store.create_for_epoch(tag).await } else { store.create_next_for_epoch(&session, tag).await };
+            made.map_err(|why| format!("session '{session}' could not be made ({why})"))?;
             Vec::new()
         };
         // The session the consoles leave is detached, unless it was closed
@@ -643,13 +668,12 @@ impl Mover {
             (mgr.store(), mgr.active_session.clone())
         };
         let place = Place { epoch: epoch.to_string(), role: Role::Member };
-        let (mut all, mut closed, mut came_from, mut role) = (Vec::new(), Vec::new(), None, Role::Member);
+        let (mut closed, mut came_from, mut role) = (Vec::new(), None, Role::Member);
         for n in 1.. {
             let name = place.session_no(n);
             if !store.session_exists(&name).await.unwrap_or(false) {
                 break;
             }
-            all.push(name.clone());
             let Some(tag) = store.get_meta(&name).await.ok().flatten().and_then(|meta| meta.epoch).filter(|tag| tag.ended.is_none()) else { continue };
             role = tag.role;
             came_from = tag.came_from.or(came_from);
@@ -663,7 +687,7 @@ impl Mover {
         match crate::config::load_config(&self.db).await {
             Ok(cfg) => {
                 let when = super::format_local_timestamp(chrono::Utc::now(), &cfg.timezone);
-                let text = crate::swarm::record::shut_record(epoch, how, role, &all, &when);
+                let text = crate::swarm::record::shut_record(epoch, how, role, &closed, &when);
                 let recorded = crate::tools::remember_record(&self.db, &text, crate::knowledge::types::SemanticCategory::Observation, &newest, &cfg).await;
                 info!(target: "swarm", epoch = %epoch, how = how.as_str(), recorded = ?recorded, "the record of an epoch put away");
             }
@@ -1622,7 +1646,11 @@ impl Runner {
             return self.tell_the_refusal(&place, *which, why.clone()).await;
         }
         let place = match &standing {
-            Standing::Running(place) => place.clone(),
+            Standing::Running(place) => {
+                // Its end, when it comes, is one that was not seen to yet.
+                self.closed.remove(&place.epoch);
+                place.clone()
+            }
             Standing::Ended(place) => {
                 self.keep_for(None);
                 self.close(place).await;
@@ -2297,7 +2325,7 @@ impl Runner {
             let mgr = self.mover.sessions.read().await;
             (mgr.store(), mgr.active_session.clone())
         };
-        let sessions = match sessions_of(&store, place).await {
+        let open = match open_sessions_of(&store, place).await {
             Ok(found) => found,
             Err(why) => {
                 warn!("swarm: the end of epoch {} is not seen to: {why}", place.epoch);
@@ -2307,8 +2335,8 @@ impl Runner {
             }
         };
         // No turn of the epoch ran here, or its end was seen to before.
-        let Some(session) = sessions.last().cloned() else { return };
-        let Some(tag) = store.get_meta(&session).await.ok().flatten().and_then(|meta| meta.epoch).filter(|tag| tag.ended.is_none()) else { return };
+        let Some((session, tag)) = open.last().cloned() else { return };
+        let sessions: Vec<String> = open.into_iter().map(|(name, _)| name).collect();
 
         let ended = hub.with_view(|view| {
             let epoch = view.epoch.as_ref()?;
@@ -2494,14 +2522,7 @@ impl Runner {
         let store = self.mover.sessions.read().await.store();
         let tag = store.get_meta(&seat.session).await.map_err(|why| format!("session '{}' could not be read ({why})", seat.session))?.and_then(|meta| meta.epoch);
         let Some(tag) = tag else { return Err(format!("session '{}' is no epoch's", seat.session)) };
-        let mut n = 2;
-        let next = loop {
-            let name = place.session_no(n);
-            if !store.session_exists(&name).await.map_err(|why| format!("session '{name}' could not be checked ({why})"))? {
-                break name;
-            }
-            n += 1;
-        };
+        let next = next_session(&store, place).await?;
         store.create_next_for_epoch(&next, tag).await.map_err(|why| format!("session '{next}' could not be made ({why})"))?;
         let _ = store.detach(&seat.session).await;
         self.mover.sessions.write().await.active_session = Some(next.clone());
@@ -7139,6 +7160,43 @@ mod tests {
         assert_eq!(brain.active().await.as_deref(), Some("main"));
         assert_eq!(brain.hub.open(), None);
         assert_eq!(runner.step().await, Next::Wait);
+    }
+
+    /// A session that says its epoch ended is not gone on in. An epoch is
+    /// named by the first digits of its id, which the machine that forms it
+    /// draws: a second one of the same digits ran on the first one's history,
+    /// and at its end no closing turn was run and no record written. It goes
+    /// on in a session of its own, the next, and its end is seen to there.
+    #[tokio::test]
+    async fn an_epoch_does_not_go_on_in_a_session_that_says_its_epoch_ended() {
+        let (brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        let store = brain.sessions.read().await.store();
+        let second = format!("{SESSION}-2");
+        for (reason, session, outcome, how) in [("the map is whole", SESSION, wire::Outcome::Satisfied, "satisfied"), ("the map is lost", second.as_str(), wire::Outcome::Broken, "broken")] {
+            brain.hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(running(1))) });
+            brain.settle().await;
+            assert_eq!(brain.active().await.as_deref(), Some(session));
+            assert!(brain.saved(session).await.is_empty(), "nothing of an earlier epoch is in it");
+            assert_eq!(runner.step().await, Next::Wait);
+            brain.hub.told(over(1, outcome, reason));
+            brain.settle().await;
+            model.script.then(says("Nothing to keep."));
+            assert_eq!(runner.step().await, Next::Again);
+            let saved = brain.saved(session).await;
+            assert!(saved[0].1.contains(reason), "its closing turn: {saved:?}");
+            let tag = store.get_meta(session).await.unwrap().unwrap().epoch.unwrap();
+            assert_eq!((tag.ended.as_deref(), tag.came_from.as_deref()), (Some(how), Some("main")), "{session}");
+            assert_eq!(brain.active().await.as_deref(), Some("main"));
+        }
+        // Each has a record of its own that names its own session, and the
+        // first says of its end what it said.
+        let records: Vec<String> = nodes(&brain).into_iter().filter(|(tags, _)| tags.iter().any(|tag| tag == "swarm-epoch")).map(|(_, text)| text).collect();
+        assert_eq!(records.len(), 2, "a record of each");
+        let of = |reason: &str| records.iter().find(|text| text.contains(reason)).unwrap();
+        assert!(of("the map is whole").contains(&format!("'{SESSION}'")) && !of("the map is whole").contains(&second), "{records:?}");
+        assert!(of("the map is lost").contains(&format!("'{second}'")) && !of("the map is lost").contains(&format!("'{SESSION}'")), "{records:?}");
+        assert_eq!(store.get_meta(SESSION).await.unwrap().unwrap().epoch.unwrap().ended.as_deref(), Some("satisfied"));
     }
 
     /// A session of an earlier epoch that is still open is closed when the

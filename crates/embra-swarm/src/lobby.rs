@@ -42,6 +42,15 @@ pub type LinkId = u64;
 /// what the machines answered follows it.
 pub const NONE_PAIRED: &str = "no machine that was invited could be paired";
 
+/// How much of an epoch's id is shown, and names its session.
+const SHOWN_ID_BYTES: usize = 6;
+
+/// Whether an epoch is shown as one of these is: one whose id begins as an
+/// earlier one's does is that one to everybody who reads it here.
+fn shown_as_one_of(held: &BTreeSet<Vec<u8>>, epoch: &[u8]) -> bool {
+    held.iter().any(|held| held.get(..SHOWN_ID_BYTES) == epoch.get(..SHOWN_ID_BYTES))
+}
+
 /// A machine that is not heard for this long is no longer listed.
 pub const FOUND_FOR_MS: u64 = 4 * BEACON_EVERY_MS;
 /// A machine heard at two places is shown at the one it was shown at while
@@ -750,9 +759,10 @@ impl Lobby {
         true
     }
 
-    /// Whether this machine held the epoch of this id and put it away.
+    /// Whether this machine held an epoch of this id and put it away
+    /// ([`shown_as_one_of`]).
     pub fn was_held(&self, epoch: &[u8]) -> bool {
-        self.put_away.contains(epoch)
+        shown_as_one_of(&self.put_away, epoch)
     }
 
     pub fn phase(&self) -> LobbyPhase {
@@ -871,7 +881,7 @@ impl Lobby {
         }
         let places = vec![None; invited.len()];
         let epoch = EpochId(self.random());
-        if self.put_away.contains(epoch.0.as_slice()) {
+        if self.was_held(epoch.0.as_slice()) {
             // No epoch begins in the place of one that was put away here.
             return Err("the id drawn for the epoch is one this machine held before: nothing is formed".to_string());
         }
@@ -1677,7 +1687,7 @@ impl Lobby {
                 Err("it is of another epoch than the invitation".to_string())
             } else if !sealed_mine {
                 Err("it carries another soul's seal at this machine's place".to_string())
-            } else if self.put_away.contains(view.epoch.0.as_slice()) {
+            } else if shown_as_one_of(&self.put_away, view.epoch.0.as_slice()) {
                 // The id is its inviter's to draw, and one this machine
                 // held before would begin an epoch in the place of that one.
                 Err("it names an epoch this machine held before and put away".to_string())
@@ -2855,11 +2865,24 @@ mod tests {
         assert_eq!(row.standing, Standing::Failed);
         assert!(row.why.ends_with(why), "its inviter is told why: {}", row.why);
 
+        // One that is shown as an epoch it held is, by its first digits, is
+        // that epoch to everybody who reads it here.
+        let mut room = Room::new(2);
+        room.with(1, |lobby, _, now, _| lobby.open(now));
+        room.form(&[1]).unwrap();
+        let mut alike = room.lobbies[0].draft.as_ref().unwrap().epoch.0.to_vec();
+        alike[6..].fill(0x5a);
+        room.lobbies[1].held_before(alike);
+        room.confirm_both(0, 1);
+        assert!(room.lobbies[1].charter().is_none() && room.row(0, 1).why.ends_with(why), "{}", room.row(0, 1).why);
+
         // An epoch it never held is taken as before.
         let mut room = Room::new(2);
         room.with(1, |lobby, _, now, _| lobby.open(now));
         room.form(&[1]).unwrap();
-        room.lobbies[1].held_before(vec![0x5a; 16]);
+        let mut other = room.lobbies[0].draft.as_ref().unwrap().epoch.0.to_vec();
+        other[5] ^= 1;
+        room.lobbies[1].held_before(other);
         room.confirm_both(0, 1);
         assert!(room.lobbies[1].charter().is_some());
 
