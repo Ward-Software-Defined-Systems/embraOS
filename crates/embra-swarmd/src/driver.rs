@@ -22,10 +22,10 @@ use embra_swarm::crypto::Entropy;
 use embra_swarm::id::StartId;
 use embra_swarm::lobby::{Known, LinkId, Machine, Shown};
 use embra_swarm::member::BrainReport;
-use embra_swarm::node::{DialTo, Do, Node, Parts, Stored};
+use embra_swarm::node::{DialTo, Do, Node, Parts, Stored, ToHand};
 use embra_swarm::proto::{
     BrainDown, BrainHello, BrainState, Charter, ControlReply, ControlRequest, Delivery, Endpoint, EntryRef, Envelope, HeldLedger, LedgerAnswer, LedgerAsk, LedgerPeer, LedgerRecord,
-    LedgerStatus, LedgerStream, PeerEndpoints, Pending, Phase, ReadReply, ReadRequest, SealedCharter, SendReply, SendRequest, Snapshot, ThisMachine, WatchEvent, brain_down,
+    LedgerStatus, LedgerStream, PeerEndpoints, Pending, Phase, ReadReply, ReadRequest, SealedCharter, SendReply, SendRequest, Snapshot, ThisMachine, Waiting, WatchEvent, brain_down,
     brain_up, control_request::Control, invite_whom, ledger_ask, watch_event,
 };
 use embra_swarm::time::{AWAY_AFTER_MS, PAIRING_WINDOW_MS, TICK_MS, Time};
@@ -151,7 +151,9 @@ struct Brain {
     down: mpsc::Sender<BrainDown>,
     /// The deliveries this brain was handed on this stream and has not
     /// acknowledged: each is handed once.
-    handed: HashSet<(u32, u64)>,
+    handed: Handed,
+    /// How many wait here, as this brain was told last.
+    told_left: Left,
     /// Deliveries wait for room in the queue: they are handed, in their
     /// order, as the brain takes what is before them.
     waits: bool,
@@ -160,6 +162,24 @@ struct Brain {
 /// How many places of a brain's queue are kept for what is no delivery: a
 /// snapshot, a change, a word of the epoch's.
 const BRAIN_QUEUE_RESERVE: usize = 128;
+
+/// How much a brain holds of what it was handed and did not acknowledge, of
+/// the messages a swarm turn is started for and of the others each: so many
+/// of them, and so many bytes. The rest stays with this service, on its disk,
+/// until some are taken. What another member sends, and how much of it, is
+/// that member's; the brain that would hold all of it runs the instance's
+/// conversation. The two are counted apart: a member's turn takes a few of
+/// the others beside its work, and work that waited behind them would never
+/// be handed over.
+const HANDED_OF_EACH: usize = 256;
+const HANDED_BYTES_OF_EACH: usize = 16 << 20;
+
+/// What a brain was handed and did not acknowledge, by its entry.
+type Handed = HashSet<(u32, u64)>;
+
+/// How many messages wait here that a brain was not handed: ones no swarm
+/// turn is started for, and the others.
+type Left = [u32; 2];
 
 /// Hands a brain the deliveries of `owed` it was not handed yet, in their
 /// order, while its queue has room beside [`BRAIN_QUEUE_RESERVE`]: whether
@@ -170,25 +190,47 @@ const BRAIN_QUEUE_RESERVE: usize = 128;
 /// second look at the swarm, 2026-12-17). A delivery is one message of the
 /// work its intelligence has not taken: an instance whose swarm turns were
 /// held, or whose provider did not answer, for hours of a busy epoch is
-/// owed that many.
-fn hand_owed(down: &mpsc::Sender<BrainDown>, handed: &mut HashSet<(u32, u64)>, owed: impl IntoIterator<Item = Delivery>) -> Result<bool, ()> {
-    for delivery in owed {
-        let Some(at) = delivery.at.map(|at| (at.author, at.seq)) else { continue };
-        if handed.contains(&at) {
+/// owed that many. Of each of the two sorts (`owed` says which a delivery
+/// is) a brain holds [`HANDED_OF_EACH`] and [`HANDED_BYTES_OF_EACH`] at most
+/// that it did not acknowledge, and one at the least.
+fn hand_owed<F: FnOnce() -> Delivery>(down: &mpsc::Sender<BrainDown>, handed: &mut Handed, owed: impl IntoIterator<Item = ToHand<F>>) -> Result<Left, ()> {
+    if down.is_closed() {
+        return Err(());
+    }
+    // What the brain holds is counted by the sort it is of now: what a
+    // leader held as work is no work of a member's once the lead passed.
+    let (here, there): (Vec<_>, Vec<_>) = owed.into_iter().partition(|one| handed.contains(&one.at));
+    let (mut held, mut left) = ([(0usize, 0usize); 2], [0u32; 2]);
+    for one in &here {
+        let of = &mut held[usize::from(one.starts)];
+        *of = (of.0 + 1, of.1 + one.size);
+    }
+    for one in &there {
+        left[usize::from(one.starts)] += 1;
+    }
+    // A sort whose next delivery waits is handed no later one before it.
+    let mut waits = [false; 2];
+    for ToHand { at, starts, size, delivery } in there {
+        let sort = usize::from(starts);
+        let (count, bytes) = held[sort];
+        waits[sort] |= count >= HANDED_OF_EACH || (count > 0 && bytes + size > HANDED_BYTES_OF_EACH);
+        if waits[sort] {
             continue;
         }
         if down.capacity() <= BRAIN_QUEUE_RESERVE {
-            return Ok(true);
+            break;
         }
-        match down.try_send(BrainDown { down: Some(brain_down::Down::Delivery(delivery)) }) {
+        match down.try_send(BrainDown { down: Some(brain_down::Down::Delivery(delivery())) }) {
             Ok(()) => {
                 handed.insert(at);
+                held[sort] = (count + 1, bytes + size);
+                left[sort] -= 1;
             }
-            Err(mpsc::error::TrySendError::Full(_)) => return Ok(true),
+            Err(mpsc::error::TrySendError::Full(_)) => break,
             Err(mpsc::error::TrySendError::Closed(_)) => return Err(()),
         }
     }
-    Ok(false)
+    Ok(left)
 }
 
 /// Where this start's certificate comes from.
@@ -591,38 +633,43 @@ impl Driver {
     fn greet_the_brain(&mut self) {
         let snapshot = self.snapshot();
         self.hand_the_brain(brain_down::Down::Snapshot(snapshot));
+        // With a snapshot the brain counts anew.
+        if let Some(brain) = &mut self.brain {
+            brain.told_left = [0; 2];
+        }
         self.hand_what_is_owed();
     }
 
     /// Hands the brain what it is owed and was not handed yet.
     fn hand_what_is_owed(&mut self) {
-        let owed = self.node.as_ref().map(Node::owed).unwrap_or_default();
-        let Some(brain) = &mut self.brain else { return };
-        match hand_owed(&brain.down, &mut brain.handed, owed) {
-            Ok(waits) => brain.waits = waits,
+        let (Some(node), Some(brain)) = (&self.node, &mut self.brain) else { return };
+        match hand_owed(&brain.down, &mut brain.handed, node.owed()) {
+            // It is told of what it was not handed: with a full lot of it at
+            // hand it would hear nothing of what came after.
+            Ok(left) => {
+                let told = left == brain.told_left || brain.down.try_send(BrainDown { down: Some(brain_down::Down::Waiting(Waiting { others: left[0], work: left[1] })) }).is_ok();
+                if told {
+                    brain.told_left = left;
+                }
+                brain.waits = !told || left != [0; 2];
+            }
             Err(()) => {
                 self.brain = None;
                 self.brain_gone = Some(Instant::now());
             }
         }
     }
-
-    /// A delivery the node asks for now. While earlier ones wait for room
-    /// it waits behind them: it is among what the node says is owed.
-    fn deliver(&mut self, delivery: Delivery) {
-        if self.brain.as_ref().is_some_and(|brain| !brain.waits) {
-            self.hand_what_is_owed_of(vec![delivery]);
-        }
-    }
-
-    fn hand_what_is_owed_of(&mut self, owed: Vec<Delivery>) {
-        let Some(brain) = &mut self.brain else { return };
-        match hand_owed(&brain.down, &mut brain.handed, owed) {
-            Ok(waits) => brain.waits = waits,
-            Err(()) => {
-                self.brain = None;
-                self.brain_gone = Some(Instant::now());
-            }
+    /// An epoch begins here, or was put away: what the brain was handed is
+    /// of the one before, and so is what was said of it. A message is known
+    /// by its author and its place in that member's log, and the next
+    /// epoch's logs begin anew: one at such a place was taken for one the
+    /// brain had, and was never handed over.
+    fn another_epoch(&mut self) {
+        self.ledger_refused.clear();
+        if let Some(brain) = &mut self.brain {
+            brain.handed.clear();
+            brain.told_left = [0; 2];
+            brain.waits = false;
         }
     }
 
@@ -648,18 +695,25 @@ impl Driver {
                 }
                 Do::Persist { author, seq, envelope } => self.store(StoreCmd::Append { author, seq, envelope }),
                 Do::Seal(sealed) => {
-                    self.ledger_refused.clear();
+                    self.another_epoch();
                     self.store(StoreCmd::Seal(sealed));
                 }
-                Do::SealAgain { sealed, from } => self.store(StoreCmd::SealAgain { sealed, from }),
+                Do::SealAgain { sealed, from } => {
+                    self.another_epoch();
+                    self.store(StoreCmd::SealAgain { sealed, from });
+                }
                 Do::Whole => self.store(StoreCmd::Whole),
                 Do::Keep(pending) => self.store(StoreCmd::Keep(pending)),
                 Do::Acked(at) => self.store(StoreCmd::Acked(at)),
                 Do::Reach(reach) => self.store(StoreCmd::Reach(reach)),
                 Do::Settled { term, mark } => self.store(StoreCmd::Settled { term, mark }),
                 Do::KeepEnd(statement) => self.store(StoreCmd::End(Box::new(statement))),
-                Do::Closed => self.store(StoreCmd::Close),
-                Do::Deliver(delivery) => self.deliver(delivery),
+                Do::Closed => {
+                    self.another_epoch();
+                    self.store(StoreCmd::Close);
+                }
+                // It is among what the node says is owed.
+                Do::Deliver(_) => self.hand_what_is_owed(),
                 Do::Withdrawn(at) => {
                     if let Some(brain) = &mut self.brain {
                         brain.handed.remove(&(at.author, at.seq));
@@ -1052,7 +1106,7 @@ impl Driver {
     fn ask(&mut self, ask: Ask) {
         match ask {
             Ask::Attach { id, hello, down } => {
-                self.brain = Some(Brain { id, down, handed: HashSet::new(), waits: false });
+                self.brain = Some(Brain { id, down, handed: Handed::new(), told_left: [0; 2], waits: false });
                 self.brain_gone = None;
                 self.brain_report = IDLE;
                 let known: Vec<Known> = hello.known.iter().map(|known| Known { name: known.name.clone(), ca_certificate: known.ca_certificate.clone() }).collect();
@@ -1794,36 +1848,118 @@ mod tests {
         assert!(source.contains("self.leaf_watch.look((wall_ms() / 1000) as i64, Instant::now(), |at| good_at(leaf, at));"), "and every tick looks");
     }
 
+    /// What a brain holds of what it did not take is bounded, in how many and
+    /// in how many bytes, of the work and of the rest each: another member
+    /// writes it, and the brain that held all of it is the process that runs
+    /// the instance's conversation. The work is not held back by what is not
+    /// work: a turn takes that only a few at a time.
+    #[test]
+    fn what_a_brain_holds_unread_is_bounded_and_work_is_not_held_back_by_the_rest() {
+        let of = |seq: u64, size: usize, starts: bool| ToHand { at: (2, seq), starts, size, delivery: move || Delivery { at: Some(EntryRef { author: 2, seq }), ..Delivery::default() } };
+        let (down, _taken) = mpsc::channel(4096);
+        let mut handed = Handed::new();
+        // A thousand findings, then a task: the task is handed over.
+        let owed = || (1..=1_000).map(|seq| of(seq, 10, false)).chain([of(1_001, 10, true)]);
+        assert_eq!(hands(&down, &mut handed, owed()), Ok(true), "findings wait");
+        assert_eq!(handed.iter().filter(|(_, seq)| *seq <= 1_000).count(), HANDED_OF_EACH);
+        assert!(handed.contains(&(2, 1_001)) && !handed.contains(&(2, HANDED_OF_EACH as u64 + 1)));
+        // Taken ones make room for the next, in their order.
+        for seq in 1..=12 {
+            handed.remove(&(2, seq));
+        }
+        assert_eq!(hands(&down, &mut handed, owed().skip(12)), Ok(true));
+        assert!(handed.contains(&(2, HANDED_OF_EACH as u64 + 12)) && !handed.contains(&(2, HANDED_OF_EACH as u64 + 13)));
+
+        // By their bytes: large ones a few at a time, one at the least, and
+        // none before an earlier one of its sort that waits.
+        let mut handed = Handed::new();
+        let large = HANDED_BYTES_OF_EACH / 3;
+        let owed = [of(1, large, true), of(2, large, true), of(3, large + 3, true), of(4, 10, true), of(5, 10, false)];
+        assert_eq!(hands(&down, &mut handed, owed), Ok(true));
+        let mut held: Vec<u64> = handed.iter().map(|(_, seq)| *seq).collect();
+        held.sort_unstable();
+        assert_eq!(held, [1, 2, 5]);
+        let mut handed = Handed::new();
+        assert_eq!(hands(&down, &mut handed, [of(1, HANDED_BYTES_OF_EACH + 1, true)]), Ok(false), "one is handed whatever its size");
+    }
+
+    /// What a brain holds is counted as what it is now. At a leader every
+    /// message is work; once the lead passed the same ones start no turn,
+    /// and a task of the new leader's is handed over beside them.
+    #[test]
+    fn what_a_leader_held_is_in_the_way_of_no_task_once_the_lead_passed() {
+        let of = |seq: u64, starts: bool| ToHand { at: (2, seq), starts, size: 10, delivery: move || Delivery { at: Some(EntryRef { author: 2, seq }), ..Delivery::default() } };
+        let (down, _taken) = mpsc::channel(4096);
+        let mut handed = Handed::new();
+        assert_eq!(hands(&down, &mut handed, (1..=300).map(|seq| of(seq, true))), Ok(true));
+        assert_eq!(handed.len(), HANDED_OF_EACH);
+        let as_a_member = (1..=300).map(|seq| of(seq, false)).chain([of(301, true)]);
+        assert_eq!(hands(&down, &mut handed, as_a_member), Ok(true));
+        assert!(handed.contains(&(2, 301)) && handed.len() == HANDED_OF_EACH + 1);
+    }
+
+    /// What is left at the service is counted by its sort, whether something
+    /// was handed over or not: a brain that holds all it may is told of what
+    /// comes after.
+    #[test]
+    fn what_a_brain_is_not_handed_is_counted_by_its_sort() {
+        let of = |seq: u64, starts: bool| ToHand { at: (2, seq), starts, size: 10, delivery: move || Delivery { at: Some(EntryRef { author: 2, seq }), ..Delivery::default() } };
+        let (down, _taken) = mpsc::channel(4096);
+        let mut handed = Handed::new();
+        let held = HANDED_OF_EACH as u32;
+        let findings = |upto: u64| (1..=upto).map(|seq| of(seq, false));
+        assert_eq!(hand_owed(&down, &mut handed, findings(256)), Ok([0, 0]));
+        // One by one after that: none is handed over, and each is counted.
+        assert_eq!(hand_owed(&down, &mut handed, findings(257)), Ok([1, 0]));
+        assert_eq!(hand_owed(&down, &mut handed, findings(700)), Ok([700 - held, 0]));
+        assert_eq!(handed.len(), HANDED_OF_EACH);
+        let tasks = (1_001..=1_300).map(|seq| of(seq, true));
+        assert_eq!(hand_owed(&down, &mut handed, findings(700).chain(tasks)), Ok([700 - held, 300 - held]));
+    }
+
+    /// Whether some wait here once the brain was handed what it has room for.
+    fn hands<F: FnOnce() -> Delivery>(down: &mpsc::Sender<BrainDown>, handed: &mut Handed, owed: impl IntoIterator<Item = ToHand<F>>) -> Result<bool, ()> {
+        hand_owed(down, handed, owed).map(|left| left != [0, 0])
+    }
+
     /// A brain is handed what it is owed as its queue has room, in its
     /// order, each delivery once, with places kept for what is no delivery;
     /// a brain whose stream is gone is told from one that has not read yet.
     #[test]
     fn a_brain_that_is_owed_more_than_its_queue_holds_is_handed_it_as_it_reads() {
         let delivery = |seq: u64| Delivery { at: Some(EntryRef { author: 2, seq }), ..Delivery::default() };
-        let owed = |from: u64| (from..=3_000).map(delivery);
+        let one = |seq: u64| ToHand { at: (2, seq), starts: true, size: 10, delivery: move || delivery(seq) };
+        let owed = |from: u64| (from..=3_000).map(one);
         let seq_of = |down: BrainDown| match down.down {
             Some(brain_down::Down::Delivery(delivery)) => delivery.at.map(|at| at.seq),
             _ => None,
         };
+        {
+            // A queue that is nearly full: what fits beside the reserve.
+            let (down, _taken) = mpsc::channel(BRAIN_QUEUE_RESERVE + 10);
+            let mut handed = Handed::new();
+            assert_eq!(hands(&down, &mut handed, owed(1)), Ok(true));
+            assert_eq!(handed.len(), 10);
+        }
         let (down, mut taken) = mpsc::channel(1024);
-        let mut handed = HashSet::new();
-        // The first lot: what fits beside the reserve, and the rest waits.
-        assert_eq!(hand_owed(&down, &mut handed, owed(1)), Ok(true));
-        assert_eq!(handed.len(), 1024 - BRAIN_QUEUE_RESERVE);
+        let mut handed = Handed::new();
+        // The first lot: what a brain holds unread, and the rest waits.
+        assert_eq!(hands(&down, &mut handed, owed(1)), Ok(true));
+        assert_eq!(handed.len(), HANDED_OF_EACH);
         // A snapshot still fits.
         assert!(down.try_send(BrainDown { down: Some(brain_down::Down::Snapshot(Snapshot::default())) }).is_ok());
         // Nothing is read: nothing more is handed, and nothing twice.
-        assert_eq!(hand_owed(&down, &mut handed, owed(1)), Ok(true));
-        assert_eq!(handed.len(), 1024 - BRAIN_QUEUE_RESERVE);
+        assert_eq!(hands(&down, &mut handed, owed(1)), Ok(true));
+        assert_eq!(handed.len(), HANDED_OF_EACH);
         {
             // With room to spare as well: what was handed and is not
             // acknowledged is still owed, and is handed no second time.
             let (down, mut taken) = mpsc::channel(1024);
-            let mut handed = HashSet::new();
-            let few = || (1..=10).map(delivery);
-            assert_eq!(hand_owed(&down, &mut handed, few()), Ok(false));
-            assert_eq!(hand_owed(&down, &mut handed, few()), Ok(false));
-            assert_eq!(hand_owed(&down, &mut handed, (1..=12).map(delivery)), Ok(false));
+            let mut handed = Handed::new();
+            let few = || (1..=10).map(one);
+            assert_eq!(hands(&down, &mut handed, few()), Ok(false));
+            assert_eq!(hands(&down, &mut handed, few()), Ok(false));
+            assert_eq!(hands(&down, &mut handed, (1..=12).map(one)), Ok(false));
             let mut read = Vec::new();
             while let Ok(next) = taken.try_recv() {
                 read.extend(seq_of(next));
@@ -1844,7 +1980,7 @@ mod tests {
                 handed.remove(&(2, *seq));
             }
             acked = read.len();
-            let waits = hand_owed(&down, &mut handed, owed(acked as u64 + 1)).unwrap();
+            let waits = hands(&down, &mut handed, owed(acked as u64 + 1)).unwrap();
             if !waits && taken.is_empty() {
                 break;
             }
@@ -1857,16 +1993,16 @@ mod tests {
         assert_eq!(read, (1..=3_000).collect::<Vec<u64>>(), "all of it, once, in its order");
         // A stream that is gone is an error: its queue is empty again, and the next delivery finds it shut.
         let (down, taken) = mpsc::channel(1024);
-        let mut handed = HashSet::new();
-        assert_eq!(hand_owed(&down, &mut handed, owed(1)), Ok(true));
+        let mut handed = Handed::new();
+        assert_eq!(hands(&down, &mut handed, owed(1)), Ok(true));
         drop(taken);
-        assert_eq!(hand_owed(&down, &mut handed, owed(1)), Err(()));
+        assert_eq!(hands(&down, &mut handed, owed(1)), Err(()));
         let (down, taken) = mpsc::channel(1024);
         drop(taken);
-        assert_eq!(hand_owed(&down, &mut HashSet::new(), owed(1)), Err(()));
+        assert_eq!(hands(&down, &mut Handed::new(), owed(1)), Err(()));
         // Nothing owed: nothing waits.
         let (down, _taken) = mpsc::channel(1024);
-        assert_eq!(hand_owed(&down, &mut HashSet::new(), Vec::new()), Ok(false));
+        assert_eq!(hands(&down, &mut Handed::new(), owed(3_001)), Ok(false));
         // Every place a delivery is handed goes through it.
         let source = include_str!("driver.rs");
         let direct = ["hand_the_brain(brain_down::Down::", "Delivery("].concat();

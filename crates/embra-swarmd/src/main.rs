@@ -497,6 +497,12 @@ mod tests {
             other.control(Control::Confirm(ConfirmCode { peer: inviter, same: true })).await.unwrap();
             machines[0].control(Control::Confirm(ConfirmCode { peer: row.peer.clone(), same: true })).await.unwrap();
         }
+        begin(machines).await;
+    }
+
+    /// The machines of an epoch being formed answer its charter, each with
+    /// its soul's allowance, and the first starts it.
+    async fn begin(machines: &mut [Machine]) {
         for machine in machines.iter_mut() {
             let before = machine.until("the charter is before its soul", |s| s.can.iter().any(|can| can == "accept")).await;
             let charter_sha256 = embra_swarm::charter::charter_hash(&before.charter).to_vec();
@@ -1421,6 +1427,58 @@ mod tests {
 
         let health = machines[2].client.health_check(embra_common::proto::common::HealthCheckRequest {}).await.unwrap().into_inner();
         assert_eq!((health.service_name.as_str(), health.details.get("phase").map(String::as_str)), ("embra-swarmd", Some("running")));
+    }
+
+    /// What a brain was handed of an epoch and did not take is of that
+    /// epoch. A message is known by its author and its place in that
+    /// member's log, which begins anew with each epoch: one of the next at
+    /// such a place was taken for one the brain had, and never handed over
+    /// for as long as the brain and the service ran.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn work_of_the_next_epoch_is_handed_over_whatever_was_left_of_the_one_before() {
+        let cas = [Ca::new("Embra"), Ca::new("Aspen")];
+        let mut machines = Vec::new();
+        for (name, ca) in ["Embra", "Aspen"].iter().zip(&cas) {
+            machines.push(Machine::start("next", name, ca).await);
+        }
+        form(&mut machines).await;
+        let task = |body: &str| SendRequest { kind: "task".to_string(), to: vec![1], re: None, payload: body.as_bytes().to_vec() };
+        let body_of = |down: brain_down::Down| if let brain_down::Down::Delivery(delivery) = down { delivery.body.map(|body| (delivery.at, body.payload)) } else { None };
+        let left = machines[0].client.send(task("Compare the two archives.")).await.unwrap().into_inner().at;
+        assert_eq!(machines[1].handed("the task", body_of).await.0, left);
+        // Its brain takes it at no time: the epoch is over first.
+        machines[0].control(Control::Void("The goal changed.".to_string())).await.unwrap();
+        for machine in machines.iter_mut() {
+            machine.until("the epoch is over", |s| s.phase == Phase::Ended as i32).await;
+        }
+        for machine in machines.iter_mut() {
+            machine.control(Control::Dismiss(true)).await.unwrap();
+        }
+        let invite = vec![machines[1].reach()];
+        let form = FormEpoch { name: "borealis".to_string(), goal: "Say where the two archives agree.".to_string(), bound: 12, frame: None, invite };
+        machines[0].control(Control::Form(form)).await.unwrap();
+        begin(&mut machines).await;
+        let next = machines[0].client.send(task("Read the second archive.")).await.unwrap().into_inner().at;
+        assert_eq!(next, left, "the same place, in another epoch's log");
+        assert_eq!(machines[1].handed("the next epoch's task", body_of).await, (next, b"Read the second archive.".to_vec()));
+    }
+
+    /// A brain that holds all it may of what it did not take is told how
+    /// many more there are as they come, though it is handed none of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_brain_that_holds_all_it_may_is_told_how_many_more_wait() {
+        let cas = [Ca::new("Embra"), Ca::new("Aspen")];
+        let mut machines = Vec::new();
+        for (name, ca) in ["Embra", "Aspen"].iter().zip(&cas) {
+            machines.push(Machine::start("more", name, ca).await);
+        }
+        form(&mut machines).await;
+        for n in 0..260 {
+            let finding = SendRequest { kind: "finding".to_string(), to: vec![1], re: None, payload: format!("Finding {n}.").into_bytes() };
+            machines[0].client.send(finding).await.unwrap();
+        }
+        let four = |down: brain_down::Down| if let brain_down::Down::Waiting(waiting) = down { (waiting.others == 4).then_some(waiting.work) } else { None };
+        assert_eq!(machines[1].handed("what waits", four).await, 0);
     }
 
     /// One address has a few handshakes at the links' port at once: a further

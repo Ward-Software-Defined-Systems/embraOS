@@ -863,7 +863,16 @@ message BrainDown {
     WatchEvent event = 2;
     Delivery delivery = 3;
     EntryRef withdrawn = 4;     // an entry that was handed over is not in effect after all
+    Waiting waiting = 5;
   }
+}
+
+// How many messages of the work wait at the service that the brain was not
+// handed: it holds a bounded lot of them, and is handed the next as it takes
+// what it has. Said when it changes, and after a snapshot unless none wait.
+message Waiting {
+  uint32 work = 1;              // a swarm turn is started for these
+  uint32 others = 2;
 }
 
 message SendRequest {

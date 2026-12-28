@@ -309,6 +309,19 @@ struct Told {
     rows: Vec<MemberRow>,
 }
 
+/// A message of the work that the brain did not acknowledge.
+pub struct ToHand<F> {
+    /// Its author and its place in that member's log.
+    pub at: (u32, u64),
+    /// A swarm turn of this instance's is started for it: at the leader for
+    /// every message, at a member for one that asks for an answer.
+    pub starts: bool,
+    /// Its size in bytes.
+    pub size: usize,
+    /// The delivery, made when it is handed over.
+    pub delivery: F,
+}
+
 pub struct Node {
     machine: Machine,
     me: KeyFp,
@@ -1395,18 +1408,20 @@ impl Node {
         }
     }
 
-    /// What the brain was handed and did not acknowledge, oldest first.
-    pub fn owed(&self) -> Vec<Delivery> {
-        let Some(run) = &self.run else { return Vec::new() };
-        let view = &run.member.sealed().view;
-        run.member
-            .owed()
-            .map(|entry| Delivery {
-                at: Some(EntryRef { author: entry.body.author, seq: entry.body.seq }),
-                body: Some(entry.body.clone()),
-                author: view.name(entry.body.author as usize).to_string(),
+    /// What the brain did not acknowledge, oldest first.
+    pub fn owed(&self) -> impl Iterator<Item = ToHand<impl FnOnce() -> Delivery + '_>> + '_ {
+        self.run.iter().flat_map(|run| {
+            run.member.owed().map(move |entry| ToHand {
+                at: (entry.body.author, entry.body.seq),
+                starts: run.member.leads() || frame::rule(run.member.state().frame(), &entry.body.kind).is_some_and(|rule| rule.expects_answer),
+                size: entry.envelope.body.len(),
+                delivery: move || Delivery {
+                    at: Some(EntryRef { author: entry.body.author, seq: entry.body.seq }),
+                    body: Some(entry.body.clone()),
+                    author: run.member.sealed().view.name(entry.body.author as usize).to_string(),
+                },
             })
-            .collect()
+        })
     }
 
     /// One message of the work, from this instance's intelligence.
@@ -4095,7 +4110,7 @@ mod tests {
         let mut outs = Vec::new();
         town.nodes[1].as_mut().unwrap().ack(second, &mut outs);
         town.act(1, outs);
-        assert_eq!(town.node(1).owed().iter().map(|delivery| delivery.at).collect::<Vec<_>>(), [Some(first)]);
+        assert_eq!(town.node(1).owed().map(|owed| (owed.delivery)().at).collect::<Vec<_>>(), [Some(first)]);
         assert!(!town.disks[1].reach.is_empty(), "where the members are reached is kept");
 
         town.stop(1);
@@ -4120,7 +4135,7 @@ mod tests {
         let answered = town.send(0, frame::TASK, &[1], b"first").unwrap();
         let read = town.send(0, frame::TASK, &[1], b"second").unwrap();
         town.run(500);
-        assert_eq!(town.node(1).owed().iter().map(|delivery| delivery.at).collect::<Vec<_>>(), [Some(answered), Some(read)]);
+        assert_eq!(town.node(1).owed().map(|owed| (owed.delivery)().at).collect::<Vec<_>>(), [Some(answered), Some(read)]);
         let (now, wall) = (Time(town.now), town.wall());
         let mut outs = Vec::new();
         let request = SendRequest { kind: frame::REPORT.to_string(), to: vec![0], re: Some(answered), payload: b"done".to_vec() };

@@ -1383,9 +1383,9 @@ impl Runner {
                 // instance's own was acknowledged without the intelligence
                 // ever being shown it: the block listed the epoch's twelve
                 // newest messages, whoever they were for.
-                let others: Vec<&Arrival> = owed.iter().filter(|arrival| !kinds::wakes(&frame, &arrival.kind, Role::Member)).collect();
-                let beside: Vec<Arrival> = others.iter().take(texts::BESIDE_MAX).map(|arrival| (*arrival).clone()).collect();
-                Some(Work::Task { arrival: owed[at].clone(), later: others.len() - beside.len(), beside })
+                let others: Vec<&Arc<Arrival>> = owed.iter().filter(|arrival| !kinds::wakes(&frame, &arrival.kind, Role::Member)).collect();
+                let beside: Vec<Arrival> = others.iter().take(texts::BESIDE_MAX).map(|arrival| Arrival::clone(arrival)).collect();
+                Some(Work::Task { arrival: Arrival::clone(&owed[at]), later: others.len() - beside.len() + hub.behind()[0], beside })
             }
             Role::Leader => {
                 let term = term?;
@@ -1395,8 +1395,8 @@ impl Runner {
                 if owed.is_empty() {
                     return None;
                 }
-                let waiting = owed.len().saturating_sub(texts::ARRIVALS_MAX);
-                Some(Work::Reports { batch: owed.into_iter().take(texts::ARRIVALS_MAX).collect(), waiting })
+                let waiting = owed.len().saturating_sub(texts::ARRIVALS_MAX) + hub.behind().iter().sum::<usize>();
+                Some(Work::Reports { batch: owed.iter().take(texts::ARRIVALS_MAX).map(|arrival| Arrival::clone(arrival)).collect(), waiting })
             }
         }
     }
@@ -2547,7 +2547,7 @@ impl Runner {
 /// What the service handed over, less what this instance's own log answers
 /// already (`View::answered_here`), which is acknowledged here without a
 /// turn.
-fn without_what_is_answered_here(hub: &Hub, owed: Vec<Arrival>) -> Vec<Arrival> {
+fn without_what_is_answered_here(hub: &Hub, owed: Vec<Arc<Arrival>>) -> Vec<Arc<Arrival>> {
     let done: Vec<MsgId> = hub.with_view(|view| owed.iter().map(|arrival| arrival.id).filter(|id| view.answered_here(*id)).collect()).unwrap_or_default();
     if !done.is_empty() {
         hub.ack(&done);

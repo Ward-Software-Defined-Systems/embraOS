@@ -147,13 +147,18 @@ struct Inner {
     /// The swarm turns in a row whose model call failed, none completed
     /// since (`Hub::call_ended`).
     failed_calls: u32,
-    /// Handed over and not acknowledged, oldest first.
-    owed: Vec<Arrival>,
+    /// Handed over and not acknowledged, oldest first. The service hands no
+    /// more than a bounded lot of it at once (`embra-swarmd`'s `hand_owed`),
+    /// and who looks at it is given it without a copy.
+    owed: Vec<Arc<Arrival>>,
+    /// How many wait at the service behind them, as it said last: messages
+    /// no swarm turn is started for, and the others.
+    behind: [usize; 2],
     /// Read by the running turn through `swarm_await`: acknowledged when
     /// that turn is saved.
     read: BTreeSet<MsgId>,
     /// The newest arrivals that were acknowledged.
-    kept: VecDeque<Arrival>,
+    kept: VecDeque<Arc<Arrival>>,
     /// What was acknowledged in this epoch: one handed over again is
     /// acknowledged again and owed nothing, since the service did not hear
     /// the first.
@@ -340,6 +345,7 @@ impl Hub {
                 in_turn: false,
                 failed_calls: 0,
                 owed: Vec::new(),
+                behind: [0; 2],
                 read: BTreeSet::new(),
                 kept: VecDeque::new(),
                 acked: BTreeSet::new(),
@@ -409,6 +415,7 @@ impl Hub {
         match inner.view.as_ref().map(|view| view.phase) {
             Some(wire::Phase::Idle | wire::Phase::Forming | wire::Phase::Invited) => {
                 inner.owed.clear();
+                inner.behind = [0; 2];
                 inner.read.clear();
                 inner.kept.clear();
                 inner.acked.clear();
@@ -421,6 +428,7 @@ impl Hub {
             }
             Some(_) if another => {
                 inner.owed.clear();
+                inner.behind = [0; 2];
                 inner.read.clear();
                 inner.kept.clear();
                 inner.acked.clear();
@@ -432,6 +440,7 @@ impl Hub {
             }
             Some(wire::Phase::Ended) => {
                 inner.owed.clear();
+                inner.behind = [0; 2];
                 inner.read.clear();
             }
             _ => {}
@@ -682,9 +691,15 @@ impl Hub {
                 // snapshot alone.
                 let asked = view.unjudged().map(Asked::Judge);
                 inner.view = Some(view);
+                // What waits there is said again after it.
+                inner.behind = [0; 2];
                 asked
             }
             wire::brain_down::Down::Event(event) => inner.view.as_mut().and_then(|view| view.apply(event)),
+            wire::brain_down::Down::Waiting(waiting) => {
+                inner.behind = [waiting.others as usize, waiting.work as usize];
+                None
+            }
             wire::brain_down::Down::Delivery(delivery) => {
                 if let Some(arrival) = Arrival::of(delivery) {
                     if inner.acked.contains(&arrival.id) {
@@ -693,7 +708,7 @@ impl Hub {
                         // nothing is owed.
                         Self::tell_ack(&mut inner, arrival.id);
                     } else if !inner.owed.iter().any(|held| held.id == arrival.id) {
-                        inner.owed.push(arrival);
+                        inner.owed.push(Arc::new(arrival));
                     }
                 }
                 None
@@ -792,8 +807,15 @@ impl Hub {
     // ----- what arrived
 
     /// What was handed over and is not acknowledged, oldest first.
-    pub(crate) fn owed(&self) -> Vec<Arrival> {
+    pub(crate) fn owed(&self) -> Vec<Arc<Arrival>> {
         self.lock().owed.clone()
+    }
+
+    /// How many wait at the service behind them: messages no swarm turn is
+    /// started for, and the others. It hands them over as what is here is
+    /// acknowledged.
+    pub(crate) fn behind(&self) -> [usize; 2] {
+        self.lock().behind
     }
 
     /// The brain took these: the service is told, and they are owed no
@@ -962,7 +984,7 @@ impl Hub {
         let view = inner.view.as_ref()?;
         let epoch = view.epoch.as_ref()?;
         let open = tasks_of(view).iter().filter(|task| task.kind == rules::TASK && task.state == "waiting").count();
-        Some(super::texts::epoch_header(&place.epoch, view.names().len(), view.frame.version, open, inner.owed.len(), &epoch.goal))
+        Some(super::texts::epoch_header(&place.epoch, view.names().len(), view.frame.version, open, inner.owed.len() + inner.behind.iter().sum::<usize>(), &epoch.goal))
     }
 
     // ----- forming
@@ -1246,10 +1268,10 @@ impl Hub {
                 } else {
                     None
                 };
-                take(arrival.clone(), seen);
+                take(Arrival::clone(arrival), seen);
             }
             for arrival in inner.kept.iter().filter(|arrival| answers(&arrival.kind, arrival.re, arrival.from)) {
-                take(arrival.clone(), Some(SEEN_BEFORE));
+                take(Arrival::clone(arrival), Some(SEEN_BEFORE));
             }
             if let Some(view) = view {
                 for entry in view.work().filter(|entry| entry.at.as_ref().is_some_and(|at| answers(&entry.kind, entry.re.as_ref().map(MsgId::of), at.author))) {
@@ -1293,7 +1315,7 @@ impl Hub {
             .find(|arrival| !inner.read.contains(&arrival.id) && !inner.carried.contains(&arrival.id) && !expects_answer(view, &arrival.kind) && (arrival.re.is_some_and(|re| re.author == me) || arrival.kind == rules::FINDING))
             .cloned()?;
         inner.read.insert(next.id);
-        Some(next)
+        Some(Arrival::clone(&next))
     }
 
     /// Whom each of `ids` asked, read from the service for a message older
@@ -1844,6 +1866,28 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::*;
     use super::*;
+
+    /// The brain holds a bounded lot of what waits for it, and says how many
+    /// messages wait in all: the service tells how many it keeps behind what
+    /// it handed over. Of the next epoch none waits yet.
+    #[test]
+    fn what_waits_at_the_service_is_counted_with_what_is_here() {
+        let (hub, _link) = hub_in_epoch(0);
+        let left = |others: u32, work: u32| wire::BrainDown { down: Some(wire::brain_down::Down::Waiting(wire::Waiting { work, others })) };
+        for seq in [7, 8] {
+            hub.told(delivery(1, seq, "boreas", "finding", &[0], None, "what was found"));
+        }
+        hub.told(left(0, 40));
+        assert_eq!((hub.owed().len(), hub.behind()), (2, [0, 40]));
+        assert!(hub.leader_header().unwrap().contains("42 messages waiting for your next swarm turn"), "{:?}", hub.leader_header());
+        let epoch = crate::swarm::view::test_support::running(0).epoch;
+        hub.told(event(1_000, wire::watch_event::Change::Epoch(wire::EpochChange { phase: wire::Phase::Ended as i32, epoch, ..Default::default() })));
+        assert_eq!((hub.owed().len(), hub.behind()), (0, [0, 0]));
+        // A stream begins with a snapshot, and the service says it anew.
+        hub.told(left(3, 0));
+        hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(crate::swarm::view::test_support::running(0))) });
+        assert_eq!(hub.behind(), [0, 0]);
+    }
 
     /// What the saved blocks of the turns in an epoch's session show the
     /// model is kept for that session: the frame's version where a block
