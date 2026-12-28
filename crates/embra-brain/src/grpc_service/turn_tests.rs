@@ -1628,6 +1628,40 @@ async fn continue_sends_the_cut_calls_messages_again() {
     );
 }
 
+/// What the cut turn's first call counted is no count of the turn that
+/// continues it. Another model's turn can stand between the two (a turn of
+/// the brain's own making leaves the cut one kept), and its later count is
+/// the size the session has: the earlier one took its place in the
+/// session's record where the continued call was not counted (a review of
+/// 2026-12-27).
+#[tokio::test]
+async fn a_continued_turn_leaves_the_session_no_count_of_the_cut_one() {
+    use crate::provider::context;
+    const MODEL: &str = "turn-test-model-that-is-continued";
+    const BETWEEN: &str = "turn-test-model-in-between";
+    let rig = Rig::new().await;
+    rig.config.0.lock().unwrap()["openai_compat"]["lm_studio_model"] = json!(MODEL);
+    let call = json!({"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "calculate", "arguments": "{\"expression\":\"2 ** 10\"}"}}]});
+    let counted = format!(
+        "{}{}data: {}\n\ndata: [DONE]\n\n",
+        chunk(call, None),
+        chunk(json!({}), Some("tool_calls")),
+        json!({"choices": [], "usage": {"prompt_tokens": 41_000, "completion_tokens": 9, "total_tokens": 41_009}})
+    );
+    rig.then(stream(counted)).then(refuses(400, "busy")).then(says("It is 1024."));
+    rig.say("two to the ten?").await;
+    assert_eq!(rig.meta.now()["last_request"], json!({"tokens": 41_000, "model": MODEL}), "the cut turn's own count");
+
+    let began = chrono::Utc::now();
+    context::note(SESSION, BETWEEN, 96_000);
+    let store = rig.ctx.session_mgr.read().await.store();
+    store.append_turn(SESSION, &[Message::user("[a trigger]"), Message::assistant("Done.")], None, None, Some((BETWEEN, began))).await.unwrap();
+
+    let frames = rig.command("/continue", "").await;
+    assert_eq!(dones(&frames), ["It is 1024."]);
+    assert_eq!(rig.meta.now()["last_request"], json!({"tokens": 96_000, "model": BETWEEN}));
+}
+
 /// The call goes back under the system prompt it had. A turn may change
 /// what that prompt is built from (`set_name` stores another name): the
 /// continued call is still the one that failed, whole, on every provider,

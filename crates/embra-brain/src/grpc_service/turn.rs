@@ -614,6 +614,10 @@ async fn run_request(
             // continued turn keeps the start of the turn it continues: it
             // is shown nothing that happened since.
             let turn_started = resumed_started.unwrap_or_else(chrono::Utc::now);
+            // When this run began: what a model counts of the session from
+            // here on is this turn's. The cut turn it may go on with has
+            // counts of its own, and another turn can have come between.
+            let run_began = chrono::Utc::now();
 
             // Auto-KG-enrichment: wrap the user message in a <retrieved_context>
             // block when the knowledge graph has relevant prior knowledge. The
@@ -1886,7 +1890,7 @@ async fn run_request(
                 // The same write keeps the last request the turn's model
                 // read in it, which the next one's window is measured by.
                 let leads = leading_model_id(&loaded_config);
-                let led_by = leads.as_deref().map(|model| (model, turn_started));
+                let led_by = leads.as_deref().map(|model| (model, run_began));
                 match mgr.append_turn(&session_name, &turn, events_seen_at, open_turn.as_deref(), led_by).await {
                     // The consoles shown the turn hold the history with it
                     // now: a page that reconnects later is replayed only
