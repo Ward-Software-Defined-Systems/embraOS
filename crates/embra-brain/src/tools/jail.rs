@@ -256,15 +256,20 @@ impl std::fmt::Display for ReadRefusal {
     }
 }
 
-/// The read jail, for every path the model reads (`file_read`, `file_copy`'s
-/// source, `image_view`, `image_generate`'s references). The path resolves
-/// as `file_read` always resolved it (`media::store::resolve_read_path`:
+/// The read jail, for every path whose file the model is shown (`file_read`,
+/// `document_read`, `file_copy`'s source, `image_view`, the images of
+/// `image_generate` and `native_ask`, a file the operator attaches). The path
+/// resolves as `file_read` always resolved it (`media::store::resolve_read_path`:
 /// absolute as given, relative under the workspace), is canonicalized, and
 /// is refused when its real path is one of [`read_denied`]'s. Everything
 /// else stays readable: `/etc`, the other service logs, the workspace. The
 /// path returned is the real one.
 pub(crate) async fn readable(path: &str) -> Result<PathBuf, ReadRefusal> {
-    let lexical = crate::media::store::resolve_read_path(path);
+    readable_at(crate::media::store::resolve_read_path(path)).await
+}
+
+/// The read jail for a path that is resolved already, taken as it stands.
+pub(crate) async fn readable_at(lexical: PathBuf) -> Result<PathBuf, ReadRefusal> {
     // The path as written first: a refused place is refused whether or
     // not the file exists, so a refusal says nothing about what STATE
     // holds. The real path is checked again below, for a link.

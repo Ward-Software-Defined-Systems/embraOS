@@ -108,10 +108,10 @@ pub struct ToolAnswer {
     pub is_error: bool,
 }
 
-/// A user message as it was sent, around the turn's attached files: the
-/// files are read again from their references when the turn is read back,
-/// under the same budget as before (`media::replay`), and stand between
-/// the two parts, where they stood. `media::replay::model_text` joins the
+/// A user message as it was sent, around the turn's attached files: when
+/// the turn is read back the files stand between the two parts, where they
+/// stood, from their references and under the same budget as before
+/// (`media::replay`). `media::replay::model_text` joins the
 /// three, for the turn that is sent and for every later reading of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sent {
@@ -138,6 +138,15 @@ pub struct AttachmentRef {
     pub height: u32,
     pub bytes: u64,
     pub path: String,
+    /// What the turn showed of a text file, at most
+    /// `media::text::TEXT_INLINE_MAX` of it: a later reading of the turn
+    /// shows the same, and reads no file. What stands at the path by then
+    /// can be another file, or a link the model's tools or a repository put
+    /// there. None for an image, for a document (its block holds none of its
+    /// text), for a file a tool offered, and in a turn saved before the
+    /// field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 impl AttachmentRef {
@@ -248,7 +257,7 @@ mod attachment_serde_tests {
         }
         assert_eq!(serde_json::from_str::<Earlier>(&json).unwrap().content, "Map the archives.", "a release before it reads the words");
         assert_eq!(serde_json::from_str::<Message>(r#"{"role":"user","content":"hi"}"#).unwrap().sent, None);
-        let file = AttachmentRef { id: String::new(), name: "map.md".into(), media_type: "text/markdown".into(), width: 0, height: 0, bytes: 7, path: "/embra/workspace/map.md".into() };
+        let file = AttachmentRef { id: String::new(), name: "map.md".into(), media_type: "text/markdown".into(), width: 0, height: 0, bytes: 7, path: "/embra/workspace/map.md".into(), text: None };
         let with_a_file = Message::user_with_attachments("read it", vec![file]).with_sent(Some(Sent { before: String::new(), after: "read it".into() }));
         assert!(with_a_file.sent.is_some(), "a message with a file keeps it: its file reads back named as it was sent");
     }

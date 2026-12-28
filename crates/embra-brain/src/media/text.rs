@@ -4,8 +4,12 @@
 //! named after the upload (its basename, sanitized, numbered on a
 //! collision). It has no sidecar and no id: the path is the handle, the
 //! model reads it with `file_read` like any other file, and the turn it
-//! rides on carries its text inline up to [`TEXT_INLINE_MAX`]. What counts
-//! as text: valid UTF-8 with no NUL byte, up to [`TEXT_UPLOAD_MAX`].
+//! rides on carries its text inline up to [`TEXT_INLINE_MAX`]. That much of
+//! it is saved with the turn ([`refs_to_save`]), and a later reading of the
+//! turn takes it from there, within the replay's own ceiling
+//! (`media::replay`). Every read of an attached file goes through the
+//! model's read jail (`tools::jail::readable_at`). What counts as text:
+//! valid UTF-8 with no NUL byte, up to [`TEXT_UPLOAD_MAX`].
 //!
 //! A document (a PDF, a Word, Excel, PowerPoint or OpenDocument file) is
 //! an upload of the same kind, stored as its bytes after its reader has
@@ -52,6 +56,10 @@ pub enum TextError {
     TooLarge(usize, usize),
     #[error("uploads I/O error: {0}")]
     Io(String),
+    /// The path is one the model's readers do not reach
+    /// (`tools::jail::read_denied`).
+    #[error("{0}")]
+    Refused(String),
 }
 
 /// Text or not: under the cap, valid UTF-8, no NUL byte anywhere. The
@@ -188,16 +196,38 @@ fn split_extension(name: &str) -> (&str, &str) {
 
 /// A path from the wire (`UserMessage.file_paths`), jailed to the
 /// workspace, where every upload lands. A path the operator types after
-/// `/attach` is not jailed, like an image path or `file_read`.
+/// `/attach` may lie outside it, like an image's. Both are read through the
+/// read jail ([`real_file`]).
 pub fn wire_upload_path(path: &str) -> Result<PathBuf, String> {
     crate::tools::engineering::resolve_workspace_path(path).map(PathBuf::from)
+}
+
+/// The file an attachment's path leads to, by its real path: what it holds
+/// goes to the model, so nothing is read from a place the model's readers do
+/// not reach (`tools::jail::readable_at`). A path is a name the model can
+/// write, and a repository it cloned can hold a link of that name. A
+/// device or a pipe is refused before it is opened.
+async fn real_file(path: &Path) -> Result<(PathBuf, std::fs::Metadata), TextError> {
+    use crate::tools::jail::{ReadRefusal, readable_at};
+    let real = readable_at(path.to_path_buf()).await.map_err(|refusal| match refusal {
+        ReadRefusal::Denied(why) => TextError::Refused(why),
+        other => TextError::Io(other.to_string()),
+    })?;
+    let md = tokio::fs::metadata(&real).await.map_err(|e| TextError::Io(format!("{}: {e}", path.display())))?;
+    if !md.is_file() {
+        return Err(TextError::Io(format!("{} is not a regular file", path.display())));
+    }
+    Ok((real, md))
 }
 
 /// Whether the file starts like one of the images the store accepts. An
 /// unreadable file is not an image; the text path then reports why.
 pub async fn looks_like_an_image(path: &Path) -> bool {
     use tokio::io::AsyncReadExt;
-    let Ok(mut f) = tokio::fs::File::open(path).await else {
+    let Ok((real, _)) = real_file(path).await else {
+        return false;
+    };
+    let Ok(mut f) = tokio::fs::File::open(real).await else {
         return false;
     };
     let mut head = [0u8; 64];
@@ -212,20 +242,16 @@ pub async fn looks_like_an_image(path: &Path) -> bool {
     super::ingest::sniff(&head[..filled]).is_some()
 }
 
-/// Read a text file for a turn: a regular file under the size cap whose
-/// bytes pass the text gate. The upload takes the file's basename and the
-/// type its extension says; the text comes back with it.
+/// Read a text file for a turn: a regular file the read jail reaches, under
+/// the size cap, whose bytes pass the text gate. The upload takes the path
+/// as it was given, its basename and the type its extension says; the text
+/// comes back with it.
 pub async fn read_text_file(path: &Path) -> Result<(TextUpload, String), TextError> {
-    let md = tokio::fs::metadata(path)
-        .await
-        .map_err(|e| TextError::Io(format!("{}: {e}", path.display())))?;
-    if !md.is_file() {
-        return Err(TextError::Io(format!("{} is not a regular file", path.display())));
-    }
+    let (real, md) = real_file(path).await?;
     if md.len() > TEXT_UPLOAD_MAX as u64 {
         return Err(TextError::TooLarge(md.len() as usize, TEXT_UPLOAD_MAX));
     }
-    let bytes = tokio::fs::read(path)
+    let bytes = tokio::fs::read(&real)
         .await
         .map_err(|e| TextError::Io(format!("{}: {e}", path.display())))?;
     classify_text(&bytes)?;
@@ -259,9 +285,10 @@ pub async fn read_attached(path: &Path) -> Result<(TextUpload, String), String> 
 /// shows it (`Probed::caption`: "PDF, 34 pages"); empty for a text file.
 pub async fn read_attached_described(path: &Path) -> Result<(TextUpload, String, String), String> {
     use super::documents::{container, Input, Readers, HEAD_BYTES};
+    let (real, md) = real_file(path).await.map_err(|e| e.to_string())?;
     let head = {
         use tokio::io::AsyncReadExt;
-        let mut f = tokio::fs::File::open(path).await.map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut f = tokio::fs::File::open(&real).await.map_err(|e| format!("{}: {e}", path.display()))?;
         let mut head = vec![0u8; HEAD_BYTES];
         let mut filled = 0;
         while filled < head.len() {
@@ -277,12 +304,8 @@ pub async fn read_attached_described(path: &Path) -> Result<(TextUpload, String,
     let Some(kind) = container(&head) else {
         return read_text_file(path).await.map(|(upload, text)| (upload, text, String::new())).map_err(|e| e.to_string());
     };
-    let md = tokio::fs::metadata(path).await.map_err(|e| format!("{}: {e}", path.display()))?;
-    if !md.is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
-    }
     let name = path.file_name().and_then(|n| n.to_str()).filter(|n| !n.is_empty()).unwrap_or("document").to_string();
-    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file = std::fs::File::open(&real).map_err(|e| format!("{}: {e}", path.display()))?;
     let probed = Readers::system().probe(&name, Input::File(&file), kind).await.map_err(|r| r.to_string())?;
     Ok((
         TextUpload { name, path: path.to_path_buf(), bytes: md.len(), media_type: probed.format.media_type().to_string() },
@@ -303,7 +326,8 @@ pub fn is_document(upload: &TextUpload) -> bool {
 /// [`TEXT_INLINE_MAX`] on a character boundary with a note that names
 /// `file_read` for the rest; one `<attached_document>` block per document,
 /// which names it and the tools that read it and carries none of its text.
-/// Empty when there are no files.
+/// Empty when there are no files. The size the note names is the upload's,
+/// since a turn that is read back has the text it showed and no more.
 pub fn render_attached_files(files: &[(TextUpload, String)]) -> String {
     if files.is_empty() {
         return String::new();
@@ -324,7 +348,7 @@ pub fn render_attached_files(files: &[(TextUpload, String)]) -> String {
             ));
             continue;
         }
-        let shown = crate::tools::sessions::truncate_str(text, TEXT_INLINE_MAX);
+        let shown = shown_of(text);
         out.push_str(&format!(
             "\n<attached_file name=\"{}\" path=\"{}\" bytes={} media_type=\"{}\">\n",
             attr(&u.name),
@@ -333,11 +357,11 @@ pub fn render_attached_files(files: &[(TextUpload, String)]) -> String {
             attr(&u.media_type)
         ));
         out.push_str(shown);
-        if shown.len() < text.len() {
+        if (shown.len() as u64) < u.bytes {
             out.push_str(&format!(
                 "\n[truncated after {} of {} bytes; file_read the path for the rest]",
                 shown.len(),
-                text.len()
+                u.bytes
             ));
         }
         out.push_str("\n</attached_file>\n");
@@ -381,7 +405,25 @@ pub fn to_attachment_ref(u: &TextUpload) -> AttachmentRef {
         height: 0,
         bytes: u.bytes,
         path: u.path.display().to_string(),
+        text: None,
     }
+}
+
+/// What a turn shows of a text file's text: at most [`TEXT_INLINE_MAX`] of
+/// it, cut on a character boundary.
+fn shown_of(text: &str) -> &str {
+    crate::tools::sessions::truncate_str(text, TEXT_INLINE_MAX)
+}
+
+/// The refs of a turn as it is saved: a text file's with what the turn
+/// showed of it ([`AttachmentRef::text`]), every other as it is.
+pub fn refs_to_save(refs: &[AttachmentRef], files: &[(TextUpload, String)]) -> Vec<AttachmentRef> {
+    refs.iter()
+        .map(|r| {
+            let of = files.iter().find(|(u, _)| !r.is_image() && !is_document(u) && u.path.display().to_string() == r.path);
+            AttachmentRef { text: of.map(|(_, text)| shown_of(text).to_string()), ..r.clone() }
+        })
+        .collect()
 }
 
 /// The frame rebuilt from a persisted ref (history replay on attach).
@@ -555,6 +597,36 @@ mod tests {
         assert!(looks_like_an_image(&png).await);
         assert!(!looks_like_an_image(&path).await);
         assert!(!looks_like_an_image(&tmp.0.join("missing.png")).await);
+    }
+
+    /// Nothing is attached from a place the model's readers do not reach:
+    /// a path into one, or a link to one, is refused, for a text, a
+    /// document and an image. A link to anything else is followed, and the
+    /// file keeps the name and the path it was given. A pipe is refused
+    /// before it is opened: a read of one waits for a writer.
+    #[tokio::test]
+    async fn an_attached_file_is_read_through_the_read_jail() {
+        let tmp = TempDir::new();
+        let link = tmp.0.join("status.md");
+        std::os::unix::fs::symlink("/proc/self/status", &link).unwrap();
+        for path in [link, PathBuf::from("/proc/self/status")] {
+            let refused = read_attached(&path).await.unwrap_err();
+            assert!(refused.starts_with("Denied: ") && refused.ends_with("; nothing is read"), "{refused}");
+            assert!(matches!(read_text_file(&path).await, Err(TextError::Refused(why)) if why.starts_with("Denied: ")));
+            assert!(!looks_like_an_image(&path).await);
+            let as_an_image = crate::media::MediaStore::at(&tmp.0).import_path(path.to_str().unwrap(), "s").await.unwrap_err().to_string();
+            assert!(as_an_image.contains("Denied: "), "{as_an_image}");
+        }
+        let (real, by_a_link) = (tmp.0.join("real.md"), tmp.0.join("by-a-link.md"));
+        std::fs::write(&real, "the map").unwrap();
+        std::os::unix::fs::symlink(&real, &by_a_link).unwrap();
+        let (upload, text) = read_text_file(&by_a_link).await.unwrap();
+        assert_eq!((upload.name.as_str(), &upload.path, upload.bytes, text.as_str()), ("by-a-link.md", &by_a_link, 7, "the map"));
+        let pipe = tmp.0.join("pipe.md");
+        let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(!looks_like_an_image(&pipe).await);
+        assert!(read_attached(&pipe).await.unwrap_err().ends_with("is not a regular file"));
     }
 
     #[test]

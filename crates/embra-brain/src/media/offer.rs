@@ -155,6 +155,7 @@ pub fn attachment_ref_from_tool(m: &embra_tools_core::FileRefMeta) -> crate::bra
         height: 0,
         bytes: m.byte_size,
         path: m.path.clone(),
+        text: None,
     }
 }
 

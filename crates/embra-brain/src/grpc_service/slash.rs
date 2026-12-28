@@ -1567,7 +1567,7 @@ fn attached_line(upload: &media::text::TextUpload, caption: &str, staged: usize)
 /// `/attach clear` — drop the staging. Refused pre-seal (learning mode
 /// dispatches no tools and runs its own loop). Uploaded ids come from
 /// PutMedia (embra-web's PUT /api/media); paths import through the store
-/// (`file_read`'s unjailed read policy, then normalize + copy into MEDIA).
+/// (`file_read`'s read jail, then normalize + copy into MEDIA).
 pub(super) async fn handle_attach_command(
     args: &str,
     tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
@@ -1646,8 +1646,9 @@ pub(super) async fn handle_attach_command(
             let is_id = media::store::parse_media_id(arg).is_ok();
             // A path that does not start like an image is a document (its
             // reader probes it) or a text file: staged by its path, read
-            // again when the turn is sent. The read is not jailed, like an
-            // image path or `file_read`.
+            // again when the turn is sent. The path may lie outside the
+            // workspace; both reads go through `file_read`'s read jail, as an
+            // image's does.
             if !is_id {
                 let resolved = media::store::resolve_read_path(arg);
                 if !media::text::looks_like_an_image(&resolved).await {

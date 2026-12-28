@@ -189,6 +189,7 @@ pub fn attachment_ref_from_tool(m: &embra_tools_core::MediaRefMeta) -> crate::br
         height: m.height,
         bytes: m.byte_size,
         path: m.path.clone(),
+        text: None,
     }
 }
 

@@ -13,12 +13,15 @@
 //!
 //! Text attachments replay the same way under their own ceiling,
 //! [`TEXT_HISTORY_MAX_BYTES`], counting what goes inline (at most
-//! [`TEXT_INLINE_MAX`] per file): a file inside it is read again and
-//! rendered as on the turn it arrived; one past it, or gone, becomes a
-//! placeholder that names `file_read`. A document's ref replays as the
-//! block it rode in on, rendered from the ref alone: no file is read and no
-//! reader runs, and the block is outside the text ceiling (it holds none of
-//! the document's text).
+//! [`TEXT_INLINE_MAX`] per file): a file inside it is rendered as on the
+//! turn it arrived, from what that turn showed of it and saved
+//! (`AttachmentRef::text`), and nothing is read at its path; one past it
+//! becomes a placeholder that names `file_read`. For a turn saved without
+//! its files' text, by an earlier release, the file is read where it
+//! stands, through the read jail, and one that is gone or refused becomes
+//! the placeholder. A document's ref replays as the block it rode in on,
+//! rendered from the ref alone: no file is read and no reader runs, and the
+//! block is outside the text ceiling (it holds none of the document's text).
 //!
 //! Assistant turns never get image blocks (the APIs reject them); their
 //! refs are display/transcript state only.
@@ -68,6 +71,11 @@ pub fn not_inlined_file_placeholder(r: &AttachmentRef) -> String {
         r.bytes / 1024,
         r.path
     )
+}
+
+/// The file a ref names, as its turn named it.
+fn upload_of(r: &AttachmentRef) -> TextUpload {
+    TextUpload { name: r.name.clone(), path: std::path::PathBuf::from(&r.path), bytes: r.bytes, media_type: r.media_type.clone() }
 }
 
 /// What a text ref costs inline: its size, capped at what a turn shows.
@@ -177,23 +185,17 @@ pub async fn history_to_api(
         for (ri, r) in m.attachment_refs().iter().enumerate() {
             if !r.is_image() {
                 if super::documents::is_document_media_type(&r.media_type) {
-                    files.push((
-                        TextUpload {
-                            name: r.name.clone(),
-                            path: std::path::PathBuf::from(&r.path),
-                            bytes: r.bytes,
-                            media_type: r.media_type.clone(),
-                        },
-                        String::new(),
-                    ));
+                    files.push((upload_of(r), String::new()));
                     continue;
                 }
                 if inline[ti][ri] {
+                    if let Some(shown) = &r.text {
+                        files.push((upload_of(r), shown.clone()));
+                        continue;
+                    }
                     match text::read_text_file(std::path::Path::new(&r.path)).await {
-                        // A turn read back as it was sent names its file as
-                        // it was sent: by the reference's name and size.
-                        Ok((upload, text)) if m.sent.is_some() => files.push((TextUpload { name: r.name.clone(), media_type: r.media_type.clone(), bytes: r.bytes, ..upload }, text)),
-                        Ok(read) => files.push(read),
+                        // By the name its turn gave it, with the size it has.
+                        Ok((upload, text)) => files.push((TextUpload { bytes: upload.bytes, ..upload_of(r) }, text)),
                         Err(e) => {
                             tracing::warn!(target: "media", path = %r.path, error = %e, "history text file not loadable; placeholder");
                             placeholders.push(not_inlined_file_placeholder(r));
@@ -483,6 +485,7 @@ mod tests {
             height: 0,
             bytes: 12,
             path: "/embra/workspace/uploads/notes.md".into(),
+            text: None,
         };
         let out = history_to_api(&store, &[Message::user_with_attachments("read it", vec![text_ref])], MEDIA_HISTORY_MAX_BYTES).await;
         assert_eq!(count_images(&out[0]), 0);
@@ -516,6 +519,7 @@ mod tests {
             height: 0,
             bytes: claimed_bytes,
             path: path.display().to_string(),
+            text: None,
         }
     }
 
@@ -582,6 +586,7 @@ mod tests {
             height: 0,
             bytes: 900 * 1024 * 1024,
             path: tmp.0.join("not-there.pdf").display().to_string(),
+            text: None,
         };
         let out = history_to_api(&store, &[Message::user_with_attachments("summarize", vec![doc.clone()])], MEDIA_HISTORY_MAX_BYTES).await;
         let t = user_text(&out[0]);
@@ -606,12 +611,12 @@ mod tests {
     }
 
     /// A turn saved with what it was sent reads back as it was sent: the
-    /// part before its files, the files as the turn showed them (named and
-    /// sized by their references, whatever the file on the disk is called),
-    /// and the part after them, joined as the turn joined them. Without
-    /// files it is the two parts; a reply and a turn saved before it read as
-    /// before. A file that is not there any more is named after it, as on
-    /// every turn.
+    /// part before its files, the files as the turn showed them (named by
+    /// their references, whatever the file on the disk is called; one that
+    /// is read again with the size it has), and the part after them, joined
+    /// as the turn joined them. Without files it is the two parts; a reply
+    /// and a turn saved before it read as before. A file that is not there
+    /// any more is named after it, as on every turn.
     #[tokio::test]
     async fn a_turn_reads_back_as_it_was_sent_with_its_files_where_they_stood() {
         let tmp = TempDir::new();
@@ -635,6 +640,66 @@ mod tests {
         std::fs::remove_file(&r.path).unwrap();
         let t = user_text(&history_to_api(&store, &[gone], MEDIA_HISTORY_MAX_BYTES).await[0]);
         assert!(t.starts_with(&format!("{}\n{}\n[file: map.md (4096 KB) — not inlined", sent.before, sent.after)), "{t}");
+    }
+
+    /// What a turn showed of a text file is read from the turn: its block is
+    /// the one it was sent with, to the byte, whatever stands at the file's
+    /// path by then: other text, nothing, or a link to a file the model's
+    /// readers do not reach. A file over the inline cap keeps its note with
+    /// the size it had.
+    #[tokio::test]
+    async fn a_text_file_reads_back_from_its_turn_whatever_stands_at_its_path() {
+        let tmp = TempDir::new();
+        let store = MediaStore::at(&tmp.0);
+        let long = "日本語".repeat(TEXT_INLINE_MAX / 9 + 100);
+        for (name, content) in [("map.md", "the map"), ("long.md", long.as_str()), ("empty.md", "")] {
+            let path = tmp.0.join(name);
+            std::fs::write(&path, content).unwrap();
+            let read = text::read_attached(&path).await.unwrap();
+            let refs = text::refs_to_save(&[text::to_attachment_ref(&read.0)], std::slice::from_ref(&read));
+            assert!(refs[0].text.as_deref().is_some_and(|kept| kept.len() <= TEXT_INLINE_MAX && content.starts_with(kept)), "{name}: what the turn shows, and no more of it");
+            let sent = crate::brain::Sent { before: String::new(), after: "read it".into() };
+            let as_sent = model_text("", &text::render_attached_files(std::slice::from_ref(&read)), &sent.after);
+            let turn = Message::user_with_attachments("read it", refs).with_sent(Some(sent));
+            // As the database gives it back.
+            let turn: Message = serde_json::from_value(serde_json::to_value(&turn).unwrap()).unwrap();
+            for by_then in ["other text", "nothing", "a link"] {
+                let _ = std::fs::remove_file(&path);
+                match by_then {
+                    "other text" => std::fs::write(&path, "another map").unwrap(),
+                    "a link" => std::os::unix::fs::symlink("/proc/self/status", &path).unwrap(),
+                    _ => {}
+                }
+                let out = history_to_api(&store, std::slice::from_ref(&turn), MEDIA_HISTORY_MAX_BYTES).await;
+                assert_eq!(user_text(&out[0]), as_sent, "{name}, {by_then}");
+            }
+        }
+    }
+
+    /// A turn saved without its file's text has the file read where it
+    /// stands, under the name its reference has, and never from a place the
+    /// model's readers do not reach: a link put there is named, not read.
+    #[tokio::test]
+    async fn an_older_turns_file_is_read_where_it_stands_and_a_link_to_a_refused_place_is_not() {
+        let tmp = TempDir::new();
+        let store = MediaStore::at(&tmp.0);
+        let mut r = text_ref_at(&tmp.0, "stored-7f3a.md", "the map", 7);
+        r.name = "map.md".into();
+        let sent = crate::brain::Sent { before: String::new(), after: "read it".into() };
+        for turn in [Message::user_with_attachments("read it", vec![r.clone()]), Message::user_with_attachments("read it", vec![r.clone()]).with_sent(Some(sent))] {
+            std::fs::write(&r.path, "the map").unwrap();
+            let t = user_text(&history_to_api(&store, std::slice::from_ref(&turn), MEDIA_HISTORY_MAX_BYTES).await[0]);
+            assert!(t.contains("<attached_file name=\"map.md\"") && t.contains(">\nthe map\n</attached_file>"), "{t}");
+            // It grew since: the block says the size it has, and shows it whole.
+            std::fs::write(&r.path, "the map, drawn again").unwrap();
+            let t = user_text(&history_to_api(&store, std::slice::from_ref(&turn), MEDIA_HISTORY_MAX_BYTES).await[0]);
+            assert!(t.contains("bytes=20 ") && t.contains(">\nthe map, drawn again\n</attached_file>"), "{t}");
+            std::fs::remove_file(&r.path).unwrap();
+            std::os::unix::fs::symlink("/proc/self/status", &r.path).unwrap();
+            let t = user_text(&history_to_api(&store, std::slice::from_ref(&turn), MEDIA_HISTORY_MAX_BYTES).await[0]);
+            assert!(t.starts_with("read it\n[file: map.md (0 KB) — not inlined; path ") && !t.contains("Name:"), "{t}");
+            std::fs::remove_file(&r.path).unwrap();
+        }
     }
 
     /// The join: what stands before the files and the files each where they

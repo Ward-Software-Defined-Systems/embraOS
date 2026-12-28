@@ -3,11 +3,11 @@
 //! A turn's message and reply are written together when the turn ends. A
 //! turn that a failed model call cuts still ends, and is saved as far as
 //! it got. A process that ends does not get there: a reboot, a restart of
-//! the brain, the power. So a turn leaves a small record on its session's
-//! meta document before its first model call (`SessionMeta.open_turns`):
-//! the operator's message, and after each call that completes, the reply
-//! so far. The write that saves the turn removes the record in the same
-//! meta write.
+//! the brain, the power. So a turn leaves a record on its session's meta
+//! document before its first model call (`SessionMeta.open_turns`): the
+//! operator's message, with the text of the files attached to it, and after
+//! each call that completes, the reply so far. The write that saves the turn
+//! removes the record in the same meta write.
 //!
 //! A record that is still there when the brain starts is a turn the
 //! process did not live to finish: [`recover`] writes it into its session
@@ -44,7 +44,8 @@ pub struct OpenTurn {
     /// grown past it may hold this turn already: the process ended between
     /// the two writes that save one.
     pub base_len: usize,
-    /// The operator's message, as the turn saves it.
+    /// The operator's message and its attachments, as the turn saves them
+    /// but for what was sent around the message (`Message::sent`).
     pub message: Message,
     /// The reply so far: the text of every model call that completed.
     #[serde(default)]

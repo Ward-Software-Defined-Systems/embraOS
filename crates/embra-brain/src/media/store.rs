@@ -285,12 +285,14 @@ impl MediaStore {
     }
 
     /// Import an existing image file (operator `/attach <path>`): size
-    /// gate → normalize → store as an attachment. Reads are unjailed like
-    /// `file_read` (absolute paths pass through; relative paths resolve
-    /// under the workspace root).
+    /// gate → normalize → store as an attachment. Read through the read jail
+    /// like `file_read`: absolute paths pass through, relative paths resolve
+    /// under the workspace root, and the places the model's readers do not
+    /// reach are refused.
     pub async fn import_path(&self, path: &str, session: &str) -> Result<MediaMeta, MediaError> {
         let resolved = resolve_read_path(path);
-        let md = tokio::fs::metadata(&resolved)
+        let real = crate::tools::jail::readable_at(resolved.clone()).await.map_err(|e| MediaError::Io(e.to_string()))?;
+        let md = tokio::fs::metadata(&real)
             .await
             .map_err(|e| MediaError::Io(format!("{}: {e}", resolved.display())))?;
         if !md.is_file() {
@@ -299,7 +301,7 @@ impl MediaStore {
         if md.len() as usize > MEDIA_UPLOAD_MAX {
             return Err(IngestError::TooLarge(md.len() as usize, MEDIA_UPLOAD_MAX).into());
         }
-        let bytes = tokio::fs::read(&resolved)
+        let bytes = tokio::fs::read(&real)
             .await
             .map_err(|e| MediaError::Io(format!("{}: {e}", resolved.display())))?;
         let normalized = ingest::normalize(bytes).await?;
@@ -441,6 +443,7 @@ pub fn to_attachment_ref(meta: &MediaMeta, dir: &Path) -> AttachmentRef {
         height: meta.height,
         bytes: meta.byte_size,
         path: meta.path_in(dir).display().to_string(),
+        text: None,
     }
 }
 

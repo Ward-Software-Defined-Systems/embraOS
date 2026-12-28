@@ -3896,6 +3896,7 @@ mod replay_tests {
                     height: 10,
                     bytes: 100,
                     path: "/embra/workspace/MEDIA/poster.png".into(),
+                    text: None,
                 }]),
                 reasoning: None,
                 sent: None,

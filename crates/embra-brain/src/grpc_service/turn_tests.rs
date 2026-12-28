@@ -1662,6 +1662,43 @@ async fn a_continued_turn_leaves_the_session_no_count_of_the_cut_one() {
     assert_eq!(rig.meta.now()["last_request"], json!({"tokens": 96_000, "model": BETWEEN}));
 }
 
+/// A text file the operator attached reads back in every later turn as its
+/// own turn showed it: what it showed is saved with the turn, and nothing
+/// is read at the file's path again. Reading it again would let a link put
+/// there after the turn (a repository the model cloned can hold one) hand
+/// the model the file it names, the operator's secrets among them. The
+/// record of the running turn on the session's meta document holds the text
+/// too.
+#[tokio::test]
+async fn an_attached_text_file_reads_back_as_its_turn_showed_it_whatever_stands_at_its_path() {
+    let rig = Rig::new().await;
+    let dir = std::env::temp_dir().join(format!("embra-turn-file-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("map.md");
+    std::fs::write(&path, "the old coast").unwrap();
+    let (upload, _) = media::text::read_text_file(&path).await.unwrap();
+    rig.ctx.session_mgr.write().await.stage_file(SESSION, upload);
+    rig.then(says("Read.")).then(says("As I said."));
+
+    assert_eq!(dones(&rig.say("read it").await), ["Read."]);
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink("/proc/self/status", &path).unwrap();
+    assert_eq!(dones(&rig.say("and again?").await), ["As I said."]);
+
+    let asked = rig.asked().await;
+    let shown = &conversation(&asked[0])[0];
+    assert!(shown.to_string().contains("the old coast"), "{shown}");
+    assert_eq!(&conversation(&asked[1])[0], shown, "the message as it was sent");
+    let saved = rig.history.now()["turns"][0].clone();
+    assert_eq!(saved["attachments"][0]["text"], "the old coast");
+    // The record the turn left when it started has it too: a turn that a
+    // restart cuts is saved from there (`sessions::open_turn`).
+    let records = rig.writes_of(META).await;
+    let opened = records.iter().find_map(|written| written["open_turns"].get(0)).expect("a record at the turn's start");
+    assert_eq!(opened["message"]["attachments"], saved["attachments"], "{opened}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The call goes back under the system prompt it had. A turn may change
 /// what that prompt is built from (`set_name` stores another name): the
 /// continued call is still the one that failed, whole, on every provider,

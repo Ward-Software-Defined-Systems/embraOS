@@ -1011,12 +1011,16 @@ async fn run_request(
             // written when it ends, and a process that ends first (a reboot,
             // the power) left nothing: the record is what the next boot
             // writes into the session. A briefing saves nothing when it is
-            // cut and leaves no record.
+            // cut and leaves no record. An attached file's text is in the
+            // record as it is in the saved turn: a file of a turn the next
+            // boot saves reads back as the turn showed it, whatever stands at
+            // its path then.
             let store = session_mgr.read().await.store();
+            let saved_refs = media::text::refs_to_save(&turn_refs, &turn_files);
             let open_turn = if is_briefing {
                 None
             } else {
-                let message = Message::user_with_attachments(&msg.content, turn_refs.clone());
+                let message = Message::user_with_attachments(&msg.content, saved_refs.clone());
                 store.open_turn(&session_name, &message, history.len()).await
             };
 
@@ -1877,7 +1881,7 @@ async fn run_request(
                         crate::sessions::steps::of_turn(own, keeps_reasoning, &closing, &|args| crate::tool_calls::arguments_for_record(args, &secrets))
                     });
                 let turn = [
-                    Message::user_with_attachments(&msg.content, turn_refs.clone()).with_sent(sent.clone()),
+                    Message::user_with_attachments(&msg.content, saved_refs.clone()).with_sent(sent.clone()),
                     Message::assistant_with_attachments(&final_text, turn_assistant_refs.clone())
                         .with_reasoning(kept_reasoning(keeps_reasoning, &current_turn, &reasoning_segments))
                         .with_steps(steps),
@@ -3216,6 +3220,7 @@ pub(super) fn text_status(e: media::text::TextError) -> Status {
         TextError::NotText => Status::invalid_argument(
             "not an image (PNG, JPEG, GIF, WebP), not a document (PDF, Word, Excel, PowerPoint, OpenDocument) and not UTF-8 text; other binaries are refused",
         ),
+        TextError::Refused(_) => Status::invalid_argument(e.to_string()),
         TextError::Io(_) => Status::internal(e.to_string()),
     }
 }
