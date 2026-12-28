@@ -300,6 +300,18 @@ pub(crate) async fn readable_at(lexical: PathBuf) -> Result<PathBuf, ReadRefusal
     Ok(canonical)
 }
 
+/// The read rule asked of a file that is open: where its handle leads.
+/// Between the look at a path and the open by it another dispatch (a cron
+/// job runs beside a turn) can put a link where a directory stood.
+pub(crate) fn opened(file: &impl std::os::fd::AsRawFd) -> Result<(), String> {
+    let leads_to = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        .map_err(|e| format!("Denied: where the opened file leads could not be read ({e}); nothing is read"))?;
+    match read_denied(&leads_to) {
+        Some(reason) => Err(format!("Denied: the file that was opened is {reason}; nothing is read")),
+        None => Ok(()),
+    }
+}
+
 /// Whether a path is the swarm service's log or the log of its run before
 /// (`<log>.prev`, which embrad keeps beside it).
 fn is_the_swarm_services_log(path: &Path) -> bool {

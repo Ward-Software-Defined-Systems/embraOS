@@ -8,7 +8,8 @@
 //!    binary file (a generated image in `MEDIA/`) or a large tree costs the
 //!    call, not the bytes. This is the capability `file_read` → `file_write`
 //!    cannot provide (binary gate, 2 MiB ceiling, truncate-on-first-chunk).
-//! 2. Source unrestricted (file_read's read policy, widens nothing);
+//! 2. Source by the readers' rule (`jail::read_denied`), asked of the real
+//!    path, of every entry of a tree and of every file that is opened;
 //!    destination inside the `/embra/workspace` writer jail, re-verified
 //!    after `canonicalize` with component-wise `starts_with` (file_patch's
 //!    rule — `/embra/workspace-evil` does not pass).
@@ -83,6 +84,9 @@ enum SkipReason {
     /// `.config/git`, `.guardian`) at its new location: the fence's own
     /// sentence (Embra #29).
     SymlinkFenced(String),
+    /// A place the model's readers do not reach (`jail::read_denied`), with
+    /// what is under it: neither opened nor listed.
+    Refused(&'static str),
     /// `symlink_metadata` / `read_link` failed.
     Unreadable(String),
 }
@@ -97,6 +101,7 @@ impl SkipReason {
                 resolved.display()
             ),
             SkipReason::SymlinkFenced(why) => format!("symlink target fenced: {why}"),
+            SkipReason::Refused(place) => format!("{place}; nothing is read"),
             SkipReason::Unreadable(e) => format!("unreadable: {e}"),
         }
     }
@@ -144,6 +149,10 @@ pub(crate) struct CopyOptions {
     pub(crate) dry_run: bool,
     pub(crate) exclude: Vec<String>,
     pub(crate) jail_root: PathBuf,
+    /// The read rule, asked of every entry of a tree: the reason of a place
+    /// the model's readers do not reach (`jail::read_denied`). A parameter
+    /// for the same reason as `jail_root`: a temp dir has none of them.
+    pub(crate) refused: fn(&Path) -> Option<&'static str>,
     pub(crate) caps: Caps,
     /// Test hook: fail after this many files were copied into a tree.
     pub(crate) fail_after_files: Option<usize>,
@@ -159,6 +168,7 @@ impl CopyOptions {
             dry_run: args.dry_run,
             exclude: args.exclude.clone().unwrap_or_default(),
             jail_root: PathBuf::from(WORKSPACE_ROOT),
+            refused: super::jail::read_denied,
             caps: Caps::default(),
             fail_after_files: None,
             available_override: None,
@@ -469,6 +479,7 @@ fn stream_hash(
 fn copy_bounded_blocking(src: &Path, tmp: &Path, limit: u64) -> Result<(u64, String), String> {
     let mut reader =
         std::fs::File::open(src).map_err(|e| format!("failed to open source: {e}"))?;
+    super::jail::opened(&reader)?;
     let mut writer =
         std::fs::File::create(tmp).map_err(|e| format!("failed to create temp file: {e}"))?;
     let out = stream_hash(&mut reader, Some(&mut writer), Some(limit), "failed to read source")?;
@@ -651,6 +662,14 @@ async fn plan_tree(src_root: &Path, dst_root: &Path, opts: &CopyOptions) -> Resu
                 .any(|x| std::ffi::OsStr::new(x) == name.as_os_str())
             {
                 plan.excluded.push((rel, ft.is_dir()));
+                continue;
+            }
+            // The source is a real path and the walk goes down no link it
+            // sees, so each entry's path is the one the read rule is for. A
+            // directory that becomes a link after this look is met when its
+            // files are opened.
+            if let Some(place) = (opts.refused)(&abs) {
+                plan.skipped.push((rel, SkipReason::Refused(place)));
                 continue;
             }
             if ft.is_symlink() {
@@ -1064,6 +1083,7 @@ fn into_dir_msg(dst: &Path, src: &Path) -> String {
 /// enforces.
 fn sha256_bounded_blocking(src: &Path, limit: u64) -> Result<(u64, String), String> {
     let mut f = std::fs::File::open(src).map_err(|e| format!("failed to open source: {e}"))?;
+    super::jail::opened(&f)?;
     stream_hash(&mut f, None, Some(limit), "failed to read source")
 }
 
@@ -1109,10 +1129,10 @@ impl FileCopyArgs {
 }
 
 pub(crate) async fn file_copy_impl(args: FileCopyArgs) -> String {
-    // Destination jail FIRST (lexical: uniform '..' / Denied messages even
-    // though the source is unjailed), then the source via file_read's
-    // permissive rule — the copy is a read of the source and a write of the
-    // destination, and each side keeps its family's policy.
+    // Destination jail FIRST (lexical: the uniform '..' and Denied messages
+    // wherever the source is), then the source by the readers' rule: the
+    // copy is a read of the source and a write of the destination, and each
+    // side keeps its family's policy.
     let dst = match resolve_workspace_path(&args.destination) {
         Ok(p) => p,
         Err(e) => return e,
@@ -1174,6 +1194,7 @@ mod file_copy_tests {
             dry_run: false,
             exclude: vec![],
             jail_root: dir.0.clone(),
+            refused: |_| None,
             caps: Caps::default(),
             fail_after_files: None,
             // statvfs on /tmp works everywhere, but a CI runner with a nearly
@@ -1181,6 +1202,80 @@ mod file_copy_tests {
             // T19 exercises the refusal explicitly.
             available_override: Some(u64::MAX / 4),
         }
+    }
+
+    /// What the read rule keeps from `file_read`, a tree's copy leaves out,
+    /// with everything under it, and names. The rule is asked of each entry
+    /// and not of the directory the call names alone: `/run/embra` and the
+    /// workspace's `.ssh` may be read, the keys in them may not.
+    #[tokio::test]
+    async fn a_tree_is_copied_without_what_the_read_rule_refuses() {
+        fn refused(path: &Path) -> Option<&'static str> {
+            if path.components().any(|c| c.as_os_str() == "keys") {
+                return Some("the services' keys");
+            }
+            path.ends_with("id_ed25519").then_some("the workspace SSH key")
+        }
+        let dir = TempDir::new("read-rule");
+        let src = dir.0.join("tree");
+        for (path, text) in [
+            ("notes.txt", "words"),
+            ("id_ed25519", "private"),
+            ("id_ed25519.pub", "public"),
+            ("keys/a.key", "one"),
+            ("keys/deep/b.key", "two"),
+            ("plain/c.txt", "three"),
+        ] {
+            write(&src.join(path), text.as_bytes());
+        }
+        let dst = dir.0.join("copy");
+        for dry_run in [true, false] {
+            let out = copy_at(&src, &dst, &CopyOptions { recursive: true, refused, dry_run, ..opts(&dir) }).await;
+            assert!(out.contains("3 files, 2 directories, 0 symlinks, 16 bytes"), "{out}");
+            assert!(out.contains("skipped: id_ed25519 (the workspace SSH key; nothing is read)"), "{out}");
+            assert!(out.contains("skipped: keys (the services' keys; nothing is read)"), "{out}");
+        }
+        for copied in ["notes.txt", "id_ed25519.pub", "plain/c.txt"] {
+            assert!(dst.join(copied).is_file(), "{copied}");
+        }
+        for left_out in ["id_ed25519", "keys"] {
+            assert!(!dst.join(left_out).exists(), "{left_out}");
+        }
+        // The rule of a call is the readers' own, by the places it names.
+        let args = FileCopyArgs { source: "a".into(), destination: "b".into(), recursive: true, overwrite: false, exclude: None, dry_run: false };
+        let asked = CopyOptions::production(&args).refused;
+        for place in ["/run/embra/trust", "/run/embra/keys", "/embra/data/backups", "/embra/workspace/.ssh/id_ed25519", "/embra/ephemeral/net/secret"] {
+            assert!(asked(Path::new(place)).is_some(), "{place}");
+        }
+        for place in ["/run/embra", "/embra/data", "/embra/workspace/.ssh", "/embra/ephemeral/net"] {
+            assert!(asked(Path::new(place)).is_none(), "{place}: a directory that holds a refused place is walked");
+        }
+    }
+
+    /// The tree is walked first and its files are opened by their paths
+    /// later. A directory that became a link to a refused place in between
+    /// (a cron job runs beside a turn) hands nothing over: the file that was
+    /// opened is held to the rule by where it is.
+    #[tokio::test]
+    async fn a_directory_that_becomes_a_link_during_the_copy_hands_nothing_over() {
+        let dir = TempDir::new("became-a-link");
+        let root = dir.0.join("tree");
+        write(&root.join("sub/status"), b"words");
+        let dst = dir.0.join("copy");
+        let o = CopyOptions { recursive: true, ..opts(&dir) };
+        let plan = plan_tree(&root, &dst, &o).await.unwrap();
+        std::fs::create_dir(&dst).unwrap();
+        std::fs::remove_dir_all(root.join("sub")).unwrap();
+        std::os::unix::fs::symlink("/proc/self", root.join("sub")).unwrap();
+
+        let err = execute_tree(&root, &dst, &plan, &o).await.err().expect("the copy ends");
+
+        assert!(err.contains("sub/status") && err.contains("the process tables; nothing is read"), "{err}");
+        assert!(!dst.join("sub/status").exists());
+        assert!(leftovers(&dst.join("sub"), TMP_TAG).is_empty());
+        // The look of a dry run reads the file as well.
+        let probed = sha256_bounded_blocking(&root.join("sub/status"), 1 << 20).unwrap_err();
+        assert!(probed.contains("the process tables; nothing is read"), "{probed}");
     }
 
     /// The destination is never under a `.git` component, by its path or
@@ -1608,12 +1703,13 @@ mod file_copy_tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn t18_bounded_stream_enforces_byte_budget() {
-        // /proc/self/status reports a stat size of 0 but has content: the
-        // stat-based check passes, the stream bound must catch it.
-        let src = PathBuf::from("/proc/self/status");
-        if std::fs::metadata(&src).is_err() {
-            return;
-        }
+        // The kernel gives this one a size of 0, and it has content: the
+        // check by size passes, the bound on what is read must catch it.
+        let src = ["/sys/fs/cgroup/cgroup.stat", "/sys/fs/cgroup/memory/memory.stat"]
+            .map(PathBuf::from)
+            .into_iter()
+            .find(|path| path.exists())
+            .expect("a cgroup file, of version 2 or of version 1");
         let dir = TempDir::new("t18");
         let mut o = opts(&dir);
         o.caps.max_bytes = 16;
