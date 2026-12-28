@@ -11,9 +11,10 @@
 //!
 //! A record that is still there when the brain starts is a turn the
 //! process did not live to finish: [`recover`] writes it into its session
-//! as a turn cut by a restart, once, and removes it. It runs with the
-//! migrations, before the brain listens, so no turn is in flight then and
-//! every record it finds is a dead one.
+//! as a turn cut by a restart, once, and removes it. A turn its session has
+//! no room for is not saved, and its record goes all the same. This runs
+//! with the migrations, before the brain listens, so no turn is in flight
+//! then and every record found is a dead one.
 //!
 //! The record is on the meta document and not in a collection of its own:
 //! a new collection is a step of the schema (`migrations`), and a schema
@@ -109,8 +110,9 @@ pub(crate) fn recover_record(turns: &[Message], record: &OpenTurn) -> Recovered 
 
 /// Write every turn a process did not live to finish into its session, as
 /// a turn cut by a restart, and remove its record. Every boot, with the
-/// migrations; a session that cannot be read or written keeps its records
-/// for the next boot, and nothing here fails a boot.
+/// migrations. A session that cannot be read or written keeps its records
+/// for the next boot; a turn its session has no room for is dropped, since
+/// no later boot finds more. Nothing here fails a boot.
 pub async fn recover(db: &WardsonDbClient) {
     let collections = match db.list_collections().await {
         Ok(c) => c,
@@ -140,14 +142,15 @@ pub async fn recover(db: &WardsonDbClient) {
         }
         let records = std::mem::take(&mut meta.open_turns);
         let found = records.len();
-        recover_session(db, name, &mut meta, records).await;
+        let saved = recover_session(db, name, &mut meta, records).await;
         match serde_json::to_value(&meta) {
             Ok(value) => match db.update(&meta_collection, &meta_id, &value).await {
                 Ok(_) => info!(
                     session = %name,
                     found,
+                    saved,
                     kept = meta.open_turns.len(),
-                    "open turns of a process that ended were recovered"
+                    "open turns of a process that ended"
                 ),
                 Err(e) => warn!(session = %name, "the meta of a recovered session was not written: {e}"),
             },
@@ -156,14 +159,16 @@ pub async fn recover(db: &WardsonDbClient) {
     }
 }
 
-/// One session's records, oldest first. A record that could not be written
-/// goes back into `meta`, for the next boot.
-async fn recover_session(db: &WardsonDbClient, name: &str, meta: &mut SessionMeta, mut records: Vec<OpenTurn>) {
+/// One session's records, oldest first. A record the database did not take
+/// goes back into `meta` for the next boot, with those behind it; one its
+/// session has no room for is dropped, as a turn that ends there is not
+/// saved. Returns how many turns were written.
+async fn recover_session(db: &WardsonDbClient, name: &str, meta: &mut SessionMeta, mut records: Vec<OpenTurn>) -> usize {
     if meta.deleted_at.is_some() {
         // A write of the history would drop the deletion's stamp, and the
         // session is on its way out with everything it holds.
         info!(session = %name, dropped = records.len(), "a deleted session's open turns were dropped");
-        return;
+        return 0;
     }
     let history_collection = format!("sessions.{name}.history");
     let doc = match db.query(&history_collection, &history_query_body()).await {
@@ -171,46 +176,58 @@ async fn recover_session(db: &WardsonDbClient, name: &str, meta: &mut SessionMet
         Err(e) => {
             warn!(session = %name, "the history could not be read; its open turns wait for the next boot: {e}");
             meta.open_turns = records;
-            return;
+            return 0;
         }
     };
     let Some(doc) = doc else {
         info!(session = %name, dropped = records.len(), "a session without a history: its open turns were dropped");
-        return;
+        return 0;
     };
     let history_id = doc.get("_id").or(doc.get("id")).and_then(|v| v.as_str()).map(str::to_string);
     let (Some(history_id), Ok(mut history)) = (history_id, serde_json::from_value::<SessionHistory>(doc)) else {
         warn!(session = %name, "the history could not be parsed; its open turns wait for the next boot");
         meta.open_turns = records;
-        return;
+        return 0;
     };
     if history.format_version < CURRENT_SESSION_FORMAT {
         info!(session = %name, dropped = records.len(), "a legacy session is read-only: its open turns were dropped");
-        return;
+        return 0;
     }
 
     records.sort_by_key(|record| record.started_at);
-    let mut appended: Vec<&OpenTurn> = Vec::new();
-    for record in &records {
-        if let Recovered::Turn(turn) = recover_record(&history.turns, record) {
-            history.turns.extend(*turn);
-            appended.push(record);
+    let mut waiting = records.into_iter();
+    let mut saved = 0;
+    while let Some(record) = waiting.next() {
+        let Recovered::Turn(turn) = recover_record(&history.turns, &record) else {
+            info!(session = %name, started_at = %record.started_at, "an open turn was saved before the process ended: its record goes");
+            continue;
+        };
+        // One write a turn: a session that is full for one may take the next.
+        let before = history.turns.len();
+        history.turns.extend(*turn);
+        let written = match serde_json::to_value(&history) {
+            Ok(value) => db.update(&history_collection, &history_id, &value).await.map(|_| ()),
+            Err(e) => Err(e.into()),
+        };
+        match written {
+            Ok(()) => saved += 1,
+            // No later boot finds more room in it.
+            Err(e) if crate::db::error::is_too_large(&e) => {
+                history.turns.truncate(before);
+                warn!(
+                    session = %name,
+                    started_at = %record.started_at,
+                    "a turn cut by a restart was not saved: with it the session's history is past the 16 MiB the database takes for one document"
+                );
+                continue;
+            }
+            Err(e) => {
+                warn!(session = %name, "a recovered turn was not written; it waits for the next boot, and any behind it: {e}");
+                meta.open_turns = std::iter::once(record).chain(waiting).collect();
+                return saved;
+            }
         }
-    }
-    if appended.is_empty() {
-        return;
-    }
-    let written = match serde_json::to_value(&history) {
-        Ok(value) => db.update(&history_collection, &history_id, &value).await.map(|_| ()),
-        Err(e) => Err(e.into()),
-    };
-    if let Err(e) = written {
-        warn!(session = %name, "the recovered turns were not written; they wait for the next boot: {e}");
-        meta.open_turns = records;
-        return;
-    }
-    meta.turn_count = Some(u32::try_from(history.turns.len()).unwrap_or(u32::MAX));
-    for record in appended {
+        meta.turn_count = Some(u32::try_from(history.turns.len()).unwrap_or(u32::MAX));
         // The last the turn was known alive, never the boot's own time:
         // the attach's idle gate measures the operator's absence from it.
         meta.last_active = meta.last_active.max(record.updated_at);
@@ -220,6 +237,7 @@ async fn recover_session(db: &WardsonDbClient, name: &str, meta: &mut SessionMet
             meta.events_seen_at = Some(meta.events_seen_at.map_or(record.started_at, |at| at.max(record.started_at)));
         }
     }
+    saved
 }
 
 /// How long ago, in the words of a notice: seconds under a minute, minutes
@@ -479,13 +497,53 @@ mod tests {
         assert_eq!(writes[0].1["deleted_at"], json!("2026-11-18T00:00:00Z"), "the deletion's stamp stands");
     }
 
-    /// A history that cannot be written keeps the record: the next boot
-    /// tries again, and nothing is lost meanwhile.
+    /// A cut turn its session has no room for is not saved, and no waiting
+    /// makes room. Its record goes: one that stayed was tried again at every
+    /// boot, kept a later turn that fits from being saved, and was shown to
+    /// a console as the turn that runs.
     #[tokio::test]
-    async fn a_turn_that_cannot_be_written_keeps_its_record_for_the_next_boot() {
+    async fn a_cut_turn_a_full_session_does_not_take_is_dropped_and_one_that_fits_is_saved() {
+        let mut later = open("and the date?", 2, "", 0);
+        later["id"] = json!("2");
+        later["started_at"] = json!("2026-11-19T10:06:00Z");
+        later["updated_at"] = json!("2026-11-19T10:06:30Z");
         let server = database(&[(
             "main",
-            meta("main", json!({"open_turns": [open("read the files", 0, "", 0)]})),
+            meta("main", json!({"open_turns": [later, open("read the ten files", 2, "Two are read.", 2)]})),
+            json!([{"role": "user", "content": "hello"}, {"role": "assistant", "content": "Hello."}]),
+        )])
+        .await;
+        Mock::given(method("PUT"))
+            .and(path("/sessions.main.history/docs/h1"))
+            .and(wiremock::matchers::body_string_contains("read the ten files"))
+            .respond_with(ResponseTemplate::new(413).set_body_json(json!({"ok": false, "error": {"code": "DOCUMENT_TOO_LARGE", "message": "Document too large"}})))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+
+        recover(&WardsonDbClient::from_url(&server.uri())).await;
+
+        let writes = puts(&server).await;
+        let paths: Vec<&str> = writes.iter().map(|w| w.0.as_str()).collect();
+        assert_eq!(paths, ["/sessions.main.history/docs/h1", "/sessions.main.history/docs/h1", "/sessions.main.meta/docs/m1"]);
+        let saved: Vec<&str> = writes[1].1["turns"].as_array().unwrap().iter().map(|t| t["content"].as_str().unwrap()).collect();
+        assert_eq!(saved, ["hello", "Hello.", "and the date?", "(turn interrupted by an embraOS restart)"]);
+        let meta = &writes[2].1;
+        assert!(meta.get("open_turns").is_none(), "no record is left to try again: {meta}");
+        assert_eq!(meta["turn_count"], json!(4));
+        assert_eq!(meta["last_active"], json!("2026-11-19T10:06:30Z"));
+        assert!(meta.get("events_seen_at").is_none(), "the turn that was dropped is not in the session: {meta}");
+    }
+
+    /// A history that cannot be written keeps the record, and the records
+    /// behind it: the next boot tries again, and nothing is lost meanwhile.
+    #[tokio::test]
+    async fn a_turn_that_cannot_be_written_keeps_its_record_for_the_next_boot() {
+        let mut later = open("and the date?", 0, "", 0);
+        later["started_at"] = json!("2026-11-19T10:06:00Z");
+        let server = database(&[(
+            "main",
+            meta("main", json!({"open_turns": [later, open("read the files", 0, "", 0)]})),
             json!([]),
         )])
         .await;
@@ -500,7 +558,8 @@ mod tests {
 
         let writes = puts(&server).await;
         let kept = writes.iter().find(|w| w.0 == "/sessions.main.meta/docs/m1").expect("the meta is written");
-        assert_eq!(kept.1["open_turns"].as_array().map(Vec::len), Some(1), "{}", kept.1);
+        let waiting: Vec<&str> = kept.1["open_turns"].as_array().unwrap().iter().map(|t| t["message"]["content"].as_str().unwrap()).collect();
+        assert_eq!(waiting, ["read the files", "and the date?"]);
         assert!(kept.1.get("turn_count").is_none());
     }
 }

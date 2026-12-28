@@ -40,6 +40,12 @@ pub fn is_not_found(e: &anyhow::Error) -> bool {
     e.downcast_ref::<WardsonDbError>().is_some_and(WardsonDbError::is_not_found)
 }
 
+/// True for a 413 from the server: a document past the 16 MiB it takes for
+/// one.
+pub fn is_too_large(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref::<WardsonDbError>(), Some(WardsonDbError::Api { status: 413, .. }))
+}
+
 /// True for a 409 from the server: a create that found its target there.
 pub fn is_conflict(e: &anyhow::Error) -> bool {
     e.downcast_ref::<WardsonDbError>().is_some_and(WardsonDbError::is_conflict)

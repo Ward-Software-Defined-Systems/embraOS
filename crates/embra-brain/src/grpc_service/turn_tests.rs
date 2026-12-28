@@ -1910,6 +1910,35 @@ async fn a_record_that_cannot_be_written_does_not_fail_the_turn() {
     assert_eq!(rig.saved(), [row("user", "two plus two?"), row("assistant", "Four.")]);
 }
 
+/// A session's history is one document, and the database takes 16 MiB for
+/// one. The turn that no longer fits is not saved, and no waiting mends it:
+/// the operator is told to go on in a new session, and nothing of the turn
+/// is left on record as open.
+#[tokio::test]
+async fn a_turn_that_no_longer_fits_its_session_says_to_start_a_new_one() {
+    let rig = Rig::new().await;
+    Mock::given(method("PUT"))
+        .and(path(HISTORY))
+        .respond_with(ResponseTemplate::new(413).set_body_json(json!({"ok": false, "error": {"code": "DOCUMENT_TOO_LARGE", "message": "Document too large"}})))
+        .with_priority(1)
+        .mount(&rig.server)
+        .await;
+    rig.then(says("Four."));
+
+    let frames = rig.say("two plus two?").await;
+
+    assert_eq!(dones(&frames), ["Four."]);
+    assert_eq!(
+        complaints(&frames),
+        ["This turn was not saved: with it the history of session 'main' is past the 16 MiB the database takes for one document. The reply above stands, but the history does not carry it. Go on in a new session: /new <name>"]
+    );
+    assert!(rig.meta.now().get("open_turns").is_none(), "{}", rig.meta.now());
+    // An epoch's session goes on by the epoch's own command, which is
+    // refused once the epoch is over.
+    let of_an_epoch = super::turn::not_saved("epoch-3f9a1c2e77b0", &crate::sessions::SessionError::Full("epoch-3f9a1c2e77b0".into()));
+    assert!(of_an_epoch.ends_with("Go on in a new session: /swarm roll now, or /new <name> once the epoch is over"), "{of_an_epoch}");
+}
+
 /// A cut turn is saved, so its record goes with the save like any other's.
 #[tokio::test]
 async fn a_cut_turn_leaves_no_record_behind() {

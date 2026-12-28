@@ -1945,15 +1945,7 @@ async fn run_request(
                         if let Some(id) = open_turn.as_deref() {
                             store.close_open_turn(&session_name, id).await;
                         }
-                        send_system(
-                            tx,
-                            format!(
-                                "This turn was not saved to session '{}': {e}. The reply above stands, but the history does not carry it; try again once the database answers.",
-                                session_name
-                            ),
-                            SystemMessageType::Warning,
-                        )
-                        .await;
+                        send_system(tx, not_saved(&session_name, &e), SystemMessageType::Warning).await;
                     }
                 }
             }
@@ -2883,6 +2875,22 @@ pub(super) fn terminal_outcome_notice(
                 None => format!("Provider stopped this response early ({reason:?})."),
             },
         )),
+    }
+}
+
+/// What the operator is told of a turn that was not saved: that the session
+/// is full and the next turn goes into a new one, or why the write failed
+/// and that a later turn may be saved.
+pub(super) fn not_saved(session: &str, e: &crate::sessions::SessionError) -> String {
+    const STANDS: &str = "The reply above stands, but the history does not carry it";
+    match e {
+        crate::sessions::SessionError::Full(_) => {
+            // The session of an epoch is moved on by the epoch's own
+            // command, which is refused once the epoch is over.
+            let next = if session.starts_with(crate::swarm::SESSION_PREFIX) { "/swarm roll now, or /new <name> once the epoch is over" } else { "/new <name>" };
+            format!("This turn was not saved: {e}. {STANDS}. Go on in a new session: {next}")
+        }
+        e => format!("This turn was not saved to session '{session}': {e}. {STANDS}; try again once the database answers."),
     }
 }
 

@@ -31,6 +31,11 @@ pub enum SessionError {
         current = CURRENT_SESSION_FORMAT
     )]
     LegacyReadOnly(String),
+    /// The history with the turn is past the size the database takes for one
+    /// document: the session is full, and asking again saves nothing. Said
+    /// of the turn that was not saved.
+    #[error("with it the history of session '{0}' is past the 16 MiB the database takes for one document")]
+    Full(String),
     #[error("session IO: {0}")]
     Io(#[from] anyhow::Error),
 }
@@ -609,7 +614,8 @@ impl SessionStore {
     /// only once the turn is on record). Held under the session's write
     /// lock, so two streams of one session never rewrite the history from
     /// stale reads (#59). A history that cannot be written leaves the meta
-    /// as it was, and the caller says the turn was not saved.
+    /// as it was, and the caller says the turn was not saved; one that is
+    /// too large with the turn is [`SessionError::Full`].
     ///
     /// `closes` names the record the turn left when it started
     /// (`open_turn`): the meta write removes it, so a turn is on record as
@@ -671,7 +677,7 @@ impl SessionStore {
                     .update(&collection, id, &serde_json::to_value(&history)
                         .map_err(|e| SessionError::Io(e.into()))?)
                     .await
-                    .map_err(SessionError::Io)?;
+                    .map_err(|e| if crate::db::error::is_too_large(&e) { SessionError::Full(name.to_string()) } else { SessionError::Io(e) })?;
             }
         }
 
@@ -1219,6 +1225,25 @@ mod append_turn_tests {
         assert!(matches!(err, SessionError::Io(_)), "{err}");
         let paths: Vec<String> = puts(&server).await.into_iter().map(|w| w.0).collect();
         assert_eq!(paths, ["PUT /sessions.s.history/docs/h1"], "no meta write after a failed history write");
+    }
+
+    /// A document of 16 MiB is the largest the database takes, and a history
+    /// is one: that refusal says the session is full, and not that the
+    /// database failed.
+    #[tokio::test]
+    async fn a_history_too_large_for_the_database_says_that_the_session_is_full() {
+        let server = session_store().await;
+        Mock::given(method("PUT"))
+            .and(path("/sessions.s.history/docs/h1"))
+            .respond_with(ResponseTemplate::new(413))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let mgr = SessionManager::new(WardsonDbClient::from_url(&server.uri()));
+
+        let err = mgr.append_turn("s", &[Message::user("q"), Message::assistant("a")], None, None, None).await.expect_err("too large");
+        assert!(matches!(&err, SessionError::Full(name) if name == "s"), "{err}");
+        assert_eq!(puts(&server).await.len(), 1, "no meta write after it");
     }
 
     #[tokio::test]
