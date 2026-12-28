@@ -44,6 +44,17 @@ pub const AWAY_AFTER_MS: u64 = 5_000;
 /// A member that starts compares its own log with what its peers hold of it
 /// for this long at most, before its first entry of the start.
 pub const REJOIN_WAIT_MS: u64 = 5_000;
+/// A start whose own log goes further by a member's word waits for those
+/// entries before its first entry, and for this long at most after the last
+/// one it was handed or the last greeting that counts
+/// ([`OWN_LOG_GREETED_MS`]): its links are up by then, and several members
+/// were asked.
+pub const OWN_LOG_WAIT_MS: u64 = 30_000;
+/// A member that greets such a start within this time of its beginning and
+/// holds more of its log is given [`OWN_LOG_WAIT_MS`] anew to hand it over:
+/// what it says at the end of the wait arrived after it otherwise. No longer:
+/// a member that comes and goes with a wrong word held a start back for good.
+pub const OWN_LOG_GREETED_MS: u64 = 300_000;
 /// After a new key generation the one before still opens for this long.
 pub const KEY_GRACE_MS: u64 = 10_000;
 /// An instance its operator opened to an invitation stays open this long.
@@ -67,6 +78,8 @@ const _: () = assert!(LEASE_MS < FAILOVER_AFTER_MS);
 const _: () = assert!(HEARD_WITHIN_MS > 3 * PULSE_EVERY_MS && HEARD_WITHIN_MS < 4 * PULSE_EVERY_MS);
 const _: () = assert!(HEARD_WITHIN_MS < LEASE_MS);
 const _: () = assert!(FAILOVER_STEP_MS > HEARD_WITHIN_MS);
+// A start that waits for entries of its own asks more than one member.
+const _: () = assert!(OWN_LOG_WAIT_MS >= REJOIN_WAIT_MS + 4 * FETCH_WAIT_MS);
 // A machine is handed its charter back after a whole round of the failover:
 // every member of the largest epoch has had its turn to take over by then.
 const _: () = assert!(HANDED_BACK_AFTER_MS > FAILOVER_AFTER_MS + crate::MAX_MEMBERS as u64 * FAILOVER_STEP_MS);
@@ -89,6 +102,8 @@ mod tests {
             FETCH_WAIT_MS,
             AWAY_AFTER_MS,
             REJOIN_WAIT_MS,
+            OWN_LOG_WAIT_MS,
+            OWN_LOG_GREETED_MS,
             KEY_GRACE_MS,
             PAIRING_WINDOW_MS,
             BUS_QUIET_MS,

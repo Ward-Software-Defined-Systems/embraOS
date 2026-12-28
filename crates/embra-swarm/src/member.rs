@@ -35,7 +35,7 @@ use crate::proto::{
 };
 use crate::state::{Applied, EpochState, Verdict, View};
 use crate::time::{
-    BUS_QUIET_MS, FAILOVER_AFTER_MS, FAILOVER_STEP_MS, FETCH_WAIT_MS, HEARD_WITHIN_MS, KEY_GRACE_MS, LEASE_MS, LEDGER_AGAIN_MS, PULSE_EVERY_MS, REJOIN_WAIT_MS,
+    BUS_QUIET_MS, FAILOVER_AFTER_MS, FAILOVER_STEP_MS, FETCH_WAIT_MS, HEARD_WITHIN_MS, KEY_GRACE_MS, LEASE_MS, LEDGER_AGAIN_MS, OWN_LOG_GREETED_MS, OWN_LOG_WAIT_MS, PULSE_EVERY_MS, REJOIN_WAIT_MS,
     Time,
 };
 use crate::wire::{self, BUS_PAYLOAD_MAX, CTX_ENTRY, CTX_PULSE, Datagram, Header, SEALED_PLAIN_MAX};
@@ -297,6 +297,10 @@ pub struct Member {
     windows: HashMap<(usize, u64), ReplayWindow>,
     brain: Option<BrainReport>,
     first_tick: Option<Time>,
+    /// How far this machine's own log went at the ticks before its start's
+    /// key, and since when it has gone no further, or since when a member
+    /// that holds more greeted this start.
+    own_log: Option<(u64, Time)>,
     /// The last tick's two clocks: the time and this machine's wall clock
     /// at it. A pulse carries the wall clock, and another member's is
     /// measured against this machine's by them.
@@ -422,6 +426,7 @@ impl Member {
             windows: HashMap::new(),
             brain: None,
             first_tick: None,
+            own_log: None,
             clocks: None,
             wrote_key: false,
             key_at: None,
@@ -902,11 +907,22 @@ impl Member {
     /// restore, or on a machine whose disk went back in time, they hold
     /// more, and the entries are fetched before anything is written beside
     /// them. It waits for every member's greeting, or for a while when not
-    /// all of them are in reach.
+    /// all of them are in reach; and where a member says that its log goes
+    /// further, for as long as entries come, and [`OWN_LOG_WAIT_MS`] after
+    /// the last, or after the greeting of a member that holds more
+    /// ([`OWN_LOG_GREETED_MS`]). A word that nobody makes good (its member is wrong about
+    /// it, or went before it handed the entries over) held a start back for
+    /// good otherwise, and with it the operator's void.
     fn write_key_when_due(&mut self, now: Time, wall_ms: u64, out: &mut Vec<Out>) {
         if self.wrote_key || self.forked[self.me] || self.recovering {
             return;
         }
+        let head = self.logs[self.me].head();
+        let stands_since = match self.own_log {
+            Some((held, since)) if held == head => since,
+            _ => now,
+        };
+        self.own_log = Some((head, stands_since));
         let view = self.view();
         let all_greeted =
             (0..self.n()).filter(|member| *member != self.me && view.is_member(*member)).all(|member| self.link_to(member).is_some());
@@ -914,7 +930,7 @@ impl Member {
         if !all_greeted && !waited {
             return;
         }
-        if self.want[self.me] > self.logs[self.me].head() {
+        if self.want[self.me] > head && now.since(stands_since) < OWN_LOG_WAIT_MS {
             return;
         }
         self.wrote_key = true;
@@ -1271,7 +1287,7 @@ impl Member {
     pub fn link_frame(&mut self, now: Time, id: LinkId, frame: LinkFrame, out: &mut Vec<Out>) {
         let Some(member) = self.links.get(&id).map(|state| state.member) else { return };
         match frame.frame {
-            Some(link_frame::Frame::Hello(hello)) => self.greeted(id, member, hello, out),
+            Some(link_frame::Frame::Hello(hello)) => self.greeted(now, id, member, hello, out),
             Some(link_frame::Frame::Pulse(signed)) => {
                 self.take_pulse(now, &signed, member, true);
             }
@@ -1312,7 +1328,7 @@ impl Member {
         self.progress(now, out);
     }
 
-    fn greeted(&mut self, id: LinkId, member: usize, hello: Hello, out: &mut Vec<Out>) {
+    fn greeted(&mut self, now: Time, id: LinkId, member: usize, hello: Hello, out: &mut Vec<Out>) {
         if hello.epoch_id != self.epoch.0 || hello.charter_sha256 != self.sealed.view.sha256 {
             self.links.remove(&id);
             out.push(Out::LinkClose { link: id, reason: "another epoch, or another charter".to_string() });
@@ -1327,6 +1343,14 @@ impl Member {
         self.met[member].insert(hello.start_id);
         for (log, head) in hello.heads.iter().enumerate().take(self.n()) {
             self.want[log] = self.want[log].max(*head);
+        }
+        // It holds more of this machine's log than this start does: what it
+        // hands over is waited for from now on.
+        if hello.heads.get(self.me).is_some_and(|head| *head > self.logs[self.me].head())
+            && self.first_tick.is_some_and(|first| now.since(first) < OWN_LOG_GREETED_MS)
+            && let Some((_, since)) = &mut self.own_log
+        {
+            *since = now;
         }
         self.show_own_log(id, hello.heads.get(self.me).copied().unwrap_or(0), out);
         for author in 0..self.n() {
@@ -1468,13 +1492,21 @@ impl Member {
             let last = asked.map(|(_, over)| over);
             let holds = |member: usize| self.pulse_of(member).and_then(|pulse| pulse.heads.get(author).copied()).unwrap_or(0) > head;
             let asked_of = |state: &LinkState| state.greeted && (exists || state.member != author);
-            let mut sources: Vec<LinkId> = Vec::new();
-            sources.extend(self.link_to(author).filter(|_| author != self.me && exists));
-            sources.extend(self.links.iter().filter(|(_, state)| asked_of(state) && holds(state.member)).map(|(id, _)| *id));
+            let mut sources: Vec<LinkId> = self.link_to(author).filter(|_| author != self.me && exists).into_iter().collect();
+            for (id, state) in &self.links {
+                if asked_of(state) && holds(state.member) && !sources.contains(id) {
+                    sources.push(*id);
+                }
+            }
             let holders = sources.len();
-            sources.extend(self.links.iter().filter(|(_, state)| asked_of(state)).map(|(id, _)| *id));
+            for (id, state) in &self.links {
+                if asked_of(state) && !sources.contains(id) {
+                    sources.push(*id);
+                }
+            }
             let source = if waited {
-                sources.iter().find(|id| Some(**id) != last).or(sources.first()).copied()
+                let after = last.and_then(|last| sources.iter().position(|id| *id == last)).map_or(0, |at| at + 1);
+                sources.get(after).or(sources.first()).copied()
             } else if last.is_some_and(|last| sources[..holders].contains(&last)) {
                 None
             } else {
@@ -1581,10 +1613,15 @@ impl Member {
         if self.forked[author] && !(entry.body.seq <= self.sought[author] && self.logs[author].offered(&entry) == Offered::Next) {
             return;
         }
-        self.want[author] = self.want[author].max(entry.body.seq);
         match self.logs[author].offered(&entry) {
             Offered::Held => {}
             Offered::Ahead => {
+                // Its author's word that the log goes as far, where its
+                // signature is read here already. Otherwise it is no word at
+                // all: a member that holds more says so itself.
+                if self.verifies(&entry) {
+                    self.want[author] = self.want[author].max(entry.body.seq);
+                }
                 let small = entry.envelope.body.len() <= AHEAD_BYTES;
                 if small && entry.body.seq <= self.logs[author].head() + AHEAD_MAX {
                     self.ahead[author].insert(entry.body.seq, entry);
@@ -2661,6 +2698,34 @@ impl Member {
     pub(crate) fn pulse_of_an_earlier_release(&self, now: Time) -> Signed {
         let mut pulse = Pulse::decode(self.signed_pulse(now).body.as_slice()).expect("its own pulse reads");
         pulse.wall_ms = 0;
+        let body = pulse.encode_to_vec();
+        Signed { signature: self.bus.sign(CTX_PULSE, &body), body }
+    }
+
+    /// This member's greeting, as a service sends it that is wrong about
+    /// how far the log of `of` goes: by a thousand entries.
+    pub(crate) fn greeting_that_overstates(&self, now: Time, of: usize) -> Hello {
+        let mut heads = self.durable.clone();
+        heads[of] += 1_000;
+        Hello {
+            epoch_id: self.epoch.0.to_vec(),
+            charter_sha256: self.sealed.view.sha256.to_vec(),
+            start_id: self.start.0,
+            bus_public_key: self.bus.public().to_vec(),
+            voucher: self.key_record.voucher.clone(),
+            session_ms: now.0,
+            term: self.state.term(),
+            heads,
+            key_term: 0,
+            key_generation: 0,
+        }
+    }
+
+    /// This member's pulse at `now` as a service sends it that is wrong
+    /// about how far the log of `of` goes: by a thousand entries.
+    pub(crate) fn pulse_that_overstates(&self, now: Time, of: usize) -> Signed {
+        let mut pulse = Pulse::decode(self.signed_pulse(now).body.as_slice()).expect("its own pulse reads");
+        pulse.heads[of] += 1_000;
         let body = pulse.encode_to_vec();
         Signed { signature: self.bus.sign(CTX_PULSE, &body), body }
     }

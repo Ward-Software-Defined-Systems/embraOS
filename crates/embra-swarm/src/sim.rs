@@ -911,7 +911,7 @@ mod tests {
     use crate::frame;
     use crate::id::Generation;
     use crate::proto::{Claim, Fence, Frame, Gone, KindDecl, Outcome, Sender};
-    use crate::time::{FAILOVER_AFTER_MS, FAILOVER_STEP_MS, FETCH_WAIT_MS, HEARD_WITHIN_MS, LEASE_MS, REJOIN_WAIT_MS};
+    use crate::time::{FAILOVER_AFTER_MS, FAILOVER_STEP_MS, FETCH_WAIT_MS, HEARD_WITHIN_MS, LEASE_MS, OWN_LOG_GREETED_MS, OWN_LOG_WAIT_MS, REJOIN_WAIT_MS};
 
     const FIRST_KEY: Generation = Generation { term: 1, n: 1 };
 
@@ -2012,6 +2012,171 @@ mod tests {
         world.run(500);
         assert!(world.was_handed(2, task));
         world.with(0, |member, wall, outs| member.void(wall, "enough", outs)).unwrap();
+    }
+
+    /// The link between two machines.
+    fn link_between(world: &World, a: usize, b: usize) -> LinkId {
+        *world.links.iter().find(|(_, ends)| **ends == (a, b) || **ends == (b, a)).expect("the two are linked").0
+    }
+
+    /// The third of three machines, started again and linked to the second
+    /// alone, before the first entry of its start. With how far its own log
+    /// goes.
+    fn started_again_before_its_key(seed: u64) -> (World, u64) {
+        let mut world = settled_world(seed, 3);
+        world.crash(2, true);
+        world.cut_link(0, 2);
+        world.start(2);
+        assert!(world.run_until(REJOIN_WAIT_MS - 1_000, |world| world.member(2).linked_to(1)));
+        let held = world.member(2).heads()[2];
+        assert!(!world.member(2).may_write());
+        (world, held)
+    }
+
+    /// A member's word that a machine's log goes further than it does holds
+    /// that machine's next start back for a while and not for good. A start
+    /// waits for the entries of its own that a member says it holds, since
+    /// a second entry at a place its peers hold one stops the machine in
+    /// this epoch; but the member may be wrong, or go before it handed them
+    /// over, and the operator's void waited with the rest.
+    #[test]
+    fn a_word_of_its_log_that_nobody_makes_good_holds_a_start_back_for_a_while_alone() {
+        // An entry in the machine's name that nobody signed is no word at all.
+        let (mut world, held) = started_again_before_its_key(61);
+        let mut made_up = world.member(1).entry(2, held).unwrap().envelope.clone();
+        let mut body = crate::proto::EnvelopeBody::decode(made_up.body.as_slice()).unwrap();
+        body.seq += 1_000;
+        made_up.body = body.encode_to_vec();
+        let (now, link) = (world.time(), link_between(&world, 1, 2));
+        let frame = LinkFrame { frame: Some(crate::proto::link_frame::Frame::Entry(made_up)) };
+        world.with(2, |member, _, outs| member.link_frame(now, link, frame, outs));
+        assert!(world.run_until(REJOIN_WAIT_MS + 1_000, |world| world.member(2).heads()[2] == held + 1), "the key of its start, once it waited for a greeting");
+
+        // A member's own word is waited for, and nobody makes this one good.
+        let (mut world, held) = started_again_before_its_key(62);
+        let since = world.now;
+        let now = world.time();
+        let pulse = world.member(1).pulse_that_overstates(now, 2);
+        world.with(2, |member, _, _| member.hears_over_its_link(now, &pulse, 1));
+        world.run(OWN_LOG_WAIT_MS - 10_000);
+        assert_eq!((world.member(2).heads()[2], world.member(2).may_write()), (held, false), "its members may hold what it lost");
+        assert!(world.run_until(20_000, |world| world.member(2).may_write()), "no entry came");
+        assert!(world.now - since <= OWN_LOG_WAIT_MS + 1_000, "{} ms", world.now - since);
+        world.with(2, |member, wall, outs| member.void(wall, "enough", outs)).unwrap();
+        world.heal_all();
+        assert!(world.run_until(5_000, |world| (0..3).all(|node| world.member(node).state().ended().is_some())), "its operator's void ends the epoch for all");
+        no_two_histories(&world);
+    }
+
+    /// A start whose log comes back entry by entry waits as long as that
+    /// takes: what counts is when the last one came.
+    #[test]
+    fn a_start_waits_for_its_own_log_as_long_as_entries_come() {
+        let mut world = settled_world(63, 3);
+        for n in 0..48u8 {
+            world.send(2, frame::FINDING, &[], &vec![n; 64 << 10]).unwrap();
+        }
+        world.run(2_000);
+        let held = world.member(1).heads()[2];
+        world.crash(2, true);
+        world.nodes[2].disk[2].truncate(held as usize - 48);
+        // A frame takes three seconds on its way, and an answer holds three of them.
+        world.delay = (3_000, 3_000);
+        world.start(2);
+        let from = world.now;
+        assert!(world.run_until(300_000, |world| world.member(2).may_write()), "it is back");
+        assert!(world.now - from > 2 * OWN_LOG_WAIT_MS, "{} ms: longer than a start waits for the first of them", world.now - from);
+        world.run(20_000);
+        assert_eq!(world.member(2).entry(2, held + 1).map(|entry| entry.body.kind.as_str()), Some(frame::KEY), "its whole log, then its start's key");
+        no_two_histories(&world);
+    }
+
+    /// A member that holds what a start lost, went, and is back as the wait
+    /// for it ends is given the time to hand it over. The start wrote its key
+    /// before the answer came: a second entry at a place the member holds
+    /// one, after which the machine writes nothing more in the epoch.
+    #[test]
+    fn a_member_that_is_back_late_hands_a_start_what_it_lost() {
+        let mut world = settled_world(65, 3);
+        // The third machine's last finding reached the second alone.
+        world.cut(0, 1);
+        world.cut(0, 2);
+        let held = world.member(1).heads()[2] + 1;
+        world.send(2, frame::FINDING, &[], b"what the first archive holds").unwrap();
+        assert!(world.run_until(2_000, |world| world.member(1).heads()[2] == held));
+        assert_eq!(world.member(0).heads()[2], held - 1);
+        world.crash(2, true);
+        world.nodes[2].disk[2].pop();
+        world.delay = (400, 400);
+        world.start(2);
+        let began = world.now;
+        assert!(world.run_until(REJOIN_WAIT_MS, |world| world.member(2).linked_to(1)));
+        // It says that it holds more, and goes before any of it arrives.
+        world.cut_link(1, 2);
+        assert!(!world.run_until(OWN_LOG_WAIT_MS - 1_500 - (world.now - began), |world| world.member(2).may_write()));
+        world.heal(1, 2);
+        assert!(world.run_until(20_000, |world| world.member(2).may_write()));
+        world.run(5_000);
+        assert_eq!(world.member(2).entry(2, held + 1).map(|entry| entry.body.kind.as_str()), Some(frame::KEY), "its whole log, then its start's key");
+        no_two_histories(&world);
+    }
+
+    /// A member that greets again and again with a word nobody makes good
+    /// holds a start back for its first minutes and no longer.
+    #[test]
+    fn a_member_that_greets_again_and_again_holds_a_start_back_for_a_while_alone() {
+        let (mut world, held) = started_again_before_its_key(66);
+        let (since, link) = (world.now, link_between(&world, 1, 2));
+        while !world.member(2).may_write() {
+            assert!(world.now - since <= OWN_LOG_GREETED_MS + OWN_LOG_WAIT_MS + 1_000, "{} ms", world.now - since);
+            let now = world.time();
+            let hello = world.member(1).greeting_that_overstates(now, 2);
+            let frame = LinkFrame { frame: Some(crate::proto::link_frame::Frame::Hello(hello)) };
+            world.with(2, |member, _, outs| member.link_frame(now, link, frame, outs));
+            world.run(20_000);
+        }
+        assert!(world.now - since > OWN_LOG_GREETED_MS);
+        world.run(1_000);
+        assert_eq!(world.member(2).heads()[2], held + 1);
+        no_two_histories(&world);
+    }
+
+    /// Every member that says it holds more is asked, one after another: two
+    /// that are wrong about it keep a start from no entry the third holds.
+    #[test]
+    fn every_member_that_says_it_holds_more_is_asked_in_its_turn() {
+        let mut world = settled_world(64, 5);
+        world.send(4, frame::FINDING, &[], b"what the first archive holds").unwrap();
+        world.run(1_000);
+        let held = world.member(3).heads()[4];
+        world.crash(4, true);
+        world.nodes[4].disk[4].pop();
+        for node in 0..3 {
+            // They never took that finding, and are wrong about how far the log goes.
+            world.crash(node, true);
+            world.nodes[node].disk[4].pop();
+            world.start(node);
+        }
+        world.cut(3, 0);
+        world.cut(3, 1);
+        world.cut(3, 2);
+        world.cut_link(3, 4);
+        world.start(4);
+        assert!(world.run_until(REJOIN_WAIT_MS, |world| (0..3).all(|node| world.member(4).linked_to(node))));
+        for second in 0..OWN_LOG_WAIT_MS / 1_000 {
+            for node in 0..3 {
+                let now = world.time();
+                let pulse = world.member(node).pulse_that_overstates(Time(now.0 + 3_600_000), 4);
+                world.with(4, |member, _, _| member.hears_over_its_link(now, &pulse, node));
+            }
+            if second == 0 {
+                world.heal(3, 4);
+            }
+            world.run(1_000);
+        }
+        assert!(world.member(4).heads()[4] >= held, "the fourth machine handed it over");
+        world.run(5_000);
+        no_two_histories(&world);
     }
 
     /// Five machines; the leader's last task reached the second machine
