@@ -216,11 +216,6 @@ pub(crate) fn row(charter: &CharterView) -> String {
     format!("{} charter of epoch {}: this instance's soul is asked]", super::texts::ROW_PREFIX, shown(&charter.epoch, 40))
 }
 
-/// What follows a judgment on the consoles when its charter left, or was
-/// answered, while the soul was asked, or when the service stopped saying
-/// what is before this instance: nothing is answered with it.
-pub(crate) const NO_LONGER_BEFORE: &str = "The swarm service does not say any more that this charter waits for an answer: the judgment answers for nothing.";
-
 /// The epoch of a charter, as the consoles are told it.
 fn epoch_named(charter: &CharterView) -> String {
     format!("epoch \"{}\" ({})", shown(&charter.name, 64), shown(&charter.epoch, 40))
@@ -240,8 +235,11 @@ pub(crate) fn ended(charter: &CharterView, leads: bool) -> String {
 
 /// What the consoles are told where the service did not take an answer the
 /// soul's judgment gave: what they were told follows from it did not.
-pub(crate) fn not_taken(charter: &CharterView, why: &str) -> String {
-    format!("The answer to the charter of {} was not taken: {}. /swarm shows where it stands.", epoch_named(charter), shown(why.trim().trim_end_matches('.'), 400))
+/// `away`: the stream to the service is down, and the answer is given again
+/// once it is back (`Hub::told`).
+pub(crate) fn not_taken(charter: &CharterView, why: &str, away: bool) -> String {
+    let again = if away { " It is given again once the service is back." } else { "" };
+    format!("The answer to the charter of {} was not taken: {}.{again} /swarm shows where it stands.", epoch_named(charter), shown(why.trim().trim_end_matches('.'), 400))
 }
 
 /// What stands once the soul was asked again. A second judgment that could

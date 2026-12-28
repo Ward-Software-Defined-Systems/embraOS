@@ -42,7 +42,8 @@ pub(crate) struct View {
 pub(crate) enum Asked {
     /// Two machines are paired: the other one is kept as known.
     Keep(wire::PairedMachine),
-    /// A charter is before this instance's soul.
+    /// A charter is before this instance's soul: it came, or a snapshot
+    /// shows it with nothing said of it.
     Judge(wire::CharterBefore),
 }
 
@@ -129,6 +130,23 @@ impl View {
             wire::watch_event::Change::Charter(before) => return Some(Asked::Judge(before)),
         }
         None
+    }
+
+    /// Whether the service shows something of what this instance's soul
+    /// made of the charter before it: a judgment, or why there is none.
+    /// `leads`: the charter is this instance's own.
+    pub(crate) fn shows_a_judgment(&self, leads: bool) -> bool {
+        let shown = |held: &wire::Clearance| held.verdict() != wire::Verdict::Unspecified;
+        if leads { self.this.judgment.as_deref().is_some_and(shown) } else { self.invitations.iter().filter_map(|row| row.clearance.as_ref()).any(shown) }
+    }
+
+    /// The charter that waits for this instance's answer with nothing shown
+    /// of what its soul made of it.
+    pub(crate) fn unjudged(&self) -> Option<wire::CharterBefore> {
+        if !matches!(self.phase, wire::Phase::Forming | wire::Phase::Invited) || !self.can.iter().any(|can| can == "accept") {
+            return None;
+        }
+        super::charter::before(&self.charter, &self.this.id).filter(|before| !self.shows_a_judgment(before.leads))
     }
 
     /// The service's word for the standing: its phase, this instance's

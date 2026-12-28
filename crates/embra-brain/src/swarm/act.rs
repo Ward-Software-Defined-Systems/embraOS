@@ -316,7 +316,7 @@ pub(crate) fn standing_text(hub: &Hub, cards: &[Card]) -> String {
                     text.push_str("\nIts charter is written once every machine is paired or out.");
                 } else if view.can.iter().any(|can| can == "accept") {
                     // What its soul made of it, where that is in: a plain
-                    // accept asks the soul only where nothing is.
+                    // accept asks the soul only where this brain holds nothing.
                     text.push_str(&match verdict_words(view.this.judgment.as_deref(), true, wire::InviteStanding::Proposed) {
                         None => "\nIts charter is written (/swarm charter), and this instance's own soul is asked about it: /swarm accept.".to_string(),
                         Some(words) => format!(
@@ -344,7 +344,7 @@ pub(crate) fn standing_text(hub: &Hub, cards: &[Card]) -> String {
                 if view.charter.is_empty() {
                     text.push_str("\nIts charter comes once every machine it invited is paired. /swarm decline ends the invitation here.");
                 } else if view.can.iter().any(|can| can == "accept") {
-                    text.push_str("\nIts charter is before this instance (/swarm charter). /swarm accept joins what this instance's soul allowed, and asks the soul where no judgment is in; /swarm decline declines.");
+                    text.push_str("\nIts charter is before this instance (/swarm charter). /swarm accept joins what this instance's soul allowed, and asks the soul where no judgment is in or the brain started again since; /swarm decline declines.");
                 } else {
                     text.push_str("\nThis instance answered its charter (/swarm charter), and the epoch begins when its leader starts it.");
                 }
@@ -1823,7 +1823,7 @@ mod tests {
         forming(Some(V::NotHad), " and waits for this instance's own answer; this instance's soul could not be asked: /swarm accept asks it again (The goal is the operator's own.).");
         assert_eq!(
             standing(wire::Phase::Invited, None),
-            "Another instance invites this one to an epoch:\nIts charter is before this instance (/swarm charter). /swarm accept joins what this instance's soul allowed, and asks the soul where no judgment is in; /swarm decline declines."
+            "Another instance invites this one to an epoch:\nIts charter is before this instance (/swarm charter). /swarm accept joins what this instance's soul allowed, and asks the soul where no judgment is in or the brain started again since; /swarm decline declines."
         );
     }
 

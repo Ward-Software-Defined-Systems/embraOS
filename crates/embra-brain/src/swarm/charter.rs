@@ -55,7 +55,7 @@ impl CharterView {
         }
         Ok(CharterView {
             epoch: epoch_id(&charter.epoch_id),
-            sha256: hex::encode(Sha256::digest(bytes)),
+            sha256: sha256_of(bytes),
             name: charter.name,
             goal: charter.goal,
             members,
@@ -87,6 +87,11 @@ impl CharterView {
     pub(crate) fn role_of(&self, member: u32) -> Role {
         if member == self.leader() { Role::Leader } else { Role::Member }
     }
+}
+
+/// The SHA-256 of a charter's bytes, in hex: what a judgment is kept under.
+pub(crate) fn sha256_of(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
 }
 
 /// The charter `bytes` hold, as it is before the machine whose id is

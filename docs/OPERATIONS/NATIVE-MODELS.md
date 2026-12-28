@@ -117,7 +117,7 @@ The intelligence asks the native model through the `native_ask` tool ([TOOL-REFE
 
 ## Guardian tools
 
-The replicant check is a model's judgement of a tool against the sealed soul ([REPLICANT-CHECK.md](../GUARDIAN/REPLICANT-CHECK.md)), and while a native model leads it is the judge. Its reply has to be the verdict and nothing beside it. A reply that is anything else is no verdict: nothing is compiled, proposed, approved or rebuilt, and the command can be given again. The verdict is stored with the name of the model that gave it, which `/guardian show <name>` prints. For a stronger judge, switch with `/provider` before the tool is defined or approved.
+The replicant check is a model's judgement of a tool against the sealed soul ([REPLICANT-CHECK.md](../GUARDIAN/REPLICANT-CHECK.md)), and while a native model leads it is the judge. Its reply has to be the verdict and nothing beside it but white space or one code fence around it. A reply that is anything else is no verdict: nothing is compiled, proposed, approved or rebuilt, and the command can be given again. The verdict is stored with the name of the model that gave it, which `/guardian show <name>` prints. For a stronger judge, switch with `/provider` before the tool is defined or approved.
 
 The charter of an epoch (embraOS-Epoch-Swarm, experimental) is judged in the same way. There another provider can be named as the judge while the native model goes on leading (`/swarm judge <provider>`), and where the native model was asked and gave no usable verdict the operator can join on their word alone (`/swarm accept unjudged`, [EPOCH-SWARM.md](EPOCH-SWARM.md)).
 

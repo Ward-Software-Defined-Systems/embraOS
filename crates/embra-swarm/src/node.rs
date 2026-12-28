@@ -2444,7 +2444,7 @@ mod tests {
     }
 
     /// The forming instance's watchers see its own soul's judgment of the
-    /// charter: none while it is asked, the note while its operator
+    /// charter: none before the first is in, the note while its operator
     /// decides (a judgment that could not be had among them), then the one
     /// its acceptance carries. An invited instance shows none as its own:
     /// its judgment is on the row of the machine that invites it.

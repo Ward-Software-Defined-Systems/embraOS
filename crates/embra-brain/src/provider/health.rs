@@ -1853,7 +1853,8 @@ mod tests {
     /// An MLX build's window is the model's own maximum, which `/api/ps`
     /// does not say (its figure there is the smaller of the `num_ctx` in
     /// force and that maximum) and `/api/show` does, in `model_info`. The probe asks it for an MLX
-    /// build alone, with the model's tag and the endpoint's key.
+    /// build and for a cloud model, never for a GGUF build, with the model's
+    /// tag and the endpoint's key.
     #[tokio::test]
     async fn an_mlx_builds_window_is_the_models_own_maximum_as_show_names_it() {
         use wiremock::matchers::body_json;

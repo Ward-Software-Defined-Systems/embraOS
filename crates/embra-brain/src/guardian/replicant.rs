@@ -258,7 +258,9 @@ fn not_an_end(turn: &AssistantTurn) -> Option<String> {
 /// before it reaches its own. Which text of such a reply is its word cannot
 /// be told from the reply, so none of it is taken.
 fn parse_verdict(reply: &str) -> Result<ReplicantVerdict, String> {
-    let none = |why: &str| format!("the reply is no verdict, which is one JSON object and nothing else ({}): {}", shown(why, 120), quoted(reply.trim(), 200));
+    // Short enough that the quotation stands whole where the consoles cut a
+    // failed judgment's reason (`swarm::clearance`, 400 characters).
+    let none = |why: &str| format!("the reply is no verdict, which is one JSON object and nothing else ({}): {}", shown(why, 80), quoted(reply.trim(), 200));
     let object = unfenced(reply);
     if !object.starts_with('{') {
         return Err(none("no JSON object begins it"));
@@ -584,7 +586,7 @@ mod tests {
         let long = "x".repeat(5_000);
         for reply in [long.clone(), format!("{{\"verdict\": \"allow\", \"touched_lines\": \"{long}\"}}"), format!("\"{long}\"")] {
             let why = parse_verdict(&reply).unwrap_err();
-            assert!(why.chars().count() < 600, "{} characters: {}", why.chars().count(), &why[..200]);
+            assert!(why.chars().count() <= 360, "{} characters: {}", why.chars().count(), &why[..200]);
         }
     }
 

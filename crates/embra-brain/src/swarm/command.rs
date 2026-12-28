@@ -28,7 +28,7 @@ pub(crate) const USAGE: &str = "/swarm                      Where the swarm stan
   /swarm form <name> <goal>  Form an epoch with this instance as its leader: the intelligence drafts the frame, then the machines are called.\n\
   /swarm code confirm|reject [<machine>]   The pairing code is the same on both machines' pages, or it is not.\n\
   /swarm charter | frame     The charter before this instance or of its epoch; the epoch's frame.\n\
-  /swarm accept | decline    Answer the charter: accept asks this instance's soul first. accept confirm joins after the soul was unsure; accept unjudged joins where a native model was asked and gave no usable verdict.\n\
+  /swarm accept | decline    Answer the charter: accept joins what this instance's soul allowed, and asks the soul where no judgment is in. accept confirm joins after the soul was unsure; accept unjudged joins where a native model was asked and gave no usable verdict.\n\
   /swarm start               Begin the epoch with the machines that accepted.\n\
   /swarm pause | resume      The leader: the epoch's work. A member: this instance's own swarm turns, which gives its consoles back.\n\
   /swarm leave [<reason>]    A member leaves the epoch.\n\

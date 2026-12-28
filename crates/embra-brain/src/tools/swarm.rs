@@ -841,7 +841,7 @@ mod tests {
         assert_eq!(sent[0], invented);
         assert_eq!(
             sent[1],
-            format!("[Written by boreas's embraOS, not by its intelligence] The turn that wrote the text below ran no tool. The text below cites a call id that no tool call of this instance's session has, and that stood in nothing its intelligence was sent: call_x7k2m9qd. What it says of the id rests on no read embraOS has on record.\n\n{invented}")
+            format!("[Written by boreas's embraOS, not by its intelligence] The turn that wrote the text below ran no tool. The text below cites a call id that no tool call of this instance's session has, and that its intelligence was the first to write: call_x7k2m9qd. What it says of the id rests on no read embraOS has on record.\n\n{invented}")
         );
         assert_eq!((sent[2].as_str(), sent[3].as_str()), ("The limit is 37 (call_a1b2c3d4).", "The limit is 37."));
 

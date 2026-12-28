@@ -222,8 +222,8 @@ impl Calls {
         self.ran_no_tool
     }
 
-    /// The ids `text` cites that no call has and nothing sent holds, each
-    /// once, in the order they stand.
+    /// The ids `text` cites that no call has and that the intelligence was
+    /// the first to write, each once, in the order they stand.
     pub(crate) fn unknown_in(&self, text: &str) -> Vec<String> {
         let mut found: Vec<String> = Vec::new();
         for word in self.cited(text) {
@@ -257,7 +257,7 @@ pub(crate) fn note(unknown: &[String], ran_no_tool: bool) -> Option<String> {
     };
     let (count, ids) = if unknown.len() == 1 { ("a call id".to_string(), "id") } else { (format!("{} call ids", unknown.len()), "ids") };
     let ran = if ran_no_tool { "The turn that wrote the text below ran no tool. " } else { "" };
-    Some(format!("{ran}The text below cites {count} that no tool call of this instance's session has, and that stood in nothing its intelligence was sent: {named}{more}. What it says of the {ids} rests on no read embraOS has on record."))
+    Some(format!("{ran}The text below cites {count} that no tool call of this instance's session has, and that its intelligence was the first to write: {named}{more}. What it says of the {ids} rests on no read embraOS has on record."))
 }
 
 #[cfg(test)]
@@ -286,8 +286,8 @@ mod tests {
 
     /// A report that cites the id of a call the turn made, of a call an
     /// earlier turn made and of a call a member's message named is left
-    /// alone. One that cites an id no call has and nothing sent holds is
-    /// named, each such id once.
+    /// alone. One that cites an id no call has, and that nobody wrote to
+    /// the instance before it, is named, each such id once.
     #[test]
     fn an_id_no_call_has_is_named_and_a_real_or_a_quoted_one_is_not() {
         let own = vec![ApiMessage::assistant_blocks(vec![Block::Text("Reading berth.rs.".into()), call("call_e5f6g7h8")]), ApiMessage::user_tool_results(vec![answer("call_e5f6g7h8", "pub const BERTH_LIMIT: u32 = 90;")])];
@@ -434,7 +434,7 @@ mod tests {
     fn the_note_names_the_ids_and_says_when_no_tool_ran() {
         assert_eq!(note(&[], true), None);
         let one = note(&["call_x7k2m9qd".to_string()], false).unwrap();
-        assert_eq!(one, "The text below cites a call id that no tool call of this instance's session has, and that stood in nothing its intelligence was sent: call_x7k2m9qd. What it says of the id rests on no read embraOS has on record.");
+        assert_eq!(one, "The text below cites a call id that no tool call of this instance's session has, and that its intelligence was the first to write: call_x7k2m9qd. What it says of the id rests on no read embraOS has on record.");
         let ids: Vec<String> = (0..11).map(|n| format!("call_a1b2c3d{n:x}")).collect();
         let many = note(&ids, true).unwrap();
         assert!(many.starts_with("The turn that wrote the text below ran no tool. The text below cites 11 call ids that"), "{many}");

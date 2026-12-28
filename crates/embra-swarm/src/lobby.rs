@@ -825,8 +825,8 @@ impl Lobby {
 
     /// Where this instance forms an epoch: its own soul's judgment of the
     /// charter, the note while its operator decides, then the one its
-    /// acceptance carries. None while the soul is being asked, and where it
-    /// forms nothing.
+    /// acceptance carries. None before the first judgment and where it forms
+    /// nothing; a clearance without a verdict while the soul is asked again.
     pub fn judgment(&self) -> Option<Clearance> {
         self.draft.as_ref().and_then(|draft| draft.judgment.clone())
     }

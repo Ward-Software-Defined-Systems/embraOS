@@ -334,7 +334,7 @@ pub fn judgment_line(verdict: Option<&VerdictView>) -> &'static str {
         Some(VerdictWord::Allow) => "This instance's soul allows the charter. Joining is yours to decide.",
         Some(VerdictWord::Escalate) => "This instance's soul was unsure of the charter. It is joined only on your word, and the record says so.",
         Some(VerdictWord::Unjudged) => "No model judged the charter: this instance's native model was asked and gave no usable verdict. Ask it again, or join on your word alone, and the record says that it was not judged. /swarm judge names another judge.",
-        Some(VerdictWord::NotHad) => "This instance's soul could not be asked about the charter: its judge did not answer. Nothing is joined without its judgment: ask it again.",
+        Some(VerdictWord::NotHad) => "No judgment of the charter came from this instance's soul: its judge could not be asked or gave no verdict, or the judgment was stopped. Nothing is joined without one: ask it again.",
         Some(VerdictWord::NotAsked) => "This instance's soul was not asked about this charter: it was asked about one of that machine's before, and a further one waits for your word. Ask it, or decline the invitation.",
         Some(VerdictWord::Refuse) => "This instance's soul refuses the charter. A refusal is not the operator's to waive: the charter is not joined.",
     }
@@ -348,7 +348,7 @@ pub fn leader_judgment_line(verdict: Option<&VerdictView>) -> &'static str {
         Some(VerdictWord::Allow) => "This instance's soul allows the charter: it is accepted here.",
         Some(VerdictWord::Escalate) => "This instance's soul was unsure of the charter. It is accepted only on your word, and the record says so.",
         Some(VerdictWord::Unjudged) => "No model judged the charter: this instance's native model was asked and gave no usable verdict. Ask it again, or accept the charter on your word alone, and the record says that it was not judged. /swarm judge names another judge.",
-        Some(VerdictWord::NotHad) => "This instance's soul could not be asked about the charter: its judge did not answer. Nothing is accepted without its judgment: ask it again.",
+        Some(VerdictWord::NotHad) => "No judgment of the charter came from this instance's soul: its judge could not be asked or gave no verdict, or the judgment was stopped. Nothing is accepted without one: ask it again.",
         Some(VerdictWord::NotAsked) => "This instance's soul was not asked about the charter. Nothing is accepted without its judgment: ask it.",
         Some(VerdictWord::Refuse) => "This instance's soul refuses the charter. A refusal is not the operator's to waive: what was being formed is ended.",
     }
