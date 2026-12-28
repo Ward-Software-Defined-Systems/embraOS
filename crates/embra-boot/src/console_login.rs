@@ -61,6 +61,16 @@ impl Idle {
         }
     }
 
+    /// Whether a console stays open for longer under this one than under
+    /// the other. Never is longer than any time.
+    pub fn longer_than(self, other: Idle) -> bool {
+        match (self, other) {
+            (Idle::After(this), Idle::After(other)) => this > other,
+            (Idle::Never, Idle::After(_)) => true,
+            (_, Idle::Never) => false,
+        }
+    }
+
     /// The time, or none for never.
     pub fn duration(self) -> Option<Duration> {
         match self {

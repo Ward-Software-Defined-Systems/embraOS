@@ -179,6 +179,7 @@ async fn lock_writes_the_stamp_only_where_a_passphrase_is_set_and_lock_after_set
     flow.command("/lock", "after 5", &tx).await;
     assert!(matches!(login.standing(), Standing::Set { idle: Idle::After(5), .. }));
     flow.command("/lock", "after never", &tx).await;
+    assert!(flow.take(&message(PASS), &tx).await, "a longer time asks for the passphrase");
     assert!(matches!(login.standing(), Standing::Set { idle: Idle::Never, .. }));
     let _ = drain(&mut rx);
     for bad in ["after 0", "after", "after -3", "after soon", "now please"] {
@@ -188,6 +189,36 @@ async fn lock_writes_the_stamp_only_where_a_passphrase_is_set_and_lock_after_set
     assert!(matches!(login.standing(), Standing::Set { idle: Idle::Never, .. }), "nothing changed");
     flow.command("/login", "set now", &tx).await;
     assert!(matches!(&drain(&mut rx)[..], [Seen::Said(t)] if t.starts_with("Usage:")), "a passphrase is never an argument");
+}
+
+/// Who sits at a console that is open may shorten the time after which it
+/// locks. A longer time, or never, leaves the console open for the next
+/// one who comes by, so it is asked for as a change of the passphrase is.
+#[tokio::test]
+async fn a_longer_idle_time_asks_for_the_passphrase_and_a_shorter_one_does_not() {
+    let (login, _root) = scratch("longer");
+    let flow = Flow::of(login.clone());
+    let (tx, mut rx) = mpsc::channel(64);
+    login.set(PASS, Idle::After(30)).await.unwrap();
+    for (args, before, wanted) in [("after 31", 30, Idle::After(31)), ("after never", 31, Idle::Never)] {
+        // A wrong one changes nothing.
+        flow.command("/lock", args, &tx).await;
+        assert_eq!(drain(&mut rx), [secret(CURRENT_PROMPT)], "{args}");
+        assert!(flow.take(&message("not the one"), &tx).await);
+        assert_eq!(drain(&mut rx), [Seen::Said(WRONG.to_string())]);
+        assert_eq!(login.standing().idle(), Some(Idle::After(before)), "{args}");
+        // The right one does.
+        flow.command("/lock", args, &tx).await;
+        assert!(flow.take(&message(PASS), &tx).await);
+        assert_eq!(drain(&mut rx), [secret(CURRENT_PROMPT), Seen::Said(format!("The consoles lock {}.", idle_words(wanted)))]);
+        assert_eq!(login.standing().idle(), Some(wanted));
+    }
+    // From never any number of minutes is shorter, and so is the same again.
+    for minutes in [600, 600, 5] {
+        flow.command("/lock", &format!("after {minutes}"), &tx).await;
+        assert_eq!(drain(&mut rx), [Seen::Said(format!("The consoles lock {}.", idle_words(Idle::After(minutes))))]);
+        assert_eq!(login.standing().idle(), Some(Idle::After(minutes)));
+    }
 }
 
 #[tokio::test]

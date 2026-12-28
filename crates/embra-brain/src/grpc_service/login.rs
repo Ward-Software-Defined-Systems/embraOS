@@ -43,7 +43,8 @@ pub(crate) const LATER: &str = "Ask me at the next boot";
 pub(crate) const NEW_PROMPT: &str = "The console passphrase: at least 8 characters, not beginning with /. An empty answer goes back.";
 /// The prompt that asks for it again.
 pub(crate) const AGAIN_PROMPT: &str = "The same passphrase again:";
-/// The current passphrase's prompt, before a change or turning it off.
+/// The current passphrase's prompt, before a change, a longer idle time or
+/// turning it off.
 pub(crate) const CURRENT_PROMPT: &str = "The current console passphrase:";
 
 const DIFFER: &str = "The two passphrases differ: nothing was set. Type it again.";
@@ -100,14 +101,24 @@ enum Step {
     New { first_boot: bool, change: Option<Idle> },
     /// The same again.
     Again { first_boot: bool, change: Option<Idle>, first: String },
-    /// The current passphrase, before a change or turning the login off.
+    /// The current passphrase, before a change, a longer idle time or
+    /// turning the login off.
     Current { then: Then },
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Then {
     Change,
+    Longer(Idle),
     Off,
+}
+
+/// The idle time of the passphrase that is set, and what the console is told.
+async fn set_idle(login: &Login, idle: Idle, tx: &Tx) {
+    match login.set_idle(idle) {
+        Ok(()) => say(tx, format!("The consoles lock {}.", idle_words(idle)), SystemMessageType::Info).await,
+        Err(why) => say(tx, format!("Not changed: {why}."), SystemMessageType::Error).await,
+    }
 }
 
 /// One answer to the question that stands: what the console is told and
@@ -202,6 +213,10 @@ async fn answer(step: Step, text: &str, login: &Login, tx: &Tx) -> Step {
                     let idle = login.standing().idle().unwrap_or(Idle::After(DEFAULT_IDLE_MINUTES));
                     ask_secret(tx, NEW_PROMPT).await;
                     Step::New { first_boot: false, change: Some(idle) }
+                }
+                Then::Longer(idle) => {
+                    set_idle(login, idle, tx).await;
+                    Step::Idle
                 }
                 Then::Off => {
                     match login.turn_off() {
@@ -351,13 +366,16 @@ impl Flow {
                     "never" => Some(Idle::Never),
                     minutes => minutes.parse::<u32>().ok().filter(|m| *m > 0).map(Idle::After),
                 };
-                match idle {
-                    None => say(tx, "Usage: /lock after <minutes>|never. The minutes are a whole number, one or more.".to_string(), SystemMessageType::Error).await,
-                    Some(_) if !set => say(tx, format!("Nothing to change: {}.", summary(&standing)), SystemMessageType::Info).await,
-                    Some(idle) => match self.login.set_idle(idle) {
-                        Ok(()) => say(tx, format!("The consoles lock {}.", idle_words(idle)), SystemMessageType::Info).await,
-                        Err(why) => say(tx, format!("Not changed: {why}."), SystemMessageType::Error).await,
-                    },
+                match (idle, standing.idle()) {
+                    (None, _) => say(tx, "Usage: /lock after <minutes>|never. The minutes are a whole number, one or more.".to_string(), SystemMessageType::Error).await,
+                    (Some(_), None) => say(tx, format!("Nothing to change: {}.", summary(&standing)), SystemMessageType::Info).await,
+                    // Whoever finds an open console may close it sooner, and
+                    // not keep it open for longer.
+                    (Some(idle), Some(now)) if idle.longer_than(now) => {
+                        ask_secret(tx, CURRENT_PROMPT).await;
+                        *self.step.lock().await = Step::Current { then: Then::Longer(idle) };
+                    }
+                    (Some(idle), Some(_)) => set_idle(&self.login, idle, tx).await,
                 }
             }
             ("/login", _) => say(tx, "Usage: /login [set|passphrase|off]. A passphrase is asked for, never typed after the command.".to_string(), SystemMessageType::Error).await,
