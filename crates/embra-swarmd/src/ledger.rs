@@ -557,13 +557,15 @@ fn majority(epoch: &Epoch) -> usize {
 }
 
 /// The peer a machine of the epoch is to be in the database: known by its
-/// CA certificate, read at the places it was reached at, served while it
-/// is a member, and read either way (what a machine wrote before it was
-/// removed is still its record). The collections of other epochs it
-/// shares with this machine stay as they are.
+/// CA certificate, read at the places it was reached at, and served and
+/// read while it is a member. What a machine wrote before it was removed is
+/// still its record: the members that read it hand it to each other.
+/// Nothing says of a later one that it is later, so its database is read no
+/// more. The collections of other epochs it shares with this machine stay
+/// as they are.
 pub fn peer_wanted(machine: &Machine, member: bool, collection: &str, port: u16, held: Option<&Peer>) -> PeerWanted {
     let mut shares: BTreeMap<String, (bool, bool)> = held.map(|peer| peer.shares.iter().map(|(name, (serve, pull, _))| (name.clone(), (*serve, *pull))).collect()).unwrap_or_default();
-    shares.insert(collection.to_string(), (member, true));
+    shares.insert(collection.to_string(), (member, member));
     let mut addresses = addresses_of(&machine.reach, port);
     // A place it was read at before and is not reached at now is kept
     // behind the others: the member may be back there.
@@ -576,14 +578,19 @@ pub fn peer_wanted(machine: &Machine, member: bool, collection: &str, port: u16,
 }
 
 /// The peers this machine's database is to have for the epoch, each by its
-/// name: every other machine of the charter that was reached somewhere
-/// and is not held so already. This machine's own is none of them.
+/// name: every other member that was reached somewhere, and a machine that
+/// is one no more and is held as a peer, where it is not held so already.
+/// This machine's own is none of them.
 pub fn peers_wanted(me: usize, members: u32, machines: &[Machine], collection: &str, port: u16, held: &[Peer]) -> Vec<(String, PeerWanted)> {
     let mut wanted = Vec::new();
     for (machine, of) in machines.iter().enumerate().filter(|(machine, _)| *machine != me) {
         let name = peer_name(&of.ca_certificate);
         let has = held.iter().find(|peer| peer.name == name);
-        let peer = peer_wanted(of, machine < 32 && members & (1 << machine) != 0, collection, port, has);
+        let member = machine < 32 && members & (1 << machine) != 0;
+        if !member && has.is_none() {
+            continue;
+        }
+        let peer = peer_wanted(of, member, collection, port, has);
         if !peer.addresses.is_empty() && !has.is_some_and(|has| peer_is(has, &peer, &of.ca_certificate)) {
             wanted.push((name, peer));
         }
@@ -1251,12 +1258,21 @@ impl<D: Db> Worker<D> {
             }
             self.mirror.pop_front();
         }
-        // The epoch's seal, in this machine's own database or in a
-        // member's: the protocol is shown what it says of the end. A
-        // machine whose logs say the end needs no such word; one that was
-        // away while the epoch ended and was put away has no other.
-        let seen = replica.sealed.as_ref().or(replica.sealing.as_ref()).or_else(|| peers.iter().find_map(|peer| peer.shares.get(collection)?.2.as_ref()?.sealed.as_ref()));
-        if let Some(statement) = seen.and_then(|seal| statement_of(&seal.statement)) {
+        // The epoch's seal, in this machine's own database and in each
+        // member's: the protocol is shown what they say of the end, each
+        // statement once, so that one it refuses hides no other. A machine
+        // whose logs say the end needs no such word; one that was away
+        // while the epoch ended and was put away has no other.
+        let own = replica.sealed.as_ref().or(replica.sealing.as_ref());
+        let members = epoch.machines.iter().enumerate().filter(|(machine, _)| *machine != epoch.me && is_member(epoch, *machine));
+        let theirs = members.filter_map(|(_, machine)| link_of(machine, collection, &peers)?.sealed.as_ref());
+        let mut shown: Vec<LedgerStatement> = Vec::new();
+        for statement in own.into_iter().chain(theirs).filter_map(|seal| statement_of(&seal.statement)) {
+            if !shown.contains(&statement) {
+                shown.push(statement);
+            }
+        }
+        for statement in shown {
             let _ = self.out.send(Said::Sealed(statement)).await;
         }
         self.replica = Some(replica);
@@ -1957,10 +1973,10 @@ mod tests {
             shares: BTreeMap::from([("epoch_bb".to_string(), (true, false, None)), ("epoch_aa".to_string(), (true, true, Some(Link::default())))]),
         };
         let removed = peer_wanted(&machine, false, "epoch_aa", 3348, Some(&held));
-        assert_eq!(removed.shares, BTreeMap::from([("epoch_aa".to_string(), (false, true)), ("epoch_bb".to_string(), (true, false))]), "served no longer, read still; the other epoch's as it was");
+        assert_eq!(removed.shares, BTreeMap::from([("epoch_aa".to_string(), (false, false)), ("epoch_bb".to_string(), (true, false))]), "neither served nor read; the other epoch's as it was");
         assert_eq!(removed.addresses, ["192.0.2.7:3348", "192.0.2.9:3348"], "where it is reached now first, where it was read before behind");
         assert!(!peer_is(&held, &removed, &machine.ca_certificate), "the peer is put again");
-        let same = Peer { addresses: removed.addresses.clone(), shares: BTreeMap::from([("epoch_bb".to_string(), (true, false, None)), ("epoch_aa".to_string(), (false, true, None))]), ..held.clone() };
+        let same = Peer { addresses: removed.addresses.clone(), shares: BTreeMap::from([("epoch_bb".to_string(), (true, false, None)), ("epoch_aa".to_string(), (false, false, None))]), ..held.clone() };
         assert!(peer_is(&same, &removed, &machine.ca_certificate), "what the database holds is what is wanted: nothing is put");
         assert!(!peer_is(&Peer { anchor: "00".repeat(32), ..same.clone() }, &removed, &machine.ca_certificate), "another certificate under the name");
         assert!(!peer_is(&Peer { addresses: vec!["192.0.2.7:3348".to_string()], ..same.clone() }, &removed, &machine.ca_certificate), "other places alone");
@@ -1973,7 +1989,7 @@ mod tests {
         assert_eq!(all.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>(), [peer_name(&machines[0].ca_certificate), peer_name(&machines[2].ca_certificate)], "not itself, and not a machine that was reached nowhere");
         assert_eq!(all[0].1, peer_wanted(&machines[0], true, "epoch_aa", 3348, None));
         assert_eq!(all[1].1.shares["epoch_aa"], (true, true));
-        assert_eq!(peers_wanted(1, 0b0001, &machines, "epoch_aa", 3348, &[])[1].1.shares["epoch_aa"], (false, true), "a machine that is no member any more");
+        assert_eq!(peers_wanted(1, 0b0001, &machines, "epoch_aa", 3348, &[]).len(), 1, "a machine that is no member is made no peer");
         let as_held = |(name, wanted): &(String, PeerWanted), machine: &Machine| Peer {
             name: name.clone(),
             anchor: hex(ring::digest::digest(&ring::digest::SHA256, &machine.ca_certificate).as_ref()),

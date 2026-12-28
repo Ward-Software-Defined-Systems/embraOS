@@ -298,13 +298,20 @@ pub struct Closed {
     pub heads: Vec<Head>,
 }
 
+/// The machine, the start and the key a key entry vouches for. The machine
+/// joined the epoch: one the charter names that declined, or did not answer,
+/// has no word in its ledger.
 fn key_of(sealed: &Sealed, trust: &dyn Trust, key: &Envelope) -> Result<(usize, u64, Vec<u8>), String> {
     let entry = Entry::read(key.clone()).map_err(|_| "its key entry does not read".to_string())?;
     if entry.body.kind != frame::KEY {
         return Err("its key entry is no start's key".to_string());
     }
     let public = chain::start_key(sealed, trust, &entry).ok_or("its key entry is not vouched for by a certificate of a machine of this epoch")?;
-    Ok((entry.body.author as usize, entry.body.start_id, public))
+    let author = entry.body.author as usize;
+    if !sealed.is_member(author) {
+        return Err("its author did not join this epoch".to_string());
+    }
+    Ok((author, entry.body.start_id, public))
 }
 
 /// Reads a sealed ledger's statement with the charter alone: the `declare`

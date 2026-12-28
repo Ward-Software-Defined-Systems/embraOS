@@ -495,8 +495,10 @@ impl Member {
     /// kept the statement (`kept`).
     ///
     /// It is refused when this machine's logs say that `declare` is not
-    /// in effect: the lead passed at a place before it, or another entry
-    /// is held at its place.
+    /// in effect (the lead passed at a place before it, or another entry
+    /// is held at its place), and when its author was removed. It is not
+    /// taken while a majority of the members is heard: their logs say the
+    /// end, or there is none.
     ///
     /// `Ok(true)`: the epoch is over on this machine from here on.
     pub fn end_by_statement(&mut self, statement: &LedgerStatement, kept: bool, now: Time, out: &mut Vec<Out>) -> Result<bool, String> {
@@ -513,11 +515,21 @@ impl Member {
         if self.logs[closed.author].get(closed.seq).is_some_and(|held| held.hash != closed.hash) {
             return Err("this machine holds another entry at that place of its author's log".to_string());
         }
+        let view = self.view();
+        if !view.is_member(closed.author) {
+            return Err("its author is no member of this epoch any more".to_string());
+        }
+        let told = (0..self.n()).filter(|member| view.is_member(*member) && self.hears(*member, now)).count() >= view.majority();
         let Some(side) = &mut self.ledger else { return Ok(false) };
         let own = side.seen.own.as_ref().and_then(|own| own.seal.as_ref()) == Some(&closed.heads);
-        let since = *side.shown_since.get_or_insert(now);
-        if !own && !kept && now.since(since) < FAILOVER_AFTER_MS {
-            return Ok(false);
+        if !own && !kept {
+            if told {
+                side.shown_since = None;
+                return Ok(false);
+            }
+            if now.since(*side.shown_since.get_or_insert(now)) < FAILOVER_AFTER_MS {
+                return Ok(false);
+            }
         }
         let outcome = closed.outcome;
         side.ended_by = Some((closed, statement.clone()));

@@ -4474,6 +4474,92 @@ mod ledgers {
         assert_eq!(world.ledger(3).labels, vec![ledger::REMOVED.to_string()]);
     }
 
+    /// A `declare` of `author`'s for `term`, signed with the key of its
+    /// start, as a sealed ledger would carry it; `reader` holds its log.
+    fn stray_end(world: &World, reader: usize, author: usize, term: u64) -> LedgerStatement {
+        let key = world.member(reader).entry(author, 1).unwrap().envelope.clone();
+        let mut body = crate::proto::EnvelopeBody::decode(key.body.as_slice()).unwrap();
+        let mut seed = [0u8; 32];
+        seed[..8].copy_from_slice(&body.start_id.to_le_bytes());
+        seed[8..16].copy_from_slice(&world.seed.to_le_bytes());
+        (body.kind, body.term, body.seq) = (frame::DECLARE.to_string(), term, 99);
+        body.payload = ledger::declare_with(Outcome::Broken, "its own words", &[ledger_head(author, 1)]).encode_to_vec();
+        let body = body.encode_to_vec();
+        let declare = crate::proto::Envelope { signature: BusKey::from_seed(&seed).sign(crate::wire::CTX_ENTRY, &body), body };
+        LedgerStatement { epoch_id: world.sealed.view.epoch.0.to_vec(), declare: Some(declare), key: Some(key) }
+    }
+
+    /// A machine the charter names and that did not join the epoch has no
+    /// word in its ledger: none of the epoch's end, and none of a stream.
+    #[test]
+    fn a_machine_that_did_not_join_has_no_word_in_the_ledger() {
+        let mut world = world(73, 4);
+        written(&mut world, &[1, 1, 1, 1]);
+        let term = (1..=4).find(|term| world.sealed.view.leader_of(*term) == 3).unwrap();
+        let statement = stray_end(&world, 1, 3, term);
+        let key = world.member(1).entry(3, 1).unwrap().clone();
+        let mut seed = [0u8; 32];
+        seed[..8].copy_from_slice(&key.body.start_id.to_le_bytes());
+        seed[8..16].copy_from_slice(&world.seed.to_le_bytes());
+        let binding = ledger::bind(&key, &BusKey::from_seed(&seed), &[7; 32]);
+        assert!(ledger::read_statement(&world.sealed, &FakeTrust, &statement).is_ok() && ledger::read_binding(&world.sealed, &FakeTrust, &binding).is_ok(), "a member's");
+        let mut declined = world.sealed.clone();
+        declined.answers[3].as_mut().unwrap().accepted = false;
+        let mut silent = world.sealed.clone();
+        silent.answers[3] = None;
+        for sealed in [declined, silent] {
+            assert_eq!(ledger::read_statement(&sealed, &FakeTrust, &statement).unwrap_err(), "its author did not join this epoch");
+            assert_eq!(ledger::read_binding(&sealed, &FakeTrust, &binding).unwrap_err(), "its author did not join this epoch");
+        }
+    }
+
+    /// A machine the leader removed ends no epoch: its database can show a
+    /// seal of its own making, and the statement in it names a term that it
+    /// could have led.
+    #[test]
+    fn a_statement_of_a_machine_that_was_removed_ends_nothing() {
+        let mut world = world(71, 4);
+        written(&mut world, &[1, 1, 1, 1]);
+        world.with(0, |member, _, _| member.expel(3, "the operator's word")).unwrap();
+        assert!(world.run_until(10_000, |world| (0..3).all(|node| !world.member(node).state().current().is_member(3))), "the removal is settled");
+        let term = (1..=4).find(|term| world.sealed.view.leader_of(*term) == 3).unwrap();
+        let statement = stray_end(&world, 1, 3, term);
+        assert!(ledger::read_statement(&world.sealed, &FakeTrust, &statement).is_ok(), "the charter alone does not know of the removal");
+        for (node, kept) in [(1, false), (1, true), (0, false)] {
+            let now = world.time();
+            assert_eq!(world.with(node, |member, _, outs| member.end_by_statement(&statement, kept, now, outs)).unwrap_err(), "its author is no member of this epoch any more");
+        }
+        assert!((0..3).all(|node| world.member(node).state().ended().is_none()));
+    }
+
+    /// While a majority of the members is heard, their logs say the end: a
+    /// statement one of them made alone is not taken, however long it is
+    /// shown, by the leader or by another. It is what a machine has that
+    /// hears nobody.
+    #[test]
+    fn a_statement_is_taken_by_a_machine_that_does_not_hear_the_members() {
+        let mut world = world(72, 4);
+        written(&mut world, &[1, 1, 1, 1]);
+        let term = (2..=4).find(|term| world.sealed.view.leader_of(*term) == 3).unwrap();
+        let statement = stray_end(&world, 1, 3, term);
+        let shown = |world: &mut World, node: usize| {
+            let now = world.time();
+            world.with(node, |member, _, outs| member.end_by_statement(&statement, false, now, outs))
+        };
+        for _ in 0..(3 * FAILOVER_AFTER_MS / 1_000) {
+            assert_eq!((shown(&mut world, 0), shown(&mut world, 1)), (Ok(false), Ok(false)));
+            world.run(1_000);
+        }
+        assert!((0..4).all(|node| world.member(node).state().ended().is_none()));
+        // Alone, it waits from then on, and takes it.
+        world.isolate(1);
+        world.run(HEARD_WITHIN_MS + 500);
+        assert_eq!(shown(&mut world, 1), Ok(false), "the wait begins when nobody is heard");
+        world.run(FAILOVER_AFTER_MS + 100);
+        assert_eq!(shown(&mut world, 1), Ok(true));
+        assert_eq!(world.member(1).state().ended(), Some(Outcome::Broken));
+    }
+
     /// What a sealed ledger says of its end is read with the charter
     /// alone, and so is a member's word that a stream is its own. Neither
     /// reads when it was changed, is of another machine, or is a

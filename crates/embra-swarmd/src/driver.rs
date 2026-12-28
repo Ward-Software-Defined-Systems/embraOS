@@ -401,8 +401,8 @@ struct Driver {
     #[expect(clippy::type_complexity, reason = "the epoch's id, its members and their places, as they were last told")]
     ledger_told: Option<Option<(Vec<u8>, u32, Vec<Vec<Endpoint>>)>>,
     ledger_looked: Instant,
-    /// Why a sealed ledger's statement was last refused, said once.
-    ledger_refused: Option<String>,
+    /// Why sealed ledgers' statements were refused: each reason is said once.
+    ledger_refused: Vec<String>,
 }
 
 /// How often the ledger's keeper is told the epoch anew when it changed.
@@ -596,7 +596,10 @@ impl Driver {
                     }
                 }
                 Do::Persist { author, seq, envelope } => self.store(StoreCmd::Append { author, seq, envelope }),
-                Do::Seal(sealed) => self.store(StoreCmd::Seal(sealed)),
+                Do::Seal(sealed) => {
+                    self.ledger_refused.clear();
+                    self.store(StoreCmd::Seal(sealed));
+                }
                 Do::SealAgain { sealed, from } => self.store(StoreCmd::SealAgain { sealed, from }),
                 Do::Whole => self.store(StoreCmd::Whole),
                 Do::Keep(pending) => self.store(StoreCmd::Keep(pending)),
@@ -716,9 +719,9 @@ impl Driver {
     fn ledger_sealed(&mut self, statement: embra_swarm::proto::LedgerStatement) {
         match self.with_node(|node, now, wall, outs| node.ledger_sealed(&statement, now, wall, outs)) {
             Some(Ok(true)) => tracing::info!("the epoch's end is taken from its sealed ledger: no log of this machine said it"),
-            Some(Err(why)) if self.ledger_refused.as_deref() != Some(why.as_str()) => {
+            Some(Err(why)) if self.ledger_refused.len() < embra_swarm::MAX_MEMBERS && !self.ledger_refused.contains(&why) => {
                 tracing::warn!("a sealed ledger's statement of the epoch's end is not taken: {why}");
-                self.ledger_refused = Some(why);
+                self.ledger_refused.push(why);
             }
             _ => {}
         }
@@ -1379,7 +1382,7 @@ pub async fn run(sources: Sources) -> anyhow::Result<()> {
         ledger,
         ledger_told: None,
         ledger_looked: Instant::now(),
-        ledger_refused: None,
+        ledger_refused: Vec::new(),
     };
     let mut tick = tokio::time::interval(Duration::from_millis(TICK_MS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
