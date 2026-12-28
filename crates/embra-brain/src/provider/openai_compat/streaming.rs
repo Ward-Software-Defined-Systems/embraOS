@@ -1913,7 +1913,7 @@ mod tests {
     #[tokio::test]
     async fn a_visible_text_that_is_the_rest_of_the_reasoning_is_reasoning_in_a_reply_that_calls_a_tool() {
         let reasoning = "The message ends with the tag `";
-        let pieces = ["`", ", and after it", " the call begins again. I should read the file."];
+        let pieces = ["`", ", and after it the call begins again, with its last", " line cut off. I should read the file."];
         for shown in [true, false] {
             let events = drive_fake_with_options(&reply_frames(reasoning, &pieces, true), "test-model", shown).await;
             assert!(text_deltas(&events).is_empty(), "none of it is the reply's text: {events:?}");
@@ -1926,9 +1926,10 @@ mod tests {
                 }
                 other => panic!("the reasoning and the call, and no text: {other:?}"),
             }
-            // The cut is read once three characters are here: the first
-            // two pieces go on together, the third as it arrives.
-            let expected: Vec<&str> = if shown { vec![reasoning, "`, and after it", pieces[2]] } else { Vec::new() };
+            // The cut is read once 48 characters are here, since the text
+            // begins with a mark that could be its own: the first two
+            // pieces go on together, the third as it arrives.
+            let expected: Vec<&str> = if shown { vec![reasoning, "`, and after it the call begins again, with its last", pieces[2]] } else { Vec::new() };
             assert_eq!(reasoning_deltas(&events), expected);
         }
     }
@@ -1941,7 +1942,7 @@ mod tests {
     #[tokio::test]
     async fn a_reply_that_calls_no_tool_and_holds_only_the_rest_of_its_reasoning_ends_as_spilled() {
         let reasoning = "The template closes the block with \"";
-        let pieces = ["\". So the sender's call went wrong.\n\n", "The answer: its last call was never finished."];
+        let pieces = ["\". So the sender's call went wrong, and nothing came of it.\n\n", "The answer: its last call was never finished."];
         let events = drive_fake_with_options(&reply_frames(reasoning, &pieces, false), "test-model", true).await;
         let whole = pieces.concat();
         assert_eq!(text_deltas(&events), [whole.as_str()], "shown once, whole");
