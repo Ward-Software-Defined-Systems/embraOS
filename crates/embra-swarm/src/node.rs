@@ -78,7 +78,8 @@ pub struct Stored {
     /// The end of that epoch as this machine took it from a sealed
     /// ledger's statement ([`Do::KeepEnd`]).
     pub end: Option<LedgerStatement>,
-    /// An epoch that was being formed.
+    /// An epoch that was being formed, and the last invitations that were
+    /// declined here: they are told again whatever came between.
     pub pending: Option<Pending>,
     /// The stored epoch is one this machine took back after its swarm
     /// directory was lost, from this member, and reads its own log back
@@ -443,6 +444,9 @@ impl Node {
         for epoch in &stored.put_away {
             lobby.held_before(epoch.clone());
         }
+        if let Some(pending) = &stored.pending {
+            lobby.declined_before(&pending.declined);
+        }
         let me = lobby.me();
         let mut node = Self {
             machine,
@@ -734,6 +738,7 @@ impl Node {
     /// 2026-12-17).
     pub fn new_or_in_none(machine: Machine, start: StartId, bus_seed: [u8; 32], parts: impl Fn() -> Parts, stored: Stored, now: Time, wall_ms: u64) -> Result<Made, String> {
         let mut held = stored.put_away.clone();
+        let declined = stored.pending.as_ref().map(|pending| Pending { declined: pending.declined.clone(), ..Pending::default() });
         let stored_epoch = stored.sealed.as_ref().and_then(|sealed| <crate::proto::Charter as prost::Message>::decode(sealed.charter.as_slice()).ok()).map(|charter| charter.epoch_id);
         let had_an_epoch = stored.sealed.is_some();
         if let Some(id) = stored_epoch.filter(|id| id.len() == 16 && !held.contains(id)) {
@@ -741,7 +746,7 @@ impl Node {
         }
         match Self::new(machine.clone(), start, bus_seed, parts(), stored, now, wall_ms) {
             Ok((node, outs)) => Ok(Made { node, outs, not_taken_up: None }),
-            Err(why) => Self::new(machine, start, bus_seed, parts(), Stored { put_away: held, ..Stored::default() }, now, wall_ms).map(|(mut node, outs)| {
+            Err(why) => Self::new(machine, start, bus_seed, parts(), Stored { put_away: held, pending: declined, ..Stored::default() }, now, wall_ms).map(|(mut node, outs)| {
                 // Said to the operator, not only logged: the epoch is still
                 // on the disk, and what takes it up or puts it away is the
                 // operator's to know.
@@ -2019,6 +2024,14 @@ mod tests {
         end: Option<LedgerStatement>,
     }
 
+    impl Disk {
+        /// What the store leaves where it is as an epoch begins and as one
+        /// is put away.
+        fn outlasts_an_epoch(&mut self) -> (Vec<Vec<u8>>, Option<Pending>) {
+            (std::mem::take(&mut self.put_away), self.pending.take())
+        }
+    }
+
     thread_local! {
         /// Whether the machines of the towns this test makes keep a ledger
         /// database beside their services.
@@ -2335,13 +2348,13 @@ mod tests {
                     }
                     Do::Seal(sealed) => {
                         let members = Sealed::read(&sealed, &FakeTrust).unwrap().view.len();
-                        let put_away = std::mem::take(&mut self.disks[machine].put_away);
-                        self.disks[machine] = Disk { sealed: Some(sealed), logs: vec![Vec::new(); members], put_away, ..Disk::default() };
+                        let (put_away, pending) = self.disks[machine].outlasts_an_epoch();
+                        self.disks[machine] = Disk { sealed: Some(sealed), logs: vec![Vec::new(); members], put_away, pending, ..Disk::default() };
                     }
                     Do::SealAgain { sealed, from } => {
                         let members = Sealed::read(&sealed, &FakeTrust).unwrap().view.len();
-                        let put_away = std::mem::take(&mut self.disks[machine].put_away);
-                        self.disks[machine] = Disk { sealed: Some(sealed), logs: vec![Vec::new(); members], taking_back: Some(from), put_away, ..Disk::default() };
+                        let (put_away, pending) = self.disks[machine].outlasts_an_epoch();
+                        self.disks[machine] = Disk { sealed: Some(sealed), logs: vec![Vec::new(); members], taking_back: Some(from), put_away, pending, ..Disk::default() };
                     }
                     Do::Whole => self.disks[machine].taking_back = None,
                     Do::Keep(pending) => self.disks[machine].pending = pending,
@@ -2350,11 +2363,11 @@ mod tests {
                     Do::Settled { term, mark } => self.disks[machine].settled = Some((term, mark)),
                     Do::Closed => {
                         // The directory stays, as the record: an epoch put away.
-                        let mut put_away = std::mem::take(&mut self.disks[machine].put_away);
+                        let (mut put_away, pending) = self.disks[machine].outlasts_an_epoch();
                         if let Some(sealed) = &self.disks[machine].sealed {
                             put_away.push(Sealed::read(sealed, &FakeTrust).unwrap().view.epoch.0.to_vec());
                         }
-                        self.disks[machine] = Disk { put_away, ..Disk::default() };
+                        self.disks[machine] = Disk { put_away, pending, ..Disk::default() };
                     }
                     Do::Deliver(delivery) => self.delivered[machine].push(delivery),
                     Do::Withdrawn(_) => {}
@@ -2524,6 +2537,47 @@ mod tests {
             assert_eq!(town.control(0, Control::Start(true)).unwrap().0, "The epoch began.");
             town
         }
+    }
+
+    /// An invitation that is declined while the machine that sent it is away
+    /// is declined still when that machine calls again, whatever came
+    /// between: an epoch with another machine, a start of the service in it,
+    /// and its end. What was kept went as the epoch began: the machine that
+    /// came back was taken as one that invites anew, and both stood at a
+    /// pairing nobody went on with until its time ran out.
+    #[test]
+    fn a_decline_outlasts_an_epoch_that_begins_after_it() {
+        let mut town = Town::new(3);
+        town.run(BEACON_EVERY_MS);
+        let allow = Clearance { verdict: SoulVerdict::Allow as i32, rationale: "Within what this soul allows.".into(), ..Clearance::default() };
+        let forms = |town: &mut Town, leader: usize, name: &str| {
+            town.control(1, Control::Open(true)).unwrap();
+            let (at_leader, at_invited) = (town.node(leader).me().0.to_vec(), town.node(1).me().0.to_vec());
+            let invite = vec![InviteWhom { whom: Some(invite_whom::Whom::Machine(at_invited.clone())) }];
+            town.control(leader, Control::Form(FormEpoch { name: name.into(), goal: "Map the archives.".into(), bound: 12, frame: None, invite })).unwrap();
+            town.control(leader, Control::Confirm(crate::proto::ConfirmCode { peer: at_invited, same: true })).unwrap();
+            town.control(1, Control::Confirm(crate::proto::ConfirmCode { peer: at_leader, same: true })).unwrap();
+            town.answer(leader, true, allow.clone()).unwrap();
+        };
+        forms(&mut town, 2, "borealis");
+        town.stop(2);
+        town.control(1, Control::Withdraw("Not this week.".into())).unwrap();
+        forms(&mut town, 0, "atlas");
+        town.answer(1, true, allow.clone()).unwrap();
+        town.control(0, Control::Start(true)).unwrap();
+        town.run(1_000);
+        town.stop(1);
+        town.start(1);
+        assert_eq!(town.phase(1), Phase::Running);
+        town.control(0, Control::Void("enough".into())).unwrap();
+        town.run(5_000);
+        town.control(1, Control::Dismiss(true)).unwrap();
+        town.start(2);
+        town.run(20_000);
+        let row = town.node(2).lobby.rows().remove(0);
+        assert_eq!(row.standing, Standing::Declined, "{row:?}");
+        assert!(row.clearance.unwrap().rationale.contains("Not this week."));
+        assert_eq!(town.phase(1), Phase::Idle);
     }
 
     /// The forming instance's watchers see its own soul's judgment of the

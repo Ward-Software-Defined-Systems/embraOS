@@ -1960,12 +1960,17 @@ impl Lobby {
         self.drop_invitation(&why, out);
     }
 
-    /// Takes up what was kept before the service was restarted. The links
-    /// are gone: the machines are called again.
-    pub fn resume(&mut self, pending: &Pending, now: Time) -> Result<(), String> {
-        for declined in &pending.declined {
+    /// The invitations that were declined here before the service was
+    /// restarted: a machine that was away then calls again for its own.
+    pub fn declined_before(&mut self, declined: &[DeclinedInvitation]) {
+        for declined in declined {
             self.keep_decline(KeyFp::from_slice(&declined.machine).map(|machine| Decline { machine, invite_id: declined.invite_id.clone(), answer: declined.answer.clone(), why: declined.why.clone() }));
         }
+    }
+
+    /// Takes up what was being formed before the service was restarted. The
+    /// links are gone: the machines are called again.
+    pub fn resume(&mut self, pending: &Pending, now: Time) -> Result<(), String> {
         if pending.charter.is_empty() {
             return Ok(());
         }
@@ -3352,7 +3357,9 @@ mod tests {
             room.down[0] = true;
             let restart = |room: &mut Room, start: u64| {
                 let (mut lobby, bus) = Room::lobby_of(1, start);
-                lobby.resume(room.kept[1].as_ref().unwrap(), room.time()).unwrap();
+                let kept = room.kept[1].as_ref().unwrap();
+                lobby.declined_before(&kept.declined);
+                lobby.resume(kept, room.time()).unwrap();
                 (room.lobbies[1], room.bus[1]) = (lobby, bus);
             };
             // Restarted before it declines, and after it.

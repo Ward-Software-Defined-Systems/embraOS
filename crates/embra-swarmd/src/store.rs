@@ -10,7 +10,8 @@
 //!                               read back into it (hex, then the member that handed it); absent for
 //!                               none. `current` is written in its place once that log is whole: an
 //!                               older release that starts in between sees no epoch
-//!   pending                     an epoch that is being formed (`Pending`); absent for none
+//!   pending                     an epoch that is being formed, and the last invitations that were
+//!                               declined (`Pending`); absent for none
 //!   <epoch hex>/
 //!     charter                   the sealed charter, written once
 //!     log/<member>.log          records: a length in four bytes, then the entry; append only
@@ -250,7 +251,8 @@ impl Store {
     }
 
     /// The epoch begins: its sealed charter is this machine's epoch from
-    /// here on, and what was kept of forming it is not needed any more.
+    /// here on. What was kept of forming it is gone already, by the
+    /// lobby's word ([`Self::keep`]); the declines stay.
     /// An epoch begins once in its directory: one that was here before (it
     /// was put away) is not written over by another charter under its id,
     /// whose entries would go behind the old ones in the same files. The
@@ -268,7 +270,6 @@ impl Store {
         fs::DirBuilder::new().recursive(true).mode(0o700).create(dir.join("log"))?;
         write_whole(&dir.join("charter"), &sealed.encode_to_vec())?;
         write_whole(&self.root.join("current"), format!("{name}\n").as_bytes())?;
-        remove_if_there(&self.root.join("pending"))?;
         self.logs = (0..charter.members.len()).map(|_| None).collect();
         self.ends = (0..charter.members.len()).map(|_| Vec::new()).collect();
         self.inbox = None;
@@ -484,7 +485,7 @@ fn free_bytes(path: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use embra_swarm::proto::{Endpoint, Member};
+    use embra_swarm::proto::{DeclinedInvitation, Endpoint, Member};
 
     fn scratch(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("embra-swarmd-store-{tag}-{}", std::process::id()));
@@ -801,7 +802,8 @@ mod tests {
     }
 
     /// What is kept of an epoch that is being formed is there at the next
-    /// start and gone once the epoch began or was dropped. An epoch that
+    /// start and gone once the epoch was dropped, or began: the declines
+    /// that are kept with it stay. An epoch that
     /// was put away is no longer this machine's, and its directory stays.
     #[test]
     fn what_is_being_formed_is_kept_until_it_began_and_an_epoch_until_it_is_put_away() {
@@ -816,14 +818,16 @@ mod tests {
         store.keep(None).unwrap();
         assert!(Store::open(&root).unwrap().1.pending.is_none());
 
-        store.keep(Some(&pending)).unwrap();
+        // As an epoch begins the lobby says what stays: the declines.
+        let declined = Pending { declined: vec![DeclinedInvitation { machine: vec![7; 32], invite_id: vec![8; 16], answer: None, why: "its operator declined".to_string() }], ..Pending::default() };
+        store.keep(Some(&declined)).unwrap();
         store.seal(&sealed_of(2, 2)).unwrap();
         store.append(0, 1, &entry(1, 10)).unwrap();
         let (mut again, stored) = Store::open(&root).unwrap();
-        assert!(stored.pending.is_none() && stored.sealed.is_some(), "the epoch began: nothing of forming it is kept");
+        assert!(stored.pending.as_ref() == Some(&declined) && stored.sealed.is_some());
         again.close().unwrap();
         let (_, stored) = Store::open(&root).unwrap();
-        assert!(stored.sealed.is_none() && stored.logs.is_empty());
+        assert!(stored.sealed.is_none() && stored.logs.is_empty() && stored.pending == Some(declined));
         assert!(root.join("02".repeat(16)).join("log/0.log").exists(), "the epoch's directory stays as the record");
         // Nothing is appended for no epoch.
         assert!(again.append(0, 2, &entry(2, 10)).is_err());
