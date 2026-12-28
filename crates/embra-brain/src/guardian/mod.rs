@@ -504,7 +504,7 @@ fn parse_secret_args(rest: &str) -> Result<SecretOp, String> {
         Some((h, r)) => (h, r.trim()),
         None => (rest, ""),
     };
-    let host = crate::tools::engineering::normalize_git_host(host_raw)?;
+    let host = one_spelling(&crate::tools::engineering::normalize_git_host(host_raw)?);
     if after_host.is_empty() {
         return Ok(SecretOp::Show(host));
     }
@@ -530,7 +530,33 @@ fn parse_secret_args(rest: &str) -> Result<SecretOp, String> {
     if value.contains(['\r', '\n']) {
         return Err("a header value cannot contain a line break".to_string());
     }
+    if is_ipv6(&host) {
+        return Err(no_ipv6("a secret for one goes with no request"));
+    }
     Ok(SecretOp::Set { host, header, value: value.to_string() })
+}
+
+/// The host a secret is stored under: `host` and `host:443` are one place
+/// (`embra_guardian::caps::secret_place`), and it is written without the
+/// port.
+fn one_spelling(host: &str) -> String {
+    match embra_guardian::caps::secret_place(host) {
+        (name, 443) => name.to_string(),
+        _ => host.to_string(),
+    }
+}
+
+/// Whether a host as the operator types it is an IPv6 address, with its
+/// brackets and a port or without.
+fn is_ipv6(host: &str) -> bool {
+    host.starts_with('[') || host.parse::<std::net::Ipv6Addr>().is_ok()
+}
+
+/// The guard opens no URL with such a host
+/// (`embra_guardian::caps::check_destination`): `so` is what follows for what
+/// the operator typed.
+fn no_ipv6(so: &str) -> String {
+    format!("a tool opens no URL with an IPv6 address for its host, so {so}: give the host's name")
 }
 
 /// The reply to a stored secret: where the request guard will add it. A
@@ -554,14 +580,17 @@ async fn secret_cmd(db: &Arc<WardsonDbClient>, rest: &str) -> String {
         Err(e) => return format!("guardian: {e}"),
     };
     let done = crate::config::update(db, |cfg| {
-        let mut secrets = cfg.guardian_secrets.take().unwrap_or_default();
+        let mut secrets = cfg.guardian_secrets.clone().unwrap_or_default();
+        let reads = matches!(op, SecretOp::List | SecretOp::Show(_));
         let done = secret_step(op, &mut secrets);
-        cfg.guardian_secrets = if secrets.is_empty() { None } else { Some(secrets) };
+        if !reads {
+            cfg.guardian_secrets = if secrets.is_empty() { None } else { Some(secrets) };
+        }
         done
     })
     .await;
     match done {
-        Ok((_, (reply, revoked))) => with_closed(reply, revoked.as_deref(), "the operator removed the host's secret"),
+        Ok((_, (reply, revoked))) => with_closed(reply, revoked.as_deref(), "the operator removed or replaced the host's secret"),
         Err(why) => config_not_changed(why),
     }
 }
@@ -578,8 +607,16 @@ fn config_not_changed(why: crate::config::UpdateError) -> String {
 type HostSecrets = std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
 
 /// What `/guardian secret …` does to the stored secrets, and says; with the
-/// host whose secret went, to which a connection opened with it is closed.
+/// host whose secret went or was replaced, to which a connection opened with
+/// it is closed.
 fn secret_step(op: SecretOp, secrets: &mut HostSecrets) -> (String, Option<String>) {
+    // An earlier release kept `host` and `host:443` apart. Where both hold a
+    // header, the later spelling's value is the one the requests were given.
+    let ported: Vec<String> = secrets.keys().filter(|host| one_spelling(host) != **host).cloned().collect();
+    for host in ported {
+        let headers = secrets.remove(&host).unwrap_or_default();
+        secrets.entry(one_spelling(&host)).or_default().extend(headers);
+    }
     let reply = match op {
         SecretOp::List if secrets.is_empty() => "guardian: no secrets stored. /guardian secret <host> <header> <value> \
              adds one; the host injects it into every http_request and websocket handshake to that host \
@@ -617,15 +654,20 @@ fn secret_step(op: SecretOp, secrets: &mut HostSecrets) -> (String, Option<Strin
             format!("guardian: no secret '{header}' stored for {host}")
         }
         SecretOp::Set { host, header, value } => {
-            secrets.entry(host.clone()).or_default().insert(header.clone(), value);
-            secret_stored_reply(&host, &header)
+            let before = secrets.entry(host.clone()).or_default().insert(header.clone(), value.clone());
+            let reply = secret_stored_reply(&host, &header);
+            if before.is_some_and(|before| before != value) {
+                return (reply, Some(host));
+            }
+            reply
         }
     };
     (reply, None)
 }
 
-/// A secret that is removed reaches a live connection: the WebSocket
-/// connections to its `host` are closed, and the reply says how many.
+/// A secret that is removed or replaced reaches a live connection: the
+/// WebSocket connections to its `host` are closed, and the reply says how
+/// many.
 fn with_closed(reply: String, host: Option<&str>, why: &str) -> String {
     closing_note(reply, host.map_or(0, |host| ws::registry().close_host(host, why)))
 }
@@ -751,8 +793,10 @@ enum EgressOp {
 }
 
 /// `egress` | `egress allow <host>` | `egress deny <host>`. A host is a
-/// name or an IP literal, normalized like a git host. Loopback cannot be
-/// allowed: the guard refuses it whatever the list says.
+/// name or an IPv4 address, normalized like a git host, without a port: the
+/// guard compares hosts alone, and opens no URL with an IPv6 address for
+/// its host. Loopback cannot be allowed: the guard refuses it whatever the
+/// list says.
 fn parse_egress_args(rest: &str) -> Result<EgressOp, String> {
     let rest = rest.trim();
     if rest.is_empty() || rest.eq_ignore_ascii_case("list") {
@@ -782,7 +826,13 @@ fn parse_egress_args(rest: &str) -> Result<EgressOp, String> {
             "'{host}' is not a private host: loopback, link-local and public addresses are not \
              the allowlist's business (loopback is refused always)"
         )),
-        "allow" => Ok(EgressOp::Allow(host)),
+        "allow" => match host.rsplit_once(':') {
+            None => Ok(EgressOp::Allow(host)),
+            Some(_) if is_ipv6(&host) => Err(no_ipv6("an entry for one admits nothing")),
+            Some((name, _)) => Err(format!(
+                "an entry is a host without a port, and stands for every port of it: /guardian egress allow {name}"
+            )),
+        },
         "deny" | "remove" => Ok(EgressOp::Deny(host)),
         other => Err(format!("unknown egress action '{other}'. Use allow <host>, deny <host>, or nothing to list")),
     }
@@ -818,7 +868,21 @@ fn egress_step(op: EgressOp, hosts: &mut Vec<String>) -> (String, Option<String>
         EgressOp::List if hosts.is_empty() => "guardian: the egress allowlist is empty: tools reach public addresses only. \
              /guardian egress allow <host> admits a private host (loopback never)."
             .to_string(),
-        EgressOp::List => format!("guardian: private hosts the tools may reach: {}", hosts.join(", ")),
+        EgressOp::List => {
+            // An earlier release took an entry with a port and one of an
+            // IPv6 address: no host the guard compares has a colon.
+            let (idle, live): (Vec<&str>, Vec<&str>) = hosts.iter().map(String::as_str).partition(|entry| entry.contains(':'));
+            let live = if live.is_empty() { "none".to_string() } else { live.join(", ") };
+            let mut said = format!("guardian: private hosts the tools may reach: {live}");
+            if !idle.is_empty() {
+                said.push_str(&format!(
+                    ". These entries admit nothing, for an entry is a name or an IPv4 address without a port: {}. \
+                     /guardian egress deny <entry> removes one.",
+                    idle.join(", ")
+                ));
+            }
+            said
+        }
         EgressOp::Allow(host) if hosts.contains(&host) => format!("guardian: {host} is already on the egress allowlist"),
         EgressOp::Allow(host) => {
             hosts.push(host.clone());
@@ -2366,6 +2430,90 @@ mod secret_and_egress_tests {
         assert!(parse_secret_args("api.example.com [bad] v").unwrap_err().contains("header name"));
         assert!(parse_secret_args("api.example.com X-API-Key").unwrap_err().contains("give the value"));
         assert!(parse_secret_args("user@host X-API-Key v").is_err(), "a host with userinfo is refused");
+        for typed in ["[2001:db8::1]:8443", "[2001:db8::1]", "https://[2001:db8::1]/x"] {
+            let why = parse_secret_args(&format!("{typed} X-API-Key v")).unwrap_err();
+            assert!(why.contains("IPv6 address") && why.ends_with("a secret for one goes with no request: give the host's name"), "{typed}: {why}");
+            assert!(parse_secret_args(&format!("{typed} remove")).is_ok(), "{typed}: one that is stored goes");
+        }
+    }
+
+    /// What was opened with a secret ends when the operator removes it or
+    /// stores another value in its place. The same value again, or one more
+    /// header, takes nothing away.
+    #[test]
+    fn a_secret_that_is_replaced_is_taken_away_as_a_removed_one_is() {
+        let mut secrets = HostSecrets::new();
+        let mut typed = |args: &str| secret_step(parse_secret_args(args).unwrap(), &mut secrets);
+        for (args, taken) in [
+            ("api.example.com X-Key one", None),
+            ("api.example.com X-Key one", None),
+            ("api.example.com X-Other two", None),
+            ("api.example.com:8443 X-Key other", None),
+            ("API.example.com x-key two", Some("api.example.com")),
+            ("api.example.com:8443 X-Key two", Some("api.example.com:8443")),
+            ("api.example.com X-Key remove", Some("api.example.com")),
+            ("api.example.com X-Key remove", None),
+            ("api.example.com remove", Some("api.example.com")),
+            ("api.example.com remove", None),
+        ] {
+            let (reply, of) = typed(args);
+            assert_eq!(of.as_deref(), taken, "{args}: {reply}");
+        }
+    }
+
+    /// `host` and `host:443` are one place, where a request is given the
+    /// later spelling's secret: kept apart, a new value under the other one
+    /// closed nothing and was not the one that is sent, and what was removed
+    /// under one went on going out under the other. Each is taken for the
+    /// one without the port, those an earlier release stored too.
+    #[test]
+    fn a_host_and_its_port_443_are_one_place_with_one_spelling() {
+        let stored = |of: &[(&str, &[(&str, &str)])]| -> HostSecrets {
+            of.iter().map(|(host, headers)| (host.to_string(), headers.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect())).collect()
+        };
+        for typed in ["api.example.com", "api.example.com:443", "https://API.example.com:443/v1"] {
+            let mut secrets = HostSecrets::new();
+            let mut step = |args: &str| secret_step(parse_secret_args(&format!("{typed} {args}")).unwrap(), &mut secrets).1;
+            assert_eq!(step("X-Key one"), None);
+            assert_eq!(step("X-Key two").as_deref(), Some("api.example.com"), "{typed}: replaced");
+            assert_eq!(secrets, stored(&[("api.example.com", &[("x-key", "two")])]), "{typed}");
+        }
+
+        // As an earlier release stored both.
+        let both = || stored(&[("api.example.com", &[("x-key", "one"), ("x-other", "kept")]), ("api.example.com:443", &[("x-key", "two")]), ("api.example.com:8443", &[("x-key", "another place")])]);
+        let after = |args: &str| {
+            let mut secrets = both();
+            let (reply, of) = secret_step(parse_secret_args(args).unwrap(), &mut secrets);
+            (reply, of, secrets)
+        };
+        let (reply, _, secrets) = after("api.example.com:443");
+        assert_eq!(reply, "guardian: secrets for api.example.com: x-key, x-other (names only; values never shown)");
+        assert_eq!(secrets["api.example.com"]["x-key"], "two", "the one that went with the requests");
+        assert_eq!(after("api.example.com X-Key two").1, None, "that value again takes nothing away");
+        assert_eq!(after("api.example.com X-Key one").1.as_deref(), Some("api.example.com"));
+        let (_, of, secrets) = after("api.example.com remove");
+        assert_eq!((of.as_deref(), secrets), (Some("api.example.com"), stored(&[("api.example.com:8443", &[("x-key", "another place")])])), "nothing of the place is left");
+    }
+
+    /// What only shows the stored secrets writes nothing, also where they
+    /// are kept as an earlier release did.
+    #[tokio::test]
+    async fn a_list_of_the_secrets_writes_nothing() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let secrets = serde_json::json!({"api.example.com": {"x-key": "one"}, "api.example.com:443": {"x-key": "two"}});
+        mem.put(
+            "config.system",
+            serde_json::json!({
+                "_id": "config", "name": "Embra", "api_key": "", "timezone": "UTC", "deployment_mode": "phase2", "created_at": "", "version": "test",
+                "kg_temporal_window_secs": 1800, "kg_max_traversal_depth": 3, "kg_traversal_depth_ceiling": 5, "kg_edge_candidate_limit": 50, "guardian_secrets": secrets
+            }),
+        );
+        let db = Arc::new(db);
+        assert_eq!(secret_cmd(&db, "").await, "guardian: secrets stored for 1 host(s): api.example.com (x-key)");
+        assert!(secret_cmd(&db, "api.example.com:443").await.contains("secrets for api.example.com: x-key"));
+        assert_eq!(mem.docs("config.system")[0]["guardian_secrets"], secrets);
+        secret_cmd(&db, "api.example.com X-Other three").await;
+        assert_eq!(mem.docs("config.system")[0]["guardian_secrets"], serde_json::json!({"api.example.com": {"x-key": "two", "x-other": "three"}}));
     }
 
     #[test]
@@ -2398,6 +2546,35 @@ mod secret_and_egress_tests {
         let ported = secret_stored_reply("gitlab.example.com:8443", "private-token");
         assert!(ported.contains("stored for gitlab.example.com:8443: header"), "{ported}");
         assert!(ported.contains("to gitlab.example.com on port 8443, and to no other port"), "{ported}");
+    }
+
+    /// The guard compares hosts alone and opens no URL with an IPv6 address
+    /// in it, so an entry with a port or of such an address stood for
+    /// nothing, and was taken all the same. It is refused, with what to type
+    /// for it; one that is stored is listed as what it is, and removed as it
+    /// stands.
+    #[test]
+    fn an_egress_entry_is_a_host_without_a_port() {
+        assert!(!embra_guardian::caps::host_matches("gitlab.example.com", "gitlab.example.com:8443"));
+        for typed in ["gitlab.example.com:8443", "https://gitlab.example.com:8443/group", "10.0.2.7:8443"] {
+            let why = parse_egress_args(&format!("allow {typed}")).unwrap_err();
+            let host = if typed.starts_with("10.") { "10.0.2.7" } else { "gitlab.example.com" };
+            assert!(why.contains("without a port") && why.ends_with(&format!("/guardian egress allow {host}")), "{typed}: {why}");
+        }
+        assert_eq!(parse_egress_args("deny gitlab.example.com:8443").unwrap(), EgressOp::Deny("gitlab.example.com:8443".into()));
+        for typed in ["fd00::5", "[fd00::5]", "https://[fd00::5]:8443/"] {
+            let why = parse_egress_args(&format!("allow {typed}")).unwrap_err();
+            assert!(why.contains("IPv6 address") && why.ends_with("give the host's name") && !why.contains("/guardian egress allow"), "{typed}: {why}");
+        }
+        let listed = |entries: &[&str]| egress_step(EgressOp::List, &mut entries.iter().map(|entry| entry.to_string()).collect()).0;
+        assert_eq!(listed(&["10.0.2.5", "gitlab.example.com"]), "guardian: private hosts the tools may reach: 10.0.2.5, gitlab.example.com");
+        assert_eq!(
+            listed(&["10.0.2.5", "fd00::5", "gitlab.example.com:8443"]),
+            "guardian: private hosts the tools may reach: 10.0.2.5. These entries admit nothing, for an entry is a name or an IPv4 address without a port: \
+             fd00::5, gitlab.example.com:8443. /guardian egress deny <entry> removes one."
+        );
+        assert!(listed(&["fd00::5"]).starts_with("guardian: private hosts the tools may reach: none. These entries admit nothing"));
+        assert_eq!(egress_step(EgressOp::Deny("fd00::5".into()), &mut vec!["fd00::5".into()]).1, Some("fd00::5".to_string()));
     }
 
     #[test]

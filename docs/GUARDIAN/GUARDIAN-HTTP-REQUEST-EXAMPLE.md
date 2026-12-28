@@ -22,10 +22,11 @@ lives on the host:
 1. **The egress guard, on every hop** — https only, no userinfo, the optional
    domain allowlist, and the address class: a public address passes; a
    private one only when the operator listed the host with
-   `/guardian egress allow <host>` (a name with its subdomains, or an IP
-   literal); loopback, link-local, multicast and reserved addresses never.
-   The addresses the guard classified are the ones the request goes to: the
-   name is not resolved a second time, and no proxy is used.
+   `/guardian egress allow <host>` (a name with its subdomains, or an IPv4
+   address); loopback, link-local, multicast and reserved addresses never. A
+   URL with an IPv6 address for its host is not opened: the tool gives the
+   host's name. The addresses the guard classified are the ones the request
+   goes to: the name is not resolved a second time, and no proxy is used.
 2. **The operator's secrets, host-side** — `/guardian secret <host> <header>
    <value>` stores a credential; the host adds it to a hop whose host and port
    match and to no other, so a redirect to another host never carries it. A

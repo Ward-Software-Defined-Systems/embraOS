@@ -96,10 +96,11 @@ impl Login {
         console_login::write(&self.dir, &Standing::Off { at: Login::now() }).map_err(|e| format!("the record could not be written: {e}"))
     }
 
-    /// Another idle time for the passphrase that is set.
+    /// Another idle time for the passphrase that is set, which is the one
+    /// it was: the day it was set stays.
     pub(crate) fn set_idle(&self, idle: Idle) -> Result<(), String> {
         match self.standing() {
-            Standing::Set { hash, .. } => console_login::write(&self.dir, &Standing::Set { hash, idle, at: Login::now() })
+            Standing::Set { hash, at, .. } => console_login::write(&self.dir, &Standing::Set { hash, idle, at })
                 .map_err(|e| format!("the record could not be written: {e}")),
             _ => Err("no console passphrase is set".to_string()),
         }

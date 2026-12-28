@@ -479,10 +479,12 @@ fn hot_path_index_specs() -> Vec<(&'static str, serde_json::Value)> {
         // The web console's Tools tab reads the record back newest first
         // (`ListToolCalls`, `tool_calls::list_query_body`): sorted by
         // `started_at` under a limit, paged with `started_at $lt`. The
-        // index serves every page after the first, and the swarm turn's
-        // read of the last days (`tool_calls::lately_query_body`): the
-        // first page has no filter, and a query without one reads the
-        // whole collection.
+        // index serves every page that is asked for by its time: an older
+        // one by its end, the newest among the last days first
+        // (`tool_calls::read_page`), as the swarm turn's read is
+        // (`tool_calls::lately_query_body`). Only where the last days do not
+        // fill the newest page is it asked for with no filter, and a query
+        // without one reads the whole collection.
         (
             "tools.turn_trace",
             serde_json::json!({"name": "idx_turn_trace_started_at", "field": "started_at"}),

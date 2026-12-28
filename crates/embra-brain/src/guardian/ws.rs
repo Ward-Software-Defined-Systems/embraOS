@@ -192,7 +192,7 @@ impl Taken {
     fn said(&self) -> String {
         match self {
             Self::Entry { entry, .. } => format!("{entry} was taken off the egress allowlist"),
-            Self::Secret(of) => format!("a secret of {of} was removed"),
+            Self::Secret(of) => format!("a secret of {of} was removed or replaced"),
             Self::Tool(name) => format!("{name} was deleted or built again"),
         }
     }
@@ -298,7 +298,7 @@ impl Registry {
         self.take_away(Taken::Entry { entry: entry.to_string(), still: still.to_vec() }, why)
     }
 
-    /// The host, or `<host>:<port>`, whose secret was removed.
+    /// The host, or `<host>:<port>`, whose secret was removed or replaced.
     pub(crate) fn close_host(&self, host: &str, why: &str) -> usize {
         self.take_away(Taken::Secret(host.to_ascii_lowercase()), why)
     }
@@ -1560,7 +1560,7 @@ mod tests {
         registry.close_host("api.lab.example", "removed");
         assert_eq!(
             ask(&running, "https://API.lab.example/not-sent").as_deref(),
-            Some("a secret of api.lab.example was removed while this call ran, so it opens nothing more to api.lab.example: call the tool again")
+            Some("a secret of api.lab.example was removed or replaced while this call ran, so it opens nothing more to api.lab.example: call the tool again")
         );
         assert_eq!(ask(&running, "https://elsewhere.example/"), None, "the call goes on elsewhere");
         assert_eq!(ask(&running, "https://api.lab.example:9443/another-port"), None, "the secret was for port 443");
@@ -1630,7 +1630,7 @@ mod tests {
         let http = super::super::http_for(Standing::of(registry(), "http_request")).unwrap();
         registry().close_host("taken-away.example", "removed");
         let refused = http.get("https://taken-away.example/", BUDGET, 100).err().unwrap();
-        assert!(refused.contains("a secret of taken-away.example was removed while this call ran"), "{refused}");
+        assert!(refused.contains("a secret of taken-away.example was removed or replaced while this call ran"), "{refused}");
     }
 
     /// The operator's command on the table: the open connections with

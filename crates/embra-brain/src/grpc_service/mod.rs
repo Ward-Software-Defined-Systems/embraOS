@@ -615,17 +615,10 @@ impl BrainService for BrainGrpcService {
         } else {
             req.limit.min(tool_calls::LIST_MAX)
         };
-        let body = tool_calls::list_query_body(limit, &req.before, &req.session);
-        let docs = self
-            .db
-            .query_with_options("tools.turn_trace", &body)
+        let page = tool_calls::read_page(&self.db, limit, &req.before, &req.session, chrono::Utc::now())
             .await
             .map_err(|e| Status::unavailable(format!("tools.turn_trace: {e}")))?;
-        let records = docs
-            .as_array()
-            .map(|a| a.iter().filter_map(tool_calls::record_from_trace).collect())
-            .unwrap_or_default();
-        Ok(Response::new(ListToolCallsResponse { records }))
+        Ok(Response::new(ListToolCallsResponse { records: page.iter().filter_map(tool_calls::record_from_trace).collect() }))
     }
 
     // --- Session RPCs ---

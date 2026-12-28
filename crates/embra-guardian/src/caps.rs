@@ -167,7 +167,7 @@ pub struct EgressPolicy {
     /// must equal or be a subdomain of an entry.
     pub allow_domains: Option<Vec<String>>,
     /// Hosts a request may reach although they resolve to a private
-    /// address: a name (itself and its subdomains) or an IP literal. The
+    /// address: a name (itself and its subdomains) or an IPv4 address. The
     /// operator's egress allowlist. Loopback, link-local, multicast and
     /// reserved addresses are refused whatever stands here.
     pub private_hosts: Vec<String>,
@@ -429,6 +429,10 @@ pub(crate) fn check_destination(caps: &Capabilities, url: &str, scheme: &str) ->
     let Some(host) = parsed.host_str().map(str::to_string) else {
         return Err("url has no host".to_string());
     };
+    // It stands in brackets, which the lookup below takes for a name.
+    if matches!(parsed.host(), Some(url::Host::Ipv6(_))) {
+        return Err("a URL with an IPv6 address for its host is not opened: use the host's name".to_string());
+    }
     // Domain allowlist (if configured).
     if let Some(allow) = &caps.http_policy.allow_domains {
         let ok = allow
@@ -1711,6 +1715,18 @@ mod tests {
         ] {
             let v = parse_ok(&guarded_http_get(&mock_caps(), u));
             assert_eq!(v["ok"], false, "should block {u}");
+        }
+    }
+
+    /// A URL with an IPv6 address for its host is opened by no tool,
+    /// whatever the operator's list says, and says so.
+    #[test]
+    fn a_url_with_an_ipv6_address_is_not_opened() {
+        for host in ["[2606:4700:4700::1111]", "[fd00::5]", "[::1]"] {
+            let policy = EgressPolicy { private_hosts: vec!["fd00::5".into(), host.into()], ..Default::default() };
+            let caps = Capabilities::with_http(Arc::new(MockTransport { status: 200, content_type: "text/plain".into(), body: b"reached".to_vec() }), policy);
+            let v = parse_ok(&guarded_http_get(&caps, &format!("https://{host}/")));
+            assert_eq!((v["ok"].as_bool(), v["error"].as_str()), (Some(false), Some("a URL with an IPv6 address for its host is not opened: use the host's name")), "{host}");
         }
     }
 

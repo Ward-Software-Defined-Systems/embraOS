@@ -49,7 +49,7 @@ docker compose up -d
 `ALLOW_FILE_PROTOCOL` stay off. Chrome needs `shm_size: 2g`.
 
 `BROWSER_HOST` must resolve, from inside the VM, to the Docker host's
-private address: a name in your DNS, or the IP literal itself as the site
+private address: a name in your DNS, or the IPv4 address itself as the site
 name. Caddy issues a certificate for an IP, and `default_sni
 {$BROWSER_HOST}` in `caddy/Caddyfile` is what serves it: a client that
 reaches a site by an IP literal sends no server name, and without that

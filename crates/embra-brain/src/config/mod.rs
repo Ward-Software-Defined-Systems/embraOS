@@ -168,7 +168,7 @@ pub struct SystemConfig {
     pub guardian_secrets:
         Option<std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>>,
     /// Private hosts the Guardian egress guard may reach: the operator's
-    /// allowlist, a name (with its subdomains) or an IP literal. Loopback
+    /// allowlist, a name (with its subdomains) or an IPv4 address. Loopback
     /// is refused whatever stands here. Set via `/guardian egress allow`.
     /// Serde-additive — no schema bump.
     #[serde(default, skip_serializing_if = "Option::is_none")]

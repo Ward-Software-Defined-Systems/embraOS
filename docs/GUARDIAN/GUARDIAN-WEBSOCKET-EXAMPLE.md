@@ -264,11 +264,11 @@ fn err(msg: &str) -> String {
   connections and `/guardian connections close <id>` (or `all`) ends them.
   `/guardian egress deny <host>` closes the connections to that host and to
   the names under it, but for one that another entry still admits; the
-  removal of a host's secret closes those to that host on the secret's
-  port, and `/guardian delete` and a rebuild the tool's. A call that runs
-  at that moment opens nothing more by what was taken away, sends no
-  request over HTTPS by it and no search either, and is told to call the
-  tool again.
+  removal of a host's secret, or another value in its place, closes those
+  to that host on the secret's port, and `/guardian delete` and a rebuild
+  the tool's. A call that runs at that moment opens nothing more by what
+  was taken away, sends no request over HTTPS by it and no search either,
+  and is told to call the tool again.
 
 ## Try it
 

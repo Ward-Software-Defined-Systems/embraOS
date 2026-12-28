@@ -206,7 +206,36 @@ pub fn list_query_body(limit: u32, before: &str, session: &str) -> serde_json::V
     body
 }
 
-/// How far back [`lately_query_body`] looks, in days.
+/// A page of the record: the newest records, or those before an older one.
+/// One that ends in the last days is asked for among them first, and
+/// without that bound only when they do not fill it: nothing removes a
+/// record, and the database loads every one that a filter lets through
+/// before it sorts them and applies the limit. Of two bounds on the time it
+/// loads by the first alone, so an older page is asked for by its end. A
+/// session's records are asked for by their index.
+pub async fn read_page(db: &crate::db::WardsonDbClient, limit: u32, before: &str, session: &str, now: DateTime<Utc>) -> anyhow::Result<Vec<serde_json::Value>> {
+    let whole = list_query_body(limit, before, session);
+    let since = now - chrono::Duration::days(LATELY_DAYS);
+    let end = DateTime::parse_from_rfc3339(before).map_or(now, |at| at.with_timezone(&Utc));
+    if session.is_empty() && end > since {
+        let mut days = whole.clone();
+        days["filter"]["started_at"]["$gte"] = serde_json::json!(since.to_rfc3339());
+        let found = records(db.query_with_options("tools.turn_trace", &days).await?);
+        if found.len() >= limit as usize {
+            return Ok(found);
+        }
+    }
+    Ok(records(db.query_with_options("tools.turn_trace", &whole).await?))
+}
+
+fn records(found: serde_json::Value) -> Vec<serde_json::Value> {
+    match found {
+        serde_json::Value::Array(records) => records,
+        _ => Vec::new(),
+    }
+}
+
+/// How far back [`lately_query_body`] and [`read_page`] look, in days.
 const LATELY_DAYS: i64 = 7;
 
 /// The `tools.turn_trace` query for the instance's newest records of the
@@ -407,6 +436,43 @@ mod tests {
         let body = lately_query_body(40, now);
         assert_eq!(body["filter"], serde_json::json!({"started_at": {"$gte": "2026-10-08T14:02:11.250+00:00"}}));
         assert_eq!((&body["sort"], &body["limit"]), (&serde_json::json!([{"started_at": "desc"}, {"_id": "desc"}]), &serde_json::json!(40)));
+    }
+
+    /// A page is asked for among the last days, and without that bound only
+    /// when they do not fill it: the record is never cut, and the database
+    /// loads all that a filter lets through before it sorts. A page of older
+    /// calls is asked for once, by its end alone: with both bounds on one
+    /// field the database loads what the first lets through, which is
+    /// everything that is newer.
+    #[tokio::test]
+    async fn a_page_of_the_record_is_read_among_its_last_days_first() {
+        let (server, mem, db) = crate::db::mem::MemDb::start().await;
+        let now = DateTime::parse_from_rfc3339("2026-10-15T14:00:00+00:00").unwrap().with_timezone(&Utc);
+        let ago = |days: i64| (now - chrono::Duration::days(days)).to_rfc3339();
+        for (id, days) in [("old", 40), ("last week", 9), ("day", 1), ("hour", 0)] {
+            mem.put("tools.turn_trace", serde_json::json!({"_id": id, "session": "main", "started_at": ago(days)}));
+        }
+        let ids = |docs: Vec<serde_json::Value>| docs.iter().map(|doc| doc["_id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        // The bounds on the time that each query set, since the last look.
+        let seen = std::cell::Cell::new(0);
+        let asked = async || {
+            let queries = server.received_requests().await.unwrap();
+            queries[seen.replace(queries.len())..].iter().map(|query| serde_json::from_slice::<serde_json::Value>(&query.body).unwrap()["filter"]["started_at"].clone()).collect::<Vec<_>>()
+        };
+
+        assert_eq!(ids(read_page(&db, 2, "", "", now).await.unwrap()), ["day", "hour"]);
+        assert_eq!(asked().await, [serde_json::json!({"$gte": ago(7)})], "the days filled the page");
+        assert_eq!(ids(read_page(&db, 3, "", "", now).await.unwrap()).len(), 4, "they did not: the whole record is asked");
+        assert_eq!(asked().await, [serde_json::json!({"$gte": ago(7)}), serde_json::Value::Null]);
+        // The next page, from a call of the last days on.
+        assert_eq!(ids(read_page(&db, 1, &ago(0), "", now).await.unwrap()), ["day"]);
+        assert_eq!(asked().await, [serde_json::json!({"$gte": ago(7), "$lt": ago(0)})]);
+        // An older one.
+        assert_eq!(ids(read_page(&db, 1, &ago(8), "", now).await.unwrap()), ["old", "last week"]);
+        assert_eq!(asked().await, [serde_json::json!({"$lt": ago(8)})]);
+        // A session's records have an index of their own.
+        assert_eq!(ids(read_page(&db, 100, "", "main", now).await.unwrap()).len(), 4);
+        assert_eq!(asked().await, [serde_json::Value::Null]);
     }
 
     #[test]

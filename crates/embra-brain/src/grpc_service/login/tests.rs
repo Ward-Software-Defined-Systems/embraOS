@@ -51,6 +51,18 @@ fn command(name: &str, args: &str) -> ConversationRequest {
 
 const PASS: &str = "open sesame now";
 
+/// `/login` says since when a passphrase is set: another idle time is not
+/// another passphrase.
+#[tokio::test]
+async fn another_idle_time_leaves_the_day_the_passphrase_was_set() {
+    let (login, root) = scratch("since");
+    login.set(PASS, Idle::After(30)).await.unwrap();
+    let Standing::Set { hash, idle, .. } = login.standing() else { panic!("it is set") };
+    embra_boot::console_login::write(&root.join("state/console-login"), &Standing::Set { hash: hash.clone(), idle, at: 1_764_970_000 }).unwrap();
+    login.set_idle(Idle::After(12)).unwrap();
+    assert_eq!(login.standing(), Standing::Set { hash, idle: Idle::After(12), at: 1_764_970_000 });
+}
+
 #[tokio::test]
 async fn two_answers_that_differ_set_nothing_and_both_are_asked_again() {
     let (login, _root) = scratch("differ");

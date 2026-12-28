@@ -374,7 +374,7 @@ const SPECS: &[Spec] = &[
         fields: &[sel("Action", &["(list)", "allow", "deny"], false),
             t("Host", "gitlab.example.com | 10.0.0.5", false)] },
     Spec { cmd: "/guardian connections", title: "WebSocket connections the tools hold open",
-        note: "Blank = the open connections: its id, the tool, the host, how long it has been open and unused. close ends one by its id, or all. A connection is also closed when its host leaves the egress allowlist, its secret is removed, or its tool is deleted or built again.",
+        note: "Blank = the open connections: its id, the tool, the host, how long it has been open and unused. close ends one by its id, or all. A connection is also closed when its host leaves the egress allowlist, its secret is removed or replaced, or its tool is deleted or built again.",
         join: " ", guided: false,
         fields: &[sel("Action", &["(list)", "close"], false),
             t("Id (close)", "ws-3f9a1c2e | all", false)] },
