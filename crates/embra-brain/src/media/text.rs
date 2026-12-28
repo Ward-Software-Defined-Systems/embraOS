@@ -145,9 +145,6 @@ impl UploadsDir {
     }
 
     async fn store(&self, base: String, bytes: &[u8], media_type: impl Fn(&str) -> &'static str) -> Result<TextUpload, TextError> {
-        tokio::fs::create_dir_all(&self.dir)
-            .await
-            .map_err(|e| TextError::Io(format!("create {}: {e}", self.dir.display())))?;
         let (stem, ext) = split_extension(&base);
         for n in 1..=SUFFIX_MAX {
             let candidate = if n == 1 { base.clone() } else { format!("{stem}-{n}{ext}") };
@@ -482,13 +479,25 @@ mod tests {
                 uuid::Uuid::new_v4().simple()
             ));
             std::fs::create_dir_all(&p).unwrap();
-            TempDir(p)
+            TempDir(std::fs::canonicalize(&p).unwrap())
         }
     }
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// As the media store: an upload is not written through a link in the
+    /// place of its directory.
+    #[tokio::test]
+    async fn a_link_in_the_place_of_the_uploads_directory_takes_no_upload() {
+        let (dir, outside) = (TempDir::new(), TempDir::new());
+        let uploads = UploadsDir::at(dir.0.join("uploads"));
+        std::os::unix::fs::symlink(&outside.0, dir.0.join("uploads")).unwrap();
+        let said = uploads.store_text("a.txt", b"words").await.unwrap_err().to_string();
+        assert!(said.contains("uploads is a link") && said.contains("nothing is written"), "{said}");
+        assert_eq!(std::fs::read_dir(&outside.0).unwrap().count(), 0);
     }
 
     #[test]

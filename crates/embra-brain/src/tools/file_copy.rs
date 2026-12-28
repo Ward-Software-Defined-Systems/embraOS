@@ -15,7 +15,7 @@
 //!    rule — `/embra/workspace-evil` does not pass).
 //! 3. Exact final path — never copy INTO a directory; never merge trees.
 //! 4. Atomic per file (file_patch's temp + fsync + rename discipline via the
-//!    shared [`commit_temp`] tail); all-or-nothing per tree ([`RollbackGuard`]:
+//!    shared [`Staged`]); all-or-nothing per tree ([`RollbackGuard`]:
 //!    rename the half-built root aside FIRST, then remove — fires on any
 //!    error and on the dispatcher's timeout dropping the future).
 //! 5. Budgets are hard: the byte budget is enforced on bytes actually READ,
@@ -31,6 +31,7 @@
 //! unchanged.` when a pre-existing destination was involved).
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use embra_tool_macro::embra_tool;
 use embra_tools_core::DispatchError;
@@ -39,7 +40,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::engineering::{resolve_workspace_path, WORKSPACE_ROOT};
-use super::file_patch::{commit_temp, temp_path_for};
+use super::file_patch::Staged;
+use super::jail::{change, held, held_below, held_for, held_there, through, Held};
 use crate::tools::registry::DispatchContext;
 
 // ---------------------------------------------------------------------------
@@ -59,7 +61,7 @@ pub(crate) const FILE_COPY_MAX_ENTRIES: usize = 100_000;
 /// Bytes that must remain free on the destination filesystem after the copy.
 pub(crate) const FILE_COPY_FREE_RESERVE: u64 = 256 * 1024 * 1024;
 
-/// Temp-file tag (see `file_patch::temp_path_for`): a leaked
+/// Temp-file tag (see `file_patch::Staged`): a leaked
 /// `.name.embra-copy.pid.seq.tmp` is attributable to this tool. The leak
 /// tests look for a leftover by this constant.
 const TMP_TAG: &str = "embra-copy";
@@ -437,10 +439,6 @@ fn available_bytes(dir: &Path) -> Result<u64, String> {
     Ok((buf.f_bavail as u64).saturating_mul(buf.f_frsize as u64))
 }
 
-/// Copy `src` into `tmp` with a hard ceiling on bytes actually READ (stat
-/// sizes are advisory — procfs reports 0 for files with content). Fsyncs the
-/// temp. Returns `(bytes, sha256 hex)`. Blocking — runs inside
-/// `spawn_blocking`.
 /// The one streaming pass behind the copy and the two hashes (#47): the
 /// source in `COPY_BUF` chunks, every byte into the hash, into `writer`
 /// when there is one, and counted against `limit` when there is one. The
@@ -476,79 +474,68 @@ fn stream_hash(
     Ok((total, hex::encode(hasher.finalize())))
 }
 
-fn copy_bounded_blocking(src: &Path, tmp: &Path, limit: u64) -> Result<(u64, String), String> {
+/// Copies `src` into the open `writer` with a hard ceiling on bytes actually
+/// READ (stat sizes are advisory — procfs reports 0 for files with content),
+/// and fsyncs it. Returns `(bytes, sha256 hex)`. Blocking — runs inside
+/// `spawn_blocking`.
+fn copy_bounded_blocking(src: &Path, writer: &mut std::fs::File, limit: u64) -> Result<(u64, String), String> {
     let mut reader =
         std::fs::File::open(src).map_err(|e| format!("failed to open source: {e}"))?;
     super::jail::opened(&reader)?;
-    let mut writer =
-        std::fs::File::create(tmp).map_err(|e| format!("failed to create temp file: {e}"))?;
-    let out = stream_hash(&mut reader, Some(&mut writer), Some(limit), "failed to read source")?;
+    let out = stream_hash(&mut reader, Some(writer), Some(limit), "failed to read source")?;
     writer
         .sync_all()
         .map_err(|e| format!("failed to fsync temp file: {e}"))?;
     Ok(out)
 }
 
-fn sha256_blocking(path: &Path) -> Result<String, String> {
-    let mut f = std::fs::File::open(path).map_err(|e| format!("failed to open: {e}"))?;
-    stream_hash(&mut f, None, None, "failed to read").map(|(_, hex)| hex)
+/// What [`copy_file_atomic`] copied.
+struct Copied {
+    bytes: u64,
+    /// Of the source, as it was read.
+    sha: String,
+    /// Of the copy, when it was read back.
+    read_back: Option<String>,
 }
 
-async fn sha256_file(path: &Path) -> Result<String, String> {
-    let p = path.to_path_buf();
-    tokio::task::spawn_blocking(move || sha256_blocking(&p))
-        .await
-        .map_err(|e| format!("hash task failed: {e}"))?
-}
-
-/// Removes a staged temp if the future is dropped before `commit_temp`
-/// consumed it (the dispatcher's timeout). Disarmed on success.
-struct TempGuard {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl Drop for TempGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-}
-
-/// One file, atomically: same-directory temp ← bounded stream (source mode
-/// applied) → shared `commit_temp` (prior destination's mode/ownership
-/// restored when overwriting; rename; dir fsync). Returns `(bytes, sha256)`.
+/// One file, atomically: staged beside its place ← bounded stream (source
+/// mode applied) → `Staged::commit` (prior destination's mode/ownership
+/// restored when overwriting; rename; dir fsync). A future dropped in
+/// between (the dispatcher's timeout) leaves no file. With `read_back` the
+/// copy is read once more, by the handle it was written by and before it
+/// takes its place.
 async fn copy_file_atomic(
     src: &Path,
-    dst: &Path,
+    dst: Held,
     prior: Option<&std::fs::Metadata>,
     src_mode: u32,
     limit: u64,
-) -> Result<(u64, String), String> {
+    read_back: bool,
+) -> Result<Copied, String> {
+    use std::io::Seek;
     use std::os::unix::fs::PermissionsExt;
 
-    let tmp = temp_path_for(dst, TMP_TAG)?;
-    let mut guard = TempGuard {
-        path: tmp.clone(),
-        armed: true,
-    };
-
-    let (s, t) = (src.to_path_buf(), tmp.clone());
-    let (bytes, sha) = tokio::task::spawn_blocking(move || copy_bounded_blocking(&s, &t, limit))
-        .await
-        .map_err(|e| format!("copy task failed: {e}"))??;
-
-    tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(src_mode))
-        .await
+    let staged = Staged::beside(dst, TMP_TAG)?;
+    let from = src.to_path_buf();
+    let mut into = staged.file.try_clone().map_err(|e| format!("failed to open temp file: {e}"))?;
+    let copied = tokio::task::spawn_blocking(move || {
+        let (bytes, sha) = copy_bounded_blocking(&from, &mut into, limit)?;
+        let read_back = match read_back {
+            true => {
+                into.rewind().map_err(|e| format!("failed to read the copy back: {e}"))?;
+                Some(stream_hash(&mut into, None, None, "failed to read the copy back")?.1)
+            }
+            false => None,
+        };
+        Ok::<_, String>(Copied { bytes, sha, read_back })
+    });
+    let copied = copied.await.map_err(|e| format!("copy task failed: {e}"))??;
+    staged
+        .file
+        .set_permissions(std::fs::Permissions::from_mode(src_mode))
         .map_err(|e| format!("failed to set permissions on temp file: {e}"))?;
-
-    // commit_temp removes the temp itself on a pre-rename failure; after a
-    // successful rename the temp path no longer exists. Either way the guard
-    // has nothing left to do.
-    commit_temp(&tmp, dst, prior, false).await?;
-    guard.armed = false;
-    Ok((bytes, sha))
+    staged.commit(prior)?;
+    Ok(copied)
 }
 
 /// Tree-level all-or-nothing. The destination root must not pre-exist (the
@@ -558,35 +545,43 @@ async fn copy_file_atomic(
 /// below fails — then removes it. `Drop` covers the dispatcher's timeout
 /// dropping the future; the explicit `rollback_now` is the error path.
 ///
+/// The root is held: another dispatch may give it another name while the
+/// copy runs, or put something else at the name it had. The copy goes on in
+/// the directory it made, and that one is what a rollback removes.
+///
 /// Blocking in `Drop` is deliberate: bounded by the entry cap, failure path
 /// only, and `spawn_blocking` from a destructor is non-deterministic for
 /// tests and may never run during runtime shutdown. Documented residual: a
-/// blocking op still in flight after the drop can leave a temp inside the
+/// blocking op still in flight after the drop can leave a file inside the
 /// renamed `…embra-copy-rollback…` sibling — inert and attributable.
 struct RollbackGuard {
-    root: PathBuf,
+    root: Arc<std::fs::File>,
     armed: bool,
 }
 
 impl RollbackGuard {
-    fn wipe(root: &Path) -> Option<PathBuf> {
+    /// Removes the directory `root` holds, by the name it has by now; the
+    /// path of what is left of it, if anything is.
+    fn wipe(root: &std::fs::File) -> Option<PathBuf> {
+        use std::os::unix::fs::MetadataExt;
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let name = root
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "root".to_string());
-        let doomed = root.with_file_name(format!(
-            ".{name}.embra-copy-rollback.{}.{}",
-            std::process::id(),
-            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let target = match std::fs::rename(root, &doomed) {
+        let it = root.metadata().ok()?;
+        if it.nlink() == 0 {
+            return None; // removed already
+        }
+        let now = std::fs::read_link(through(root)).ok()?;
+        let is_it = |place: &Held| place.as_dir().and_then(|there| there.metadata()).is_ok_and(|there| (there.dev(), there.ino()) == (it.dev(), it.ino()));
+        let Some(place) = held_there(&now).ok().filter(is_it) else { return Some(now) };
+        let doomed = place.beside(|name| {
+            format!(".{name}.embra-copy-rollback.{}.{}", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        });
+        let target = match place.rename(&doomed) {
             Ok(()) => doomed,
-            Err(_) => root.to_path_buf(),
+            Err(_) => place,
         };
-        match std::fs::remove_dir_all(&target) {
+        match target.remove_dir_all() {
             Ok(()) => None,
-            Err(_) => Some(target),
+            Err(_) => Some(now.with_file_name(target.name())),
         }
     }
 
@@ -732,20 +727,28 @@ async fn plan_tree(src_root: &Path, dst_root: &Path, opts: &CopyOptions) -> Resu
 /// symlinks are recreated verbatim; source modes land LAST, deepest-first and
 /// best-effort (a `0555` directory applied early would defeat rollback).
 /// A source file that vanished or changed type is a hard error — a silently
-/// incomplete tree is the failure this path exists to prevent.
+/// incomplete tree is the failure this path exists to prevent. `root` is the
+/// directory the copy made, and everything goes under it by its handle;
+/// `dst_root` is its name in what is said.
 async fn execute_tree(
     src_root: &Path,
+    root: &Arc<std::fs::File>,
     dst_root: &Path,
     plan: &CopyPlan,
     opts: &CopyOptions,
 ) -> Result<Executed, String> {
     use std::os::unix::fs::PermissionsExt;
 
+    // Something done with the entry at `rel` under the root.
+    async fn at<T: Send + 'static>(root: &Arc<std::fs::File>, dst_root: &Path, rel: &Path, what: impl FnOnce(Held) -> std::io::Result<T> + Send + 'static) -> Result<T, String> {
+        let (root, seen, below) = (root.clone(), dst_root.to_path_buf(), rel.to_path_buf());
+        change(move || what(held_below(&root, &seen, &below)?).map_err(|e| e.to_string())).await
+    }
+
     for (rel, _) in plan.dirs.iter().skip(1) {
-        let d = dst_root.join(rel);
-        tokio::fs::create_dir(&d)
+        at(root, dst_root, rel, |place| place.make_dir())
             .await
-            .map_err(|e| format!("failed to create {}: {e}", d.display()))?;
+            .map_err(|e| format!("failed to create {}: {e}", dst_root.join(rel).display()))?;
     }
 
     let mut copied: u64 = 0;
@@ -755,33 +758,34 @@ async fn execute_tree(
             return Err("injected failure (test)".to_string());
         }
         let src = src_root.join(rel);
-        let dst = dst_root.join(rel);
         let meta = tokio::fs::symlink_metadata(&src)
             .await
             .map_err(|e| format!("{} vanished during the copy: {e}", rel.display()))?;
         if !meta.file_type().is_file() {
             return Err(format!("{} changed type during the copy", rel.display()));
         }
-        let (n, _sha) = copy_file_atomic(&src, &dst, None, mode_of(&meta), remaining)
-            .await
-            .map_err(|e| format!("{}: {e}", rel.display()))?;
-        remaining = remaining.saturating_sub(n);
-        copied += n;
+        let failed = |e: String| format!("{}: {e}", rel.display());
+        let place = held_below(root, dst_root, rel).map_err(failed)?;
+        let one = copy_file_atomic(&src, place, None, mode_of(&meta), remaining, false).await.map_err(failed)?;
+        remaining = remaining.saturating_sub(one.bytes);
+        copied += one.bytes;
     }
 
     for (rel, raw) in &plan.symlinks {
-        let link = dst_root.join(rel);
-        tokio::fs::symlink(raw, &link)
+        let to = raw.clone();
+        at(root, dst_root, rel, move |place| place.make_link(&to))
             .await
-            .map_err(|e| format!("failed to create symlink {}: {e}", link.display()))?;
+            .map_err(|e| format!("failed to create symlink {}: {e}", dst_root.join(rel).display()))?;
     }
 
     let mut mode_failures = 0usize;
     for (rel, mode) in plan.dirs.iter().rev() {
-        if tokio::fs::set_permissions(dst_root.join(rel), std::fs::Permissions::from_mode(*mode))
-            .await
-            .is_err()
-        {
+        let mode = std::fs::Permissions::from_mode(*mode);
+        let set = match rel.as_os_str().is_empty() {
+            true => root.set_permissions(mode).is_ok(),
+            false => at(root, dst_root, rel, move |place| place.as_dir()?.set_permissions(mode)).await.is_ok(),
+        };
+        if !set {
             mode_failures += 1;
         }
     }
@@ -979,30 +983,14 @@ pub(crate) async fn copy_at(src: &Path, dst: &Path, opts: &CopyOptions) -> Strin
             };
         }
 
-        if let Some(parent) = dst_final.parent()
-            && let Err(e) = tokio::fs::create_dir_all(parent).await
-        {
-            return nothing(format!("failed to create directory {}: {e}", parent.display()));
-        }
-        let (bytes, sha) =
-            match copy_file_atomic(src, &dst_final, prior.as_ref(), src_mode, opts.caps.max_bytes).await {
-                Ok(v) => v,
-                Err(e) => {
-                    return if dst_exists {
-                        unchanged(e)
-                    } else {
-                        nothing(e)
-                    }
-                }
-            };
-        let dst_sha = match sha256_file(&dst_final).await {
-            Ok(s) => s,
-            Err(e) => return format!(
-                "Copied {} → {}: {} bytes, but could not verify the destination: {e}",
-                src.display(),
-                dst_final.display(),
-                bytes
-            ),
+        let copied = match held_for(&dst_final, dst_exists) {
+            Ok(place) => copy_file_atomic(src, place, prior.as_ref(), src_mode, opts.caps.max_bytes, true).await,
+            Err(e) => Err(e),
+        };
+        let copied = match copied {
+            Ok(copied) => copied,
+            Err(e) if dst_exists => return unchanged(e),
+            Err(e) => return nothing(e),
         };
         let mode = if dst_exists {
             prior.as_ref().map(mode_of).unwrap_or(src_mode)
@@ -1010,7 +998,7 @@ pub(crate) async fn copy_at(src: &Path, dst: &Path, opts: &CopyOptions) -> Strin
             src_mode
         };
         return render_file_report(
-            src, &dst_final, bytes, mode, &sha, Some(&dst_sha), replaced, false,
+            src, &dst_final, copied.bytes, mode, &copied.sha, copied.read_back.as_deref(), replaced, false,
         );
     }
 
@@ -1028,40 +1016,34 @@ pub(crate) async fn copy_at(src: &Path, dst: &Path, opts: &CopyOptions) -> Strin
         return render_tree_report(src, &dst_final, &plan, None, true);
     }
 
-    if let Some(parent) = dst_final.parent()
-        && let Err(e) = tokio::fs::create_dir_all(parent).await
-    {
-        return nothing(format!("failed to create directory {}: {e}", parent.display()));
-    }
-    // create_dir (not create_dir_all): the root must not pre-exist — that is
-    // what lets the guard own everything under it.
-    if let Err(e) = tokio::fs::create_dir(&dst_final).await {
-        return nothing(format!("failed to create {}: {e}", dst_final.display()));
-    }
+    // The root must not pre-exist — that is what lets the guard own
+    // everything under it.
+    let at = dst_final.clone();
+    let made = change(move || {
+        let place = held(&at)?;
+        let root = place.make_dir().and_then(|()| place.as_dir());
+        root.map_err(|e| format!("failed to create {}: {e}", at.display()))
+    });
+    let root = match made.await {
+        Ok(root) => Arc::new(root),
+        Err(e) => return nothing(e),
+    };
     let mut guard = RollbackGuard {
-        root: dst_final.clone(),
+        root: root.clone(),
         armed: true,
     };
 
-    match execute_tree(src, &dst_final, &plan, opts).await {
+    match execute_tree(src, &root, &dst_final, &plan, opts).await {
         Ok(executed) => {
             let report = render_tree_report(src, &dst_final, &plan, Some(&executed), false);
             guard.disarm();
             report
         }
         Err(e) => {
-            let leftover = guard.rollback_now();
-            let mut msg = format!(
-                "Error: {e}\nRolled back: {} removed, nothing of the tree remains.",
-                dst_final.display()
-            );
-            if let Some(l) = leftover {
-                msg.push_str(&format!(
-                    "\n  note: rollback could not fully remove {} — remove it with dir_delete force=true",
-                    l.display()
-                ));
+            match guard.rollback_now() {
+                None => format!("Error: {e}\nRolled back: {} removed, nothing of the tree remains.", dst_final.display()),
+                Some(left) => format!("Error: {e}\nRolled back, but {} could not be removed whole: remove it with dir_delete force=true.", left.display()),
             }
-            msg
         }
     }
 }
@@ -1264,11 +1246,11 @@ mod file_copy_tests {
         let dst = dir.0.join("copy");
         let o = CopyOptions { recursive: true, ..opts(&dir) };
         let plan = plan_tree(&root, &dst, &o).await.unwrap();
-        std::fs::create_dir(&dst).unwrap();
+        let made = made_root(&dst);
         std::fs::remove_dir_all(root.join("sub")).unwrap();
         std::os::unix::fs::symlink("/proc/self", root.join("sub")).unwrap();
 
-        let err = execute_tree(&root, &dst, &plan, &o).await.err().expect("the copy ends");
+        let err = execute_tree(&root, &made, &dst, &plan, &o).await.err().expect("the copy ends");
 
         assert!(err.contains("sub/status") && err.contains("the process tables; nothing is read"), "{err}");
         assert!(!dst.join("sub/status").exists());
@@ -1292,6 +1274,44 @@ mod file_copy_tests {
             assert!(out.starts_with("Denied:") && out.contains(".git directory"), "{}: {out}", dst.display());
         }
         assert_eq!(std::fs::read_dir(dir.0.join("repo/.git/hooks")).unwrap().count(), 0, "no hook");
+    }
+
+    /// The root of a tree's copy, as `copy_at` makes it.
+    fn made_root(dst: &Path) -> Arc<std::fs::File> {
+        std::fs::create_dir(dst).unwrap();
+        Arc::new(std::fs::File::open(dst).unwrap())
+    }
+
+    /// Another dispatch may move the copy's directory while it runs. The
+    /// copy goes on in that directory, wherever it is, and nothing is made
+    /// at the name it had. One that was removed ends the copy; a rollback
+    /// removes the directory the copy made, and not what stands at its name.
+    #[tokio::test]
+    async fn a_copy_goes_on_in_the_directory_it_made() {
+        let dir = TempDir::new("moved-root");
+        let root = dir.0.join("tree");
+        make_tree(&root);
+        let (dst, moved) = (dir.0.join("copy"), dir.0.join("elsewhere"));
+        let o = CopyOptions { recursive: true, ..opts(&dir) };
+        let plan = plan_tree(&root, &dst, &o).await.unwrap();
+
+        let made = made_root(&dst);
+        std::fs::rename(&dst, &moved).unwrap();
+        execute_tree(&root, &made, &dst, &plan, &o).await.unwrap();
+        assert!(!dst.exists(), "nothing is made at the old name");
+        assert_eq!(std::fs::read(moved.join("sub/deep/c.bin")).unwrap(), [0u8, 1, 2, 3, 255]);
+        assert!(std::fs::symlink_metadata(moved.join("link")).unwrap().is_symlink());
+
+        write(&dst.join("own.txt"), b"another's");
+        assert_eq!(RollbackGuard::wipe(&made), None);
+        assert!(!moved.exists() && dst.join("own.txt").exists(), "what the copy made goes, and nothing else");
+        assert_eq!(RollbackGuard::wipe(&made), None, "nothing is left of it");
+
+        let gone = made_root(&dir.0.join("gone"));
+        std::fs::remove_dir(dir.0.join("gone")).unwrap();
+        let err = execute_tree(&root, &gone, &dir.0.join("gone"), &plan, &o).await.err().expect("the copy ends");
+        assert!(err.contains("failed to create") && err.contains("gone/sub"), "{err}");
+        assert!(!dir.0.join("gone").exists());
     }
 
     fn write(p: &Path, bytes: &[u8]) {
@@ -1750,11 +1770,11 @@ mod file_copy_tests {
         let mut o = opts(&dir);
         o.recursive = true;
         let plan = plan_tree(&root, &dst, &o).await.unwrap();
-        std::fs::create_dir(&dst).unwrap();
+        let made = made_root(&dst);
         std::fs::remove_file(root.join("sub/b.txt")).unwrap();
-        let err = execute_tree(&root, &dst, &plan, &o).await.err().unwrap();
+        let err = execute_tree(&root, &made, &dst, &plan, &o).await.err().unwrap();
         assert!(err.contains("vanished during the copy"), "{err}");
-        assert_eq!(RollbackGuard::wipe(&dst), None);
+        assert_eq!(RollbackGuard::wipe(&made), None);
         assert!(!dst.exists());
     }
 
@@ -1956,20 +1976,43 @@ mod file_copy_tests {
         assert!(err.contains("unknown field"), "{err}");
     }
 
+    /// As file_patch's writer: what stands at a temporary file's name is
+    /// neither written through nor removed.
+    #[tokio::test]
+    async fn what_stands_at_a_copys_temporary_name_is_left_alone() {
+        let (dir, outside) = (TempDir::new("planted"), TempDir::new("planted-outside"));
+        let next = super::super::file_patch::TMP_SEQ.load(std::sync::atomic::Ordering::Relaxed);
+        let planted: Vec<_> = (next..next + 5000).map(|seq| dir.0.join(format!(".f.md.{TMP_TAG}.{}.{seq}.tmp", std::process::id()))).collect();
+        for (i, name) in planted.iter().enumerate() {
+            match i % 2 {
+                0 => std::os::unix::fs::symlink(outside.0.join("taken"), name).unwrap(),
+                _ => std::fs::write(name, "another's").unwrap(),
+            }
+        }
+        let source = TempDir::new("planted-source");
+        write(&source.0.join("s"), b"words");
+        let place = || held(&dir.0.join("f.md")).unwrap();
+        let copied = copy_file_atomic(&source.0.join("s"), place(), None, 0o644, 100, true).await.unwrap();
+        assert_eq!((copied.bytes, std::fs::read(dir.0.join("f.md")).unwrap()), (5, b"words".to_vec()));
+        assert_eq!(copied.read_back, Some(copied.sha));
+        assert!(copy_file_atomic(&source.0.join("s"), place(), None, 0o644, 2, true).await.is_err());
+        assert_eq!(std::fs::read_dir(&outside.0).unwrap().count(), 0, "nothing is written through a link");
+        assert!(planted.iter().enumerate().all(|(i, name)| match i % 2 {
+            0 => std::fs::symlink_metadata(name).is_ok_and(|there| there.is_symlink()),
+            _ => std::fs::read(name).is_ok_and(|there| there == b"another's"),
+        }));
+    }
+
     #[test]
     fn u12_sha256_known_vector_and_bounded_copy() {
         let dir = TempDir::new("u12");
         let src = dir.0.join("abc");
         write(&src, b"abc");
-        assert_eq!(
-            sha256_blocking(&src).unwrap(),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        let tmp = dir.0.join("tmp");
-        let (n, sha) = copy_bounded_blocking(&src, &tmp, 3).unwrap();
+        let mut tmp = std::fs::File::create(dir.0.join("tmp")).unwrap();
+        let (n, sha) = copy_bounded_blocking(&src, &mut tmp, 3).unwrap();
         assert_eq!(n, 3);
-        assert!(sha.starts_with("ba7816bf"));
-        let err = copy_bounded_blocking(&src, &dir.0.join("tmp2"), 2).unwrap_err();
+        assert_eq!(sha, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        let err = copy_bounded_blocking(&src, &mut tmp, 2).unwrap_err();
         assert!(err.contains("more than 2 bytes"), "{err}");
     }
 

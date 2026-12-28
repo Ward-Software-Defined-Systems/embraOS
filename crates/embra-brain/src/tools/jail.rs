@@ -300,11 +300,16 @@ pub(crate) async fn readable_at(lexical: PathBuf) -> Result<PathBuf, ReadRefusal
     Ok(canonical)
 }
 
+/// The path of what a handle holds, whatever its name leads to by now.
+pub(crate) fn through(file: &impl std::os::fd::AsRawFd) -> PathBuf {
+    format!("/proc/self/fd/{}", file.as_raw_fd()).into()
+}
+
 /// The read rule asked of a file that is open: where its handle leads.
 /// Between the look at a path and the open by it another dispatch (a cron
 /// job runs beside a turn) can put a link where a directory stood.
 pub(crate) fn opened(file: &impl std::os::fd::AsRawFd) -> Result<(), String> {
-    let leads_to = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+    let leads_to = std::fs::read_link(through(file))
         .map_err(|e| format!("Denied: where the opened file leads could not be read ({e}); nothing is read"))?;
     match read_denied(&leads_to) {
         Some(reason) => Err(format!("Denied: the file that was opened is {reason}; nothing is read")),
@@ -500,6 +505,174 @@ pub(crate) async fn jailed_write_path(root: &str, raw: &str) -> Result<PathBuf, 
     Ok(real.path)
 }
 
+/// A directory opened to be held, and by its own name: a link in its place
+/// is not followed.
+fn open_dir(at: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::File::options().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(at)
+}
+
+/// From a directory that is held, shown as `seen`, down to the one at
+/// `below` it. No link is followed on the way. What is missing is made, or
+/// is an error.
+fn down(mut held: std::fs::File, seen: &Path, below: &Path, make: bool) -> Result<std::fs::File, String> {
+    use std::io::ErrorKind;
+    let mut seen = seen.to_path_buf();
+    for part in below.components() {
+        seen.push(part);
+        let at = through(&held).join(part);
+        let found = match open_dir(&at) {
+            Err(e) if make && e.kind() == ErrorKind::NotFound => match std::fs::create_dir(&at) {
+                Err(e) if e.kind() != ErrorKind::AlreadyExists => Err(e),
+                _ => open_dir(&at),
+            },
+            found => found,
+        };
+        held = found.map_err(|e| match std::fs::symlink_metadata(&at) {
+            Ok(there) if there.is_symlink() => format!("{} is a link, and nothing is written through one. Remove the link first", seen.display()),
+            _ => format!("{}: {e}", seen.display()),
+        })?;
+    }
+    Ok(held)
+}
+
+fn from_the_root(dir: &Path, make: bool) -> Result<std::fs::File, String> {
+    let root = Path::new("/");
+    let below = dir.strip_prefix(root).map_err(|_| format!("{} is not an absolute path", dir.display()))?;
+    down(open_dir(root).map_err(|e| format!("/: {e}"))?, root, below, make)
+}
+
+/// A directory, held open. No link is followed on the way to it, and what
+/// is missing is made. Another dispatch (a cron job runs beside a turn) can
+/// put a link in the place of a directory after the jail's look at a path:
+/// what is done through the handle is done in the directory meant.
+pub(crate) fn held_dir(dir: &Path) -> Result<std::fs::File, String> {
+    from_the_root(dir, true)
+}
+
+/// An entry of a directory that is held ([`held_dir`]). Every change a file
+/// tool makes is one of its methods. They wait for the disk, so a task makes
+/// them through [`change`]. A directory that is made sure of, a file that
+/// has to have its writer at once and what a writer takes with it when it is
+/// dropped are done where they stand.
+#[derive(Debug)]
+pub(crate) struct Held {
+    dir: std::sync::Arc<std::fs::File>,
+    name: std::ffi::OsString,
+}
+
+fn entry_of(path: &Path) -> Result<(&Path, std::ffi::OsString), String> {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => Ok((parent, name.to_os_string())),
+        _ => Err(format!("{} names no entry of a directory", path.display())),
+    }
+}
+
+/// The entry at a path the jail resolved, to be made there: the directories
+/// missing on the way are made.
+pub(crate) fn held(path: &Path) -> Result<Held, String> {
+    let (parent, name) = entry_of(path)?;
+    Ok(Held { dir: from_the_root(parent, true)?.into(), name })
+}
+
+/// The entry at a path the jail resolved that is there already, to be
+/// changed, moved or removed: a directory that is gone by now is not made
+/// again.
+pub(crate) fn held_there(path: &Path) -> Result<Held, String> {
+    let (parent, name) = entry_of(path)?;
+    Ok(Held { dir: from_the_root(parent, false)?.into(), name })
+}
+
+/// The entry a file is written to: [`held_there`] where it takes the place
+/// of one that is there, [`held`] where it is new.
+pub(crate) fn held_for(path: &Path, is_there: bool) -> Result<Held, String> {
+    if is_there { held_there(path) } else { held(path) }
+}
+
+/// The entry at `below` a directory that is held, shown as `seen`, wherever
+/// that directory is by now. Nothing is made on the way.
+pub(crate) fn held_below(dir: &std::fs::File, seen: &Path, below: &Path) -> Result<Held, String> {
+    let (parent, name) = entry_of(below)?;
+    let dir = dir.try_clone().map_err(|e| format!("{}: {e}", seen.display()))?;
+    Ok(Held { dir: down(dir, seen, parent, false)?.into(), name })
+}
+
+impl Held {
+    /// The entry, by its directory's handle.
+    fn path(&self) -> PathBuf {
+        through(&*self.dir).join(&self.name)
+    }
+
+    /// The entry of another name beside this one, the name made of this
+    /// one's.
+    pub(crate) fn beside(&self, name: impl FnOnce(&str) -> String) -> Held {
+        Held { dir: self.dir.clone(), name: name(&self.name.to_string_lossy()).into() }
+    }
+
+    pub(crate) fn name(&self) -> &std::ffi::OsStr {
+        &self.name
+    }
+
+    /// A new file, for writing and for reading it back. What stands there
+    /// already, a link too, is an error.
+    pub(crate) fn new_file(&self) -> std::io::Result<std::fs::File> {
+        std::fs::File::options().read(true).write(true).create_new(true).open(self.path())
+    }
+
+    /// The file, to be written at its end; made when there is none. A link
+    /// is not followed.
+    pub(crate) fn appended(&self) -> std::io::Result<std::fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::File::options().create(true).append(true).custom_flags(libc::O_NOFOLLOW).open(self.path())
+    }
+
+    pub(crate) fn make_dir(&self) -> std::io::Result<()> {
+        std::fs::create_dir(self.path())
+    }
+
+    /// The directory that is the entry, held. A link is not one.
+    pub(crate) fn as_dir(&self) -> std::io::Result<std::fs::File> {
+        open_dir(&self.path())
+    }
+
+    /// A link to `target`, as it is written.
+    pub(crate) fn make_link(&self, target: &Path) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(target, self.path())
+    }
+
+    /// The entry gets another name; what stands at that name goes, as a
+    /// rename has it.
+    pub(crate) fn rename(&self, to: &Held) -> std::io::Result<()> {
+        std::fs::rename(self.path(), to.path())
+    }
+
+    /// A file or a link: the link itself goes.
+    pub(crate) fn remove_file(&self) -> std::io::Result<()> {
+        std::fs::remove_file(self.path())
+    }
+
+    pub(crate) fn remove_dir(&self) -> std::io::Result<()> {
+        std::fs::remove_dir(self.path())
+    }
+
+    /// A directory with all it holds; no link in it is followed.
+    pub(crate) fn remove_dir_all(&self) -> std::io::Result<()> {
+        std::fs::remove_dir_all(self.path())
+    }
+
+    /// Has the disk take what was changed among the directory's names.
+    pub(crate) fn sync(&self) -> std::io::Result<()> {
+        self.dir.sync_all()
+    }
+}
+
+/// Runs a change on a thread that may wait for the disk. The handles it goes
+/// by are its own: a call that is dropped meanwhile (the operator's /stop,
+/// the time limit) leaves a change that has begun to end where it was meant.
+pub(crate) async fn change<T: Send + 'static>(change: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tokio::task::spawn_blocking(change).await.map_err(|e| format!("the change was not carried to its end: {e}"))?
+}
+
 /// The two jail steps of a remover: the lexical check, then the canonical
 /// check of the parent (`jail::real_parent`). The entry itself is named,
 /// never followed.
@@ -556,6 +729,135 @@ mod tests {
         }
         for ok in ["/r/.config", "/r/.config/other/x", "/r/repo/.config/git/attributes", "/r/.configx/git"] {
             assert!(fence_owned_dirs(root, Path::new(ok)).is_ok(), "{ok}");
+        }
+    }
+
+    /// The lines of a source with their numbers, its test modules left out:
+    /// one begins and ends in the first column.
+    pub(super) fn code_of(source: &str) -> Vec<(usize, &str)> {
+        let all: Vec<&str> = source.lines().collect();
+        let (mut code, mut in_tests) = (Vec::new(), false);
+        for (i, line) in all.iter().enumerate() {
+            in_tests |= *line == "#[cfg(test)]" && all.get(i + 1).is_some_and(|next| next.trim_start_matches("pub(crate) ").starts_with("mod "));
+            if !in_tests {
+                code.push((i + 1, *line));
+            }
+            in_tests &= *line != "}";
+        }
+        code
+    }
+
+    /// The way to a directory follows no link, wherever on it one stands,
+    /// and makes what is missing. What is done through the handle is done in
+    /// that directory, whatever takes its name afterwards.
+    #[test]
+    fn a_directory_is_held_and_no_link_is_followed_on_the_way() {
+        let (tmp, outside) = (TempDir::new("held"), TempDir::new("held-outside"));
+        held_dir(&tmp.0.join("a/b/c")).unwrap();
+        assert!(tmp.0.join("a/b/c").is_dir());
+        std::fs::write(tmp.0.join("a/file"), "f").unwrap();
+        link(&outside.0, &tmp.0.join("a/out"));
+        for (dir, why) in [("a/out", "a/out is a link, and nothing is written"), ("a/out/deeper/still", "a/out is a link"), ("a/file/x", "a/file: Not a directory")] {
+            let said = held_dir(&tmp.0.join(dir)).unwrap_err();
+            assert!(said.contains(why), "{dir}: {said}");
+        }
+        assert!(held(&tmp.0.join("a/out/new.txt")).is_err());
+        assert_eq!(std::fs::read_dir(&outside.0).unwrap().count(), 0);
+        let place = held(&tmp.0.join("a/b/new.txt")).unwrap();
+        std::fs::rename(tmp.0.join("a/b"), tmp.0.join("moved")).unwrap();
+        link(&outside.0, &tmp.0.join("a/b"));
+        std::fs::write(place.path(), "words").unwrap();
+        assert!(tmp.0.join("moved/new.txt").exists());
+        assert_eq!(std::fs::read_dir(&outside.0).unwrap().count(), 0);
+        assert!(held_dir(Path::new("relative")).unwrap_err().contains("not an absolute path"));
+        assert!(held(Path::new("/")).unwrap_err().contains("names no entry"));
+    }
+
+    /// What is done with an entry is done in the directory that was opened,
+    /// wherever it is by now and whatever stands at the name it had: each
+    /// change a [`Held`] makes, with a link in the directory's place.
+    #[test]
+    fn a_change_is_made_in_the_directory_that_was_opened() {
+        use std::io::{Read, Seek, Write};
+        let (tmp, outside) = (TempDir::new("opened"), TempDir::new("opened-outside"));
+        let (was, is) = (tmp.0.join("d"), tmp.0.join("moved"));
+        for dir in [&was, &outside.0] {
+            std::fs::create_dir_all(dir.join("full/sub")).unwrap();
+            std::fs::create_dir(dir.join("empty")).unwrap();
+            for name in ["gone", "from", "log"] {
+                std::fs::write(dir.join(name), name).unwrap();
+            }
+        }
+        let at = |name: &str| held_there(&was.join(name)).unwrap();
+        let [gone, from, log, new, made, a_link, empty, full] = ["gone", "from", "log", "new", "made", "link", "empty", "full"].map(at);
+        std::fs::rename(&was, &is).unwrap();
+        link(&outside.0, &was);
+
+        gone.remove_file().unwrap();
+        from.rename(&from.beside(|name| format!("{name}-to"))).unwrap();
+        log.appended().unwrap().write_all(b" and more").unwrap();
+        let mut file = new.new_file().unwrap();
+        file.write_all(b"new").unwrap();
+        file.rewind().unwrap();
+        let mut back = String::new();
+        file.read_to_string(&mut back).unwrap();
+        assert_eq!(back, "new", "a new file is read back by its handle");
+        assert_eq!(new.new_file().unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        made.make_dir().unwrap();
+        assert!(made.as_dir().is_ok());
+        a_link.make_link(Path::new("made")).unwrap();
+        assert!(a_link.as_dir().is_err() && a_link.appended().is_err(), "a link is not followed");
+        empty.remove_dir().unwrap();
+        full.remove_dir_all().unwrap();
+        held_below(&made.as_dir().unwrap(), Path::new("made"), Path::new("below")).unwrap().make_dir().unwrap();
+
+        let names = |dir: &Path| {
+            let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(&is), ["from-to", "link", "log", "made", "new"]);
+        assert_eq!(std::fs::read(is.join("log")).unwrap(), b"log and more");
+        assert!(is.join("made/below").is_dir());
+        assert_eq!(names(&outside.0), ["empty", "from", "full", "gone", "log"], "nothing changes where the link leads");
+        assert_eq!(std::fs::read(outside.0.join("log")).unwrap(), b"log");
+    }
+
+    /// A directory that is gone is made again for something new alone.
+    #[test]
+    fn what_is_there_already_brings_no_directory_back() {
+        let tmp = TempDir::new("gone");
+        let entry = tmp.0.join("gone/deep/entry");
+        let top = held_dir(&tmp.0).unwrap();
+        for said in [held_there(&entry).unwrap_err(), held_for(&entry, true).unwrap_err(), held_below(&top, &tmp.0, Path::new("gone/deep/entry")).unwrap_err()] {
+            assert!(said.contains("gone: No such file or directory"), "{said}");
+        }
+        assert!(!tmp.0.join("gone").exists());
+        held_for(&entry, false).unwrap();
+        assert!(tmp.0.join("gone/deep").is_dir());
+    }
+
+    /// The file tools, and what else writes into the workspace for an
+    /// intelligence or its operator, change it by [`Held`]'s methods alone.
+    /// git's own commands are the exception: they go by their paths.
+    #[test]
+    fn a_file_tool_changes_the_workspace_through_a_held_directory_alone() {
+        const CHANGES: [&str; 15] = [
+            "fs::rename(", "fs::remove_file(", "fs::remove_dir(", "fs::remove_dir_all(", "fs::symlink(", "fs::hard_link(", "fs::create_dir(",
+            "fs::create_dir_all(", "fs::DirBuilder", "fs::set_permissions(", "fs::write(", "fs::copy(", "OpenOptions", "File::options", "File::create",
+        ];
+        for (file, source) in [
+            ("engineering/files.rs", include_str!("engineering/files.rs")),
+            ("file_patch.rs", include_str!("file_patch.rs")),
+            ("file_copy.rs", include_str!("file_copy.rs")),
+            ("guardian/save.rs", include_str!("../guardian/save.rs")),
+            ("media/store.rs", include_str!("../media/store.rs")),
+            ("media/text.rs", include_str!("../media/text.rs")),
+            ("knowledge/removal.rs", include_str!("../knowledge/removal.rs")),
+        ] {
+            for (number, line) in code_of(source) {
+                assert!(!CHANGES.iter().any(|change| line.contains(change)), "{file}:{number}: {line}");
+            }
         }
     }
 

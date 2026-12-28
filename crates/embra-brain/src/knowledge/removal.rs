@@ -18,6 +18,7 @@ use tokio::io::AsyncWriteExt as _;
 use serde_json::Value;
 
 use crate::db::WardsonDbClient;
+use crate::tools::jail::{held_below, held_dir, Held};
 
 use super::tools::{
     dump_edge_record, dump_meta_record, dump_node_record, next_scan_page, scan_page_query_body, ScanPage,
@@ -317,6 +318,8 @@ async fn free_stem(dir: &str, stem: &str) -> Result<String, String> {
 /// its stem.
 pub(crate) struct PartWriter {
     dir: String,
+    /// The directory, held: no part is written through a link in its place.
+    held: std::fs::File,
     stem: String,
     part_bytes: u64,
     meta: Value,
@@ -327,23 +330,24 @@ pub(crate) struct PartWriter {
 
 impl PartWriter {
     pub(crate) async fn open(dir: &str, stem: &str, meta: Value, part_bytes: u64) -> Result<Self, String> {
-        tokio::fs::create_dir_all(dir).await.map_err(|e| format!("Failed to create {dir}: {e}"))?;
+        let held = held_dir(Path::new(dir)).map_err(|e| format!("Failed to create {dir}: {e}"))?;
         let stem = free_stem(dir, stem).await?;
-        let mut writer = Self { dir: dir.to_string(), stem, part_bytes, meta, open: None, parts: Vec::new(), bytes: 0 };
+        let mut writer = Self { dir: dir.to_string(), held, stem, part_bytes, meta, open: None, parts: Vec::new(), bytes: 0 };
         writer.next_part().await?;
         Ok(writer)
+    }
+
+    /// A part's file, in the directory that is held.
+    fn place(&self, part: &Path) -> Result<Held, String> {
+        held_below(&self.held, Path::new(&self.dir), Path::new(part.file_name().unwrap_or_default()))
     }
 
     async fn next_part(&mut self) -> Result<(), String> {
         let index = self.parts.len() + 1;
         let name = if self.part_bytes == 0 { self.stem.clone() } else { format!("{}-part{index:04}", self.stem) };
         let path = Path::new(&self.dir).join(format!("{name}.jsonl"));
-        let file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .await
-            .map_err(|e| format!("Failed to create {}: {}", path.display(), e))?;
+        let made = self.place(&path).and_then(|place| place.new_file().map_err(|e| e.to_string()));
+        let file = tokio::fs::File::from_std(made.map_err(|e| format!("Failed to create {}: {}", path.display(), e))?);
         let mut meta = self.meta.clone();
         meta["stem"] = Value::String(self.stem.clone());
         meta["part"] = Value::from(index);
@@ -403,11 +407,8 @@ impl PartWriter {
 
     /// Every file of a call that failed goes.
     pub(crate) async fn discard(self) {
-        for part in &self.parts {
-            let _ = tokio::fs::remove_file(&part.path).await;
-        }
-        if let Some((_, part)) = &self.open {
-            let _ = tokio::fs::remove_file(&part.path).await;
+        for part in self.parts.iter().chain(self.open.iter().map(|(_, part)| part)) {
+            let _ = self.place(&part.path).map(|place| place.remove_file());
         }
     }
 }
@@ -657,6 +658,18 @@ pub(crate) mod tests {
         std::fs::write(&blocked, b"x").unwrap();
         let why = write_removal_record(blocked.to_str().unwrap(), "forget", source, &[], &edges).await.expect_err("refused");
         assert!(why.starts_with("Failed to create "), "{why}");
+    }
+
+    /// As the images and the uploads: a dump or a removal record is not
+    /// written through a link in the place of its directory.
+    #[tokio::test]
+    async fn a_link_in_the_place_of_the_dumps_directory_takes_no_record() {
+        let (dir, outside) = (TempDir::new("dumps"), TempDir::new("dumps-outside"));
+        let dumps = dir.0.join("KG_DUMPS");
+        std::os::unix::fs::symlink(&outside.0, &dumps).unwrap();
+        let why = write_removal_record(dumps.to_str().unwrap(), "forget", json!({}), &[], &[edge("e1", "related_to", "n1", "n2", 0.5)]).await.expect_err("refused");
+        assert!(why.contains("KG_DUMPS is a link") && why.contains("nothing is written"), "{why}");
+        assert_eq!(std::fs::read_dir(&outside.0).unwrap().count(), 0);
     }
 
     /// A set is written in parts under the cap, no record split, each part

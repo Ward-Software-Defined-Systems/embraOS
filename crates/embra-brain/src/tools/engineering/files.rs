@@ -10,7 +10,7 @@ use embra_tools_core::DispatchError;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::tools::jail::{jailed_remove_path, jailed_write_path, WORKSPACE_ROOT};
+use crate::tools::jail::{change, held, held_dir, held_there, jailed_remove_path, jailed_write_path, WORKSPACE_ROOT};
 use crate::tools::registry::DispatchContext;
 
 /// Ceiling (and default) for a single file_read call: the dispatcher cap in
@@ -344,19 +344,6 @@ fn cut_character_len(window: &[u8]) -> usize {
     0
 }
 
-/// Ensure parent directories exist for a path. The caller has run the jail
-/// (`jail::real`), so the parents are created under the canonical ancestor.
-pub(crate) async fn ensure_parent_dirs(path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.exists()
-    {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| format!("Failed to create directory {}: {}", parent.display(), e))?;
-    }
-    Ok(())
-}
-
 /// The `file_write` tool (overwrite; workspace restricted) under a root:
 /// the lexical jail, the canonical check of what exists, then [`write_at`]
 /// on the real path. The content is written exactly as given; nothing is
@@ -370,18 +357,14 @@ pub(crate) async fn file_write_in(root: &str, raw_path: &str, content: &str) -> 
     write_at(&path, content).await
 }
 
-/// Post-jail core of [`file_write`]: parent-dir creation + atomic
-/// write-and-rename + report. Split out (mirroring file_patch's `patch_at`)
+/// Post-jail core of [`file_write`]: atomic write-and-rename (the missing
+/// parents made) + report. Split out (mirroring file_patch's `patch_at`)
 /// so positive-path tests can exercise real writes outside the workspace
 /// jail. The atomic writer (file_patch's temp+fsync+rename discipline in its
 /// create-capable form) closes the F-19 failure class: a failed write can no
 /// longer leave a partial file — the target is either fully replaced or
 /// byte-identical to before the call.
 pub(crate) async fn write_at(path: &Path, content: &str) -> String {
-    if let Err(e) = ensure_parent_dirs(path).await {
-        return e;
-    }
-
     match crate::tools::file_patch::write_atomic_create(path, content.as_bytes()).await {
         Ok(()) => {
             let line_count = content.lines().count();
@@ -410,35 +393,45 @@ pub(crate) async fn file_append_in(root: &str, raw_path: &str, content: &str) ->
     append_at(&path, content).await
 }
 
-/// Post-jail core of [`file_append`]: parent-dir creation, then an
-/// append-mode write. Not atomic.
+/// Post-jail core of [`file_append`]: an append-mode write, the missing
+/// parents made. Not atomic.
 pub(crate) async fn append_at(path: &Path, content: &str) -> String {
-    if let Err(e) = ensure_parent_dirs(path).await {
-        return e;
+    let (at, content) = (path.to_path_buf(), content.to_string());
+    let bytes = content.len();
+    match change(move || append_to(&at, &content)).await {
+        Ok(()) => format!("Appended {bytes} bytes to {}", path.display()),
+        Err(e) => e,
     }
+}
 
-    use tokio::io::AsyncWriteExt;
-    let result = tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .await;
+// What each of these tools does once the jail has looked at its paths. The
+// directories may be others by now (a cron job runs beside a turn): nothing
+// is done through a link in the place of one, and a directory that is gone
+// is made again only where something new is to stand in it.
 
-    match result {
-        Ok(mut file) => {
-            // tokio's File hands a write to the blocking pool and returns;
-            // `flush` waits for it, so the report is true when it is given.
-            let written = match file.write_all(content.as_bytes()).await {
-                Ok(()) => file.flush().await,
-                Err(e) => Err(e),
-            };
-            match written {
-                Ok(()) => format!("Appended {} bytes to {}", content.len(), path.display()),
-                Err(e) => format!("Failed to append: {}", e),
-            }
-        }
-        Err(e) => format!("Failed to open file for append: {}", e),
-    }
+fn append_to(path: &Path, content: &str) -> Result<(), String> {
+    use std::io::Write;
+    let opened = held(path).and_then(|place| place.appended().map_err(|e| e.to_string()));
+    let mut file = opened.map_err(|e| format!("Failed to open file for append: {e}"))?;
+    file.write_all(content.as_bytes()).map_err(|e| format!("Failed to append: {e}"))
+}
+
+fn make_link(target: &str, link: &Path) -> Result<(), String> {
+    held(link)?.make_link(Path::new(target)).map_err(|e| e.to_string())
+}
+
+fn remove_entry(path: &Path) -> Result<(), String> {
+    held_there(path)?.remove_file().map_err(|e| e.to_string())
+}
+
+fn move_entry(from: &Path, to: &Path) -> Result<(), String> {
+    let from = held_there(from)?;
+    from.rename(&held(to)?).map_err(|e| e.to_string())
+}
+
+fn remove_directory(path: &Path, with_contents: bool) -> Result<std::io::Result<()>, String> {
+    let place = held_there(path)?;
+    Ok(if with_contents { place.remove_dir_all() } else { place.remove_dir() })
 }
 
 /// The `mkdir` tool (a directory and its parents; workspace restricted)
@@ -454,8 +447,9 @@ pub(crate) async fn mkdir_in(root: &str, raw_path: &str) -> String {
         return format!("Directory already exists: {}", path.display());
     }
 
-    match tokio::fs::create_dir_all(&path).await {
-        Ok(()) => format!("Created directory: {}", path.display()),
+    let made = path.clone();
+    match change(move || held_dir(&made)).await {
+        Ok(_) => format!("Created directory: {}", path.display()),
         Err(e) => format!("Failed to create directory: {}", e),
     }
 }
@@ -497,7 +491,8 @@ pub(crate) async fn file_symlink_in(root: &str, raw_target: &str, raw_link: &str
         );
     }
 
-    match tokio::fs::symlink(&target, &link).await {
+    let (at, to) = (link.clone(), target.clone());
+    match change(move || make_link(&to, &at)).await {
         Ok(()) => format!("Symlink created: {} → {}", link.display(), target),
         Err(e) => format!("file_symlink failed: {}", e),
     }
@@ -531,21 +526,16 @@ pub(crate) async fn file_delete_in(root: &str, raw_path: &str) -> String {
         Err(e) => return format!("Failed to stat {shown}: {e}"),
     };
 
-    if meta.file_type().is_symlink() {
-        // Unlink the link itself. Target state is irrelevant.
-        return match tokio::fs::remove_file(&path).await {
-            Ok(()) => format!("Deleted symlink: {shown}"),
-            Err(e) => format!("Failed to delete {shown}: {e}"),
-        };
-    }
-
     if meta.is_dir() {
         return format!(
             "Cannot delete directory with file_delete (use dir_delete for directories): {shown}"
         );
     }
 
-    match tokio::fs::remove_file(&path).await {
+    let gone = path.clone();
+    match change(move || remove_entry(&gone)).await {
+        // The link itself went. Target state is irrelevant.
+        Ok(()) if meta.is_symlink() => format!("Deleted symlink: {shown}"),
         Ok(()) => format!("Deleted: {shown}"),
         Err(e) => format!("Failed to delete {shown}: {e}"),
     }
@@ -574,12 +564,8 @@ pub(crate) async fn file_move_in(root: &str, raw_src: &str, raw_dst: &str) -> St
         return format!("Destination already exists: {}", dst.display());
     }
 
-    // Ensure parent directory of destination exists
-    if let Err(e) = ensure_parent_dirs(&dst).await {
-        return e;
-    }
-
-    match tokio::fs::rename(&src, &dst).await {
+    let (from, to) = (src.clone(), dst.clone());
+    match change(move || move_entry(&from, &to)).await {
         Ok(()) => format!("Moved: {} → {}", src.display(), dst.display()),
         Err(e) => format!(
             "Failed to move {} → {}: {}",
@@ -629,27 +615,15 @@ pub(crate) async fn dir_delete_in(root: &str, raw_path: &str, force: bool) -> St
         return format!("Not a directory (use file_delete for files and links): {shown}");
     }
 
-    if force {
-        match tokio::fs::remove_dir_all(&path).await {
-            Ok(()) => format!("Deleted directory and all contents: {shown}"),
-            Err(e) => format!("Failed to delete directory {shown}: {e}"),
+    let gone = path.clone();
+    match change(move || remove_directory(&gone, force)).await {
+        Ok(Ok(())) if force => format!("Deleted directory and all contents: {shown}"),
+        Ok(Ok(())) => format!("Deleted empty directory: {shown}"),
+        Ok(Err(e)) if !force && e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+            format!("Directory is not empty: {shown}. Use dir_delete {shown} --force to remove with contents.")
         }
-    } else {
-        match tokio::fs::remove_dir(&path).await {
-            Ok(()) => format!("Deleted empty directory: {shown}"),
-            Err(e) => {
-                if e.kind() == std::io::ErrorKind::DirectoryNotEmpty
-                    || e.to_string().contains("not empty")
-                    || e.to_string().contains("Directory not empty")
-                {
-                    format!(
-                        "Directory is not empty: {shown}. Use dir_delete {shown} --force to remove with contents."
-                    )
-                } else {
-                    format!("Failed to delete directory {shown}: {e}")
-                }
-            }
-        }
+        Ok(Err(e)) => format!("Failed to delete directory {shown}: {e}"),
+        Err(e) => format!("Failed to delete directory {shown}: {e}"),
     }
 }
 
@@ -1000,7 +974,9 @@ mod file_io_caps_tests {
                 SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             ));
             std::fs::create_dir_all(&d).unwrap();
-            TempDir(d)
+            // Canonical: a held directory is reached through no link, and a
+            // host's temp directory can be one.
+            TempDir(std::fs::canonicalize(&d).unwrap())
         }
     }
     impl Drop for TempDir {
@@ -1882,6 +1858,68 @@ mod write_jail_tests {
         assert!(out.starts_with("Moved"), "{out}");
         assert!(is_link(&t.join("moved")));
         assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep");
+    }
+
+    /// A directory of a path that has passed the jail becomes a link before
+    /// the change: no tool of the family changes anything where it leads. One
+    /// that is gone is not made again by what changes or removes an entry.
+    #[tokio::test]
+    async fn a_directory_that_becomes_a_link_after_the_look_takes_nothing() {
+        let (t, outside) = (TempDir::new("exchanged"), TempDir::new("exchanged-outside"));
+        // The same names in both, so that a change by the path would find
+        // what it looks for.
+        for dir in [t.0.join("d"), outside.0.clone()] {
+            std::fs::create_dir_all(dir.join("full/sub")).unwrap();
+            std::fs::create_dir(dir.join("empty")).unwrap();
+            std::fs::write(dir.join("there.txt"), "a").unwrap();
+        }
+        std::fs::write(t.0.join("other.txt"), "o").unwrap();
+        let at = |name: &str| t.0.join(name);
+        let new = jailed_write_path(t.root(), "d/sub/new.txt").await.unwrap();
+        let there = jailed_write_path(t.root(), "d/there.txt").await.unwrap();
+        let changes = || {
+            vec![
+                ("append, a new file", append_to(&new, "x")),
+                ("append", append_to(&there, "x")),
+                ("mkdir", held_dir(&at("d/made")).map(drop)),
+                ("symlink", make_link("/nowhere", &at("d/link"))),
+                ("delete", remove_entry(&there)),
+                ("move from", move_entry(&there, &at("taken.txt"))),
+                ("move to", move_entry(&at("other.txt"), &at("d/other.txt"))),
+                ("dir_delete", remove_directory(&at("d/empty"), false).map(drop)),
+                ("dir_delete, all", remove_directory(&at("d/full"), true).map(drop)),
+            ]
+        };
+        std::fs::rename(at("d"), at("e")).unwrap();
+        std::os::unix::fs::symlink(&outside.0, at("d")).unwrap();
+        for (what, done) in changes() {
+            let said = done.expect_err(what);
+            assert!(said.contains("d is a link, and nothing is written through one"), "{what}: {said}");
+        }
+        for out in [write_at(&new, "x").await, write_at(&there, "x").await] {
+            assert!(out.starts_with("Failed to write file: ") && out.contains("d is a link"), "{out}");
+        }
+        for dir in [&outside.0, &at("e")] {
+            let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            assert_eq!(names, ["empty", "full", "there.txt"], "{}", dir.display());
+            assert!(dir.join("full/sub").is_dir() && std::fs::read(dir.join("there.txt")).unwrap() == b"a");
+        }
+        assert!(at("other.txt").exists() && !at("taken.txt").exists());
+
+        std::fs::remove_file(at("d")).unwrap();
+        for (what, done) in [("delete", remove_entry(&there)), ("move", move_entry(&there, &at("taken.txt"))), ("dir_delete", remove_directory(&at("d/full"), true).map(drop))] {
+            assert!(done.is_err() && !at("d").exists(), "{what}: a directory that is gone stays gone");
+        }
+        std::fs::remove_file(outside.0.join("there.txt")).unwrap();
+        std::fs::remove_dir_all(outside.0.join("full")).unwrap();
+        std::fs::remove_dir(outside.0.join("empty")).unwrap();
+        // A link that takes the file's own name is not appended through.
+        std::fs::create_dir(t.0.join("f")).unwrap();
+        let last = jailed_write_path(t.root(), "f/last.txt").await.unwrap();
+        std::os::unix::fs::symlink(outside.0.join("taken"), &last).unwrap();
+        assert!(append_at(&last, "x").await.starts_with("Failed to open file for append"));
+        assert_eq!(std::fs::read_dir(&outside.0).unwrap().count(), 0);
     }
 
     #[tokio::test]

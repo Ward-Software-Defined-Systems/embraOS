@@ -14,7 +14,6 @@ pub mod plan;
 use crate::tools::jail;
 
 pub(crate) use crate::tools::jail::{resolve_in, resolve_workspace_path, WORKSPACE_ROOT};
-pub(crate) use files::ensure_parent_dirs;
 pub(crate) use git::{normalize_git_host, resolve_git_tokens, resolve_github_token};
 #[cfg(test)]
 pub(crate) use plan::task_delete;

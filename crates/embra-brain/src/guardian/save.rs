@@ -25,7 +25,7 @@ use embra_guardian::caps::{FileSink, SavedFile, HTTP_SAVE_MAX_BYTES};
 use crate::media::offer::FILE_DOWNLOAD_MAX;
 use crate::media::store::MediaStore;
 use crate::media::MEDIA_UPLOAD_MAX;
-use crate::tools::engineering::{ensure_parent_dirs, resolve_in, WORKSPACE_ROOT};
+use crate::tools::engineering::{resolve_in, WORKSPACE_ROOT};
 use crate::tools::file_patch::write_atomic_create;
 use crate::tools::jail;
 
@@ -105,8 +105,8 @@ async fn plan_save(root: &Path, media_dir: &Path, resolved: &str) -> Result<Path
     Ok(real.path)
 }
 
-/// The write, after [`plan_save`]: the missing parents under the canonical
-/// ancestor, then the one atomic writer. The plan runs again here,
+/// The write, after [`plan_save`], through the one atomic writer, which
+/// makes the missing parents under the canonical ancestor. The plan runs again here,
 /// immediately before the write, so a target that appeared since the
 /// pre-flight is still refused.
 pub(crate) async fn save_at(
@@ -116,7 +116,6 @@ pub(crate) async fn save_at(
     bytes: &[u8],
 ) -> Result<SavedFile, String> {
     let final_path = plan_save(root, media_dir, resolved).await?;
-    ensure_parent_dirs(&final_path).await?;
     write_atomic_create(&final_path, bytes).await?;
     let shown = final_path.display().to_string();
     Ok(SavedFile { path: shown, bytes: bytes.len() })
@@ -175,7 +174,7 @@ mod tests {
                 SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             ));
             std::fs::create_dir_all(&d).unwrap();
-            TempDir(d)
+            TempDir(std::fs::canonicalize(&d).unwrap())
         }
         fn root(&self) -> &Path {
             &self.0

@@ -480,7 +480,7 @@ pub(crate) async fn apply_atomic(target: &Path, bytes: &[u8]) -> Result<(), Stri
 
 /// Create-capable variant for file_write (sprint-6): the same
 /// temp+fsync+rename discipline, but a missing target is created instead of
-/// erroring — fresh files keep `File::create`'s default mode, exactly what
+/// erroring — fresh files keep a new file's default mode, exactly what
 /// the plain `tokio::fs::write` this replaces produced. file_patch itself
 /// stays on [`apply_atomic`]: `require_existing` preserves its
 /// never-creates-files guarantee even in the stat-to-write race window
@@ -494,84 +494,64 @@ pub(crate) async fn write_atomic_create(target: &Path, bytes: &[u8]) -> Result<(
 /// them looking for the old one.
 const TMP_TAG: &str = "embra-patch";
 
-/// Same-directory temp path for an atomic write: `.{fname}.{tag}.{pid}.{seq}.tmp`.
-/// `tag` names the writing tool (`embra-patch` for file_patch / file_write /
-/// the media store, `embra-copy` for file_copy) so a leaked temp is
-/// attributable; the sequence counter is process-global, so two tools
-/// staging the same target never collide. A hidden dotfile, so a half-staged
-/// temp never reads as content.
-pub(crate) fn temp_path_for(target: &Path, tag: &str) -> Result<std::path::PathBuf, String> {
-    let dir = target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| "target has no parent directory".to_string())?;
-    let fname = target
-        .file_name()
-        .and_then(|f| f.to_str())
-        .ok_or_else(|| "target has no file name".to_string())?;
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    Ok(dir.join(format!(
-        ".{fname}.{tag}.{}.{}.tmp",
-        std::process::id(),
-        TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    )))
+/// The number in the next temporary file's name, process-wide, so that two
+/// tools staging one target never meet.
+pub(super) static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A file on its way to its place: written beside its target, then renamed
+/// over it by [`Staged::commit`]. Every atomic writer of the family is made
+/// of it (file_patch, file_write via [`write_atomic_create`], the media
+/// store, file_copy); a new writer uses it and does not bring its own.
+///
+/// Its name is `.{target}.{tag}.{pid}.{seq}.tmp`: hidden, so a half-staged
+/// file never reads as content, with the writing tool's tag, so a leaked one
+/// is attributable. The file is always a new one: a link or a file that
+/// stands at that name (a cloned repository can carry either) is neither
+/// written through nor removed, and the next number is taken. Dropped before
+/// its commit, it removes its file, and the target is as it was.
+pub(crate) struct Staged {
+    target: super::jail::Held,
+    tmp: super::jail::Held,
+    pub(crate) file: std::fs::File,
 }
 
-/// Shared commit tail of every atomic writer in the family (file_patch,
-/// file_write via [`write_atomic_create`], the media store, file_copy).
-/// `tmp` must already hold the complete, fsynced bytes. Restores `prior`'s
-/// mode + ownership onto the temp BEFORE the rename so the replacement lands
-/// with its metadata already correct (spec §5.6) — skipped when `prior` is
-/// `None`, a freshly created target has nothing to restore — then renames the
-/// temp over the target and fsyncs the directory. Any failure before the
-/// rename removes the temp and leaves the target byte-identical.
-///
-/// The one commit routine: a new writer calls this and does not bring its
-/// own.
-pub(crate) async fn commit_temp(
-    tmp: &Path,
-    target: &Path,
-    prior: Option<&std::fs::Metadata>,
-    fail_before_rename: bool,
-) -> Result<(), String> {
-    let result: Result<(), String> = async {
-        if let Some(meta) = prior {
-            tokio::fs::set_permissions(tmp, meta.permissions())
-                .await
-                .map_err(|e| format!("failed to set permissions: {e}"))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                std::os::unix::fs::chown(tmp, Some(meta.uid()), Some(meta.gid()))
-                    .map_err(|e| format!("failed to set ownership: {e}"))?;
+impl Staged {
+    pub(crate) fn beside(target: super::jail::Held, tag: &str) -> Result<Self, String> {
+        loop {
+            let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = target.beside(|name| format!(".{name}.{tag}.{}.{seq}.tmp", std::process::id()));
+            match tmp.new_file() {
+                Ok(file) => return Ok(Self { target, tmp, file }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("failed to create temp file: {e}")),
             }
         }
+    }
 
-        if fail_before_rename {
-            return Err("injected failure (test)".to_string());
+    /// Puts the file in its target's place. It holds the complete, fsynced
+    /// bytes by now. `prior` is what the target was: its mode and ownership
+    /// are set before the rename, so the replacement lands with its metadata
+    /// already correct (spec §5.6); a fresh target has none.
+    pub(crate) fn commit(self, prior: Option<&std::fs::Metadata>) -> Result<(), String> {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(meta) = prior {
+            self.file.set_permissions(meta.permissions()).map_err(|e| format!("failed to set permissions: {e}"))?;
+            std::os::unix::fs::fchown(&self.file, Some(meta.uid()), Some(meta.gid())).map_err(|e| format!("failed to set ownership: {e}"))?;
         }
-
-        tokio::fs::rename(tmp, target)
-            .await
-            .map_err(|e| format!("failed to rename temp over target: {e}"))?;
+        self.tmp.rename(&self.target).map_err(|e| format!("failed to rename temp over target: {e}"))?;
+        // Directory fsync makes the rename durable. Best-effort by design:
+        // the rename has already happened, so reporting failure here would
+        // claim "File unchanged." about a file that changed.
+        let _ = self.target.sync();
         Ok(())
     }
-    .await;
+}
 
-    if result.is_err() {
-        let _ = tokio::fs::remove_file(tmp).await;
-        return result;
+impl Drop for Staged {
+    fn drop(&mut self) {
+        // After the rename nothing stands at the name.
+        let _ = self.tmp.remove_file();
     }
-
-    // Directory fsync makes the rename durable. Best-effort by design: the
-    // rename has already happened, so reporting failure here would claim
-    // "File unchanged." about a file that changed.
-    if let Some(dir) = target.parent().filter(|p| !p.as_os_str().is_empty())
-        && let Ok(d) = std::fs::File::open(dir)
-    {
-        let _ = d.sync_all();
-    }
-    Ok(())
 }
 
 async fn apply_atomic_inner(
@@ -582,38 +562,24 @@ async fn apply_atomic_inner(
 ) -> Result<(), String> {
     use tokio::io::AsyncWriteExt;
 
-    let tmp = temp_path_for(target, TMP_TAG)?;
-
-    let staged: Result<Option<std::fs::Metadata>, String> = async {
-        // `None` = target legitimately absent on the create-capable path;
-        // there is no metadata to restore and the rename creates the file.
-        let meta = match tokio::fs::metadata(target).await {
-            Ok(m) => Some(m),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !require_existing => None,
-            Err(e) => return Err(format!("failed to stat target: {e}")),
-        };
-
-        let mut f = tokio::fs::File::create(&tmp)
-            .await
-            .map_err(|e| format!("failed to create temp file: {e}"))?;
-        f.write_all(bytes)
-            .await
-            .map_err(|e| format!("failed to write temp file: {e}"))?;
-        f.sync_all()
-            .await
-            .map_err(|e| format!("failed to fsync temp file: {e}"))?;
-        drop(f);
-        Ok(meta)
+    // `None` = target legitimately absent on the create-capable path;
+    // there is no metadata to restore and the rename creates the file.
+    let prior = match tokio::fs::metadata(target).await {
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !require_existing => None,
+        Err(e) => return Err(format!("failed to stat target: {e}")),
+    };
+    let staged = Staged::beside(super::jail::held_for(target, prior.is_some())?, TMP_TAG)?;
+    let written = async {
+        let mut f = tokio::fs::File::from_std(staged.file.try_clone()?);
+        f.write_all(bytes).await?;
+        f.sync_all().await
+    };
+    written.await.map_err(|e| format!("failed to write temp file: {e}"))?;
+    if fail_before_rename {
+        return Err("injected failure (test)".to_string());
     }
-    .await;
-
-    match staged {
-        Err(e) => {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            Err(e)
-        }
-        Ok(meta) => commit_temp(&tmp, target, meta.as_ref(), fail_before_rename).await,
-    }
+    staged.commit(prior.as_ref())
 }
 
 // ---------------------------------------------------------------------------
@@ -1353,7 +1319,7 @@ mod file_patch_tests {
                 SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             ));
             std::fs::create_dir_all(&d).unwrap();
-            TempDir(d)
+            TempDir(std::fs::canonicalize(&d).unwrap())
         }
     }
     impl Drop for TempDir {
@@ -1515,6 +1481,33 @@ mod file_patch_tests {
             .filter(|e| e.file_name().to_string_lossy().contains(TMP_TAG))
             .collect();
         assert!(leftovers.is_empty(), "temp file leaked: {leftovers:?}");
+    }
+
+    /// A temporary file's name can be known beforehand, and a cloned
+    /// repository can carry a link or a file at it: neither is written
+    /// through, replaced or removed.
+    #[tokio::test]
+    async fn what_stands_at_a_temporary_files_name_is_left_alone() {
+        let (dir, outside) = (TempDir::new("planted"), TempDir::new("planted-outside"));
+        let next = TMP_SEQ.load(std::sync::atomic::Ordering::Relaxed);
+        let planted: Vec<_> = (next..next + 5000).map(|seq| dir.0.join(format!(".f.md.{TMP_TAG}.{}.{seq}.tmp", std::process::id()))).collect();
+        for (i, name) in planted.iter().enumerate() {
+            match i % 2 {
+                0 => std::os::unix::fs::symlink(outside.0.join("taken"), name).unwrap(),
+                _ => std::fs::write(name, "another's").unwrap(),
+            }
+        }
+        let target = dir.0.join("f.md");
+        write_atomic_create(&target, b"words").await.unwrap();
+        assert!(patch_at(&target, vec![Edit::simple("words", "other words")], false).await.starts_with("Patched"));
+        assert!(apply_atomic_inner(&target, b"never", true, true).await.is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"other words");
+        assert!(!std::fs::symlink_metadata(&target).unwrap().is_symlink());
+        assert_eq!(std::fs::read_dir(&outside.0).unwrap().count(), 0, "nothing is written through a link");
+        assert!(planted.iter().enumerate().all(|(i, name)| match i % 2 {
+            0 => std::fs::symlink_metadata(name).is_ok_and(|there| there.is_symlink()),
+            _ => std::fs::read(name).is_ok_and(|there| there == b"another's"),
+        }));
     }
 
     #[tokio::test]

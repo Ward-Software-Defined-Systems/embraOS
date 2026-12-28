@@ -262,7 +262,7 @@ async fn serve(boot_key: Option<String>) -> anyhow::Result<()> {
     // write path also ensures it (dev runs without the mount).
     {
         let store = media::MediaStore::default_store();
-        match store.ensure_dir().await {
+        match store.ensure_dir() {
             Ok(()) => info!("Media store ready at {}", store.dir().display()),
             Err(e) => warn!("Media store directory unavailable ({e}); uploads will retry on first use"),
         }

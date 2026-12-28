@@ -639,7 +639,7 @@ mod tests {
                 uuid::Uuid::new_v4().simple()
             ));
             std::fs::create_dir_all(&p).unwrap();
-            TempDir(p)
+            TempDir(std::fs::canonicalize(&p).unwrap())
         }
     }
     impl Drop for TempDir {

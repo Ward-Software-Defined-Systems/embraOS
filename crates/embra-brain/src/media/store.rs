@@ -197,10 +197,10 @@ impl MediaStore {
         &self.dir
     }
 
-    pub async fn ensure_dir(&self) -> Result<(), MediaError> {
-        tokio::fs::create_dir_all(&self.dir)
-            .await
-            .map_err(|e| MediaError::Io(format!("create {}: {e}", self.dir.display())))
+    /// The store's directory, made where it is missing. A link in its place
+    /// is refused here and by every write.
+    pub fn ensure_dir(&self) -> Result<(), MediaError> {
+        crate::tools::jail::held_dir(&self.dir).map(drop).map_err(MediaError::Io)
     }
 
     fn sidecar_path(&self, id: &str) -> PathBuf {
@@ -242,7 +242,7 @@ impl MediaStore {
         normalized: Normalized,
         made_by: Option<(&str, &str)>,
     ) -> Result<MediaMeta, MediaError> {
-        self.ensure_dir().await?;
+        self.ensure_dir()?;
         let sha = sha256_hex(&normalized.bytes);
         let id = match origin {
             MediaOrigin::Viewed => format!("view-{}", &sha[..16]),
@@ -469,7 +469,7 @@ mod tests {
                     uuid::Uuid::new_v4().simple()
                 ));
                 std::fs::create_dir_all(&p).unwrap();
-                TempDir(p)
+                TempDir(std::fs::canonicalize(&p).unwrap())
             }
             pub fn path(&self) -> &Path {
                 &self.0
@@ -515,6 +515,37 @@ mod tests {
         assert_eq!(sanitize_name("a\u{1b}[31mb.png", "id"), "a[31mb.png");
         assert_eq!(sanitize_name("   ", "att-x"), "att-x");
         assert_eq!(sanitize_name(&"n".repeat(500), "id").chars().count(), MEDIA_NAME_MAX);
+    }
+
+    /// The tools can rename the store's directory and move a link to its
+    /// name. What the store writes would follow it, out of the workspace:
+    /// nothing is written through a link, and the refusal says what stands
+    /// there.
+    #[tokio::test]
+    async fn a_link_in_the_place_of_the_store_is_written_through_by_nothing() {
+        let (dir, outside) = (tmp(), tmp());
+        let store = MediaStore::at(dir.path().join("MEDIA"));
+        let picture = || ingest::normalize_blocking(png_fixture(4, 3)).unwrap();
+        let kept = store.put(MediaOrigin::Attached, "a.png", "", picture()).await.unwrap();
+        std::fs::rename(store.dir(), dir.path().join("elsewhere")).unwrap();
+        for file in [&kept.file, &format!("{}.json", kept.id)] {
+            std::fs::copy(dir.path().join("elsewhere").join(file), outside.path().join(file)).unwrap();
+        }
+        std::os::unix::fs::symlink(outside.path(), store.dir()).unwrap();
+        let before = std::fs::read(outside.path().join(format!("{}.json", kept.id))).unwrap();
+        for refused in [
+            store.put(MediaOrigin::Viewed, "b.png", "main", picture()).await,
+            store.put_generated("c.png", "main", picture(), "gemini", "a-model").await,
+            store.staged_in(&kept.id, "main").await,
+        ] {
+            let said = refused.unwrap_err().to_string();
+            assert!(said.contains("MEDIA is a link") && said.contains("nothing is written"), "{said}");
+        }
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 2, "nothing new where the link leads");
+        assert_eq!(std::fs::read(outside.path().join(format!("{}.json", kept.id))).unwrap(), before);
+        // With the link gone the directory is made again.
+        std::fs::remove_file(store.dir()).unwrap();
+        store.put(MediaOrigin::Viewed, "b.png", "main", picture()).await.unwrap();
     }
 
     #[tokio::test]

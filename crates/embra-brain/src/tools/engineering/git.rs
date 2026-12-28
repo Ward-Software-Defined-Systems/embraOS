@@ -636,9 +636,12 @@ pub async fn git_clone(db: &WardsonDbClient, url: &str, subpath: Option<&str>) -
     }
 
     // Ensure the destination's parent directory exists so nested subpaths
-    // like `repos/foo/bar` work on first use.
-    if let Some(parent) = std::path::Path::new(&dest).parent() {
-        let _ = std::fs::create_dir_all(parent);
+    // like `repos/foo/bar` work on first use. git itself goes by the path
+    // from here on.
+    if let Some(parent) = std::path::Path::new(&dest).parent()
+        && let Err(e) = jail::held_dir(parent)
+    {
+        return format!("git clone failed: {e}");
     }
 
     // The tokens ride the configuration environment (no token in URLs,
