@@ -267,13 +267,26 @@ impl Geometry {
     }
 }
 
+/// A figure of sysfs.
+fn read(path: std::path::PathBuf) -> std::io::Result<u64> {
+    let text = std::fs::read_to_string(&path)?;
+    text.trim()
+        .parse::<u64>()
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: {text:?}", path.display())))
+}
+
+/// The size of a disk's own sectors in bytes, 512 or 4096: what sgdisk and
+/// the partition table count in, where sysfs counts in 512 bytes whatever
+/// the disk's are.
+pub fn logical_sector_in(sys_block: &Path, disk: &str) -> std::io::Result<u64> {
+    let path = sys_block.join(disk).join("queue/logical_block_size");
+    match read(path.clone())? {
+        size if size >= 512 && size.is_power_of_two() => Ok(size),
+        odd => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: {odd}", path.display()))),
+    }
+}
+
 pub fn geometry_in(sys_block: &Path, partition: &str) -> std::io::Result<Geometry> {
-    let read = |path: std::path::PathBuf| -> std::io::Result<u64> {
-        let text = std::fs::read_to_string(&path)?;
-        text.trim()
-            .parse::<u64>()
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: {text:?}", path.display())))
-    };
     let disk = parent_disk_in(sys_block, partition);
     if disk == partition {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{partition} is a whole disk, not a partition")));
@@ -338,6 +351,13 @@ mod geometry_tests {
         let g4 = geometry_in(&dir, "vda4").unwrap();
         assert!(!g4.last, "STATE has DATA after it");
         assert!(geometry_in(&dir, "vda").is_err(), "a whole disk has no geometry of its own");
+        // The disk's own sectors.
+        assert!(logical_sector_in(&dir, "vda").is_err(), "none is named, none is guessed");
+        std::fs::create_dir_all(dir.join("vda/queue")).unwrap();
+        for (named, size) in [("512\n", Some(512)), ("4096\n", Some(4096)), ("0\n", None), ("1000\n", None), ("", None)] {
+            std::fs::write(dir.join("vda/queue/logical_block_size"), named).unwrap();
+            assert_eq!(logical_sector_in(&dir, "vda").ok(), size, "{named:?}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

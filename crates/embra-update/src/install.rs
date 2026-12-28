@@ -959,7 +959,8 @@ impl Steps for Real {
     fn partition(&mut self, disk: &str) -> Result<(), String> {
         let sgdisk = tool(&["/usr/sbin/sgdisk", "/sbin/sgdisk", "/usr/bin/sgdisk"])?;
         let dev = format!("/dev/{disk}");
-        run(&sgdisk, &layout::sgdisk_create_args(&dev))?;
+        let sector = disks::logical_sector_in(Path::new("/sys/block"), disk).map_err(|e| format!("the size of {dev}'s sectors could not be read: {e}"))?;
+        run(&sgdisk, &layout::sgdisk_create_args(&dev, sector))?;
         {
             let f = std::fs::File::open(&dev).map_err(|e| format!("open {dev}: {e}"))?;
             use std::os::unix::io::AsRawFd;

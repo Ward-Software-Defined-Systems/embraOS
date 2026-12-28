@@ -43,11 +43,13 @@ const ESP_TYPE: &str = "ef00";
 const LINUX_TYPE: &str = "8300";
 
 /// The arguments that lay the five partitions out on `disk` with sgdisk, 1 MiB
-/// aligned (`-a 2048`), in layout.sh's order and sizes, DATA to the end
-/// (`-n 5:0:0`). `sgdisk --zap-all <disk>` goes first, separately.
-pub fn sgdisk_create_args(disk: &str) -> Vec<String> {
+/// aligned (`-a`, which counts in the disk's own sectors of `sector` bytes),
+/// in layout.sh's order and sizes, DATA to the end (`-n 5:0:0`): the starts
+/// are [`planned_starts_mib`]'s on every disk. `sgdisk --zap-all <disk>`
+/// goes first, separately.
+pub fn sgdisk_create_args(disk: &str, sector: u64) -> Vec<String> {
     let sizes: [Option<u64>; 5] = [Some(ESP_MIB), Some(SLOT_MIB), Some(SLOT_MIB), Some(STATE_MIB), None];
-    let mut args = vec!["-a".to_string(), "2048".to_string()];
+    let mut args = vec!["-a".to_string(), (MIB / sector).to_string()];
     for (i, (name, size)) in PARTITION_NAMES.iter().zip(sizes).enumerate() {
         let n = i + 1;
         let end = size.map(|m| format!("+{m}M")).unwrap_or_else(|| "0".to_string());
@@ -115,7 +117,8 @@ mod tests {
 
     #[test]
     fn the_sgdisk_arguments_name_the_five_partitions_in_order_with_data_to_the_end() {
-        let args = sgdisk_create_args("/dev/sda");
+        assert_eq!(sgdisk_create_args("/dev/sda", 4096)[..2], ["-a", "256"], "a MiB, in sectors of 4096 bytes");
+        let args = sgdisk_create_args("/dev/sda", 512);
         let names: Vec<&str> = args.iter().filter_map(|a| a.split_once(':').filter(|(n, _)| n.len() == 1).map(|(_, v)| v)).filter(|v| v.chars().all(|c| c.is_ascii_alphabetic() || c == '_')).collect();
         assert_eq!(names, PARTITION_NAMES.to_vec());
         assert_eq!(args[..2], ["-a", "2048"]);
