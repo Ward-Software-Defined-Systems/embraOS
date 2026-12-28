@@ -730,6 +730,16 @@ fn install_file(roots: &Roots, models: &Path, target: Target, url: &str, out: &m
         Ok(client) => client,
         Err(reason) => return ended(done, Outcome::Failed(reason)),
     };
+    let stopped = |got: u64, why: &str| {
+        Outcome::Failed(if got == 0 {
+            format!("the download stopped before any of its {} bytes came: {why}", file.bytes)
+        } else {
+            format!(
+                "the download stopped after {got} of {} bytes: {why}. What arrived is kept, and installing again asks for the rest",
+                file.bytes
+            )
+        })
+    };
     let (mut requests, mut sent_whole_again) = (0u32, false);
     while done < file.bytes {
         requests += 1;
@@ -760,7 +770,7 @@ fn install_file(roots: &Roots, models: &Path, target: Target, url: &str, out: &m
                 }
                 body
             }
-            Err(reason) => return ended(done, Outcome::Failed(reason)),
+            Err(reason) => return ended(done, if done > 0 { stopped(done, &reason) } else { Outcome::Failed(reason) }),
         };
         let job = CopyJob { target, limits, data: &data, verb: "downloaded" };
         let (got, why) = match copy_hashed(&job, &mut body, &mut partial, &mut hasher, done, out) {
@@ -769,7 +779,7 @@ fn install_file(roots: &Roots, models: &Path, target: Target, url: &str, out: &m
                 continue;
             }
             Copied::Short(got) => (got, "the connection ended".to_string()),
-            Copied::Source(got, e) => (got, format!("the connection failed ({})", fetch::error_chain(&e))),
+            Copied::Source(got, e) => (got, format!("the connection failed ({})", fetch::body_failure(&e))),
             Copied::Long => {
                 let _ = fs::remove_file(&partial_path);
                 return Outcome::Failed(format!(
@@ -788,13 +798,7 @@ fn install_file(roots: &Roots, models: &Path, target: Target, url: &str, out: &m
         };
         done = got;
         if got == before || requests >= REQUESTS_MAX {
-            return ended(
-                done,
-                Outcome::Failed(format!(
-                    "the download stopped after {got} of {} bytes: {why}. What arrived is kept, and installing again resumes it",
-                    file.bytes
-                )),
-            );
+            return ended(done, stopped(got, &why));
         }
         let _ = writeln!(out, "{tag}: {why} after {} of {} MB; asking for the rest", mb(got), mb(file.bytes));
     }
@@ -1407,6 +1411,40 @@ mod tests {
         fs::remove_dir_all(&roots.parent).unwrap();
     }
 
+    /// A request for the rest that fails says as much of what arrived as a
+    /// download that stopped does: it is kept, and the next install asks for
+    /// the rest of it.
+    #[test]
+    fn a_request_for_the_rest_that_fails_says_that_what_arrived_is_kept() {
+        let roots = temp_roots("model-rest-refused");
+        let content = file();
+        let model = tiny("tiny", &content);
+        let first = content.clone();
+        let (url, _heads) = serve(vec![
+            step(move |_| Answer::new("HTTP/1.1 200 OK", &first).cut_after(300_000)),
+            step(|_| Answer::new("HTTP/1.1 503 Service Unavailable", b"")),
+        ]);
+        let outcome = install_with(&roots, &model, &url, &mut Vec::new(), &LIMITS);
+        let (kind, said) = words(&outcome);
+        assert_eq!(kind, "failed");
+        assert!(said.starts_with("the download stopped after 300000 of 800000 bytes: ") && said.contains("HTTP 503"), "{said}");
+        assert!(said.ends_with("What arrived is kept, and installing again asks for the rest"), "{said}");
+        assert_eq!(fs::read(model.partial_path(&models_dir(&roots))).unwrap(), &content[..300_000]);
+        let rest = content.clone();
+        let (url, heads) = serve(vec![step(move |head| part(&rest, range_start(head).unwrap() as usize))]);
+        assert_eq!(words(&install_with(&roots, &model, &url, &mut Vec::new(), &LIMITS)), ("done", ""));
+        assert_eq!(asked(&heads), [Some(300_000)]);
+        assert_eq!(fs::read(model.file_path(&models_dir(&roots))).unwrap(), content);
+        // Nothing arrived: the failure alone.
+        let (url, _heads) = serve(vec![step(|_| Answer::new("HTTP/1.1 503 Service Unavailable", b""))]);
+        let none = temp_roots("model-none-came");
+        let outcome = install_with(&none, &model, &url, &mut Vec::new(), &LIMITS);
+        assert!(words(&outcome).1.starts_with("GET ") && !words(&outcome).1.contains("kept"), "{outcome:?}");
+        for roots in [roots, none] {
+            fs::remove_dir_all(&roots.parent).unwrap();
+        }
+    }
+
     #[test]
     fn what_an_earlier_download_left_is_hashed_again_and_the_rest_asked_for() {
         let roots = temp_roots("model-partial");
@@ -1530,8 +1568,8 @@ mod tests {
         let outcome = install_with(&roots, &model, &url, &mut Vec::new(), &LIMITS);
         let (kind, reason) = words(&outcome);
         assert_eq!(kind, "failed");
-        assert!(reason.starts_with("the download stopped after 0 of 800000 bytes: the connection failed ("), "{reason}");
-        assert!(reason.ends_with("). What arrived is kept, and installing again resumes it"), "{reason}");
+        assert!(reason.starts_with("the download stopped before any of its 800000 bytes came: the connection failed ("), "{reason}");
+        assert!(reason.ends_with(')'), "nothing came, and nothing is said to be kept: {reason}");
         assert!(!reason.contains("http"), "the reason names no address: {reason}");
         assert_eq!(asked(&heads), [None], "no second request after one that brought nothing");
         assert_eq!(names(&model, &models), Vec::<String>::new(), "an empty .partial is no download");

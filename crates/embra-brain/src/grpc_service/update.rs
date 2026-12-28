@@ -182,7 +182,12 @@ pub(super) const NEXT_BOOT_MARKER: &str = "/embra/state/next-boot";
 /// The web console's route for a backup (`embra-web/src/backups.rs`): a GET
 /// downloads one, a PUT uploads one.
 pub(super) const BACKUP_ROUTE: &str = "/api/backups/";
-const UPDATER_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a run of the updater that answers at once may take. A check is
+/// the longest: it asks for the manifest and for its signature, and the
+/// updater gives a server that sends nothing 60 s each time
+/// (`embra-update/src/fetch.rs::SILENCE`) and then says so. It is given
+/// longer than that here, so that its reason is the one the operator reads.
+const UPDATER_TIMEOUT: Duration = Duration::from_secs(150);
 
 /// A restore a session asked for, waiting for its exact confirmation; any
 /// other message, or any slash command, cancels it.
@@ -1652,6 +1657,22 @@ mod update_tests {
         assert!(on.starts_with("The automatic update check is on") && on.contains("/update auto off") && on.contains("Nothing is downloaded or staged"), "{on}");
         assert!(off.starts_with("The automatic update check is off") && off.contains("/update auto on") && off.contains("update_check"), "{off}");
         assert!(UPDATE_USAGE.contains("| auto [on|off]") && UPDATE_USAGE.contains("on unless turned off"));
+    }
+
+    /// The updater gives a silent server up by itself and says so. The brain
+    /// waits longer than that for a check, which asks for two files, or its
+    /// own sentence, that the updater did not answer, would stand in the
+    /// reason's place.
+    #[test]
+    fn a_check_is_given_longer_than_the_updater_gives_a_silent_server() {
+        let source = include_str!("../../../embra-update/src/fetch.rs");
+        let silence: u64 = source
+            .split("const SILENCE: Duration = Duration::from_secs(")
+            .nth(1)
+            .and_then(|rest| rest.split(')').next())
+            .and_then(|secs| secs.parse().ok())
+            .expect("the updater's own limit is in its client");
+        assert!(UPDATER_TIMEOUT.as_secs() >= 2 * silence + 20, "{} s against {silence} s for each of two files", UPDATER_TIMEOUT.as_secs());
     }
 
     /// One update at a time, and no rollback beside it: the slot a rollback

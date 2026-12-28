@@ -80,6 +80,14 @@ fn data_engine() -> Option<String> {
     std::fs::read_to_string("/embra/data/wardsondb/.engine").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
+/// Why there is no manifest to check. That none is published for this
+/// machine is what a source says that has no such file, and not one that
+/// could not be reached or went silent.
+fn without_manifest(failure: &str, arch: &str, engine: &str) -> String {
+    let none = if failure.contains("HTTP 404") { format!("; no manifest for {arch}-{engine} is published at this source") } else { String::new() };
+    format!("update check failed: {failure}{none}")
+}
+
 /// Fetch and verify the manifest at the source; print what was found.
 pub fn check(source_flag: Option<&str>, tag: Option<&str>, out: &mut impl Write) -> Result<Checked, Outcome> {
     let refused = |msg: String| Outcome::Refused(msg);
@@ -94,7 +102,7 @@ pub fn check(source_flag: Option<&str>, tag: Option<&str>, out: &mut impl Write)
     let manifest_url = source.manifest_url(&release.arch, engine.as_deref().unwrap_or(&release.engine));
     let _ = writeln!(out, "source: {}", source.base);
     let bytes = fetch::get_small(&client, &manifest_url, fetch::SMALL_MAX)
-        .map_err(|e| refused(format!("update check failed: {e}; no manifest for {}-{} is published at this source", release.arch, engine.as_deref().unwrap_or(&release.engine))))?;
+        .map_err(|e| refused(without_manifest(&e, &release.arch, engine.as_deref().unwrap_or(&release.engine))))?;
     let sig = fetch::get_small(&client, &source.signature_url(&release.arch, engine.as_deref().unwrap_or(&release.engine)), fetch::SMALL_MAX)
         .map_err(|e| refused(format!("update check failed: {e}")))?;
     let sig = String::from_utf8_lossy(&sig).to_string();
@@ -552,6 +560,18 @@ mod tests {
             let body = &src[src.find(start).expect(start)..];
             let asked = body.find("unlock_refusal(").expect("asked");
             assert!(asked < body.find(write).expect(write), "{start}: asked before {write}");
+        }
+    }
+
+    #[test]
+    fn only_a_source_without_the_file_is_said_to_publish_no_manifest() {
+        let of = |failure: &str| without_manifest(failure, "x86_64", "fjall");
+        assert_eq!(
+            of("GET https://mirror.example/embraos-x86_64-fjall.manifest.json → HTTP 404: Not Found"),
+            "update check failed: GET https://mirror.example/embraos-x86_64-fjall.manifest.json → HTTP 404: Not Found; no manifest for x86_64-fjall is published at this source"
+        );
+        for failure in ["GET https://mirror.example/m: reading the body: the server sent nothing for 60 s", "GET https://mirror.example/m → HTTP 503: Service Unavailable"] {
+            assert_eq!(of(failure), format!("update check failed: {failure}"));
         }
     }
 

@@ -58,7 +58,7 @@ pub fn begin<R: Read>(mut body: R, size: u64) -> Result<Begun<R>, String> {
     let mut head = Vec::with_capacity(HEAD);
     let read = body.by_ref().take(HEAD as u64).read_to_end(&mut head);
     let got = head.len() as u64;
-    read.map_err(|e| format!("reading the image after {got} bytes: {}", e))?;
+    read.map_err(|e| format!("reading the image after {got} bytes: {}", crate::fetch::body_failure(&e)))?;
     if got < size.min(HEAD as u64) {
         return Err(format!("the image ended after {got} of {size} bytes"));
     }
@@ -90,7 +90,7 @@ pub fn write_image(
     let mut written = head.len() as u64;
     let mut buf = vec![0u8; CHUNK];
     loop {
-        let n = body.read(&mut buf).map_err(|e| format!("reading the image after {written} bytes: {}", e))?;
+        let n = body.read(&mut buf).map_err(|e| format!("reading the image after {written} bytes: {}", crate::fetch::body_failure(&e)))?;
         if n == 0 {
             break;
         }

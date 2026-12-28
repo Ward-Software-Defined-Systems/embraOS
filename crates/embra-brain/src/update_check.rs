@@ -562,8 +562,8 @@ mod tests {
         assert_eq!(read_run(Some(2), &other, "refused: x").unwrap().reason.as_deref(), Some("the manifest is for aarch64, this machine is x86_64"));
 
         // No object: the updater's reason is the check's.
-        let failed = read_run(Some(2), "", "update check failed: error sending request; no manifest for x86_64-fjall is published at this source");
-        assert_eq!(failed.unwrap_err(), "update check failed: error sending request; no manifest for x86_64-fjall is published at this source");
+        let failed = read_run(Some(2), "", "update check failed: GET https://mirror.example/m → HTTP 404: Not Found; no manifest for x86_64-fjall is published at this source");
+        assert_eq!(failed.unwrap_err(), "update check failed: GET https://mirror.example/m → HTTP 404: Not Found; no manifest for x86_64-fjall is published at this source");
         assert_eq!(read_run(Some(1), "source: x\n", "no reason given").unwrap_err(), "the updater gave no answer and no reason (exit code 1)");
         assert!(read_run(Some(0), "{\"verdict\":\"sideways\",\"available\":{\"version\":\"1.0.0\"}}", "x").unwrap_err().contains("does not know: sideways"));
         assert!(read_run(Some(0), "{\"verdict\":\"newer\"}", "x").unwrap_err().contains("no published version"));
@@ -734,7 +734,7 @@ mod tests {
     /// over (its own sentence and its HTTP client's): none of it is kept.
     #[test]
     fn a_failed_checks_reason_carries_no_credentials_of_the_source() {
-        let said = "update check failed: GET https://deploy:s3cret@mirror.example:8443/embraos/embraos-x86_64-fjall.manifest.json: error sending request for url (https://deploy:s3cret@mirror.example:8443/embraos/embraos-x86_64-fjall.manifest.json): client error (Connect); no manifest for x86_64-fjall is published at this source";
+        let said = "update check failed: GET https://deploy:s3cret@mirror.example:8443/embraos/embraos-x86_64-fjall.manifest.json: error sending request for url (https://deploy:s3cret@mirror.example:8443/embraos/embraos-x86_64-fjall.manifest.json): client error (Connect)";
         let reason = read_run(Some(2), "", said).unwrap_err();
         assert!(!reason.contains("s3cret") && !reason.contains("deploy"), "{reason}");
         assert_eq!(reason, said.replace("deploy:s3cret@", ""));

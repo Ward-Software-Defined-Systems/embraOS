@@ -2,12 +2,13 @@
 //! roots and every certificate of the operator's CA bundle (`SSL_CERT_FILE`,
 //! which embrad merges from the STATE drop-ins and exports to every service),
 //! reqwest's default redirects (GitHub's release assets are two hops, the
-//! second cross-origin), a connect timeout, TCP keepalive and no total
-//! timeout (the blocking client has no per-read one; a slot image is many
-//! minutes at a slow link). A status other than 200 is a failure that
-//! names it, never silence. A model's file is the one body asked for from a
-//! byte on (`open_from`): 206 with the range asked for, or 200 with the
-//! whole from a server that takes no range.
+//! second cross-origin), a connect timeout, TCP keepalive and a limit on a
+//! server's silence, never on a download as a whole: the blocking client's
+//! `timeout` counts for the answer's head and then for each read of its body
+//! anew, and a slot image is many minutes at a slow link. A status other
+//! than 200 is a failure that names it, never silence. A model's file is the
+//! one body asked for from a byte on (`open_from`): 206 with the range asked
+//! for, or 200 with the whole from a server that takes no range.
 
 use std::io::Read;
 use std::time::Duration;
@@ -16,15 +17,23 @@ use reqwest::blocking::Client;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const KEEPALIVE: Duration = Duration::from_secs(30);
+/// How long a server may send nothing: for an answer to begin, and for each
+/// further piece of its body.
+const SILENCE: Duration = Duration::from_secs(60);
 /// The manifest and its signature are small; a body past this is refused.
 pub const SMALL_MAX: u64 = 64 * 1024;
 
 pub fn client() -> Result<Client, String> {
+    client_that_waits(SILENCE)
+}
+
+/// [`client`], with its own limit on a server's silence.
+fn client_that_waits(silence: Duration) -> Result<Client, String> {
     let mut builder = Client::builder()
         .user_agent(embra_tools_core::USER_AGENT)
         .connect_timeout(CONNECT_TIMEOUT)
         .tcp_keepalive(KEEPALIVE)
-        .timeout(None);
+        .timeout(silence);
     if let Ok(path) = std::env::var("SSL_CERT_FILE") {
         match std::fs::read(&path) {
             Ok(pem) => match reqwest::Certificate::from_pem_bundle(&pem) {
@@ -55,6 +64,20 @@ pub fn error_chain(e: &dyn std::error::Error) -> String {
     parts.join(": ")
 }
 
+/// Why a body could not be read on: the server's silence for as long as
+/// [`client`] waits, or the error's own words.
+pub fn body_failure(e: &std::io::Error) -> String {
+    read_failure(e, SILENCE)
+}
+
+fn read_failure(e: &std::io::Error, silence: Duration) -> String {
+    let http = e.get_ref().and_then(|inner| inner.downcast_ref::<reqwest::Error>());
+    if http.is_some_and(reqwest::Error::is_timeout) {
+        return format!("the server sent nothing for {} s", silence.as_secs());
+    }
+    error_chain(e)
+}
+
 /// A small body whole, under `max` bytes.
 pub fn get_small(client: &Client, url: &str, max: u64) -> Result<Vec<u8>, String> {
     let resp = client.get(url).send().map_err(|e| format!("GET {url}: {}", error_chain(&e)))?;
@@ -64,7 +87,7 @@ pub fn get_small(client: &Client, url: &str, max: u64) -> Result<Vec<u8>, String
     }
     let mut body = Vec::new();
     let mut taken = resp.take(max + 1);
-    taken.read_to_end(&mut body).map_err(|e| format!("GET {url}: reading the body: {e}"))?;
+    taken.read_to_end(&mut body).map_err(|e| format!("GET {url}: reading the body: {}", body_failure(&e)))?;
     if body.len() as u64 > max {
         return Err(format!("GET {url}: the body is over {max} bytes"));
     }
@@ -257,6 +280,58 @@ mod tests {
         assert_eq!(get_small(&client, &url, SMALL_MAX).unwrap(), b"{\"ok\":true}");
         let url = serve_once("HTTP/1.1 200 OK", &[b'x'; 100]);
         assert!(get_small(&client, &url, 50).unwrap_err().contains("over 50 bytes"));
+    }
+
+    /// Answer one connection with `pieces` of a body that says it is
+    /// `length` bytes, `pause` apart, and then keep the connection open and
+    /// say nothing more. Nothing at all is answered without a piece.
+    fn trickles(length: usize, pieces: usize, pause: Duration) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let Ok((mut s, _)) = listener.accept() else { return };
+            let mut req = [0u8; 4096];
+            let _ = s.read(&mut req);
+            if pieces > 0 {
+                let _ = s.write_all(format!("HTTP/1.1 200 OK\r\ncontent-length: {length}\r\n\r\n").as_bytes());
+            }
+            for _ in 0..pieces {
+                std::thread::sleep(pause);
+                let _ = s.write_all(b"0123456789");
+            }
+            // Until the other end is gone.
+            while matches!(s.read(&mut req), Ok(n) if n > 0) {}
+        });
+        format!("http://{addr}/embraos-x86_64-fjall.rootfs.squashfs")
+    }
+
+    /// A server that sends nothing any more and keeps the connection ends
+    /// the download: an update that waits for it holds the machine, which
+    /// refuses a rollback and its own restart meanwhile. The limit is on the
+    /// silence and not on the download: a slow one that takes longer than
+    /// the limit arrives whole.
+    #[test]
+    fn a_server_that_goes_silent_ends_the_download_and_a_slow_one_does_not() {
+        const SILENT: Duration = Duration::from_secs(2);
+        let read = |url: String| {
+            let mut body = open(&client_that_waits(SILENT).unwrap(), &url)?;
+            let mut got = Vec::new();
+            body.read_to_end(&mut got).map(|_| got.len()).map_err(|e| format!("{} bytes, then: {}", got.len(), read_failure(&e, SILENT)))
+        };
+        std::thread::scope(|s| {
+            let slow = s.spawn(|| read(trickles(110, 11, Duration::from_millis(200))));
+            let stops = s.spawn(|| read(trickles(1_000, 3, Duration::from_millis(1))));
+            let mute = s.spawn(|| read(trickles(1_000, 0, Duration::ZERO)));
+            assert_eq!(slow.join().unwrap(), Ok(110), "longer than the limit in all, and no pause as long");
+            assert_eq!(stops.join().unwrap(), Err("30 bytes, then: the server sent nothing for 2 s".to_string()));
+            assert!(mute.join().unwrap().is_err_and(|e| e.starts_with("GET http://") && e.contains("timed out")), "no answer at all");
+            // A small body, a manifest's, says the same.
+            let small = get_small(&client_that_waits(SILENT).unwrap(), &trickles(1_000, 3, Duration::from_millis(1)), SMALL_MAX);
+            assert!(small.as_ref().is_err_and(|e| e.ends_with("reading the body: the server sent nothing for 60 s")), "{small:?}");
+        });
+        assert_eq!(SILENCE, Duration::from_secs(60));
+        // Another failure keeps its own words.
+        assert_eq!(read_failure(&std::io::Error::other("the cable is out"), SILENT), "the cable is out");
     }
 
     #[test]
