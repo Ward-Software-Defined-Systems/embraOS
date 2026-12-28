@@ -18,7 +18,7 @@ use tokio::io::AsyncWriteExt as _;
 use serde_json::Value;
 
 use crate::db::WardsonDbClient;
-use crate::tools::jail::{held_below, held_dir, Held};
+use crate::tools::jail::{change, held_below, held_dir, Held};
 
 use super::tools::{
     dump_edge_record, dump_meta_record, dump_node_record, next_scan_page, scan_page_query_body, ScanPage,
@@ -295,14 +295,27 @@ impl PartSet {
     }
 }
 
+/// What stands behind a file's name until its set is whole.
+const UNFINISHED: &str = ".unfinished";
+
+/// Held from the look for a stem to the file that takes it: two sets begun
+/// at the same moment never take the same one.
+static NAMING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A stem no file under `dir` uses yet: `<stem>`, else `<stem>-2`, `-3`, …
-/// (both the one-file and the part forms are checked), so a second set in
-/// the same second never truncates the first.
-async fn free_stem(dir: &str, stem: &str) -> Result<String, String> {
+/// (the one-file and the part form are checked), so a second set in the same
+/// second never truncates the first. The unfinished name is looked at before
+/// the whole one: a set that gets its names in between is met under one of
+/// the two. The caller holds [`NAMING`].
+fn free_stem(dir: &str, stem: &str) -> Result<String, String> {
     for attempt in 1..=1000u32 {
         let candidate = if attempt == 1 { stem.to_string() } else { format!("{stem}-{attempt}") };
-        let taken = tokio::fs::try_exists(Path::new(dir).join(format!("{candidate}.jsonl"))).await.unwrap_or(true)
-            || tokio::fs::try_exists(Path::new(dir).join(format!("{candidate}-part0001.jsonl"))).await.unwrap_or(true);
+        let mut taken = false;
+        for first in [format!("{candidate}.jsonl"), format!("{candidate}-part0001.jsonl")] {
+            for name in [format!("{first}{UNFINISHED}"), first] {
+                taken |= Path::new(dir).join(name).symlink_metadata().map_or_else(|e| e.kind() != std::io::ErrorKind::NotFound, |_| true);
+            }
+        }
         if !taken {
             return Ok(candidate);
         }
@@ -315,7 +328,10 @@ async fn free_stem(dir: &str, stem: &str) -> Result<String, String> {
 /// across two, every part headed by the meta line with `stem` and `part`
 /// added. The dumps, the removal records and a reshaped dump all go
 /// through it; `knowledge_restore` and `source_file` read a set back by
-/// its stem.
+/// its stem. Nothing in a part says that the set goes on, so the files have
+/// a set's names once it is whole, and [`UNFINISHED`] behind them until
+/// then. A writer that is dropped before that, by a failure, a stop or the
+/// end of its call's time, takes them with it; a power cut leaves them.
 pub(crate) struct PartWriter {
     dir: String,
     /// The directory, held: no part is written through a link in its place.
@@ -323,17 +339,22 @@ pub(crate) struct PartWriter {
     stem: String,
     part_bytes: u64,
     meta: Value,
-    open: Option<(tokio::io::BufWriter<tokio::fs::File>, Part)>,
+    /// Every part that has a file. The last is the one `open` writes.
     parts: Vec<Part>,
+    open: Option<tokio::io::BufWriter<tokio::fs::File>>,
     bytes: u64,
 }
 
 impl PartWriter {
     pub(crate) async fn open(dir: &str, stem: &str, meta: Value, part_bytes: u64) -> Result<Self, String> {
         let held = held_dir(Path::new(dir)).map_err(|e| format!("Failed to create {dir}: {e}"))?;
-        let stem = free_stem(dir, stem).await?;
-        let mut writer = Self { dir: dir.to_string(), held, stem, part_bytes, meta, open: None, parts: Vec::new(), bytes: 0 };
-        writer.next_part().await?;
+        let mut writer = Self { dir: dir.to_string(), held, stem: String::new(), part_bytes, meta, parts: Vec::new(), open: None, bytes: 0 };
+        {
+            let _naming = NAMING.lock().unwrap_or_else(|e| e.into_inner());
+            writer.stem = free_stem(dir, stem)?;
+            writer.make_part()?;
+        }
+        writer.head_part().await?;
         Ok(writer)
     }
 
@@ -342,35 +363,48 @@ impl PartWriter {
         held_below(&self.held, Path::new(&self.dir), Path::new(part.file_name().unwrap_or_default()))
     }
 
-    async fn next_part(&mut self) -> Result<(), String> {
+    /// The next part's file.
+    fn make_part(&mut self) -> Result<(), String> {
         let index = self.parts.len() + 1;
         let name = if self.part_bytes == 0 { self.stem.clone() } else { format!("{}-part{index:04}", self.stem) };
-        let path = Path::new(&self.dir).join(format!("{name}.jsonl"));
+        let path = Path::new(&self.dir).join(format!("{name}.jsonl{UNFINISHED}"));
         let made = self.place(&path).and_then(|place| place.new_file().map_err(|e| e.to_string()));
-        let file = tokio::fs::File::from_std(made.map_err(|e| format!("Failed to create {}: {}", path.display(), e))?);
-        let mut meta = self.meta.clone();
-        meta["stem"] = Value::String(self.stem.clone());
-        meta["part"] = Value::from(index);
-        let line = format!("{meta}\n");
-        let mut writer = tokio::io::BufWriter::new(file);
-        writer
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|e| format!("Failed to write {}: {}", path.display(), e))?;
-        self.bytes += line.len() as u64;
-        self.open = Some((writer, Part { path, records: 0, bytes: line.len() as u64 }));
+        let file = made.map_err(|e| format!("Failed to create {}: {}", path.display(), e))?;
+        self.parts.push(Part { path, records: 0, bytes: 0 });
+        self.open = Some(tokio::io::BufWriter::new(tokio::fs::File::from_std(file)));
         Ok(())
     }
 
+    /// The meta line of the part that was made last.
+    async fn head_part(&mut self) -> Result<(), String> {
+        let mut meta = self.meta.clone();
+        meta["stem"] = Value::String(self.stem.clone());
+        meta["part"] = Value::from(self.parts.len());
+        self.write(&format!("{meta}\n")).await?;
+        Ok(())
+    }
+
+    /// Writes to the part that is open; the part.
+    async fn write(&mut self, line: &str) -> Result<&mut Part, String> {
+        let (Some(writer), Some(part)) = (&mut self.open, self.parts.last_mut()) else {
+            return Err("the part writer is closed".into());
+        };
+        writer
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| format!("Failed to write {}: {}", part.path.display(), e))?;
+        part.bytes += line.len() as u64;
+        self.bytes += line.len() as u64;
+        Ok(part)
+    }
+
     async fn close_part(&mut self) -> Result<(), String> {
-        let Some((mut writer, part)) = self.open.take() else { return Ok(()) };
+        let (Some(mut writer), Some(part)) = (self.open.take(), self.parts.last()) else { return Ok(()) };
         let done = async {
             writer.flush().await?;
             writer.get_ref().sync_all().await
         };
-        done.await.map_err(|e| format!("Failed to write {}: {}", part.path.display(), e))?;
-        self.parts.push(part);
-        Ok(())
+        done.await.map_err(|e| format!("Failed to write {}: {}", part.path.display(), e))
     }
 
     /// One record. A new part is begun when this one would take the open
@@ -379,35 +413,41 @@ impl PartWriter {
     pub(crate) async fn record(&mut self, record: &Value) -> Result<(), String> {
         let line = format!("{record}\n");
         if self.part_bytes > 0
-            && let Some((_, part)) = &self.open
+            && let Some(part) = self.parts.last()
             && part.records > 0
             && part.bytes + line.len() as u64 > self.part_bytes
         {
             self.close_part().await?;
-            self.next_part().await?;
+            self.make_part()?;
+            self.head_part().await?;
         }
-        let Some((writer, part)) = self.open.as_mut() else {
-            return Err("the part writer is closed".into());
-        };
-        writer
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|e| format!("Failed to write {}: {}", part.path.display(), e))?;
-        part.records += 1;
-        part.bytes += line.len() as u64;
-        self.bytes += line.len() as u64;
+        self.write(&line).await?.records += 1;
         Ok(())
     }
 
-    /// Flush and sync the last part; the set.
+    /// Flush and sync the last part, and give every file its name, the
+    /// first one last: a set that is cut in between lacks that one. The set,
+    /// whose files stay, on the disk under those names.
     pub(crate) async fn finish(mut self) -> Result<PartSet, String> {
         self.close_part().await?;
-        Ok(PartSet { stem: self.stem, parts: self.parts, bytes: self.bytes, part_bytes: self.part_bytes })
+        change(move || {
+            for at in (0..self.parts.len()).rev() {
+                let unfinished = &self.parts[at].path;
+                let whole = unfinished.with_extension("");
+                self.place(unfinished)?.rename(&self.place(&whole)?).map_err(|e| format!("Failed to name {}: {e}", whole.display()))?;
+                self.parts[at].path = whole;
+            }
+            self.held.sync_all().map_err(|e| format!("Failed to write {}: {e}", self.dir))?;
+            let (stem, parts) = (std::mem::take(&mut self.stem), std::mem::take(&mut self.parts));
+            Ok(PartSet { stem, parts, bytes: self.bytes, part_bytes: self.part_bytes })
+        })
+        .await
     }
+}
 
-    /// Every file of a call that failed goes.
-    pub(crate) async fn discard(self) {
-        for part in self.parts.iter().chain(self.open.iter().map(|(_, part)| part)) {
+impl Drop for PartWriter {
+    fn drop(&mut self) {
+        for part in &self.parts {
             let _ = self.place(&part.path).map(|place| place.remove_file());
         }
     }
@@ -419,8 +459,8 @@ impl PartWriter {
 /// it is handed in (`edge`), in parts under `DUMP_PART_MAX`, so a sweep of
 /// a million orphan edges holds none of their documents and every part of
 /// its record can be carried out of the OS. `finish` flushes and syncs
-/// before the first delete runs; `discard` removes the files of a call that
-/// failed.
+/// before the first delete runs, and the files of a record that is not
+/// finished go ([`PartWriter`]).
 pub(crate) struct RecordSink {
     writer: PartWriter,
 }
@@ -446,10 +486,7 @@ impl RecordSink {
         let meta = dump_meta_record(&collections, None, true, Some(&source));
         let mut sink = Self { writer: PartWriter::open(dir, &stem, meta, DUMP_PART_MAX).await? };
         for (collection, doc) in nodes {
-            if let Err(e) = sink.writer.record(&dump_node_record(doc, collection, true)).await {
-                sink.discard().await;
-                return Err(e);
-            }
+            sink.writer.record(&dump_node_record(doc, collection, true)).await?;
         }
         Ok(sink)
     }
@@ -464,10 +501,6 @@ impl RecordSink {
         self.writer.finish().await
     }
 
-    /// The files of a call that failed go.
-    pub(crate) async fn discard(self) {
-        self.writer.discard().await
-    }
 }
 
 /// The removal record of one call whose edges are in hand: a `RecordSink`
@@ -481,10 +514,7 @@ pub(crate) async fn write_removal_record(
 ) -> Result<PartSet, String> {
     let mut sink = RecordSink::open(dir, tool, source, nodes, !edges.is_empty()).await?;
     for edge in edges {
-        if let Err(e) = sink.edge(edge).await {
-            sink.discard().await;
-            return Err(e);
-        }
+        sink.edge(edge).await?;
     }
     sink.finish().await
 }
@@ -673,9 +703,8 @@ pub(crate) mod tests {
     }
 
     /// A set is written in parts under the cap, no record split, each part
-    /// headed by the meta line with the stem and its number; `discard`
-    /// removes every part; 0 writes one file; the cap fits the console's
-    /// upload and the Guardian's data file.
+    /// headed by the meta line with the stem and its number; 0 writes one
+    /// file; the cap fits the console's upload and the Guardian's data file.
     #[tokio::test]
     async fn a_set_is_written_in_parts_under_the_cap_and_no_record_is_split() {
         let dir = TempDir::new("parts");
@@ -709,8 +738,7 @@ pub(crate) mod tests {
         // The same stem again in the same second takes a suffix.
         let again = PartWriter::open(dir.path(), "kg-dump-x", meta.clone(), 700).await.expect("opened");
         assert_eq!(again.stem, "kg-dump-x-2");
-        again.discard().await;
-        assert!(!dir.0.join("kg-dump-x-2-part0001.jsonl").exists(), "discard removes the open part");
+        drop(again);
 
         // Zero: one file, the plain name.
         let mut one = PartWriter::open(dir.path(), "kg-dump-one", meta, 0).await.expect("opened");
@@ -724,5 +752,115 @@ pub(crate) mod tests {
 
         const { assert!(DUMP_PART_MAX <= crate::media::text::TEXT_UPLOAD_MAX as u64, "a part is an upload") };
         const { assert!(DUMP_PART_MAX <= crate::tools::guardian::GUARDIAN_DATA_FILE_MAX, "a part is a data file") };
+    }
+
+    /// A set is whole or not there: one whose last bytes find no room, and
+    /// one whose call ends before it, leave none of their parts.
+    #[tokio::test]
+    async fn a_set_that_is_not_finished_leaves_no_file() {
+        let dir = TempDir::new("unfinished");
+        let left = || std::fs::read_dir(dir.path()).unwrap().count();
+        let meta = json!({"type": "meta"});
+        let begun = || async {
+            let mut writer = PartWriter::open(dir.path(), "kg-dump-x", meta.clone(), 200).await.unwrap();
+            for i in 0..5 {
+                writer.record(&edge(&format!("e{i}"), "related_to", "n1", "n2", 0.5)).await.unwrap();
+            }
+            assert_eq!(left(), 5);
+            writer
+        };
+        drop(begun().await);
+        assert_eq!(left(), 0);
+
+        let mut writer = begun().await;
+        // What was written to it is in the buffer until the part is closed.
+        writer.open = Some(tokio::io::BufWriter::new(tokio::fs::OpenOptions::new().write(true).open("/dev/full").await.unwrap()));
+        writer.write("the last line\n").await.unwrap();
+        let failed = writer.finish().await.unwrap_err();
+        assert!(failed.starts_with("Failed to write ") && failed.contains("kg-dump-x-part0005.jsonl"), "{failed}");
+        assert_eq!(left(), 0);
+
+        assert_eq!(begun().await.finish().await.unwrap().parts.len(), 5);
+        assert_eq!(left(), 5);
+    }
+
+    /// Two sets of one name in one second, a cron job's beside a turn's:
+    /// each gets a stem of its own, whichever is finished when, and none
+    /// replaces another's file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sets_begun_at_the_same_moment_take_a_stem_each() {
+        let dir = TempDir::new("same-second");
+        for part_bytes in [0, 200] {
+            let writing: Vec<_> = (0..24)
+                .map(|n| {
+                    let dir = dir.path().to_string();
+                    tokio::spawn(async move {
+                        let mut writer = PartWriter::open(&dir, "removed-forget-x", json!({"type": "meta"}), part_bytes).await?;
+                        for i in 0..3 {
+                            writer.record(&edge(&format!("s{n}e{i}"), "related_to", "n1", "n2", 0.5)).await?;
+                        }
+                        writer.finish().await
+                    })
+                })
+                .collect();
+            let mut stems = std::collections::BTreeSet::new();
+            for (n, one) in writing.into_iter().enumerate() {
+                let set = one.await.unwrap().unwrap_or_else(|e| panic!("{n}: {e}"));
+                assert!(set.parts.iter().all(|part| std::fs::read_to_string(&part.path).unwrap().contains(&format!("\"s{n}e"))), "{n}: its files hold its own records");
+                assert!(stems.insert(set.stem.clone()), "{} is taken twice", set.stem);
+            }
+            assert_eq!(stems.len(), 24);
+            std::fs::remove_dir_all(dir.path()).unwrap();
+        }
+    }
+
+    /// A part has a set's name once the set is whole. What a power cut
+    /// leaves of one is read as no set, and a set of the same second leaves
+    /// it alone. The first part gets its name last, so a set that was cut
+    /// among its names lacks that one.
+    #[tokio::test]
+    async fn a_set_that_a_power_cut_ended_is_read_as_none() {
+        let root = TempDir::new("cut-set");
+        let dumps = root.0.join("KG_DUMPS");
+        let names = || {
+            let mut names: Vec<String> = std::fs::read_dir(&dumps).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            names
+        };
+        let begun = async |part_bytes: u64| {
+            let mut writer = PartWriter::open(dumps.to_str().unwrap(), "kg-dump-x", json!({"type": "meta"}), part_bytes).await.unwrap();
+            for i in 0..3 {
+                writer.record(&edge(&format!("e{i}"), "related_to", "n1", "n2", 0.5)).await.unwrap();
+            }
+            writer
+        };
+        for (part_bytes, left) in [(200, vec!["kg-dump-x-part0001.jsonl.unfinished", "kg-dump-x-part0002.jsonl.unfinished", "kg-dump-x-part0003.jsonl.unfinished"]), (0, vec!["kg-dump-x.jsonl.unfinished"])] {
+            // Nothing more of it runs, as when the power goes.
+            std::mem::forget(begun(part_bytes).await);
+            assert_eq!(names(), left);
+            let refused = super::super::tools::resolve_dump_set(root.path(), "kg-dump-x").await.unwrap_err();
+            assert!(refused.starts_with("no dump or removal file named 'kg-dump-x'"), "{refused}");
+            let next = begun(part_bytes).await;
+            assert_eq!(next.stem, "kg-dump-x-2");
+            drop(next);
+            assert_eq!(names(), left, "what is there is left alone");
+            std::fs::remove_dir_all(&dumps).unwrap();
+        }
+
+        // A name that cannot be had: the parts that got theirs before it go
+        // too. Of two such names the last is the one that is found out.
+        let all = ["kg-dump-x-part0001.jsonl", "kg-dump-x-part0002.jsonl", "kg-dump-x-part0003.jsonl"];
+        for (taken, met) in [(&all[..1], all[0]), (&all[1..2], all[1]), (&all[..2], all[1]), (&all[..], all[2])] {
+            let set = begun(200).await;
+            for name in taken {
+                std::fs::create_dir(dumps.join(name)).unwrap();
+            }
+            let refused = set.finish().await.unwrap_err();
+            assert!(refused.starts_with("Failed to name ") && refused.contains(met), "{taken:?}: {refused}");
+            assert_eq!(names(), taken, "its files went with it");
+            std::fs::remove_dir_all(&dumps).unwrap();
+        }
+        begun(200).await.finish().await.unwrap();
+        assert_eq!(names(), ["kg-dump-x-part0001.jsonl", "kg-dump-x-part0002.jsonl", "kg-dump-x-part0003.jsonl"]);
     }
 }

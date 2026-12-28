@@ -944,6 +944,38 @@ mod dump_file_tests {
         assert!(!one.contains("\n  parts: "), "{one}");
     }
 
+    /// A dump whose call ends before it, by `/stop` or by the time a call
+    /// has, leaves no file, and neither does one whose query fails.
+    #[tokio::test]
+    async fn a_dump_that_does_not_reach_its_end_leaves_no_file() {
+        let root = TempDir::new("dump-cut");
+        let dumps = root.0.join("KG_DUMPS");
+        let left = || std::fs::read_dir(&dumps).map_or(0, |files| files.count());
+        for (edges, stopped) in [(data(json!([])).set_delay(std::time::Duration::from_secs(120)), true), (ResponseTemplate::new(500), false)] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST")).and(path("/memory.semantic/query")).respond_with(data(json!([{"_id": "n1", "content": "one"}]))).mount(&server).await;
+            Mock::given(method("POST")).and(path("/memory.edges/query")).respond_with(edges).mount(&server).await;
+            let db = WardsonDbClient::from_url(&server.uri());
+            let dump = run_knowledge_dump_at(&db, Some(vec!["semantic".into(), "edges".into()]), None, true, None, None, root.path(), dumps.to_str().unwrap());
+            if !stopped {
+                let failed = dump.await.unwrap_err();
+                assert!(failed.starts_with("Dump aborted (") && failed.ends_with("): no set was written"), "{failed}");
+            } else {
+                let edges_asked = async {
+                    while !server.received_requests().await.unwrap().iter().any(|req| req.url.path() == "/memory.edges/query") {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    assert_eq!(left(), 1, "its file is there while it runs");
+                };
+                tokio::select! {
+                    ended = dump => panic!("the edges were not waited for: {ended:?}"),
+                    () = edges_asked => {}
+                }
+            }
+            assert_eq!(left(), 0, "stopped: {stopped}");
+        }
+    }
+
     /// A set is read back by its stem, its parts in order; a single part
     /// by its name.
     #[tokio::test]
@@ -993,6 +1025,35 @@ mod dump_file_tests {
                 assert_eq!(why, "the set was changed while it was read");
             }
         }
+    }
+
+    /// The parts of a set are 1 to n, in the order of their numbers. A gap
+    /// among them is refused, since what it lacks would be missed by nobody;
+    /// each of its files is still read by its own name. That the last ones
+    /// are missing is in no number.
+    #[tokio::test]
+    async fn a_set_that_lacks_a_part_is_refused_and_names_it() {
+        let root = TempDir::new("dump-lacks");
+        let dir = root.0.join("KG_DUMPS");
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = |n: usize| dir.join(format!("s-part{n}.jsonl"));
+        for n in 1..=10 {
+            std::fs::write(part(n), "").unwrap();
+        }
+        // Other files that begin as a part does.
+        for other in ["s-part2.jsonl.unfinished", "s-parts.jsonl", "s-part2-old.jsonl", "s-part.jsonl"] {
+            std::fs::write(dir.join(other), "").unwrap();
+        }
+        let set = resolve_dump_set(root.path(), "s").await.expect("a whole set");
+        let real = std::fs::canonicalize(&dir).unwrap();
+        assert_eq!(set.paths, (1..=10).map(|n| real.join(format!("s-part{n}.jsonl"))).collect::<Vec<_>>());
+
+        for gone in [5, 1] {
+            std::fs::remove_file(part(gone)).unwrap();
+            let refused = resolve_dump_set(root.path(), "s").await.unwrap_err();
+            assert!(refused.starts_with(&format!("the set 's' lacks its part {gone}:")), "{refused}");
+        }
+        assert_eq!(resolve_dump_set(root.path(), "s-part7.jsonl").await.expect("one file").paths, [real.join("s-part7.jsonl")]);
     }
 
     /// A set is read a line at a time, its files in order, each line with
@@ -2581,12 +2642,7 @@ async fn edges_naming(
                 let read = db.query_with_meta("memory.edges", &body).await;
                 let (edges, meta) = match read {
                     Ok(page) => page,
-                    Err(e) => {
-                        if let Some(sink) = sink.take() {
-                            sink.discard().await;
-                        }
-                        return Err(format!("reading the edges of {id} failed: {e}"));
-                    }
+                    Err(e) => return Err(format!("reading the edges of {id} failed: {e}")),
                 };
                 let page_len = edges.len();
                 for edge in &edges {
@@ -2609,13 +2665,8 @@ async fn edges_naming(
                                     .map_err(|e| format!("{RECORD_FAILED} ({e})"))?,
                             );
                         }
-                        if let Some(open) = sink.as_mut()
-                            && let Err(e) = open.edge(edge).await
-                        {
-                            if let Some(sink) = sink.take() {
-                                sink.discard().await;
-                            }
-                            return Err(format!("{RECORD_FAILED} ({e})"));
+                        if let Some(open) = sink.as_mut() {
+                            open.edge(edge).await.map_err(|e| format!("{RECORD_FAILED} ({e})"))?;
                         }
                     }
                     summary.add(edge);
@@ -3081,7 +3132,9 @@ impl DumpSet {
 }
 
 /// A dump or removal set the model names: a file, a stem (`<stem>.jsonl`),
-/// or a stem whose parts are `<stem>-partNNNN.jsonl`, read in order. A bare
+/// or a stem whose parts are `<stem>-partNNNN.jsonl`, read in the order of
+/// their numbers. A gap among them is refused; no part says how many there
+/// are, so one that lacks its last parts is read as it is. A bare
 /// name is under `KG_DUMPS`; a path resolves inside the workspace jail,
 /// through its real path, with the read jail applied to the directory and
 /// to every file (`jail::jailed_read_path`). `knowledge_restore`'s file
@@ -3112,17 +3165,21 @@ pub(crate) async fn resolve_dump_set(root: &str, file: &str) -> Result<DumpSet, 
         vec![format!("{name}.jsonl")]
     } else {
         let prefix = format!("{name}-part");
-        let mut parts: Vec<String> = Vec::new();
+        let mut parts: Vec<(usize, String)> = Vec::new();
         if let Ok(mut entries) = tokio::fs::read_dir(&real_dir).await {
-            while let Ok(Some(entry)) = entries.next_entry().await {
+            while let Some(entry) = entries.next_entry().await.map_err(|e| format!("{} could not be read: {e}", real_dir.display()))? {
                 let found = entry.file_name().to_string_lossy().to_string();
-                if found.starts_with(&prefix) && found.ends_with(".jsonl") {
-                    parts.push(found);
+                let number = found.strip_prefix(&prefix).and_then(|rest| rest.strip_suffix(".jsonl"));
+                if let Some(number) = number.and_then(|number| number.parse().ok()) {
+                    parts.push((number, found));
                 }
             }
         }
         parts.sort();
-        parts
+        if let Some((lacks, _)) = (1..).zip(&parts).find(|(want, (number, _))| want != number) {
+            return Err(format!("the set '{name}' lacks its part {lacks}: it was cut while it was written, or a file of it is gone. Nothing is read of it; one of its files is read alone by its whole name"));
+        }
+        parts.into_iter().map(|(_, found)| found).collect()
     };
     if candidates.is_empty() {
         return Err(format!("no dump or removal file named '{raw}': not a file, not a stem with `.jsonl`, and no `-partNNNN.jsonl` parts"));
@@ -3344,7 +3401,7 @@ struct DumpCollectionStat {
 /// Write the meta line plus every selected collection into `writer`,
 /// tiling each collection exhaustively via unsorted key-order pagination.
 /// Returns per-collection stats and the byte total. Any query or write
-/// error aborts the whole dump (the caller removes the partial file).
+/// error aborts the whole dump.
 async fn write_dump_contents(
     db: &WardsonDbClient,
     writer: &mut PartWriter,
@@ -3406,9 +3463,9 @@ async fn write_dump_contents(
     Ok(stats)
 }
 
-/// Export the knowledge graph as a JSONL dump under `KG_DUMPS_DIR`. On any
-/// query or write error the partial file is removed — the format has a
-/// header but no trailer, so a partial dump would otherwise be
+/// Export the knowledge graph as a JSONL dump under `KG_DUMPS_DIR`. A dump
+/// that does not reach its end leaves no set ([`PartWriter`]): the format
+/// has a header but no trailer, so a partial one would otherwise be
 /// indistinguishable from a complete one.
 pub async fn run_knowledge_dump(
     db: &WardsonDbClient,
@@ -3630,16 +3687,10 @@ pub(crate) async fn run_knowledge_dump_at(
                 (stats, mode, 0)
             }),
     };
-    match result {
-        Ok((stats, mode, other)) => {
-            let set = writer.finish().await.map_err(|e| format!("Dump aborted ({}); partial files removed", e))?;
-            Ok(dump_reply(&set, &stats, edge_types.as_deref(), mode.as_deref(), other, edges_left_out, started.elapsed().as_secs_f64()))
-        }
-        Err(e) => {
-            writer.discard().await;
-            Err(format!("Dump aborted ({}); partial files removed", e))
-        }
-    }
+    let aborted = |e: String| format!("Dump aborted ({e}): no set was written");
+    let (stats, mode, other) = result.map_err(aborted)?;
+    let set = writer.finish().await.map_err(aborted)?;
+    Ok(dump_reply(&set, &stats, edge_types.as_deref(), mode.as_deref(), other, edges_left_out, started.elapsed().as_secs_f64()))
 }
 
 #[cfg(test)]
