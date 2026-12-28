@@ -9,6 +9,11 @@
 //! services and the boot continues, a restore runs and reboots. A menu
 //! entry wins over the marker and leaves it for the following boot.
 //!
+//! The updater leaves the marker of a restore that has begun in the same
+//! place until the restore has ended. A boot that finds it runs that
+//! restore again before anything else, and halts when it fails: STATE and
+//! DATA are partly replaced, and no service starts on them.
+//!
 //! Disk encryption's two entries (`embra.mode=encrypt|passphrase`) are
 //! maintenance boots too. embra-init leaves a mark when the volumes are in
 //! the middle of an encryption (`embra_boot::luks::RESUME_MARK`): such a
@@ -24,20 +29,13 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use embra_boot::BootMode;
-use embra_boot::status::{FAILED_SNAPSHOT_PATH, FailedSnapshot};
+use embra_boot::next_boot::{MARKER_PATH, Scheduled};
+use embra_boot::status::{FAILED_JOB_PATH, FailedJob, Job};
 use tracing::{error, info, warn};
 
 pub const UPDATER: &str = "/usr/bin/embra-update";
-pub const MARKER_PATH: &str = "/embra/state/next-boot";
 /// How long the console shows a failure before the reboot to the menu.
 const PAUSE: std::time::Duration = std::time::Duration::from_secs(15);
-
-/// What a session scheduled for the next boot.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Scheduled {
-    Snapshot { label: String },
-    Restore { name: String },
-}
 
 /// Who asked for an encryption boot: the first line of the mark embra-init
 /// leaves (`volumes::mark_text` there).
@@ -87,48 +85,34 @@ pub enum Decision {
     Services,
     /// The scheduled snapshot, then the services.
     SnapshotThenServices { label: String },
-    /// The scheduled restore, then a reboot.
+    /// The scheduled restore, then a reboot; the services when nothing of it
+    /// was begun.
     RestoreThenReboot { name: String },
+    /// A restore that an earlier boot began and did not end: it is run
+    /// again, then a reboot; a halt when it fails.
+    FinishRestore { name: String },
     /// A menu entry's job, then a reboot.
     Maintenance(BootMode),
 }
 
-/// The marker's text: `mode=snapshot` with `label=`, or `mode=restore`
-/// with `name=`; anything else is nothing.
-pub fn parse_marker(text: &str) -> Option<Scheduled> {
-    let mut mode = None;
-    let mut label = None;
-    let mut name = None;
-    for line in text.lines() {
-        if let Some((k, v)) = line.split_once('=') {
-            match k.trim() {
-                "mode" => mode = Some(v.trim().to_string()),
-                "label" => label = Some(v.trim().to_string()),
-                "name" => name = Some(v.trim().to_string()),
-                _ => {}
-            }
-        }
-    }
-    match mode.as_deref() {
-        Some("snapshot") => Some(Scheduled::Snapshot { label: label.filter(|l| !l.is_empty()).unwrap_or_else(|| "scheduled".into()) }),
-        Some("restore") => name.filter(|n| !n.is_empty()).map(|name| Scheduled::Restore { name }),
-        _ => None,
-    }
-}
-
 /// Read the marker and remove it, so it is acted on once whatever the
-/// outcome. `None` without one (a development host has none).
+/// outcome. That of a restore that has begun stays: the updater takes it
+/// away when the restore has ended. `None` without one (a development host
+/// has none).
 pub fn take_marker() -> Option<Scheduled> {
     take_marker_at(Path::new(MARKER_PATH))
 }
 
 pub fn take_marker_at(path: &Path) -> Option<Scheduled> {
     let text = std::fs::read_to_string(path).ok()?;
+    let job = Scheduled::parse(&text);
+    if let Some(Scheduled::BegunRestore { .. }) = job {
+        return job;
+    }
     if let Err(e) = std::fs::remove_file(path) {
         error!("the next-boot marker {} could not be removed ({e}); it is not acted on", path.display());
         return None;
     }
-    let job = parse_marker(&text);
     if job.is_none() {
         warn!("the next-boot marker {} named no job: {text:?}", path.display());
     }
@@ -142,6 +126,7 @@ pub fn resolve(mode: BootMode, scheduled: Option<Scheduled>) -> Decision {
         (BootMode::Normal, None) => Decision::Services,
         (BootMode::Normal, Some(Scheduled::Snapshot { label })) => Decision::SnapshotThenServices { label },
         (BootMode::Normal, Some(Scheduled::Restore { name })) => Decision::RestoreThenReboot { name },
+        (BootMode::Normal, Some(Scheduled::BegunRestore { name })) => Decision::FinishRestore { name },
         (other, _) => Decision::Maintenance(other),
     }
 }
@@ -345,11 +330,11 @@ fn trial_snapshot_args(label: &str, staging: Option<&str>) -> Vec<String> {
 
 /// A scheduled snapshot, before the services; the boot continues whatever
 /// the outcome, which is said on the console and in the log. One that did
-/// not complete is put on record as well ([`FailedSnapshot`]): a web console
+/// not complete is put on record as well ([`FailedJob`]): a web console
 /// shows nothing of the boot consoles, and the session that scheduled the
 /// snapshot would never learn that none was taken.
 pub fn run_scheduled_snapshot(label: &str) {
-    run_scheduled_snapshot_to(label, Path::new(FAILED_SNAPSHOT_PATH));
+    run_scheduled_snapshot_to(label, Path::new(FAILED_JOB_PATH));
 }
 
 /// [`run_scheduled_snapshot`], with the record's place given.
@@ -362,10 +347,15 @@ fn run_scheduled_snapshot_to(label: &str, record: &Path) {
         Some(failed) => {
             say(&format!("scheduled snapshot \"{label}\" did not complete: {}", failed.reason));
             error!("scheduled snapshot {label} failed: {}", failed.reason);
-            if let Err(e) = failed.write_to(record) {
-                warn!("the scheduled snapshot's outcome could not be put on record at {}: {e}", record.display());
-            }
+            put_on_record(&failed, record);
         }
+    }
+}
+
+/// The outcome of a scheduled job for the consoles of the session.
+fn put_on_record(failed: &FailedJob, record: &Path) {
+    if let Err(e) = failed.write_to(record) {
+        warn!("the scheduled job's outcome could not be put on record at {}: {e}", record.display());
     }
 }
 
@@ -373,35 +363,94 @@ fn run_scheduled_snapshot_to(label: &str, record: &Path) {
 /// updater's last line `reason`: none for one that was taken (0) and for
 /// one that had nothing to do (3), since the record says that a snapshot
 /// the operator asked for is not there.
-fn failed_snapshot(label: &str, code: Option<i32>, reason: &str) -> Option<FailedSnapshot> {
+fn failed_snapshot(label: &str, code: Option<i32>, reason: &str) -> Option<FailedJob> {
     match code {
         Some(0) | Some(3) => None,
-        _ => Some(FailedSnapshot::new(label, reason)),
+        _ => Some(FailedJob::new(Job::Snapshot, label, reason)),
     }
 }
 
-/// A scheduled restore; the caller reboots after it.
-pub fn run_scheduled_restore(name: &str) {
+/// What a scheduled restore came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Restored {
+    Whole,
+    /// Refused, or failed before it changed anything.
+    NotBegun,
+    /// Ended on the way: its marker stands.
+    CutShort,
+}
+
+/// Whether a marker is there after a restore ran. The boot had taken its own
+/// away before ([`take_marker_at`]), so one that is there is the updater's,
+/// of a restore that has begun and has not ended; and one that cannot be
+/// looked at is taken for there.
+fn marker_stands(path: &Path) -> bool {
+    !matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Pure: the updater's exit code, and whether a restore that has begun is
+/// marked on STATE after its run.
+fn restored(code: Option<i32>, marked: bool) -> Restored {
+    match (code, marked) {
+        (Some(0), _) => Restored::Whole,
+        (_, true) => Restored::CutShort,
+        (_, false) => Restored::NotBegun,
+    }
+}
+
+/// A scheduled restore; whether the machine restarts after it. One that
+/// changed nothing is said on the boot consoles and put on record, as a
+/// snapshot that was not taken is, and the boot goes on.
+pub fn run_scheduled_restore(name: &str) -> bool {
     say(&format!("scheduled restore of \"{name}\" before the services start"));
     let ran = run_updater(&["restore", name, "--yes", "--console"]);
-    match ran.code {
-        Some(0) => say(&format!("restore of \"{name}\" done; rebooting")),
-        _ => {
-            say(&format!("restore of \"{name}\" did not complete: {}", ran.reason));
+    match restored(ran.code, marker_stands(Path::new(MARKER_PATH))) {
+        Restored::Whole => {
+            say(&format!("restore of \"{name}\" done; rebooting"));
+            true
+        }
+        Restored::NotBegun => {
+            say(&format!("restore of \"{name}\" did not run: {}", ran.reason));
+            error!("scheduled restore {name} did not run: {}", ran.reason);
+            put_on_record(&FailedJob::new(Job::Restore, name, &ran.reason), Path::new(FAILED_JOB_PATH));
+            false
+        }
+        Restored::CutShort => {
+            say(&ran.reason);
             error!("scheduled restore {name} failed: {}", ran.reason);
             say(&format!("rebooting in {} s", PAUSE.as_secs()));
             std::thread::sleep(PAUSE);
+            true
         }
     }
+}
+
+/// The restore that an earlier boot began and did not end, run again from
+/// its beginning, or why it could not be.
+pub fn finish_restore(name: &str) -> Result<(), String> {
+    say(&format!("the restore of \"{name}\" did not finish: it is run again before anything else"));
+    let ran = run_updater(&["restore", name, "--yes", "--console"]);
+    if ran.code == Some(0) {
+        say(&format!("restore of \"{name}\" done; rebooting"));
+        return Ok(());
+    }
+    Err(ran.reason)
+}
+
+/// Why a boot stops at a restore that could not be finished.
+pub fn unfinished_restore_reason(name: &str, why: &str) -> String {
+    // A refusal says that nothing was changed by it: true, and no word for
+    // a STATE and a DATA that an earlier run left half replaced.
+    let why = why.strip_suffix("; nothing was changed").unwrap_or(why);
+    format!(
+        "a restore of \"{name}\" did not finish, and could not be finished now ({why}). STATE and DATA are partly replaced, so nothing starts on them. The boot menu's Backup and restore entry restores another backup, or starts the machine with what is there"
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A scheduled snapshot is put on record when it did not complete, with
-    /// the updater's reason, and in no other case: the record says that a
-    /// snapshot the operator asked for is not there.
     /// A trial's snapshot is asked for once for its staging, which embrad
     /// reads from GRUB's block before it asks; without one, the label alone.
     #[test]
@@ -417,17 +466,46 @@ mod tests {
         assert!(read < step.find("modes::run_trial_snapshot(&version, staging.as_deref())").expect("and passed"), "read before the snapshot");
     }
 
+    /// A scheduled snapshot is put on record when it did not complete, with
+    /// the updater's reason, and in no other case: the record says that a
+    /// snapshot the operator asked for is not there.
     #[test]
     fn a_scheduled_snapshot_that_did_not_complete_is_put_on_record_and_one_that_did_is_not() {
         let refused = "refused: DATA has 539 MB free; the snapshot needs 290 MB plus a reserve of 256 MB. Room comes with a larger disk: DATA takes the rest of its disk at the next boot";
         assert_eq!(failed_snapshot("manual", Some(0), ""), None, "taken");
         assert_eq!(failed_snapshot("manual", Some(3), "snapshot \"manual\" exists already; nothing to do"), None, "nothing to do");
-        assert_eq!(failed_snapshot("manual", Some(2), refused), Some(FailedSnapshot { label: "manual".into(), reason: refused.into() }), "refused");
-        assert_eq!(failed_snapshot("nightly", Some(1), "archive /embra/data/x: No space left on device").map(|f| f.label), Some("nightly".into()), "failed on the way");
+        assert_eq!(failed_snapshot("manual", Some(2), refused), Some(FailedJob { job: Job::Snapshot, name: "manual".into(), reason: refused.into() }), "refused");
+        assert_eq!(failed_snapshot("nightly", Some(1), "archive /embra/data/x: No space left on device").map(|f| f.name), Some("nightly".into()), "failed on the way");
         let not_started = failed_snapshot("manual", None, "/usr/bin/embra-update could not be started: No such file or directory").unwrap();
         assert!(not_started.reason.contains("could not be started"), "a job that never ran took no snapshot either");
         // What is put on record is what the brain reads back.
-        assert_eq!(FailedSnapshot::parse(&not_started.text()), Some(not_started));
+        assert_eq!(FailedJob::parse(&not_started.text()), Some(not_started));
+    }
+
+    /// A restore that changed nothing lets the boot go on; one that ended on
+    /// the way does not, whatever its exit code says.
+    #[test]
+    fn a_restore_is_told_by_its_exit_code_and_by_the_marker_it_left() {
+        assert_eq!(restored(Some(0), false), Restored::Whole);
+        for code in [Some(1), Some(2), None] {
+            assert_eq!(restored(code, false), Restored::NotBegun, "{code:?}");
+            assert_eq!(restored(code, true), Restored::CutShort, "{code:?}");
+        }
+        // The dispatch: the services start after a restore only where none
+        // was begun, and never on one that could not be finished.
+        let main = include_str!("main.rs");
+        let arm = |name: &str| {
+            let at = main.find(&format!("modes::Decision::{name} {{ name }} => {{")).unwrap_or_else(|| panic!("the arm of {name}"));
+            let arm = &main[at..];
+            &arm[..arm.find("\n        }\n").expect("its end")]
+        };
+        assert!(arm("RestoreThenReboot").contains("if modes::run_scheduled_restore(&name) {"));
+        let finish = arm("FinishRestore");
+        let halt = finish.find("halt_system(&modes::unfinished_restore_reason(&name, &why));").expect("the halt");
+        assert!(finish[..halt].contains("if let Err(why) = finished {") && halt < finish.find("reboot_system();").expect("the reboot"));
+        assert!(finish.trim_end().ends_with("return Ok(());"), "never on to the services: {finish}");
+        let said = unfinished_restore_reason("nightly", "restore: \"nightly\" has no archive.tar.gz; nothing was changed");
+        assert!(said.contains("(restore: \"nightly\" has no archive.tar.gz)") && said.contains("Backup and restore entry"), "{said}");
     }
 
     #[test]
@@ -480,6 +558,9 @@ mod tests {
         assert_eq!(resolve(BootMode::Restore, None), Decision::Maintenance(BootMode::Restore));
         assert_eq!(resolve(BootMode::Normal, snap), Decision::SnapshotThenServices { label: "nightly".into() });
         assert_eq!(resolve(BootMode::Normal, Some(Scheduled::Restore { name: "x".into() })), Decision::RestoreThenReboot { name: "x".into() });
+        let begun = Some(Scheduled::BegunRestore { name: "x".into() });
+        assert_eq!(resolve(BootMode::Normal, begun.clone()), Decision::FinishRestore { name: "x".into() });
+        assert_eq!(resolve(BootMode::Restore, begun), Decision::Maintenance(BootMode::Restore), "the operator's way out of a restore that cannot be finished");
         assert_eq!(resolve(BootMode::Normal, None), Decision::Services);
     }
 
@@ -493,15 +574,16 @@ mod tests {
         std::fs::write(&path, "mode=restore\nname=2026-11-05_101200_manual\n").unwrap();
         assert_eq!(take_marker_at(&path), Some(Scheduled::Restore { name: "2026-11-05_101200_manual".into() }));
         assert!(!path.exists());
-    }
-
-    #[test]
-    fn a_marker_names_its_job_or_nothing() {
-        assert_eq!(parse_marker("mode=snapshot\n"), Some(Scheduled::Snapshot { label: "scheduled".into() }));
-        assert_eq!(parse_marker("mode=snapshot\nlabel=pre-v1\n"), Some(Scheduled::Snapshot { label: "pre-v1".into() }));
-        assert_eq!(parse_marker("mode=restore\n"), None, "a restore needs a name");
-        assert_eq!(parse_marker("mode=dance\n"), None);
-        assert_eq!(parse_marker(""), None);
+        // The marker of a restore that has begun is the updater's to take
+        // away: a power cut during its second run finds it again.
+        let begun = Scheduled::BegunRestore { name: "2026-11-05_101200_manual".into() };
+        std::fs::write(&path, begun.text()).unwrap();
+        for _ in 0..2 {
+            assert_eq!(take_marker_at(&path), Some(begun.clone()));
+        }
+        std::fs::write(&path, "mode=dance\n").unwrap();
+        assert_eq!(take_marker_at(&path), None);
+        assert!(!path.exists(), "a marker that names no job is taken away as well");
     }
 }
 

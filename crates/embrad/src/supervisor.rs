@@ -2477,8 +2477,8 @@ pub(crate) fn stop_machine(stop: Stop) -> ! {
     std::process::exit(0);
 }
 
-/// A restart, for the boot-menu jobs and a scheduled restore, which end in
-/// one whatever happened.
+/// A restart, for the boot-menu jobs, which end in one whatever happened,
+/// and for a scheduled restore that changed something.
 pub(crate) fn reboot_system() -> ! {
     stop_machine(Stop::Restart)
 }

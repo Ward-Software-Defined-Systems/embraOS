@@ -167,8 +167,19 @@ fn main() -> Result<()> {
         modes::Decision::Services => {}
         modes::Decision::SnapshotThenServices { label } => modes::run_scheduled_snapshot(&label),
         modes::Decision::RestoreThenReboot { name } => {
-            modes::run_scheduled_restore(&name);
+            if modes::run_scheduled_restore(&name) {
+                if pid == 1 {
+                    reboot_system();
+                }
+                return Ok(());
+            }
+        }
+        modes::Decision::FinishRestore { name } => {
+            let finished = modes::finish_restore(&name);
             if pid == 1 {
+                if let Err(why) = finished {
+                    halt_system(&modes::unfinished_restore_reason(&name, &why));
+                }
                 reboot_system();
             }
             return Ok(());

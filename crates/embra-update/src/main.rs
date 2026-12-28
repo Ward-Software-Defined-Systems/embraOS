@@ -150,9 +150,14 @@ fn run(cmd: Command, op: &mut console::Operator) -> anyhow::Result<Outcome> {
             let name = match name {
                 Some(n) => n,
                 None if console => {
-                    match console::choose(&entries, op)? {
-                        Some(i) => entries[i].name.clone(),
-                        None => return Ok(Outcome::Refused("restore: nothing chosen; nothing was changed".into())),
+                    let begun = snapshot::begun_restore(&roots);
+                    match console::choose(&entries, begun.as_deref(), op) {
+                        console::Choice::Restore(i) => entries[i].name.clone(),
+                        console::Choice::Start => {
+                            snapshot::end_restore(&roots)?;
+                            return Ok(Outcome::Nothing("restore: the restore that did not finish is dropped; the next normal boot starts with what is there".into()));
+                        }
+                        console::Choice::Nothing => return Ok(Outcome::Refused("restore: nothing chosen; nothing was changed".into())),
                     }
                 }
                 None => return Ok(Outcome::Refused("restore: name the backup (embra-update list), or --console to choose".into())),

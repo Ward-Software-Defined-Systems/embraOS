@@ -323,6 +323,13 @@ impl BrainService for BrainGrpcService {
                 }
             };
 
+            // A machine that is installed again is restored from its setup, and
+            // a restore that was refused comes back to it: said before the
+            // first question, as the first attach says it in a session.
+            if is_first_run && let Some(notice) = update::failed_job_for_the_first_attach() {
+                send_system(&tx, notice, SystemMessageType::Warning).await;
+            }
+
             if is_first_run {
                 info!("First run detected — starting config wizard via gRPC");
                 let (wizard_tx, mut wizard_rx) = mpsc::channel::<String>(1);

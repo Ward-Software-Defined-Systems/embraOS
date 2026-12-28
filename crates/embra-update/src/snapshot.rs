@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use embra_boot::Release;
+use embra_boot::next_boot::{MARKER_NAME, Scheduled};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -262,6 +263,10 @@ pub fn enough_space(free: u64, needed: u64, reserve: u64) -> bool {
 
 /// Bytes free for an unprivileged writer on the filesystem of `path`.
 pub fn free_bytes(path: &Path) -> io::Result<u64> {
+    space(path, false).map(|space| space.bytes)
+}
+
+fn statvfs(path: &Path) -> io::Result<libc::statvfs> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path with a NUL byte"))?;
@@ -270,10 +275,7 @@ pub fn free_bytes(path: &Path) -> io::Result<u64> {
     if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    // The field types differ by platform (u64 on 64-bit Linux, narrower
-    // elsewhere); the product is computed wide and saturated.
-    let bytes = u128::from(st.f_bavail) * u128::from(st.f_frsize);
-    Ok(u64::try_from(bytes).unwrap_or(u64::MAX))
+    Ok(st)
 }
 
 /// Bytes of the regular files under `path` (links not followed); 0 when absent.
@@ -327,6 +329,7 @@ impl<W: Write> Write for HashingWriter<W> {
     }
 }
 
+#[cfg(test)]
 pub fn sha256_of(path: &Path) -> io::Result<String> {
     let mut f = File::open(path)?;
     let mut hasher = Sha256::new();
@@ -444,6 +447,11 @@ fn holds_a_file(dir: &Path) -> bool {
 /// the rename to its final name. A crash leaves a `.partial` that `list`
 /// reports and `delete` removes.
 pub fn create(roots: &Roots, label: &str, taken_by: &str, release: Option<&Release>, staging: Option<&str>, out: &mut impl Write) -> Result<CreateOutcome> {
+    if let Some(name) = begun_restore(roots) {
+        return Ok(CreateOutcome::Refused(format!(
+            "refused: the restore of \"{name}\" did not finish, so STATE and DATA are partly replaced; the next normal boot runs it again"
+        )));
+    }
     let plan = plan(roots)?;
     let free = free_bytes(&roots.data()).with_context(|| format!("free space of {}", roots.data().display()))?;
     if let Room::Short(refusal) = room_for(roots, plan.bytes, free) {
@@ -583,17 +591,190 @@ pub fn rotate(roots: &Roots) -> Result<Vec<String>> {
     Ok(removed)
 }
 
+/// Entries and the room they take, as a filesystem counts both: whole
+/// blocks and never lengths, and an entry of its table each.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub bytes: u64,
+    pub entries: u64,
+}
+
+impl Usage {
+    fn add(&mut self, bytes: u64) {
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.entries += 1;
+    }
+}
+
+/// What a filesystem still takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Space {
+    /// The size of its blocks: the least a file takes.
+    pub block: u64,
+    pub bytes: u64,
+    /// How many entries more; none where the filesystem has no table of a
+    /// fixed size.
+    pub entries: Option<u64>,
+}
+
+/// What the filesystem of `path` still takes. `to_root` counts the blocks
+/// that are kept for root as well.
+pub fn space(path: &Path, to_root: bool) -> io::Result<Space> {
+    let st = statvfs(path)?;
+    let blocks = if to_root { u128::from(st.f_bfree) } else { u128::from(st.f_bavail) };
+    // The field types differ by platform (u64 on 64-bit Linux, narrower
+    // elsewhere); the product is computed wide and saturated.
+    #[allow(clippy::useless_conversion)]
+    let (block, files, free_files) = (u64::from(st.f_frsize).max(1), u64::from(st.f_files), u64::from(st.f_favail));
+    let bytes = u64::try_from(blocks * u128::from(block)).unwrap_or(u64::MAX);
+    Ok(Space { block, bytes, entries: (files > 0).then_some(free_files) })
+}
+
+/// What removing `path`, and all that is under it, frees: the blocks that
+/// each entry has, whatever length it gives (a file with holes has fewer).
+/// A file with several names is counted once.
+fn freed(path: &Path, counted: &mut std::collections::HashSet<(u64, u64)>) -> Usage {
+    use std::os::unix::fs::MetadataExt;
+    let mut total = Usage::default();
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        if meta.is_dir() {
+            stack.extend(fs::read_dir(&path).into_iter().flatten().flatten().map(|e| e.path()));
+        } else if meta.nlink() > 1 && !counted.insert((meta.dev(), meta.ino())) {
+            continue;
+        }
+        total.add(meta.blocks().saturating_mul(512));
+    }
+    total
+}
+
+/// What an archive holds for STATE and for DATA.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Holds {
+    state: Usage,
+    data: Usage,
+}
+
+/// Read the archive's members to the end: what each of the two filesystems
+/// has to take, by the size of its blocks, or why the archive cannot be put
+/// back.
+fn holds<R: Read>(archive: &mut tar::Archive<R>, state_block: u64, data_block: u64) -> std::result::Result<Holds, String> {
+    let damaged = |e: io::Error| format!("it is damaged or cut short ({e})");
+    let mut holds = Holds::default();
+    for entry in archive.entries().map_err(damaged)? {
+        let entry = entry.map_err(damaged)?;
+        let path = entry.path().map_err(damaged)?;
+        let kind = entry.header().entry_type();
+        let link = kind.is_symlink().then(|| entry.link_name_bytes().unwrap_or_default());
+        crate::import::can_be_made(&path, link.as_deref())?;
+        let (usage, block) = match path.components().find(|c| *c != std::path::Component::CurDir) {
+            Some(std::path::Component::Normal(top)) if top == "state" => (&mut holds.state, state_block),
+            Some(std::path::Component::Normal(top)) if top == "data" => (&mut holds.data, data_block),
+            None => continue,
+            Some(_) => return Err(format!("its member \"{}\" is outside state/ and data/", path.display())),
+        };
+        // A directory has a block, and so has a link whose target does not
+        // fit into its entry. A file with holes has what is stored of it.
+        let bytes = match (&link, kind.is_dir()) {
+            (_, true) => block,
+            (Some(to), _) if to.len() < 60 => 0,
+            (Some(_), _) => block,
+            (None, _) if kind.is_gnu_sparse() => entry.header().entry_size().map_err(damaged)?,
+            (None, _) => entry.size(),
+        };
+        usage.add(bytes.div_ceil(block).saturating_mul(block));
+    }
+    Ok(holds)
+}
+
+/// A reader that hashes what passes through it.
+struct HashingReader<R: Read> {
+    inner: R,
+    hasher: Sha256,
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+/// Read an archive whole, before anything is removed for it: its hash, and
+/// what [`holds`] says of its members.
+fn read_whole(archive: &Path, state_block: u64, data_block: u64) -> io::Result<(String, std::result::Result<Holds, String>)> {
+    let mut tar = tar::Archive::new(GzDecoder::new(HashingReader { inner: File::open(archive)?, hasher: Sha256::new() }));
+    let holds = holds(&mut tar, state_block, data_block);
+    let mut rest = tar.into_inner().into_inner();
+    io::copy(&mut rest, &mut io::sink())?;
+    Ok((hex::encode(rest.hasher.finalize()), holds))
+}
+
+/// Why a filesystem has no room for its part of a backup, once what the
+/// restore replaces is gone; none where it has.
+fn no_room(name: &str, disk: &str, space: &Space, freed: &Usage, needs: &Usage, reserve: u64) -> Option<String> {
+    const MB: u64 = 1024 * 1024;
+    if !enough_space(space.bytes.saturating_add(freed.bytes), needs.bytes, reserve) {
+        return Some(format!(
+            "{disk} has {} MB free ({} MB freed by the restore); \"{name}\" takes {} MB of it plus a reserve of {} MB",
+            space.bytes / MB,
+            freed.bytes / MB,
+            needs.bytes.div_ceil(MB),
+            reserve / MB
+        ));
+    }
+    let entries = space.entries?.saturating_add(freed.entries);
+    (entries < needs.entries).then(|| format!("{disk} takes {entries} files and directories once the restore has emptied it; \"{name}\" holds {}", needs.entries))
+}
+
+/// The marker of this machine's next boot.
+fn marker(roots: &Roots) -> PathBuf {
+    roots.state().join(MARKER_NAME)
+}
+
+/// The backup whose restore began here and did not end: STATE and DATA are
+/// partly replaced.
+pub fn begun_restore(roots: &Roots) -> Option<String> {
+    match Scheduled::read_from(&marker(roots)) {
+        Some(Scheduled::BegunRestore { name }) => Some(name),
+        _ => None,
+    }
+}
+
+/// Take the marker of a restore away: it has ended, or the operator starts
+/// the machine with what is there.
+pub fn end_restore(roots: &Roots) -> io::Result<()> {
+    fs::remove_file(marker(roots))?;
+    sync_dir(&roots.state())
+}
+
 pub enum RestoreOutcome {
     Restored,
+    /// Nothing was changed.
     Refused(String),
 }
 
+/// What STATE and DATA have for a restore; a test passes its own.
+pub struct Spaces<'a> {
+    pub state: &'a dyn Fn(&Path) -> io::Result<Space>,
+    pub data: &'a dyn Fn(&Path) -> io::Result<Space>,
+}
+
 /// Put a snapshot back: the record and the archive checked against each
-/// other, the engine against the running release, the space, then STATE
-/// emptied (but `lost+found` and the saved clock), the database and
-/// workspace directories removed, the archive unpacked under the parent,
-/// and a sync.
+/// other, the engine against the running release, the archive read to its
+/// end, the room of either filesystem; then the marker that says the
+/// restore has begun, STATE emptied (but [`STATE_KEPT_BY_RESTORE`]), the
+/// database and workspace directories removed, the archive unpacked under
+/// the parent and seen on the disk, and the marker taken away. Until then a
+/// boot that finds the marker runs the restore again from its beginning,
+/// which comes to the same.
 pub fn restore(roots: &Roots, name: &str, release: Option<&Release>, out: &mut impl Write) -> Result<RestoreOutcome> {
+    restore_with(roots, name, release, out, &Spaces { state: &|dir| space(dir, true), data: &|dir| space(dir, false) })
+}
+
+pub fn restore_with(roots: &Roots, name: &str, release: Option<&Release>, out: &mut impl Write, spaces: &Spaces<'_>) -> Result<RestoreOutcome> {
     if !valid_name(name) {
         return Ok(RestoreOutcome::Refused(format!("restore: not a backup name: {name:?}")));
     }
@@ -609,8 +790,11 @@ pub fn restore(roots: &Roots, name: &str, release: Option<&Release>, out: &mut i
     if record.format != FORMAT {
         return Ok(RestoreOutcome::Refused(format!("restore: \"{name}\" is a {} record, not {FORMAT}", record.format)));
     }
-    writeln!(out, "check: hashing {}", archive.display())?;
-    let sha = sha256_of(&archive)?;
+    let (state, data) = (roots.state(), roots.data());
+    let on_state = (spaces.state)(&state).with_context(|| format!("free space of {}", state.display()))?;
+    let on_data = (spaces.data)(&data).with_context(|| format!("free space of {}", data.display()))?;
+    writeln!(out, "check: reading {}", archive.display())?;
+    let (sha, holds) = read_whole(&archive, on_state.block, on_data.block).with_context(|| format!("read {}; nothing was changed", archive.display()))?;
     if sha != record.sha256 {
         return Ok(RestoreOutcome::Refused(format!("restore: the archive of \"{name}\" does not match its record (sha256 {} vs {}); nothing was changed", &sha[..16], &record.sha256[..16.min(record.sha256.len())])));
     }
@@ -622,57 +806,88 @@ pub fn restore(roots: &Roots, name: &str, release: Option<&Release>, out: &mut i
             rel.engine
         )));
     }
-    let data = roots.data();
-    let free = free_bytes(&data)?;
-    let current = tree_bytes(&data.join(DATABASE_DIR)) + tree_bytes(&data.join(WORKSPACE_DIR));
-    if !enough_space(free.saturating_add(current), record.bytes_uncompressed, RESERVE_BYTES) {
-        return Ok(RestoreOutcome::Refused(format!(
-            "restore: DATA has {} MB free ({} MB freed by the restore); \"{name}\" unpacks to {} MB plus a reserve of {} MB; nothing was changed",
-            free / (1024 * 1024),
-            current / (1024 * 1024),
-            record.bytes_uncompressed / (1024 * 1024),
-            RESERVE_BYTES / (1024 * 1024)
-        )));
+    let holds = match holds {
+        Ok(holds) => holds,
+        Err(why) => return Ok(RestoreOutcome::Refused(format!("restore: the archive of \"{name}\" cannot be put back: {why}; nothing was changed"))),
+    };
+    let going: Vec<PathBuf> = fs::read_dir(&state)
+        .with_context(|| format!("read {}", state.display()))?
+        .flatten()
+        .filter(|e| !STATE_KEPT_BY_RESTORE.iter().any(|kept| e.file_name() == *kept))
+        .map(|e| e.path())
+        .collect();
+    let mut counted = std::collections::HashSet::new();
+    let mut sum = |paths: &[PathBuf]| {
+        paths.iter().map(|p| freed(p, &mut counted)).fold(Usage::default(), |a, b| Usage { bytes: a.bytes.saturating_add(b.bytes), entries: a.entries + b.entries })
+    };
+    let from_state = sum(&going);
+    let from_data = sum(&DATA_TAKEN.map(|sub| data.join(sub)));
+    let short = no_room(name, "STATE", &on_state, &from_state, &holds.state, STATE_RESERVE_BYTES)
+        .or_else(|| no_room(name, "DATA", &on_data, &from_data, &holds.data, RESERVE_BYTES));
+    if let Some(why) = short {
+        return Ok(RestoreOutcome::Refused(format!("restore: {why}; nothing was changed")));
     }
 
+    Scheduled::BegunRestore { name: name.to_string() }
+        .write_to(&marker(roots))
+        .with_context(|| format!("the restore of \"{name}\" could not be marked as begun; nothing was changed"))?;
+    replace(roots, &going, &record, &archive, out)
+        .and_then(|()| end_restore(roots).context("take its marker away"))
+        .with_context(|| format!("the restore of \"{name}\" did not finish; STATE and DATA are partly replaced, and the next normal boot runs it again"))?;
+    writeln!(out, "restore: done — \"{name}\" is in place")?;
+    Ok(RestoreOutcome::Restored)
+}
+
+/// The part of a restore that changes STATE and DATA. `going` are the
+/// entries of STATE that it replaces.
+fn replace(roots: &Roots, going: &[PathBuf], record: &Record, archive: &Path, out: &mut impl Write) -> Result<()> {
+    let (state, data) = (roots.state(), roots.data());
+    // Held from here on, so that a write that did not reach the disk is
+    // among what they say at the end.
+    let disks = [&state, &data].map(|dir| File::open(dir).map(|held| (dir.display().to_string(), held)));
     writeln!(out, "restore: emptying STATE and the database and workspace directories")?;
-    let state = roots.state();
-    for e in fs::read_dir(&state).with_context(|| format!("read {}", state.display()))?.flatten() {
-        if STATE_KEPT_BY_RESTORE.iter().any(|kept| e.file_name() == *kept) {
-            continue;
-        }
-        let p = e.path();
-        if fs::symlink_metadata(&p)?.is_dir() {
-            fs::remove_dir_all(&p)?;
+    for p in going {
+        if fs::symlink_metadata(p)?.is_dir() {
+            fs::remove_dir_all(p)?;
         } else {
-            fs::remove_file(&p)?;
+            fs::remove_file(p)?;
         }
     }
-    for sub in [DATABASE_DIR, WORKSPACE_DIR] {
+    for sub in DATA_TAKEN {
         let p = data.join(sub);
         if p.exists() {
             fs::remove_dir_all(&p).with_context(|| format!("remove {}", p.display()))?;
         }
     }
     writeln!(out, "restore: unpacking {} files ({} MB)", record.files, record.bytes_uncompressed / (1024 * 1024))?;
-    let mut ar = tar::Archive::new(GzDecoder::new(File::open(&archive)?));
+    let mut ar = tar::Archive::new(GzDecoder::new(File::open(archive)?));
     ar.set_preserve_permissions(true);
     ar.set_unpack_xattrs(false);
     ar.set_overwrite(true);
     ar.unpack(&roots.parent).with_context(|| format!("unpack {} under {}", archive.display(), roots.parent.display()))?;
-    sync_all();
-    writeln!(out, "restore: done — \"{name}\" is in place")?;
-    Ok(RestoreOutcome::Restored)
+    for disk in disks {
+        let (dir, held) = disk?;
+        sync_filesystem(&held).with_context(|| format!("write {dir} to its disk"))?;
+    }
+    Ok(())
 }
 
+/// All that was written to the filesystem of `held` is on its disk, or the
+/// error of a write that did not get there since `held` was opened.
 #[cfg(target_os = "linux")]
-fn sync_all() {
-    // SAFETY: sync(2) takes no arguments and cannot fail.
-    unsafe { libc::sync() };
+fn sync_filesystem(held: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: syncfs(2) takes one descriptor, which `held` keeps open.
+    if unsafe { libc::syncfs(held.as_raw_fd()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
-fn sync_all() {}
+fn sync_filesystem(held: &File) -> io::Result<()> {
+    held.sync_all()
+}
 
 /// Remove one backup by name; `false` when there is none.
 pub fn delete(roots: &Roots, name: &str) -> Result<bool> {
@@ -759,6 +974,99 @@ pub mod test_support {
 
     pub fn release(engine: &str) -> Release {
         Release::parse(&format!("VERSION=0.24.0-phase2\nBUILD_ID=abc\nARCH=x86_64\nENGINE={engine}\nBUILT=now\n")).unwrap()
+    }
+
+    /// One member of a hand-made archive.
+    pub enum M<'a> {
+        Dir(&'a str),
+        File(&'a str, &'a [u8]),
+        /// A file whose name stands in a record of its own, whatever its bytes.
+        Named(&'a [u8], &'a [u8]),
+        /// A link; one that leads nowhere with an empty target.
+        Link(&'a str, &'a str),
+        Hard(&'a str, &'a str),
+        /// A file of this size, all holes but these bytes at its end.
+        Sparse(&'a str, u64, &'a [u8]),
+    }
+
+    /// A number as a tar header holds it: eleven octal digits and a NUL.
+    pub fn octal(n: u64) -> [u8; 12] {
+        let mut field = [0u8; 12];
+        field[..11].copy_from_slice(format!("{n:011o}").as_bytes());
+        field
+    }
+
+    pub fn tar_of(members: &[M]) -> Vec<u8> {
+        let mut b = tar::Builder::new(Vec::new());
+        for m in members {
+            let mut h = tar::Header::new_gnu();
+            h.set_mode(0o644);
+            match m {
+                M::Dir(path) => {
+                    h.set_entry_type(tar::EntryType::Directory);
+                    h.set_mode(0o755);
+                    h.set_size(0);
+                    b.append_data(&mut h, path, io::empty()).unwrap();
+                }
+                M::File(path, body) => {
+                    h.set_entry_type(tar::EntryType::Regular);
+                    h.set_size(body.len() as u64);
+                    b.append_data(&mut h, path, *body).unwrap();
+                }
+                M::Named(name, body) => {
+                    let mut long = tar::Header::new_gnu();
+                    long.set_entry_type(tar::EntryType::GNULongName);
+                    long.as_gnu_mut().unwrap().name[..13].copy_from_slice(b"././@LongLink");
+                    long.set_size(name.len() as u64 + 1);
+                    long.set_cksum();
+                    b.append(&long, name.chain(&[0u8][..])).unwrap();
+                    h.set_entry_type(tar::EntryType::Regular);
+                    h.set_size(body.len() as u64);
+                    h.set_path("named-above").unwrap();
+                    h.set_cksum();
+                    b.append(&h, *body).unwrap();
+                }
+                M::Link(path, to) => {
+                    h.set_entry_type(tar::EntryType::Symlink);
+                    h.set_size(0);
+                    if to.is_empty() {
+                        b.append_data(&mut h, path, io::empty()).unwrap();
+                    } else {
+                        b.append_link(&mut h, path, to).unwrap();
+                    }
+                }
+                M::Hard(path, to) => {
+                    h.set_entry_type(tar::EntryType::Link);
+                    h.set_size(0);
+                    b.append_link(&mut h, path, to).unwrap();
+                }
+                M::Sparse(path, real_size, tail) => {
+                    h.set_entry_type(tar::EntryType::GNUSparse);
+                    h.set_size(tail.len() as u64);
+                    h.set_path(path).unwrap();
+                    let gnu = h.as_gnu_mut().unwrap();
+                    gnu.sparse[0].offset = octal(real_size - tail.len() as u64);
+                    gnu.sparse[0].numbytes = octal(tail.len() as u64);
+                    gnu.realsize = octal(*real_size);
+                    h.set_cksum();
+                    b.append(&h, *tail).unwrap();
+                }
+            }
+        }
+        b.into_inner().unwrap()
+    }
+
+    pub fn gz(tar: &[u8]) -> Vec<u8> {
+        let mut e = GzEncoder::new(Vec::new(), Compression::fast());
+        e.write_all(tar).unwrap();
+        e.finish().unwrap()
+    }
+
+    /// The least a backup holds, and more.
+    pub fn with_trees<'a>(more: Vec<M<'a>>) -> Vec<M<'a>> {
+        let mut all: Vec<M<'a>> = vec![M::Dir("state"), M::Dir("data"), M::Dir("data/wardsondb")];
+        all.extend(more);
+        all
     }
 }
 
@@ -955,6 +1263,223 @@ mod tests {
         }
     }
 
+    /// An entry whose archive holds `members`, and a record that fits it.
+    fn entry_with(roots: &Roots, name: &str, members: Vec<M>) {
+        fake_entry(roots, name, "manual", None, false);
+        let dir = roots.backups.join(name);
+        fs::write(dir.join(ARCHIVE), gz(&tar_of(&members))).unwrap();
+        let mut record: Record = serde_json::from_str(&fs::read_to_string(dir.join(RECORD)).unwrap()).unwrap();
+        record.sha256 = sha256_of(&dir.join(ARCHIVE)).unwrap();
+        fs::write(dir.join(RECORD), serde_json::to_string(&record).unwrap()).unwrap();
+    }
+
+    /// The restore of `name`, and what it said when it did not end.
+    fn restored(roots: &Roots, name: &str) -> std::result::Result<(), String> {
+        match restore(roots, name, None, &mut Vec::new()) {
+            Ok(RestoreOutcome::Restored) => Ok(()),
+            Ok(RestoreOutcome::Refused(why)) => Err(why),
+            Err(e) => Err(format!("{e:#}")),
+        }
+    }
+
+    /// A restore that ends on the way, as a power cut ends one, leaves the
+    /// marker that has the next boot run it again: STATE and DATA are partly
+    /// replaced then, and nothing else says so.
+    #[test]
+    fn a_restore_that_ended_on_the_way_is_marked_as_begun() {
+        let roots = temp_roots("cut");
+        populate(&roots);
+        let name = "2026-11-05_101200_manual";
+        // It reads to its end and cannot be unpacked to it: a file stands
+        // where a later member needs a directory.
+        entry_with(&roots, name, with_trees(vec![M::File("state/soul.sha256", b"theirs"), M::File("state/f", b"x"), M::File("state/f/g", b"y")]));
+        let said = restored(&roots, name).expect_err("the archive cannot be unpacked");
+        let files = tree_files(&roots.parent);
+        assert_eq!(files.get("state/soul.sha256").map(String::as_str), Some("theirs"), "STATE is partly replaced");
+        assert!(!files.contains_key("data/workspace/notes.txt"), "and DATA is emptied");
+        assert_eq!(files.get("state/next-boot").map(String::as_str), Some("mode=restore\nname=2026-11-05_101200_manual\nbegun=1\n"));
+        assert!(said.contains("did not finish") && said.contains("the next normal boot runs it again"), "{said}");
+        assert_eq!(begun_restore(&roots).as_deref(), Some(name));
+
+        // No snapshot is taken of that, and the restore of a whole backup
+        // ends it: the one it was, or another.
+        match create(&roots, "manual", "manual", None, None, &mut Vec::new()).unwrap() {
+            CreateOutcome::Refused(why) => assert!(why.starts_with("refused: the restore of \"2026-11-05_101200_manual\" did not finish"), "{why}"),
+            CreateOutcome::Created(record) => panic!("{} was taken", record.name),
+        }
+        entry_with(&roots, name, with_trees(vec![M::File("state/soul.sha256", b"theirs"), M::File("data/wardsondb/seg1", b"THEIR SEG")]));
+        assert_eq!(restored(&roots, name), Ok(()));
+        let files = tree_files(&roots.parent);
+        assert_eq!(files.get("data/wardsondb/seg1").map(String::as_str), Some("THEIR SEG"));
+        assert!(!files.contains_key("state/f"), "what the first run had put there is gone");
+        assert!(!files.contains_key("state/next-boot"), "and so is the marker");
+        assert_eq!(begun_restore(&roots), None);
+        assert!(end_restore(&roots).is_err(), "there is none to end");
+        fs::remove_dir_all(&roots.parent).unwrap();
+    }
+
+    /// The marker says that the restore began before anything is removed, and
+    /// it goes when all of it is back and on the disk: what stands on STATE
+    /// at each line the restore writes.
+    #[test]
+    fn a_restore_is_marked_from_its_first_removal_to_its_end() {
+        struct Looks<'a> {
+            roots: &'a Roots,
+            line: String,
+            seen: Vec<(String, Option<String>, bool)>,
+        }
+        impl Write for Looks<'_> {
+            fn write(&mut self, text: &[u8]) -> io::Result<usize> {
+                for c in String::from_utf8_lossy(text).chars() {
+                    if c != '\n' {
+                        self.line.push(c);
+                    } else if let Some(said) = std::mem::take(&mut self.line).strip_prefix("restore: ") {
+                        let first = said.split_whitespace().next().unwrap_or_default().to_string();
+                        self.seen.push((first, begun_restore(self.roots), self.roots.state().join("ours").exists()));
+                    }
+                }
+                Ok(text.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let roots = temp_roots("marked");
+        populate(&roots);
+        fs::write(roots.state().join("ours"), "a file of the machine before").unwrap();
+        let name = "2026-11-05_101200_manual";
+        entry_with(&roots, name, with_trees(vec![M::File("state/soul.sha256", b"theirs")]));
+        let mut looks = Looks { roots: &roots, line: String::new(), seen: Vec::new() };
+        let done = restore_with(&roots, name, None, &mut looks, &Spaces { state: &|_: &Path| Ok(Space { block: 4096, bytes: u64::MAX, entries: None }), data: &|_: &Path| Ok(Space { block: 4096, bytes: u64::MAX, entries: None }) }).unwrap();
+        assert!(matches!(done, RestoreOutcome::Restored));
+        let begun = Some(name.to_string());
+        assert_eq!(looks.seen, [("emptying".to_string(), begun.clone(), true), ("unpacking".to_string(), begun, false), ("done".to_string(), None, false)]);
+        // Both filesystems are synced behind the last file, and the marker is
+        // taken away behind that.
+        let code = include_str!("snapshot.rs");
+        let body = code.split("\nfn replace(").nth(1).and_then(|rest| rest.split("\n}\n").next()).unwrap();
+        assert!(body.find("ar.unpack(").unwrap() < body.find("sync_filesystem(&held)").unwrap(), "{body}");
+        assert!(code.contains("    replace(roots, &going, &record, &archive, out)\n        .and_then(|()| end_restore(roots)"));
+        fs::remove_dir_all(&roots.parent).unwrap();
+    }
+
+    /// The room is asked of each filesystem for its own part, in its blocks
+    /// and in the entries of its table; what the restore replaces is free by
+    /// then, and what it leaves in place is not.
+    #[test]
+    fn a_restore_asks_each_filesystem_for_its_part_of_the_room() {
+        const BLOCK: u64 = 4096;
+        let roots = temp_roots("restore-room");
+        let name = "2026-11-05_101200_manual";
+        let far = "/embra/workspace/a/target/that/does/not/fit/into/the/entry/of/its/own/link";
+        entry_with(
+            &roots,
+            name,
+            vec![
+                M::Dir("state"),
+                M::File("state/soul.sha256", b"abc"),
+                M::File("state/theme", b"paper"),
+                M::Dir("data"),
+                M::Dir("data/wardsondb"),
+                M::Sparse("data/wardsondb/journal", 1 << 32, b"JOURNAL!"),
+                M::File("data/wardsondb/seg1", &[7; 5000]),
+                M::Link("data/near", "seg1"),
+                M::Link("data/far", far),
+            ],
+        );
+        let (state_needs, data_needs) = (3 * BLOCK, (2 + 1 + 2 + 1) * BLOCK);
+        let enough = Space { block: BLOCK, bytes: u64::MAX, entries: None };
+        let asked = |state: Space, data: Space| {
+            let spaces = Spaces { state: &move |_: &Path| Ok(state), data: &move |_: &Path| Ok(data) };
+            match restore_with(&roots, name, None, &mut Vec::new(), &spaces).unwrap() {
+                RestoreOutcome::Restored => None,
+                RestoreOutcome::Refused(why) => Some(why),
+            }
+        };
+        let state = |bytes, entries| asked(Space { block: BLOCK, bytes, entries }, enough);
+        let data = |bytes, entries| asked(enough, Space { block: BLOCK, bytes, entries });
+        assert_eq!(
+            state(state_needs + STATE_RESERVE_BYTES - 1, None).as_deref(),
+            Some("restore: STATE has 5 MB free (0 MB freed by the restore); \"2026-11-05_101200_manual\" takes 1 MB of it plus a reserve of 5 MB; nothing was changed")
+        );
+        assert_eq!(
+            state(u64::MAX, Some(2)).as_deref(),
+            Some("restore: STATE takes 2 files and directories once the restore has emptied it; \"2026-11-05_101200_manual\" holds 3; nothing was changed")
+        );
+        assert!(data(data_needs + RESERVE_BYTES - 1, None).is_some_and(|why| why.starts_with("restore: DATA has 256 MB free")), "a hole takes no room, and a block is the least a file takes");
+        assert!(data(u64::MAX, Some(5)).is_some_and(|why| why.contains("DATA takes 5 files and directories") && why.contains("holds 6")));
+        assert_eq!(fs::read_dir(roots.state()).unwrap().count(), 0, "nothing was begun");
+        assert_eq!(asked(Space { block: BLOCK, bytes: state_needs + STATE_RESERVE_BYTES, entries: Some(3) }, Space { block: BLOCK, bytes: data_needs + RESERVE_BYTES, entries: Some(6) }), None);
+
+        // The same machine once more: what the backup put there makes the
+        // room for it, and what the machine keeps does not.
+        fs::write(roots.state().join("last-known-time"), "time=1\n").unwrap();
+        let state_now = freed(&roots.state(), &mut Default::default());
+        assert!(state_now.entries == 4 && state_now.bytes >= 2 * 512, "{state_now:?}");
+        assert_eq!(state(STATE_RESERVE_BYTES + state_needs - 2 * 512, Some(1)), None, "two files go, and one entry is free");
+        assert!(state(STATE_RESERVE_BYTES + state_needs, Some(0)).is_some(), "the saved clock and the directory stay");
+        fs::remove_dir_all(&roots.parent).unwrap();
+    }
+
+    /// What goes frees the blocks it has: none for a hole, and those of a
+    /// file with two names once.
+    #[test]
+    fn what_a_restore_frees_is_counted_in_blocks_and_each_file_once() {
+        let roots = temp_roots("freed");
+        let w = roots.data().join(WORKSPACE_DIR);
+        fs::create_dir_all(&w).unwrap();
+        File::create(w.join("hole")).unwrap().set_len(1 << 40).unwrap();
+        fs::write(w.join("one"), vec![7u8; 1 << 20]).unwrap();
+        fs::hard_link(w.join("one"), w.join("two")).unwrap();
+        File::open(w.join("one")).unwrap().sync_all().unwrap();
+        let sum = freed(&w, &mut Default::default());
+        assert_eq!(sum.entries, 3, "the directory, the hole and one file under two names");
+        assert!(sum.bytes >= 1 << 19 && sum.bytes < 3 << 19, "{sum:?}");
+        assert_eq!(freed(&w.join("not there"), &mut Default::default()), Usage::default());
+        fs::remove_dir_all(&roots.parent).unwrap();
+    }
+
+    /// An archive that is no archive, whose record says that it is what was
+    /// written, is no reason to empty anything.
+    #[test]
+    fn an_archive_that_cannot_be_read_to_its_end_is_refused() {
+        let roots = temp_roots("unreadable");
+        populate(&roots);
+        fake_entry(&roots, "2026-11-05_101200_manual", "manual", None, false);
+        let before = tree_files(&roots.parent);
+        let said = restored(&roots, "2026-11-05_101200_manual").expect_err("no archive");
+        assert!(said.contains("cannot be put back: it is damaged or cut short"), "{said}");
+        assert_eq!(tree_files(&roots.parent), before);
+        fs::remove_dir_all(&roots.parent).unwrap();
+    }
+
+    /// What an archive holds that no filesystem takes, or that is outside
+    /// STATE and DATA, is found while everything is still in its place.
+    #[test]
+    fn what_cannot_be_put_back_is_refused_with_everything_in_place() {
+        let long = "x".repeat(256);
+        let deep = format!("data/wardsondb/{}", [&"d".repeat(240)[..]; 17].join("/"));
+        let named = format!("state/{long}");
+        let cases: Vec<(&str, Vec<M>)> = vec![
+            ("has a name longer than a file's may be", vec![M::File(&named, b"x")]),
+            ("has a path longer than one may be", vec![M::File(&deep, b"x")]),
+            ("has a NUL character in its name", vec![M::Named(b"data/wardsondb/seg\0ment", b"x")]),
+            ("is a link that leads nowhere", vec![M::Link("state/nowhere", "")]),
+            ("is outside state/ and data/", vec![M::File("etc/passwd", b"x")]),
+        ];
+        for (why, members) in cases {
+            let roots = temp_roots("unfit");
+            populate(&roots);
+            let name = "2026-11-05_101200_manual";
+            entry_with(&roots, name, with_trees(members));
+            let before = tree_files(&roots.parent);
+            let said = restored(&roots, name).expect_err(why);
+            assert!(said.contains(why) && said.ends_with("; nothing was changed"), "{why}: {said}");
+            assert_eq!(tree_files(&roots.parent), before, "{why}: nothing was removed for it");
+            fs::remove_dir_all(&roots.parent).unwrap();
+        }
+    }
+
     #[test]
     fn a_partial_snapshot_is_listed_as_incomplete_and_never_restored() {
         let roots = temp_roots("partial");
@@ -1088,7 +1613,7 @@ mod tests {
         assert!(state_excluded(Path::new("next-boot")));
         assert!(state_excluded(Path::new(embra_boot::clock::LAST_KNOWN_NAME)));
         assert_eq!(embra_boot::clock::LAST_KNOWN_NAME, "last-known-time");
-        assert!(STATE_KEPT_BY_RESTORE.contains(&"lost+found") && STATE_KEPT_BY_RESTORE.contains(&"last-known-time"));
+        assert!(["lost+found", "last-known-time", "next-boot"].iter().all(|kept| STATE_KEPT_BY_RESTORE.contains(kept)));
         // The web console's access token is the machine's too: its
         // directory is left out whole and kept by a restore.
         assert_eq!(embra_boot::web_token::DIR_NAME, "web-console");

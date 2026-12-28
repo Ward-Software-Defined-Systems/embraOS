@@ -175,10 +175,9 @@ use tokio::sync::Mutex;
 
 /// The OS's updater; the brain runs it as a child for the operator's commands.
 pub(crate) const UPDATER: &str = "/usr/bin/embra-update";
-/// What a session schedules for the next boot (embrad reads and removes it
-/// before the services start): a snapshot or a restore. On STATE, where the
-/// tools cannot write.
-pub(super) const NEXT_BOOT_MARKER: &str = "/embra/state/next-boot";
+/// What a session schedules for the next boot (embrad reads and removes the
+/// marker before the services start): a snapshot or a restore.
+use embra_boot::next_boot::{MARKER_PATH, Scheduled};
 /// The web console's route for a backup (`embra-web/src/backups.rs`): a GET
 /// downloads one, a PUT uploads one.
 pub(super) const BACKUP_ROUTE: &str = "/api/backups/";
@@ -218,53 +217,18 @@ pub(super) fn valid_word(s: &str, max: usize) -> bool {
     s.len() <= max && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
 
-/// What a session schedules.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Scheduled {
-    Snapshot { label: String },
-    Restore { name: String },
-}
-
-impl Scheduled {
-    /// The marker's text, `key=value` lines (embrad's `modes::parse_marker`).
-    pub(super) fn marker_text(&self) -> String {
-        match self {
-            Scheduled::Snapshot { label } => format!("mode=snapshot\nlabel={label}\n"),
-            Scheduled::Restore { name } => format!("mode=restore\nname={name}\n"),
-        }
-    }
-
-    /// One phrase for the operator.
-    pub(super) fn describe(&self) -> String {
-        match self {
-            Scheduled::Snapshot { label } => format!("a snapshot \"{label}\" of STATE and DATA"),
-            Scheduled::Restore { name } => format!("a restore of \"{name}\""),
-        }
-    }
-
-    /// The job a marker's text names, if any (the mirror of `marker_text`).
-    pub(super) fn parse(text: &str) -> Option<Scheduled> {
-        let field = |key: &str| text.lines().find_map(|l| l.strip_prefix(key).and_then(|r| r.strip_prefix('='))).map(|v| v.trim().to_string());
-        match field("mode").as_deref() {
-            Some("snapshot") => Some(Scheduled::Snapshot { label: field("label").filter(|l| !l.is_empty()).unwrap_or_else(|| "scheduled".into()) }),
-            Some("restore") => field("name").filter(|n| !n.is_empty()).map(|name| Scheduled::Restore { name }),
-            _ => None,
-        }
-    }
-}
-
 /// The job scheduled for the next boot, read from the marker.
 pub(super) fn scheduled_job() -> Option<Scheduled> {
-    std::fs::read_to_string(NEXT_BOOT_MARKER).ok().and_then(|t| Scheduled::parse(&t))
+    Scheduled::read_from(std::path::Path::new(MARKER_PATH))
 }
 
-/// Write the marker whole: a temporary file beside it, then a rename.
+/// Write the marker, whole and onto the disk.
 pub(super) async fn write_marker(job: &Scheduled) -> Result<(), String> {
-    let text = job.marker_text();
-    let path = std::path::Path::new(NEXT_BOOT_MARKER);
-    let tmp = path.with_extension("tmp");
-    tokio::fs::write(&tmp, text).await.map_err(|e| format!("could not write {}: {e}", tmp.display()))?;
-    tokio::fs::rename(&tmp, path).await.map_err(|e| format!("could not place {}: {e}", path.display()))
+    let job = job.clone();
+    tokio::task::spawn_blocking(move || job.write_to(std::path::Path::new(MARKER_PATH)))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("could not write {MARKER_PATH}: {e}"))
 }
 
 /// What a run of the updater came to.
@@ -325,29 +289,36 @@ pub(super) fn room_of(run: &Result<UpdaterRun, String>) -> Room {
 const REFUSED: &str = "refused: ";
 
 /// What the operator is told of a snapshot that was scheduled for this boot
-/// and not taken (`embra_boot::status::FailedSnapshot`, embrad's record):
-/// by `/backup status`, and once by the first console of the session.
-pub(super) fn failed_snapshot_words(failed: &embra_boot::FailedSnapshot) -> String {
-    let why = failed.reason.strip_prefix(REFUSED).unwrap_or(&failed.reason);
+/// and not taken, or of a restore that did not run
+/// (`embra_boot::status::FailedJob`, embrad's record): by `/backup status`,
+/// and once by the first console of the session.
+pub(super) fn failed_job_words(failed: &embra_boot::FailedJob) -> String {
+    let (what, said, end) = match failed.job {
+        embra_boot::Job::Snapshot => ("snapshot", "scheduled for this boot was not taken", ""),
+        embra_boot::Job::Restore => ("restore of", "scheduled for this boot did not run, and nothing was changed", "; nothing was changed"),
+    };
+    let why = [REFUSED, "restore: "].iter().find_map(|start| failed.reason.strip_prefix(start)).unwrap_or(&failed.reason);
+    let why = why.strip_suffix(end).unwrap_or(why);
     let stop = if why.ends_with('.') { "" } else { "." };
-    format!("The snapshot \"{}\" scheduled for this boot was not taken: {why}{stop}", failed.label)
+    format!("The {what} \"{}\" {said}: {why}{stop}", failed.name)
 }
 
-/// Whether a console of this boot was told of the snapshot that was not taken.
-static FAILED_SNAPSHOT_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether a console of this boot was told of the job that did not run.
+static FAILED_JOB_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// What the first console that attaches a session in this boot is told of a
-/// snapshot that was scheduled for the boot and not taken (embrad's record):
-/// the sentence, once. The attach says it after the session's history, so
-/// it stays on the screen; a notice handed over when the brain starts would
-/// reach a console before its attach, which clears what the console shows.
-pub(super) fn failed_snapshot_for_the_first_attach() -> Option<String> {
-    said_once(&FAILED_SNAPSHOT_SAID, embra_boot::FailedSnapshot::read())
+/// snapshot or a restore that was scheduled for the boot and did not run
+/// (embrad's record): the sentence, once. The attach says it after the
+/// session's history, so it stays on the screen; a notice handed over when
+/// the brain starts would reach a console before its attach, which clears
+/// what the console shows.
+pub(super) fn failed_job_for_the_first_attach() -> Option<String> {
+    said_once(&FAILED_JOB_SAID, embra_boot::FailedJob::read())
 }
 
-fn said_once(said: &std::sync::atomic::AtomicBool, record: Option<embra_boot::FailedSnapshot>) -> Option<String> {
+fn said_once(said: &std::sync::atomic::AtomicBool, record: Option<embra_boot::FailedJob>) -> Option<String> {
     let record = record?;
-    (!said.swap(true, std::sync::atomic::Ordering::SeqCst)).then(|| failed_snapshot_words(&record))
+    (!said.swap(true, std::sync::atomic::Ordering::SeqCst)).then(|| failed_job_words(&record))
 }
 
 /// The names of the complete backups in the updater's `list --names`
@@ -411,9 +382,9 @@ pub(super) async fn handle_backup_command(
                 Err(e) => format!("The backups could not be listed: {e}"),
             };
             let mut text = count;
-            if let Some(failed) = embra_boot::FailedSnapshot::read() {
+            if let Some(failed) = embra_boot::FailedJob::read() {
                 text.push('\n');
-                text.push_str(&failed_snapshot_words(&failed));
+                text.push_str(&failed_job_words(&failed));
             }
             if let Some(s) = scheduled {
                 text.push('\n');
@@ -844,12 +815,24 @@ mod backup_tests {
         let said = AtomicBool::new(false);
         assert_eq!(said_once(&said, None), None, "nothing was scheduled, or the snapshot was taken");
         assert!(!said.load(Ordering::SeqCst), "a boot without the record uses nothing up");
-        let record = || Some(embra_boot::FailedSnapshot::new("manual", "refused: DATA has 539 MB free; the snapshot needs 290 MB plus a reserve of 256 MB. Room comes with a larger disk"));
+        let record = || Some(embra_boot::FailedJob::new(embra_boot::Job::Snapshot, "manual", "refused: DATA has 539 MB free; the snapshot needs 290 MB plus a reserve of 256 MB. Room comes with a larger disk"));
         assert_eq!(
             said_once(&said, record()).as_deref(),
             Some("The snapshot \"manual\" scheduled for this boot was not taken: DATA has 539 MB free; the snapshot needs 290 MB plus a reserve of 256 MB. Room comes with a larger disk.")
         );
         assert_eq!(said_once(&said, record()), None, "the second console to attach is not told again");
+    }
+
+    /// It is said in the first boot's setup as well, which holds an attach
+    /// back until it is over: that is where a machine that was installed
+    /// again is restored from.
+    #[test]
+    fn a_job_that_did_not_run_is_said_before_the_setups_first_question() {
+        let code = include_str!("mod.rs");
+        let said = code.find("if is_first_run && let Some(notice) = update::failed_job_for_the_first_attach() {").expect("the notice");
+        let asked = code.find("config::run_config_wizard_grpc(").expect("the wizard");
+        assert!(said < asked);
+        assert_eq!(code.matches("failed_job_for_the_first_attach()").count(), 1);
     }
 
     /// The backups `/backup status` counts and `/backup restore` takes are
@@ -869,13 +852,26 @@ mod backup_tests {
     /// with its label and the updater's reason, as one sentence.
     #[test]
     fn a_snapshot_that_was_not_taken_is_said_with_its_label_and_its_reason() {
-        let refused = embra_boot::FailedSnapshot::new("manual", "refused: DATA has 539 MB free; the snapshot needs 290 MB plus a reserve of 256 MB. Room comes with a larger disk: DATA takes the rest of its disk at the next boot");
+        let refused = embra_boot::FailedJob::new(embra_boot::Job::Snapshot, "manual", "refused: DATA has 539 MB free; the snapshot needs 290 MB plus a reserve of 256 MB. Room comes with a larger disk: DATA takes the rest of its disk at the next boot");
         assert_eq!(
-            failed_snapshot_words(&refused),
+            failed_job_words(&refused),
             "The snapshot \"manual\" scheduled for this boot was not taken: DATA has 539 MB free; the snapshot needs 290 MB plus a reserve of 256 MB. Room comes with a larger disk: DATA takes the rest of its disk at the next boot."
         );
-        let failed = embra_boot::FailedSnapshot::new("nightly", "archive /embra/data/wardsondb/x: Input/output error.");
-        assert_eq!(failed_snapshot_words(&failed), "The snapshot \"nightly\" scheduled for this boot was not taken: archive /embra/data/wardsondb/x: Input/output error.");
+        let failed = embra_boot::FailedJob::new(embra_boot::Job::Snapshot, "nightly", "archive /embra/data/wardsondb/x: Input/output error.");
+        assert_eq!(failed_job_words(&failed), "The snapshot \"nightly\" scheduled for this boot was not taken: archive /embra/data/wardsondb/x: Input/output error.");
+    }
+
+    /// A restore that did not run says so, and that what is there stands,
+    /// once and not twice.
+    #[test]
+    fn a_restore_that_did_not_run_is_said_with_its_backup_and_its_reason() {
+        let words = |reason: &str| failed_job_words(&embra_boot::FailedJob::new(embra_boot::Job::Restore, "2026-11-05_101200_manual", reason));
+        let start = "The restore of \"2026-11-05_101200_manual\" scheduled for this boot did not run, and nothing was changed: ";
+        assert_eq!(
+            words("restore: the archive of \"2026-11-05_101200_manual\" does not match its record (sha256 00 vs 11); nothing was changed"),
+            format!("{start}the archive of \"2026-11-05_101200_manual\" does not match its record (sha256 00 vs 11).")
+        );
+        assert_eq!(words("/usr/bin/embra-update could not be started: No such file or directory"), format!("{start}/usr/bin/embra-update could not be started: No such file or directory."));
     }
 
     /// The system lines a stream was sent, in order.
@@ -1100,18 +1096,6 @@ mod backup_tests {
         assert!(!confirms_restore(&pending, "yes"));
         assert!(!confirms_restore(&pending, "restore 2026-11-05_101200_other"));
         assert!(!confirms_restore(&pending, "Restore 2026-11-05_101200_manual"));
-    }
-
-    #[test]
-    fn a_scheduled_job_round_trips_through_the_marker_text_embrad_reads() {
-        for job in [Scheduled::Snapshot { label: "nightly".into() }, Scheduled::Restore { name: "2026-11-05_101200_manual".into() }] {
-            assert_eq!(Scheduled::parse(&job.marker_text()), Some(job.clone()));
-        }
-        assert_eq!(Scheduled::parse("mode=snapshot\n"), Some(Scheduled::Snapshot { label: "scheduled".into() }));
-        assert_eq!(Scheduled::parse("mode=restore\n"), None);
-        assert_eq!(Scheduled::parse("nothing"), None);
-        assert_eq!(Scheduled::Snapshot { label: "x".into() }.marker_text(), "mode=snapshot\nlabel=x\n");
-        assert!(Scheduled::Restore { name: "n".into() }.describe().contains("\"n\""));
     }
 
     #[test]

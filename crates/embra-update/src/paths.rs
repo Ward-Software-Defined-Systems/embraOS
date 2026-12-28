@@ -29,18 +29,23 @@ pub const GUARDIAN_CARGO_HOME: &str = ".guardian/cargo-home";
 /// request for a new one (a backup that carried the token would bring a
 /// replaced one back).
 pub const STATE_EXCLUDED: &[&str] =
-    &["halt_reason", "next-boot", "lost+found", embra_boot::clock::LAST_KNOWN_NAME, embra_boot::web_token::DIR_NAME];
+    &["halt_reason", embra_boot::next_boot::MARKER_NAME, "lost+found", embra_boot::clock::LAST_KNOWN_NAME, embra_boot::web_token::DIR_NAME];
 /// STATE entries a restore leaves in place while it empties the rest: the
-/// filesystem's own directory, the saved clock (a restore must not take a
-/// board whose clock battery is dead back to the image's build time), and
-/// the web console's access token (the console's URL does not change under
-/// the operator who restores).
-pub const STATE_KEPT_BY_RESTORE: &[&str] = &["lost+found", embra_boot::clock::LAST_KNOWN_NAME, embra_boot::web_token::DIR_NAME];
+/// filesystem's own directory, the marker that says the restore has begun,
+/// the saved clock (a restore must not take a board whose clock battery is
+/// dead back to the image's build time), and the web console's access token
+/// (the console's URL does not change under the operator who restores).
+pub const STATE_KEPT_BY_RESTORE: &[&str] =
+    &["lost+found", embra_boot::next_boot::MARKER_NAME, embra_boot::clock::LAST_KNOWN_NAME, embra_boot::web_token::DIR_NAME];
 /// The database's loopback address; a snapshot refuses while it answers.
 pub const DB_ADDR: &str = "127.0.0.1:8090";
 /// What stays free on DATA beside a snapshot: the database's compaction and
 /// a Guardian build need room while the archive exists.
 pub const RESERVE_BYTES: u64 = 256 * 1024 * 1024;
+/// What a restore leaves free on STATE: the names in its directories, and
+/// the 4096 blocks of 1 KiB that ext4 gives nobody, root included, though it
+/// counts them as free.
+pub const STATE_RESERVE_BYTES: u64 = 5 * 1024 * 1024;
 /// Automatic snapshots (the ones taken before a release first runs) kept.
 pub const KEEP_AUTOMATIC: usize = 2;
 pub const AUTOMATIC_PREFIX: &str = "pre-";

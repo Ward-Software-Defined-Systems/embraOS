@@ -146,36 +146,63 @@ pub fn confirmed(answer: Option<&str>) -> bool {
     matches!(answer.map(str::trim), Some("y" | "Y" | "yes"))
 }
 
-/// The index chosen and confirmed, or `None`.
-pub fn choose(entries: &[Listed], op: &mut Operator) -> std::io::Result<Option<usize>> {
+/// What the operator chose at the restore prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    /// The entry of this index.
+    Restore(usize),
+    /// The restore that did not finish is dropped: the machine starts with
+    /// what is there.
+    Start,
+    Nothing,
+}
+
+/// The word that drops a restore that did not finish.
+const START: &str = "start";
+
+/// The choice at the restore prompt, made twice; `begun` names the backup
+/// whose restore did not finish, where there is one. The way to start the
+/// machine without a restore is offered then alone: a restore that can
+/// never finish would leave no other.
+pub fn choose(entries: &[Listed], begun: Option<&str>, op: &mut Operator) -> Choice {
     op.line("embraOS — restore a backup");
-    if entries.is_empty() {
-        op.line("  no backups under the backups directory; nothing to restore");
-        return Ok(None);
+    if let Some(name) = begun {
+        op.line(&format!("  The restore of \"{name}\" did not finish: STATE and DATA are partly replaced. The next normal boot runs it again."));
     }
-    let restorable: Vec<usize> = entries.iter().enumerate().filter(|(_, e)| e.complete).map(|(i, _)| i).collect();
     for (n, e) in entries.iter().enumerate() {
         let mark = if e.complete { "" } else { "   (incomplete — not restorable)" };
         op.line(&format!("  [{}] {}{}", n + 1, e.line(), mark));
     }
-    if restorable.is_empty() {
+    let restorable = entries.iter().any(|e| e.complete);
+    if entries.is_empty() {
+        op.line("  no backups under the backups directory; nothing to restore");
+    } else if !restorable {
         op.line("  no complete backup to restore");
-        return Ok(None);
     }
-    let Some(first) = op.ask(&format!("Restore which backup? [1-{}, q = reboot without restoring]: ", entries.len())) else {
-        return Ok(None);
+    let number = format!("1-{}, ", entries.len());
+    let question = match (restorable, begun.is_some()) {
+        (true, false) => format!("Restore which backup? [{number}q = reboot without restoring]: "),
+        (true, true) => format!("Restore which backup? [{number}{START} = start the machine with what is there now, q = reboot]: "),
+        (false, true) => format!("[{START} = start the machine with what is there now, q = reboot]: "),
+        (false, false) => return Choice::Nothing,
     };
-    let Some(index) = parse_choice(&first, entries.len()) else { return Ok(None) };
+    let Some(first) = op.ask(&question) else { return Choice::Nothing };
+    if begun.is_some() && first.trim() == START {
+        op.line("The restore is dropped. What it has not put back is missing: files of STATE (the identity's seal, the keys), of the database or of the workspace.");
+        let second = op.ask(&format!("Type {START} again to confirm: "));
+        return if second.as_deref().map(str::trim) == Some(START) { Choice::Start } else { Choice::Nothing };
+    }
+    let Some(index) = parse_choice(&first, entries.len()) else { return Choice::Nothing };
     if !entries[index].complete {
         op.line(&format!("backup {} is incomplete and cannot be restored", first));
-        return Ok(None);
+        return Choice::Nothing;
     }
     op.line(&format!(
         "This replaces STATE and DATA (the knowledge graph, the sessions, the workspace) with backup {} and keeps the other backups.",
         first
     ));
-    let Some(second) = op.ask(&format!("Type {} again to confirm: ", first)) else { return Ok(None) };
-    if parse_choice(&second, entries.len()) == Some(index) { Ok(Some(index)) } else { Ok(None) }
+    let second = op.ask(&format!("Type {} again to confirm: ", first));
+    if second.is_some_and(|second| parse_choice(&second, entries.len()) == Some(index)) { Choice::Restore(index) } else { Choice::Nothing }
 }
 
 fn parse_choice(line: &str, count: usize) -> Option<usize> {
@@ -198,17 +225,39 @@ mod tests {
     #[test]
     fn the_restore_prompt_takes_a_number_twice_and_anything_else_reboots_without_restoring() {
         let mut op = Operator::scripted(&["2", "2"]);
-        assert_eq!(choose(&entries(), &mut op).unwrap(), Some(1));
+        assert_eq!(choose(&entries(), None, &mut op), Choice::Restore(1));
         let text = op.transcript();
         assert!(text.contains("[1] 2026-11-05_101200_pre-v0.24.0"));
         assert!(text.contains("[3] 2026-10-30_080000_weekly") && text.contains("not restorable"));
         assert!(text.contains("Restore which backup? [1-3, q = reboot without restoring]: "));
-        assert_eq!(choose(&entries(), &mut Operator::scripted(&["2", "1"])).unwrap(), None, "a different second answer");
-        assert_eq!(choose(&entries(), &mut Operator::scripted(&["q"])).unwrap(), None);
-        assert_eq!(choose(&entries(), &mut Operator::scripted(&[""])).unwrap(), None);
-        assert_eq!(choose(&entries(), &mut Operator::scripted(&["3", "3"])).unwrap(), None, "an incomplete backup");
-        assert_eq!(choose(&entries(), &mut Operator::scripted(&[])).unwrap(), None, "nobody answers");
-        assert_eq!(choose(&[], &mut Operator::scripted(&["1"])).unwrap(), None);
+        assert_eq!(choose(&entries(), None, &mut Operator::scripted(&["2", "1"])), Choice::Nothing, "a different second answer");
+        assert_eq!(choose(&entries(), None, &mut Operator::scripted(&["q"])), Choice::Nothing);
+        assert_eq!(choose(&entries(), None, &mut Operator::scripted(&[""])), Choice::Nothing);
+        assert_eq!(choose(&entries(), None, &mut Operator::scripted(&["3", "3"])), Choice::Nothing, "an incomplete backup");
+        assert_eq!(choose(&entries(), None, &mut Operator::scripted(&[])), Choice::Nothing, "nobody answers");
+        assert_eq!(choose(&[], None, &mut Operator::scripted(&["1"])), Choice::Nothing);
+        assert_eq!(choose(&entries(), None, &mut Operator::scripted(&["start", "start"])), Choice::Nothing, "no restore was begun");
+    }
+
+    /// While a restore has not finished the operator may put another backup
+    /// in its place, or start the machine with what is there: the one way on
+    /// where no backup is left that can be restored.
+    #[test]
+    fn a_restore_that_did_not_finish_can_be_dropped_at_the_prompt() {
+        let begun = Some("2026-11-05_101200_pre-v0.24.0");
+        let mut op = Operator::scripted(&["start", "start"]);
+        assert_eq!(choose(&entries(), begun, &mut op), Choice::Start);
+        let text = op.transcript();
+        assert!(text.contains("The restore of \"2026-11-05_101200_pre-v0.24.0\" did not finish"), "{text}");
+        assert!(text.contains("[1-3, start = start the machine with what is there now, q = reboot]: "), "{text}");
+        assert_eq!(choose(&entries(), begun, &mut Operator::scripted(&["start", "yes"])), Choice::Nothing, "typed once");
+        assert_eq!(choose(&entries(), begun, &mut Operator::scripted(&["start"])), Choice::Nothing);
+        assert_eq!(choose(&entries(), begun, &mut Operator::scripted(&["2", "2"])), Choice::Restore(1), "another backup");
+        assert_eq!(choose(&entries(), begun, &mut Operator::scripted(&["q"])), Choice::Nothing);
+        let mut none = Operator::scripted(&["start", "start"]);
+        assert_eq!(choose(&entries()[2..], begun, &mut none), Choice::Start, "no complete backup is left");
+        assert!(none.transcript().contains("no complete backup to restore") && none.transcript().contains("\n[start = start the machine"), "{}", none.transcript());
+        assert_eq!(choose(&[], begun, &mut Operator::scripted(&["start", "start"])), Choice::Start);
     }
 
     #[test]

@@ -392,6 +392,15 @@ trap cleanup EXIT
 
 # --- Backup ---
 
+# <mounted STATE>: a machine whose restore did not finish is no machine to back up. STATE and DATA are partly replaced, and the
+# one whole copy is the OS's own backup on DATA, which a backup of this script leaves out.
+refuse_unfinished_restore() {
+    if grep -qx 'begun=1' "$1/next-boot" 2>/dev/null; then
+        log_error "A restore did not finish in this image: STATE and DATA are partly replaced. Start it once; that boot runs the restore again. Nothing was backed up."
+        exit 1
+    fi
+}
+
 # A backup is complete once it holds backup.json, the last file a backup
 # writes. A directory without it is what a backup that did not finish left
 # behind, and no restore takes it.
@@ -432,6 +441,7 @@ do_backup() {
 
     mount_partition "$STATE_PART" "$MOUNT_STATE"
     mount_partition "$DATA_PART" "$MOUNT_DATA"
+    refuse_unfinished_restore "$MOUNT_STATE"
 
     mkdir -p "${backup_path}/state"
     mkdir -p "${backup_path}/data"

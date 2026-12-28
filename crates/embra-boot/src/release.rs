@@ -1661,6 +1661,12 @@ mod tests {
         let (ok, said) = run("( do_backup refused )");
         assert!(!ok && said.contains("REFUSED the mount"), "{said}");
         assert_eq!(held(), ["2026-01-01_000000", "2026-01-02_000000"], "a refused backup leaves nothing: {said}");
+        // Nor does one of a machine whose restore did not finish: the marker
+        // on STATE says so (`next_boot`).
+        let begun = crate::next_boot::Scheduled::BegunRestore { name: "2026-01-03_000000".into() }.text().replace('\n', "\\n");
+        let (ok, said) = run(&format!("mount_partition() {{ mkdir -p \"$2\"; printf '{begun}' > \"$2/{}\"; }}\n( do_backup half )", crate::next_boot::MARKER_NAME));
+        assert!(!ok && said.contains("REFUSED A restore did not finish in this image"), "{said}");
+        assert_eq!(held(), ["2026-01-01_000000", "2026-01-02_000000"], "{said}");
         // Without a name a restore takes the newest backup that finished.
         let (ok, said) = run("( do_restore '' )");
         assert!(ok && said.contains("STEP Restoring from: 2026-01-01_000000"), "{said}");

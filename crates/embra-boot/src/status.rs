@@ -10,14 +10,15 @@
 //! the default); the boot's own lines (the slot booted, the trial, the mode,
 //! the confirmation, the release) stay as embrad wrote them.
 //!
-//! Beside it, what became of a snapshot a session scheduled for this boot
-//! when it did not complete ([`FailedSnapshot`]). `/backup create` leaves a
-//! marker on STATE, and the boot that finds it takes the snapshot before the
-//! services start. A refusal (DATA without the room, most often) or a
-//! failure is said on the boot consoles, which a web console never shows:
-//! embrad puts it on record on the boot's own tmpfs as well, and the brain
-//! reads it for `/backup status` and tells the first console of it. No
-//! record means that nothing was scheduled or that the snapshot was taken.
+//! Beside it, what became of a snapshot or a restore a session scheduled
+//! for this boot when it did not run ([`FailedJob`]). `/backup create` and
+//! `/backup restore` leave a marker on STATE ([`crate::next_boot`]), and the
+//! boot that finds it does the job before the services start. A refusal
+//! (DATA without the room, most often) or a failure is said on the boot
+//! consoles, which a web console never shows: embrad puts it on record on
+//! the boot's own tmpfs as well, and the brain reads it for `/backup status`
+//! and tells the first console of it. No record means that nothing was
+//! scheduled or that it ran.
 //! One writer (embrad, once a boot, before the services) and one parser,
 //! this one.
 //!
@@ -176,43 +177,63 @@ impl BootStatus {
 }
 
 /// The record, on the boot's tmpfs: gone with the boot it speaks of.
-pub const FAILED_SNAPSHOT_PATH: &str = "/run/embra/scheduled-snapshot-failed";
+pub const FAILED_JOB_PATH: &str = "/run/embra/scheduled-job-failed";
 
 /// The longest reason that is kept, in characters.
 pub const REASON_MAX: usize = 600;
 
-/// A snapshot that was scheduled for this boot and did not complete.
+/// What was scheduled for a boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Job {
+    Snapshot,
+    Restore,
+}
+
+impl Job {
+    fn word(self) -> &'static str {
+        match self {
+            Job::Snapshot => "snapshot",
+            Job::Restore => "restore",
+        }
+    }
+}
+
+/// A snapshot that was scheduled for this boot and was not taken, or a
+/// restore that was not begun.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FailedSnapshot {
-    /// The label it was scheduled with (`manual` for `/backup create`).
-    pub label: String,
+pub struct FailedJob {
+    pub job: Job,
+    /// The label the snapshot was scheduled with (`manual` for `/backup
+    /// create`), or the backup's name.
+    pub name: String,
     /// Why, in the updater's words (its last line).
     pub reason: String,
 }
 
-impl FailedSnapshot {
-    /// The record of a snapshot `label` that ended with `reason`: one line
+impl FailedJob {
+    /// The record of a `job` for `name` that ended with `reason`: one line
     /// of printable characters, never empty.
-    pub fn new(label: &str, reason: &str) -> FailedSnapshot {
+    pub fn new(job: Job, name: &str, reason: &str) -> FailedJob {
         let reason: String = reason.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
         let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
         let reason = if reason.is_empty() { "no reason given".to_string() } else { reason.chars().take(REASON_MAX).collect() };
-        FailedSnapshot { label: one_word(label), reason }
+        FailedJob { job, name: one_word(name, job), reason }
     }
 
-    /// The file's text: two `key=value` lines.
+    /// The file's text: three `key=value` lines.
     pub fn text(&self) -> String {
-        format!("label={}\nreason={}\n", self.label, self.reason)
+        format!("job={}\nname={}\nreason={}\n", self.job.word(), self.name, self.reason)
     }
 
-    /// The record a file's text holds: both keys, each once, and no other
-    /// line. Anything else is no record.
-    pub fn parse(text: &str) -> Option<FailedSnapshot> {
-        let (mut label, mut reason) = (None, None);
+    /// The record a file's text holds: the three keys, each once, and no
+    /// other line. Anything else is no record.
+    pub fn parse(text: &str) -> Option<FailedJob> {
+        let (mut job, mut name, mut reason) = (None, None, None);
         for line in text.lines() {
             let (key, value) = line.split_once('=')?;
             let slot = match key {
-                "label" => &mut label,
+                "job" => &mut job,
+                "name" => &mut name,
                 "reason" => &mut reason,
                 _ => return None,
             };
@@ -220,9 +241,10 @@ impl FailedSnapshot {
                 return None;
             }
         }
-        let (label, reason) = (label?, reason?);
-        (!label.is_empty() && !reason.is_empty() && FailedSnapshot::new(&label, &reason) == FailedSnapshot { label: label.clone(), reason: reason.clone() })
-            .then_some(FailedSnapshot { label, reason })
+        let job = job?;
+        let record = FailedJob { job: [Job::Snapshot, Job::Restore].into_iter().find(|known| known.word() == job)?, name: name?, reason: reason? };
+        let whole = !record.name.is_empty() && !record.reason.is_empty();
+        (whole && FailedJob::new(record.job, &record.name, &record.reason) == record).then_some(record)
     }
 
     /// Write the record whole: beside its place, then a rename.
@@ -231,13 +253,13 @@ impl FailedSnapshot {
     }
 
     /// The record at `path`; none when the file is absent or is no record.
-    pub fn read_from(path: &Path) -> Option<FailedSnapshot> {
-        std::fs::read_to_string(path).ok().and_then(|text| FailedSnapshot::parse(&text))
+    pub fn read_from(path: &Path) -> Option<FailedJob> {
+        std::fs::read_to_string(path).ok().and_then(|text| FailedJob::parse(&text))
     }
 
-    /// The record of this boot, if a scheduled snapshot did not complete.
-    pub fn read() -> Option<FailedSnapshot> {
-        FailedSnapshot::read_from(Path::new(FAILED_SNAPSHOT_PATH))
+    /// The record of this boot, if what was scheduled for it did not run.
+    pub fn read() -> Option<FailedJob> {
+        FailedJob::read_from(Path::new(FAILED_JOB_PATH))
     }
 }
 
@@ -345,11 +367,12 @@ fn display_words(text: &str) -> String {
     if text.is_empty() { "unknown".to_string() } else { text.chars().take(DISPLAY_WORDS_MAX).collect() }
 }
 
-/// A label as the record keeps it: the characters a label has (letters,
-/// digits, `_`, `.`, `-`), and `snapshot` for a text that has none.
-fn one_word(label: &str) -> String {
-    let word: String = label.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')).take(32).collect();
-    if word.is_empty() { "snapshot".to_string() } else { word }
+/// A label or a backup's name as the record keeps it: the characters either
+/// has (letters, digits, `_`, `.`, `-`; 80 at most), and the job's own word
+/// for a text that has none.
+fn one_word(name: &str, job: Job) -> String {
+    let word: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')).take(80).collect();
+    if word.is_empty() { job.word().to_string() } else { word }
 }
 
 #[cfg(test)]
@@ -425,31 +448,35 @@ mod tests {
     #[test]
     fn a_record_is_written_whole_and_read_back_and_anything_else_is_no_record() {
         let refused = "refused: DATA has 539 MB free; the snapshot needs 290 MB plus a reserve of 256 MB. Deleting a backup (/backup delete <name>) makes room";
-        let record = FailedSnapshot::new("manual", refused);
-        assert_eq!(record.text(), format!("label=manual\nreason={refused}\n"));
-        assert_eq!(FailedSnapshot::parse(&record.text()), Some(record.clone()));
+        let record = FailedJob::new(Job::Snapshot, "manual", refused);
+        assert_eq!(record.text(), format!("job=snapshot\nname=manual\nreason={refused}\n"));
+        assert_eq!(FailedJob::parse(&record.text()), Some(record.clone()));
+        let restore = FailedJob::new(Job::Restore, "2026-11-05_101200_manual", "restore: why");
+        assert_eq!(restore.text(), "job=restore\nname=2026-11-05_101200_manual\nreason=restore: why\n");
+        assert_eq!(FailedJob::parse(&restore.text()), Some(restore));
 
         let dir = std::env::temp_dir().join(format!("embra-boot-scheduled-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("run/scheduled-snapshot-failed");
-        assert_eq!(FailedSnapshot::read_from(&path), None, "no file: nothing was scheduled, or the snapshot was taken");
+        let path = dir.join("run/scheduled-job-failed");
+        assert_eq!(FailedJob::read_from(&path), None, "no file: nothing was scheduled, or it ran");
         record.write_to(&path).unwrap();
-        assert_eq!(FailedSnapshot::read_from(&path), Some(record));
+        assert_eq!(FailedJob::read_from(&path), Some(record));
         assert!(!path.with_extension("tmp").exists(), "written beside its place and renamed");
         let _ = std::fs::remove_dir_all(&dir);
 
         for no_record in [
             "",
-            "label=manual\n",
-            "reason=why\n",
-            "label=manual\nreason=\n",
-            "label=\nreason=why\n",
-            "label=manual\nreason=why\nreason=again\n",
-            "label=manual\nreason=why\nmode=snapshot\n",
-            "label=manual\nwhy\n",
-            "label=two words\nreason=why\n",
+            "job=snapshot\nname=manual\n",
+            "name=manual\nreason=why\n",
+            "job=dance\nname=manual\nreason=why\n",
+            "job=snapshot\nname=manual\nreason=\n",
+            "job=snapshot\nname=\nreason=why\n",
+            "job=snapshot\nname=manual\nreason=why\nreason=again\n",
+            "job=snapshot\nname=manual\nreason=why\nmode=snapshot\n",
+            "job=snapshot\nname=manual\nwhy\n",
+            "job=snapshot\nname=two words\nreason=why\n",
         ] {
-            assert_eq!(FailedSnapshot::parse(no_record), None, "{no_record:?}");
+            assert_eq!(FailedJob::parse(no_record), None, "{no_record:?}");
         }
     }
 
@@ -518,14 +545,15 @@ mod tests {
     /// one line, without control characters, and cut.
     #[test]
     fn a_reason_is_kept_as_one_printable_line_and_cut() {
-        let record = FailedSnapshot::new("pre-v0.31.0", "first line\nsecond\tline\u{1b}[31m red\r\n");
+        let record = FailedJob::new(Job::Snapshot, "pre-v0.31.0", "first line\nsecond\tline\u{1b}[31m red\r\n");
         assert_eq!(record.reason, "first line second line [31m red");
-        assert_eq!(FailedSnapshot::parse(&record.text()), Some(record));
-        assert_eq!(FailedSnapshot::new("manual", " \n").reason, "no reason given");
-        assert_eq!(FailedSnapshot::new("a label/with:more", "why").label, "alabelwithmore");
-        assert_eq!(FailedSnapshot::new("///", "why").label, "snapshot");
-        let long = FailedSnapshot::new("manual", &"x".repeat(REASON_MAX + 50));
+        assert_eq!(FailedJob::parse(&record.text()), Some(record));
+        assert_eq!(FailedJob::new(Job::Snapshot, "manual", " \n").reason, "no reason given");
+        assert_eq!(FailedJob::new(Job::Snapshot, "a label/with:more", "why").name, "alabelwithmore");
+        assert_eq!(FailedJob::new(Job::Snapshot, "///", "why").name, "snapshot");
+        assert_eq!(FailedJob::new(Job::Restore, "", "why").name, "restore");
+        let long = FailedJob::new(Job::Snapshot, "manual", &"x".repeat(REASON_MAX + 50));
         assert_eq!(long.reason.chars().count(), REASON_MAX);
-        assert_eq!(FailedSnapshot::parse(&long.text()), Some(long));
+        assert_eq!(FailedJob::parse(&long.text()), Some(long));
     }
 }

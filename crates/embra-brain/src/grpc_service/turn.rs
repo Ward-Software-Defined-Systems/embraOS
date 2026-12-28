@@ -2415,10 +2415,10 @@ async fn run_request(
                 .await;
             }
 
-            // A snapshot this boot was to take and could not: the first
-            // console to attach is told, here, after its history, where the
-            // line stays on its screen.
-            if let Some(notice) = super::update::failed_snapshot_for_the_first_attach() {
+            // A snapshot this boot was to take and could not, or a restore
+            // that did not run: the first console to attach is told, here,
+            // after its history, where the line stays on its screen.
+            if let Some(notice) = super::update::failed_job_for_the_first_attach() {
                 send_system(tx, notice, SystemMessageType::Warning).await;
             }
 

@@ -98,6 +98,36 @@ impl MemberKind {
     }
 }
 
+/// The longest name of one file or directory, and the longest path, as the
+/// kernel takes them.
+const NAME_MAX: usize = 255;
+const PATH_MAX: usize = 4096;
+
+/// Whether a member can be made where an archive is unpacked: a name that
+/// the kernel takes, and for a link (`link`: its target) one that leads
+/// somewhere. Asked before a restore removes anything for the archive.
+pub(crate) fn can_be_made(path: &Path, link: Option<&[u8]>) -> std::result::Result<(), String> {
+    let bytes = path.as_os_str().as_bytes();
+    let why = if bytes.contains(&0) {
+        "has a NUL character in its name"
+    } else if path.iter().any(|part| part.len() > NAME_MAX) {
+        "has a name longer than a file's may be"
+    } else if EMBRA_ROOT.len() + 1 + bytes.len() >= PATH_MAX {
+        "has a path longer than one may be"
+    } else {
+        match link {
+            Some([]) => "is a link that leads nowhere",
+            Some(to) if to.contains(&0) || to.len() >= PATH_MAX => "is a link to no place that can be named",
+            _ => return Ok(()),
+        }
+    };
+    let mut shown: String = path.to_string_lossy().chars().take(200).collect::<String>().escape_debug().to_string();
+    if bytes.len() > 200 {
+        shown.push('…');
+    }
+    Err(format!("its member \"{shown}\" {why}"))
+}
+
 /// The members read so far and what they add up to. `files` and `bytes`
 /// count as a snapshot's plan does: the files and the links, and the bytes
 /// of the files.
@@ -262,6 +292,8 @@ fn read_members<R: Read>(archive: &mut tar::Archive<R>, members: &mut Members, e
         let mut entry = entry.map_err(Stop::Stream)?;
         let kind = MemberKind::of(entry.header().entry_type());
         let raw = entry.path().map_err(Stop::Stream)?.into_owned();
+        let link = (kind == MemberKind::Link).then(|| entry.link_name_bytes().unwrap_or_default());
+        can_be_made(&raw, link.as_deref()).map_err(Stop::Member)?;
         let path = members.admit(&raw, kind, entry.size()).map_err(Stop::Member)?;
         if kind == MemberKind::File && path == marker {
             let mut word = Vec::new();
@@ -410,10 +442,8 @@ fn receive(roots: &Roots, name: &str, partial: &Path, source: impl Read, out: &m
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::snapshot::test_support::{populate, release, temp_roots};
+    use crate::snapshot::test_support::{M, gz, populate, release, tar_of, temp_roots, with_trees};
     use crate::snapshot::{CreateOutcome, RestoreOutcome, create, list, restore, sha256_of, tree_files};
-    use flate2::Compression;
-    use flate2::write::GzEncoder;
 
     fn taken(outcome: ImportOutcome) -> Record {
         match outcome {
@@ -427,79 +457,6 @@ mod tests {
             ImportOutcome::Refused(m) => m,
             ImportOutcome::Imported(r) => panic!("taken in as {}", r.name),
         }
-    }
-
-    /// One member of a hand-made archive.
-    enum M<'a> {
-        Dir(&'a str),
-        File(&'a str, &'a [u8]),
-        Link(&'a str, &'a str),
-        Hard(&'a str, &'a str),
-        /// A file of this size, all holes but these bytes at its end.
-        Sparse(&'a str, u64, &'a [u8]),
-    }
-
-    /// A number as a tar header holds it: eleven octal digits and a NUL.
-    fn octal(n: u64) -> [u8; 12] {
-        let mut field = [0u8; 12];
-        field[..11].copy_from_slice(format!("{n:011o}").as_bytes());
-        field
-    }
-
-    fn tar_of(members: &[M]) -> Vec<u8> {
-        let mut b = tar::Builder::new(Vec::new());
-        for m in members {
-            let mut h = tar::Header::new_gnu();
-            h.set_mode(0o644);
-            match m {
-                M::Dir(path) => {
-                    h.set_entry_type(tar::EntryType::Directory);
-                    h.set_mode(0o755);
-                    h.set_size(0);
-                    b.append_data(&mut h, path, io::empty()).unwrap();
-                }
-                M::File(path, body) => {
-                    h.set_entry_type(tar::EntryType::Regular);
-                    h.set_size(body.len() as u64);
-                    b.append_data(&mut h, path, *body).unwrap();
-                }
-                M::Link(path, to) => {
-                    h.set_entry_type(tar::EntryType::Symlink);
-                    h.set_size(0);
-                    b.append_link(&mut h, path, to).unwrap();
-                }
-                M::Hard(path, to) => {
-                    h.set_entry_type(tar::EntryType::Link);
-                    h.set_size(0);
-                    b.append_link(&mut h, path, to).unwrap();
-                }
-                M::Sparse(path, real_size, tail) => {
-                    h.set_entry_type(tar::EntryType::GNUSparse);
-                    h.set_size(tail.len() as u64);
-                    h.set_path(path).unwrap();
-                    let gnu = h.as_gnu_mut().unwrap();
-                    gnu.sparse[0].offset = octal(real_size - tail.len() as u64);
-                    gnu.sparse[0].numbytes = octal(tail.len() as u64);
-                    gnu.realsize = octal(*real_size);
-                    h.set_cksum();
-                    b.append(&h, *tail).unwrap();
-                }
-            }
-        }
-        b.into_inner().unwrap()
-    }
-
-    fn gz(tar: &[u8]) -> Vec<u8> {
-        let mut e = GzEncoder::new(Vec::new(), Compression::fast());
-        e.write_all(tar).unwrap();
-        e.finish().unwrap()
-    }
-
-    /// The least a backup holds, and more.
-    fn with_trees<'a>(more: Vec<M<'a>>) -> Vec<M<'a>> {
-        let mut all: Vec<M<'a>> = vec![M::Dir("state"), M::Dir("data"), M::Dir("data/wardsondb")];
-        all.extend(more);
-        all
     }
 
     #[test]
@@ -618,6 +575,8 @@ mod tests {
             ("under a file", gz(&tar_of(&with_trees(vec![M::File("state/f", b"x"), M::File("state/f/g", b"y")]))), "not a directory the archive named before it"),
             ("twice", gz(&tar_of(&with_trees(vec![M::File("state/f", b"x"), M::File("state/f", b"y")]))), "is named twice"),
             ("a tree that is a file", gz(&tar_of(&[M::Dir("state"), M::Dir("data"), M::File("data/workspace", b"x")])), "is not a directory"),
+            ("a name no filesystem takes", gz(&tar_of(&with_trees(vec![M::File(&format!("state/{}", "x".repeat(256)), b"x")]))), "has a name longer than a file's may be"),
+            ("a link to nowhere", gz(&tar_of(&with_trees(vec![M::Link("state/nowhere", "")]))), "is a link that leads nowhere"),
             ("one tree", gz(&tar_of(&[M::Dir("state"), M::File("state/soul.sha256", b"abc")])), "holds no state/ and data/ directories"),
             ("empty", gz(&tar_of(&[])), "holds no state/ and data/ directories"),
         ];
