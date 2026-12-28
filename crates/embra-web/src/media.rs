@@ -13,10 +13,10 @@
 //! media_type, bytes}`. The path is the handle a later message carries in
 //! `file_paths`.
 //!
-//! Serving sets `Content-Type` from the store's sidecar, `nosniff`, an
-//! immutable cache policy (ids are content-stable) and an inline
-//! disposition with the sanitized name. Ids are validated here BEFORE the
-//! RPC so a malformed path never reaches the brain.
+//! Serving sets `Content-Type` from the store's sidecar, `nosniff`, a cache
+//! policy under which a browser asks before each use of what it kept, and
+//! an inline disposition with the sanitized name. Ids are validated here
+//! BEFORE the RPC so a malformed path never reaches the brain.
 //!
 //! Trust model: the rest of `/api/*`'s — TLS, and the access token on every
 //! request (`access.rs`; a write passes the Origin rule as well). What this
@@ -203,9 +203,14 @@ pub async fn api_media_put(State(st): State<AppState>, headers: HeaderMap, body:
     }
 }
 
-pub async fn api_media_get(State(st): State<AppState>, Path(id): Path<String>) -> Response {
+pub async fn api_media_get(State(st): State<AppState>, Path(id): Path<String>, headers: HeaderMap) -> Response {
     if !valid_media_id(&id) {
         return json_error(StatusCode::BAD_REQUEST, format!("invalid media id '{id}'"));
+    }
+    if browser_has(&headers, &id) {
+        let mut resp = StatusCode::NOT_MODIFIED.into_response();
+        ask_each_time(resp.headers_mut(), &id);
+        return resp;
     }
     let mut client = match client(&st.gateway) {
         Ok(c) => c,
@@ -225,8 +230,37 @@ pub async fn api_media_get(State(st): State<AppState>, Path(id): Path<String>) -
     media_response(&meta, decoded.data)
 }
 
-/// Build the byte response with the store-declared type and the
-/// immutable/nosniff header set (unit-tested).
+/// The image's tag, its id: the bytes behind an id do not change.
+fn tag_of(id: &str) -> String {
+    format!("\"{id}\"")
+}
+
+/// Whether the browser says that it has this image (`If-None-Match`).
+fn browser_has(headers: &HeaderMap, id: &str) -> bool {
+    let tag = tag_of(id);
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(|named| named.trim())
+        .map(|named| named.strip_prefix("W/").unwrap_or(named))
+        .any(|named| named == tag || named == "*")
+}
+
+/// A browser may keep an image and asks before each use of it whether it
+/// still may: the request goes through the token and the login like any
+/// other, so an image it was sent this way is not shown on a console that is
+/// locked.
+fn ask_each_time(headers: &mut HeaderMap, id: &str) {
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-cache"));
+    if let Ok(tag) = HeaderValue::from_str(&tag_of(id)) {
+        headers.insert(header::ETAG, tag);
+    }
+}
+
+/// The bytes with the type the store declares, never sniffed, and asked for
+/// before each use ([`ask_each_time`]).
 pub fn media_response(meta: &brain::MediaRef, data: Vec<u8>) -> Response {
     let media_type = if matches!(
         meta.media_type.as_str(),
@@ -241,7 +275,7 @@ pub fn media_response(meta: &brain::MediaRef, data: Vec<u8>) -> Response {
     if let Ok(v) = HeaderValue::from_str(&media_type) {
         h.insert(header::CONTENT_TYPE, v);
     }
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=31536000, immutable"));
+    ask_each_time(h, &meta.id);
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     let disposition = format!("inline; filename=\"{}\"", disposition_name(&meta.name));
     if let Ok(v) = HeaderValue::from_str(&disposition) {
@@ -318,8 +352,11 @@ mod tests {
         }
     }
 
+    /// An image's bytes are its id's for good, and the console is asked for
+    /// them each time all the same: what a browser keeps of one is not
+    /// shown again after a lock, a new passphrase or a new token.
     #[test]
-    fn media_get_headers_are_nosniff_immutable() {
+    fn media_get_headers_are_nosniff_and_the_console_is_asked_each_time() {
         let meta = brain::MediaRef {
             id: "att-20260820T153012Z-1a2b3c4d".into(),
             media_type: "image/png".into(),
@@ -337,7 +374,8 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let h = resp.headers();
         assert_eq!(h.get(header::CONTENT_TYPE).unwrap(), "image/png");
-        assert_eq!(h.get(header::CACHE_CONTROL).unwrap(), "private, max-age=31536000, immutable");
+        assert_eq!(h.get(header::CACHE_CONTROL).unwrap(), "private, no-cache");
+        assert_eq!(h.get(header::ETAG).unwrap(), "\"att-20260820T153012Z-1a2b3c4d\"");
         assert_eq!(h.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
         assert_eq!(h.get(header::CONTENT_DISPOSITION).unwrap(), "inline; filename=\"a quoted.png\"");
         // An unexpected type from the store never becomes an active MIME.
@@ -435,12 +473,25 @@ mod door_tests {
         let err = body_json(resp).await["error"].as_str().unwrap().to_string();
         assert!(err.contains(&MEDIA_UPLOAD_MAX.to_string()), "{err}");
 
-        let resp = api_media_get(State(st.clone()), Path("../x".to_string())).await;
+        let resp = api_media_get(State(st.clone()), Path("../x".to_string()), HeaderMap::new()).await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         assert_eq!(body_json(resp).await["error"], "invalid media id '../x'");
 
+        // An image the browser has: it is told so, with none of its bytes and
+        // no question to the brain. Another one's name is none of its.
+        let named = |value: &str| HeaderMap::from_iter([(header::IF_NONE_MATCH, HeaderValue::from_str(value).unwrap())]);
+        for value in ["\"att-20260820T153012Z-1a2b3c4d\"", "W/\"att-20260820T153012Z-1a2b3c4d\"", "\"view-0123456789abcdef\", \"att-20260820T153012Z-1a2b3c4d\"", "*"] {
+            let resp = api_media_get(State(st.clone()), Path("att-20260820T153012Z-1a2b3c4d".to_string()), named(value)).await;
+            assert_eq!(resp.status(), StatusCode::NOT_MODIFIED, "{value}");
+            assert_eq!(resp.headers().get(header::CACHE_CONTROL).unwrap(), "private, no-cache");
+            assert_eq!(resp.headers().get(header::ETAG).unwrap(), "\"att-20260820T153012Z-1a2b3c4d\"");
+            assert!(axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap().is_empty());
+        }
+        let resp = api_media_get(State(st.clone()), Path("att-20260820T153012Z-1a2b3c4d".to_string()), named("\"view-0123456789abcdef\"")).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "the brain is asked for it");
+
         // Well-formed requests with no apid behind the door.
-        let resp = api_media_get(State(st.clone()), Path("att-20260820T153012Z-1a2b3c4d".to_string())).await;
+        let resp = api_media_get(State(st.clone()), Path("att-20260820T153012Z-1a2b3c4d".to_string()), HeaderMap::new()).await;
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(body_json(resp).await["error"].as_str().is_some_and(|e| !e.is_empty()));
         let resp = api_media_put(State(st), HeaderMap::new(), Bytes::from_static(b"\x89PNG\r\n")).await;
