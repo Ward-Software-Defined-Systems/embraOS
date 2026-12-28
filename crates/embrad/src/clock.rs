@@ -787,6 +787,13 @@ const SLEW_BELOW: f64 = 0.5;
 /// clock would keep the error). The answer is recorded, and the next boot
 /// decides. (ntpd refuses beyond 1000 s the same way.)
 const REFUSE_BEYOND: f64 = 900.0;
+/// Answers that each stay within [`REFUSE_BEYOND`] do not carry the clock
+/// further than that together either: how far they have moved it, forward
+/// less back, counts with the next one, so an answer that takes back what a
+/// wrong one did is taken. [`REFUSE_BEYOND`] seconds of it are forgotten in
+/// this time. (Not a bound for the whole boot: the clock of a virtual
+/// machine whose host sleeps falls behind again and again.)
+const FORGOTTEN_IN: Duration = Duration::from_secs(6 * 3600);
 /// How long a server that answered with a kiss-of-death is left alone.
 const KISS_REST: Duration = Duration::from_secs(24 * 3600);
 /// How often the keeper looks whether a check is due.
@@ -799,6 +806,9 @@ pub struct Keeper {
     built: Option<i64>,
     /// A time server set or slewed the clock in this boot.
     confirmed: bool,
+    /// The seconds answers have moved a confirmed clock by, less what is
+    /// forgotten, and when that was reckoned ([`FORGOTTEN_IN`]).
+    moved: (f64, Instant),
     next_due: Instant,
     /// The network's events as last seen (`net::events`).
     seen_events: u64,
@@ -811,7 +821,7 @@ impl Keeper {
     /// hour, one it could not set in a quarter of an hour.
     pub fn new(status: ClockStatus, built: Option<i64>, now: Instant, events: u64) -> Keeper {
         let confirmed = status.synchronized();
-        Keeper { status, built, confirmed, next_due: now + if confirmed { CHECK_EVERY } else { RETRY_AFTER }, seen_events: events, resting: Vec::new() }
+        Keeper { status, built, confirmed, moved: (0.0, now), next_due: now + if confirmed { CHECK_EVERY } else { RETRY_AFTER }, seen_events: events, resting: Vec::new() }
     }
 
     /// Whether a check is due: its time has come, or the network arrived or
@@ -830,6 +840,13 @@ impl Keeper {
 
     pub fn status(&self) -> &ClockStatus {
         &self.status
+    }
+
+    /// The seconds answers have moved the clock by that are not forgotten.
+    fn moved_lately(&self, now: Instant) -> f64 {
+        let (moved, at) = self.moved;
+        let forgotten = REFUSE_BEYOND * now.saturating_duration_since(at).as_secs_f64() / FORGOTTEN_IN.as_secs_f64();
+        moved.signum() * (moved.abs() - forgotten).max(0.0)
     }
 
     /// One check: the servers in order until one answers, and what is made
@@ -889,6 +906,14 @@ impl Keeper {
                 CHECK_EVERY,
             );
         }
+        let moved = self.moved_lately(now);
+        if self.confirmed && (moved + offset).abs() > REFUSE_BEYOND {
+            return missed(
+                self,
+                format!("it answered {}, {offset:+.0} s from this clock, which answers moved by {moved:+.0} s in the last hours; not applied, and asked again in an hour", format_utc(time.secs)),
+                CHECK_EVERY,
+            );
+        }
         let how = if offset.abs() < SLEW_BELOW {
             match machine.slew(offset) {
                 Ok(()) => "slewed",
@@ -909,6 +934,7 @@ impl Keeper {
         );
         self.status.checked = Some(Check { at: time.secs, server: target.named.clone(), source: target.source.to_string(), offset: Some(offset), outcome: how.to_string() });
         self.status.missed = None;
+        self.moved = (if self.confirmed { moved + offset } else { 0.0 }, now);
         self.confirmed = true;
         self.next_due = now + if offset.abs() > SOON_BEYOND { RETRY_AFTER } else { CHECK_EVERY };
     }
@@ -1765,6 +1791,40 @@ mod tests {
         keeper.check(&m, &server, &mut |_| Ok(reading(REAL + 800, 0)), t0);
         assert_eq!(m.sets.borrow().len(), 1);
         assert!(keeper.status().missed.is_none(), "an applied answer clears the miss before it");
+    }
+
+    /// Answers that each stay within the bound do not carry the clock past
+    /// it together, and fifteen minutes of what they moved it by are
+    /// forgotten in six hours. An answer that puts the clock back where it
+    /// was before a wrong one is taken.
+    #[test]
+    fn answers_within_the_bound_move_the_clock_no_further_than_it_together() {
+        let m = Fake::at(REAL);
+        let t0 = Instant::now();
+        let hours = |n: u64| t0 + Duration::from_secs(n * 3600);
+        let mut keeper = Keeper::new(set_at_boot(), Some(BUILT), t0, 0);
+        let server = [Target::of("10.0.2.2", "dhcp")];
+        let answered = |keeper: &mut Keeper, by: i64, now: Instant| {
+            let before = m.now().secs;
+            keeper.check(&m, &server, &mut |_| Ok(reading(before + by, 0)), now);
+            m.now().secs - before
+        };
+        assert_eq!(answered(&mut keeper, 600, t0), 600);
+        assert_eq!(answered(&mut keeper, 600, t0), 0, "the two would come to twenty minutes");
+        let missed = keeper.status().missed.clone().unwrap();
+        assert!(missed.outcome.ends_with(", +600 s from this clock, which answers moved by +600 s in the last hours; not applied, and asked again in an hour"), "{}", missed.outcome);
+        assert!(!keeper.due(t0 + Duration::from_secs(3500), 0) && keeper.due(hours(1), 0));
+        assert_eq!(answered(&mut keeper, -600, t0), -600, "a right server after a wrong one");
+        assert_eq!(answered(&mut keeper, -800, t0), -800);
+        assert_eq!(answered(&mut keeper, -200, t0), 0, "nor the other way");
+        assert_eq!(answered(&mut keeper, -600, hours(3)), 0, "450 s of the 800 are forgotten, and 350 stand");
+        assert_eq!(answered(&mut keeper, -540, hours(3)), -540);
+        assert_eq!(answered(&mut keeper, 899, hours(3)), 899, "back past where it was");
+        assert_eq!(answered(&mut keeper, -899, hours(9)), -899, "all of it is forgotten by now, and no more than that");
+        // The answer that first sets a clock counts for nothing.
+        let mut unset = Keeper::new(record(Sync::Failed { server: "s".into(), reason: "r".into() }), Some(BUILT), t0, 0);
+        assert_eq!(answered(&mut unset, 86_400, t0), 86_400);
+        assert_eq!(answered(&mut unset, 899, t0), 899);
     }
 
     #[test]
