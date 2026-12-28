@@ -951,17 +951,19 @@ mod tests {
     }
 
     /// The three forms against a model server that is really there, printed:
-    /// run by hand where one listens, with the model's id and the server's
-    /// base in the environment.
+    /// run by hand where one listens, with the model's id, the path of the
+    /// server's socket and of the file with its key in the environment.
     ///
-    /// `EMBRA_NATIVE_URL=http://127.0.0.1:8091 EMBRA_NATIVE_MODEL=qwen3.8-27b cargo test -p embra-brain the_native_model_can_be_asked -- --ignored --nocapture`
+    /// `EMBRA_NATIVE_SOCKET=<path>.sock EMBRA_NATIVE_KEY=<path> EMBRA_NATIVE_MODEL=qwen3.8-27b cargo test -p embra-brain --bin embra-brain the_native_model_can_be_asked -- --ignored --nocapture`
     #[tokio::test]
     #[ignore = "asks a model server that has to be running; run by hand"]
     async fn the_native_model_can_be_asked() {
-        let base = std::env::var("EMBRA_NATIVE_URL").expect("EMBRA_NATIVE_URL names the model server's base");
         let model = std::env::var("EMBRA_NATIVE_MODEL").expect("EMBRA_NATIVE_MODEL names the model it holds");
-        let (_root, env) = machine("ask-real");
-        let provider = || OpenAICompatProvider::new(OpenAiCompatPreset::Native, base.clone(), None, model.clone()).with_native_env(env.clone());
+        let (_root, mut env) = machine("ask-real");
+        env.socket = std::env::var_os("EMBRA_NATIVE_SOCKET").expect("EMBRA_NATIVE_SOCKET names the model server's socket").into();
+        env.key = std::env::var_os("EMBRA_NATIVE_KEY").expect("EMBRA_NATIVE_KEY names the file with its key").into();
+        let base = embra_boot::native_model::BASE_URL;
+        let provider = || OpenAICompatProvider::new(OpenAiCompatPreset::Native, base.to_string(), None, model.clone()).with_native_env(env.clone());
         let two = offered_tools(Some(&["calculate".to_string(), "time".to_string()])).unwrap();
         let all = offered_tools(Some(&[ALL_TOOLS.to_string()])).unwrap();
         let direct = Asked { system: Some("Answer briefly."), thinking: false, max_tokens: Some(64), ..asked("What is the capital of France? One word.", &[]) };

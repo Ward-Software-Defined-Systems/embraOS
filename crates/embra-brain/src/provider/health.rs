@@ -393,6 +393,12 @@ pub async fn probe_requested() {
 /// Run one probe. `None` = nothing configured yet (recorded as such,
 /// never notified).
 pub async fn probe(target: Option<&ProbeTarget>) -> ProviderProbe {
+    probe_on(target, &crate::native_model::Env::in_force()).await
+}
+
+/// The same, on a machine whose records and socket of the native models'
+/// server are `native`'s.
+pub(crate) async fn probe_on(target: Option<&ProbeTarget>, native: &crate::native_model::Env) -> ProviderProbe {
     let Some(t) = target else {
         return ProviderProbe::unconfigured();
     };
@@ -409,7 +415,7 @@ pub async fn probe(target: Option<&ProbeTarget>) -> ProviderProbe {
             let url = format!("{}{}/models/{}", t.endpoint, crate::provider::openai::V1, t.model);
             probe_model_url(t, &url, &host_label(&t.endpoint)).await
         }
-        Wire::OpenAiCompat(preset) => probe_openai_compat(t, preset, &crate::native_model::Env::in_force()).await,
+        Wire::OpenAiCompat(preset) => probe_openai_compat(t, preset, native).await,
     }
 }
 
@@ -512,13 +518,13 @@ fn network_error_text(e: &reqwest::Error) -> String {
 /// check (the wizard stores the id the server listed, and embrad starts the
 /// native model's server under the catalogue's id, so exact is right).
 ///
-/// `native` is where a native model's two records are read, for a server
-/// that does not answer on its port: they say whether one is coming, and
-/// why not when none is.
+/// `native` is where a native model's server listens and where its two
+/// records are read, for a server that does not answer: they say whether one
+/// is coming, and why not when none is.
 async fn probe_openai_compat(t: &ProbeTarget, preset: OpenAiCompatPreset, native: &crate::native_model::Env) -> ProviderProbe {
     let mut out = ProviderProbe::base(t, crate::provider::gateway::without_credentials(&t.endpoint));
     let started = Instant::now();
-    match OpenAICompatProvider::probe_models(preset, &t.endpoint, Some(&t.key)).await {
+    match OpenAICompatProvider::probe_models_on(preset, &t.endpoint, Some(&t.key), native).await {
         Ok(models) => {
             out.reachable = true;
             out.latency_ms = Some(started.elapsed().as_millis() as u64);
@@ -552,7 +558,7 @@ async fn probe_openai_compat(t: &ProbeTarget, preset: OpenAiCompatPreset, native
                     OpenAiCompatPreset::Ollama if is_cloud_model(&t.model) => read_cloud_window(t).await,
                     OpenAiCompatPreset::Ollama => read_context_window(t).await,
                     OpenAiCompatPreset::LmStudio => read_lm_studio_window(t).await,
-                    OpenAiCompatPreset::Native => read_native_window(t).await,
+                    OpenAiCompatPreset::Native => read_native_window(t, native).await,
                 };
             }
         }
@@ -648,9 +654,9 @@ fn lm_studio_window_of(body: &[u8], model: &str, seen_at: DateTime<Utc>) -> Opti
 /// `None` when the server could not answer now (a network error, a 5xx:
 /// it began to load another model between the two requests). `Unavailable`
 /// when it answered something else: a 4xx, or a body without the figure.
-async fn read_native_window(t: &ProbeTarget) -> Option<ContextWindow> {
+async fn read_native_window(t: &ProbeTarget, native: &crate::native_model::Env) -> Option<ContextWindow> {
     let url = format!("{}/props", t.endpoint.trim_end_matches('/'));
-    let client = crate::net::builder().timeout(PROBE_TIMEOUT).build().ok()?;
+    let client = native.reach(&url, crate::net::builder().timeout(PROBE_TIMEOUT)).build().ok()?;
     // The server's key: `/props` answers nothing without it.
     let mut request = client.get(&url);
     if !t.key.is_empty() {
@@ -1583,7 +1589,7 @@ mod tests {
         assert_eq!(p.error.as_deref(), Some("network: connection refused: http://127.0.0.1:1/v1/models"));
     }
 
-    /// A native model's server that does not answer on its port. The two
+    /// A native model's server that does not answer. The two
     /// records say what that is: a server that is coming (embrad has not
     /// looked at the record yet, or the server does not listen yet) is
     /// loading and nothing is announced; one that will not come is
@@ -1594,14 +1600,14 @@ mod tests {
         use embra_boot::native_model::{self as contract, ServiceState, Wanted};
         let (_root, env) = machine("probe-no-answer");
         let first = Wanted::new(contract::by_id("qwen3.8-27b").unwrap());
-        // A port nothing listens on.
-        let t = target(ProviderKind::Native, "qwen3.8-27b", "http://127.0.0.1:1");
+        // Nothing listens at its socket.
+        let t = target(ProviderKind::Native, "qwen3.8-27b", contract::BASE_URL);
         let run = || probe_openai_compat(&t, OpenAiCompatPreset::Native, &env);
 
         // No record at all (no embrad on this machine): the transport's words.
         let p = run().await;
         assert!(!p.reachable && !p.loading);
-        assert_eq!(p.error.as_deref(), Some("network: connection refused: http://127.0.0.1:1/v1/models"));
+        assert_eq!(p.error.as_deref(), Some("network: connection refused: http://model-server.localhost/v1/models"));
 
         // The record asks for the model and embrad has not looked yet; then
         // it has started the server, which does not listen yet.
@@ -1623,7 +1629,7 @@ mod tests {
         assert_eq!(n.len(), 1);
         assert_eq!(
             n[0].message,
-            format!("LLM provider native (http://127.0.0.1:1) is unreachable: the native model is not loaded: {halted} — turns will fail until it is back. /native shows what the model server is doing, or switch with /provider.")
+            format!("LLM provider native (http://model-server.localhost) is unreachable: the native model is not loaded: {halted} — turns will fail until it is back. /native shows what the model server is doing, or switch with /provider.")
         );
         assert_eq!(n[0].message.matches("/native").count(), 1);
 
@@ -1631,7 +1637,7 @@ mod tests {
         contract::write_status(&env.status, &status(ServiceState::Ready, Some(first), "")).unwrap();
         let p = run().await;
         assert!(!p.reachable && !p.loading);
-        assert_eq!(p.error.as_deref(), Some("network: connection refused: http://127.0.0.1:1/v1/models"));
+        assert_eq!(p.error.as_deref(), Some("network: connection refused: http://model-server.localhost/v1/models"));
 
         // A server preset's port that does not answer is not a native model's.
         contract::write_status(&env.status, &status(ServiceState::Off, None, "")).unwrap();
@@ -1684,7 +1690,7 @@ mod tests {
     /// asked for another window), where Ollama's is kept while unloaded.
     #[test]
     fn a_native_models_window_is_not_kept_while_it_loads() {
-        let t = target(ProviderKind::Native, "qwen3.8-27b", "http://127.0.0.1:8091");
+        let t = target(ProviderKind::Native, "qwen3.8-27b", embra_boot::native_model::BASE_URL);
         let mut ready = ProviderProbe::base(&t, t.endpoint.clone());
         ready.reachable = true;
         ready.model_present = Some(true);
@@ -1715,11 +1721,11 @@ mod tests {
             p.error = Some("connection refused".into());
             p
         };
-        let n = transition_events(None, &down(ProviderKind::Native, "http://127.0.0.1:8091"));
+        let n = transition_events(None, &down(ProviderKind::Native, embra_boot::native_model::BASE_URL));
         assert_eq!(n.len(), 1);
         assert_eq!(
             n[0].message,
-            "LLM provider native (http://127.0.0.1:8091) is unreachable: connection refused — turns will fail until it is back. /native shows what the model server is doing, or switch with /provider."
+            "LLM provider native (http://model-server.localhost) is unreachable: connection refused — turns will fail until it is back. /native shows what the model server is doing, or switch with /provider."
         );
         for kind in [ProviderKind::Anthropic, ProviderKind::Gemini, ProviderKind::Ollama, ProviderKind::LmStudio] {
             let n = transition_events(None, &down(kind, "host"));

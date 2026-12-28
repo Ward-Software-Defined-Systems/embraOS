@@ -36,7 +36,8 @@
 # - the server alone (the target llama-server): no command-line tool, no web
 #   page (LLAMA_BUILD_UI and LLAMA_USE_PREBUILT_UI, which would fetch one),
 #   no TLS (LLAMA_OPENSSL), no child processes (LLAMA_SUBPROCESS) and no
-#   download code. It listens on loopback and reads one file embraOS checked;
+#   download code. It listens on a UNIX socket and reads one file embraOS
+#   checked;
 # - the CPU backends as libraries the server loads at start (GGML_BACKEND_DL,
 #   GGML_CPU_ALL_VARIANTS): one for each instruction set, down to a baseline
 #   that needs none beyond the architecture's, since some machines embraOS

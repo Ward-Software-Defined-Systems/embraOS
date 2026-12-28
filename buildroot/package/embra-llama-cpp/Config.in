@@ -11,9 +11,9 @@ config BR2_PACKAGE_EMBRA_LLAMA_CPP
 	  The model server of native models (experimental): llama.cpp's
 	  llama-server at the build embraOS pins, the version in
 	  embra-llama-cpp.mk and the archive's sha256 in the hash file
-	  beside it. embrad keeps one running on loopback while the
-	  operator asked for a native model, and the brain is its one
-	  client.
+	  beside it. embrad keeps one running, on a socket that root alone
+	  reaches, while the operator asked for a native model, and the
+	  brain is its client.
 
 	  The server alone is built: no command-line tool, no web page,
 	  no TLS and no download code. The CPU backends are libraries

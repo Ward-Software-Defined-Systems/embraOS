@@ -109,8 +109,8 @@ pub enum OpenAiCompatPreset {
     Ollama,
     LmStudio,
     /// A model that runs on this machine (experimental): llama.cpp's server,
-    /// kept on loopback by embrad. No endpoint to store, no bearer, and
-    /// never through the provider gateway.
+    /// kept by embrad on a socket of its own. No endpoint to store, no
+    /// bearer, and never through the provider gateway.
     Native,
 }
 
@@ -136,7 +136,7 @@ impl OpenAiCompatPreset {
 
     /// Default base URL when the wizard's Endpoint step receives no
     /// scheme + no port (operator typed only "localhost" or similar). A
-    /// native model's is its only one: the model server on loopback.
+    /// native model's is its only one: the model server's, on its socket.
     pub fn default_base_url(self) -> &'static str {
         match self {
             Self::Ollama => "http://localhost:11434",
@@ -171,8 +171,9 @@ pub struct OpenAICompatProvider {
     preset: OpenAiCompatPreset,
     base_url: String,
     bearer_token: Option<String>,
-    // No client is kept: each request takes `shared_client()`, the client
-    // of the roots in force (see `AnthropicProvider`).
+    // No client is kept for a server preset: each request takes
+    // `shared_client()`, the client of the roots in force (see
+    // `AnthropicProvider`).
     model_id: String,
     display_name: String,
     /// `/effort` override for this preset, sent verbatim when set.
@@ -188,6 +189,10 @@ pub struct OpenAICompatProvider {
     /// it says (`native_model::until_followed`). The server presets ask
     /// nothing of it.
     native_env: crate::native_model::Env,
+    /// The client of a native model's requests, made at the first
+    /// ([`Self::client`]): its connections go to the model server's socket
+    /// alone.
+    native_client: std::sync::OnceLock<reqwest::Client>,
     /// The most tokens an answer may take. No turn sets one: an answer ends
     /// by itself, or at the context window. `native_ask` passes its own.
     max_tokens: Option<u32>,
@@ -208,8 +213,9 @@ impl OpenAICompatProvider {
         Self::new(OpenAiCompatPreset::LmStudio, base_url, bearer, model)
     }
 
-    /// The provider of a preset. A native model's base is the loopback one
-    /// and it has no bearer: `build_openai_compat_provider` hands both in.
+    /// The provider of a preset. A native model's base is the model
+    /// server's own and it has no bearer: `build_openai_compat_provider`
+    /// hands both in.
     pub(crate) fn new(
         preset: OpenAiCompatPreset,
         base_url: String,
@@ -226,6 +232,7 @@ impl OpenAICompatProvider {
             reasoning_effort_override: None,
             model_wait: Duration::from_secs(DEFAULT_MODEL_WAIT_MINUTES * 60),
             native_env: crate::native_model::Env::in_force(),
+            native_client: std::sync::OnceLock::new(),
             max_tokens: None,
             read_progress: None,
         }
@@ -282,11 +289,20 @@ impl OpenAICompatProvider {
         base_url: &str,
         bearer: Option<&str>,
     ) -> Result<Vec<String>, ProviderError> {
-        let _ = preset; // reserved for preset-specific behavior
+        Self::probe_models_on(preset, base_url, bearer, &crate::native_model::Env::in_force()).await
+    }
+
+    /// The same, on a machine whose records and socket of the native
+    /// models' server are `native`'s.
+    pub(crate) async fn probe_models_on(
+        preset: OpenAiCompatPreset,
+        base_url: &str,
+        bearer: Option<&str>,
+        native: &crate::native_model::Env,
+    ) -> Result<Vec<String>, ProviderError> {
         let url = format!("{}/v1/models", base_url.trim_end_matches('/'));
         let shown = crate::provider::gateway::without_credentials(&url);
-        let client = crate::net::builder()
-            .timeout(PROBE_TIMEOUT)
+        let client = reaching(preset, &url, native, crate::net::builder().timeout(PROBE_TIMEOUT))
             .build()
             .map_err(|e| ProviderError::Network(e.to_string()))?;
         let mut req = client.get(&url);
@@ -337,7 +353,7 @@ impl OpenAICompatProvider {
         match self.preset {
             // Every request to a native model goes this way. First the
             // server must be the one embrad keeps for this model: until
-            // embrad has followed the record, the one on the port may hold
+            // embrad has followed the record, the one that runs may hold
             // another, and it would answer (`native_model::until_followed`).
             // Then it answers 503 while it reads the model's file, and the
             // request waits for it (`native::until_loaded`); before that it
@@ -346,11 +362,7 @@ impl OpenAICompatProvider {
             // (`native_model::no_answer`).
             OpenAiCompatPreset::Native => {
                 crate::native_model::until_followed(&self.native_env, &self.model_id, self.model_wait).await?;
-                // Every send asks first who listens on the server's port.
-                let send = || async {
-                    self.native_env.may_send(url).map_err(ProviderError::Connect)?;
-                    self.post_once(url, body).await
-                };
+                let send = || self.post_once(url, body);
                 let attempt = send().await;
                 let records = || crate::native_model::no_answer(&self.native_env, &self.model_id);
                 native::until_loaded(self.model_wait, attempt, send, records)
@@ -368,12 +380,31 @@ impl OpenAICompatProvider {
         }
     }
 
+    /// The client of a request to `url`: the server presets' shared one, and
+    /// for a native model one of this provider's own, whose connections go to
+    /// the model server's socket. It bounds the connect alone, as the shared
+    /// one does: every wait for the server runs under the model wait.
+    fn client(&self, url: &str) -> reqwest::Client {
+        match self.preset {
+            OpenAiCompatPreset::Native => self
+                .native_client
+                .get_or_init(|| {
+                    reaching(self.preset, url, &self.native_env, crate::net::builder().connect_timeout(crate::net::CONNECT_TIMEOUT))
+                        .build()
+                        .expect("a reqwest client with a redirect policy and a connect bound builds")
+                })
+                .clone(),
+            OpenAiCompatPreset::Ollama | OpenAiCompatPreset::LmStudio => shared_client(),
+        }
+    }
+
     async fn post_once(
         &self,
         url: &str,
         body: &OpenAIChatRequest,
     ) -> Result<reqwest::Response, ProviderError> {
-        let mut req = shared_client()
+        let mut req = self
+            .client(url)
             .post(url)
             .header("content-type", "application/json")
             .json(body);
@@ -410,6 +441,16 @@ impl OpenAICompatProvider {
             Ok(answer) => answer,
             Err(_) => Err(ProviderError::Silent(silent_sentence(self.model_wait, false))),
         }
+    }
+}
+
+/// `builder` for a client that asks `url` of a preset's server: a native
+/// model's is reached over its socket (`native_model::Env::reach`), the
+/// server presets' at the address as it is written.
+pub(crate) fn reaching(preset: OpenAiCompatPreset, url: &str, native: &crate::native_model::Env, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    match preset {
+        OpenAiCompatPreset::Native => native.reach(url, builder),
+        OpenAiCompatPreset::Ollama | OpenAiCompatPreset::LmStudio => builder,
     }
 }
 
@@ -553,7 +594,8 @@ pub(crate) fn keeps_reasoning(preset: OpenAiCompatPreset, model_id: &str) -> boo
 
 /// STATE file holding a preset's bearer token (mode 0600; written by the
 /// setup flows, handed over by embrad at each start of the brain). `None`
-/// for a native model: its server listens on loopback and takes no token.
+/// for a native model: its server's key is embrad's to make, and no token
+/// of the operator's.
 pub(crate) fn bearer_state_path(preset: OpenAiCompatPreset) -> Option<&'static str> {
     match preset {
         OpenAiCompatPreset::Ollama => Some("/embra/state/bearer_ollama"),
@@ -579,11 +621,10 @@ pub(crate) fn bearer_from_env(preset: OpenAiCompatPreset) -> Option<String> {
 }
 
 /// The bearer a preset's server takes: the environment's for Ollama and LM
-/// Studio, and for a native model the key embrad made for its server, while
-/// a request may go to its port (`native_model::Env::may_send`).
+/// Studio, and for a native model the key embrad made for its server.
 pub(crate) fn bearer_for(preset: OpenAiCompatPreset) -> Option<String> {
     match preset {
-        OpenAiCompatPreset::Native => crate::native_model::Env::in_force().bearer(),
+        OpenAiCompatPreset::Native => crate::native_model::Env::in_force().key(),
         OpenAiCompatPreset::Ollama | OpenAiCompatPreset::LmStudio => bearer_from_env(preset),
     }
 }
@@ -889,7 +930,7 @@ impl LlmProvider for OpenAICompatProvider {
     /// the model list.
     async fn validate_key(&self, key: &str) -> ValidationResult {
         let bearer = (!key.is_empty()).then_some(key);
-        match Self::probe_models(self.preset, &self.base_url, bearer).await {
+        match Self::probe_models_on(self.preset, &self.base_url, bearer, &self.native_env).await {
             Ok(_) => ValidationResult::Valid,
             Err(ProviderError::Http { status: 401, .. }) => ValidationResult::InvalidKey,
             Err(ProviderError::Http { status: 403, .. }) => ValidationResult::Forbidden,
@@ -2059,45 +2100,38 @@ mod tests {
         );
     }
 
-    /// The model server takes its key: a native model's request carries it,
-    /// read from embrad's file at the send, and so do the two probes, the
-    /// models' list and the window (`/props`).
+    /// The model server takes its key, on its socket: a native model's
+    /// request is made there and carries it, read from embrad's file at the
+    /// send, and so do the check of a key and the two probes, the models'
+    /// list and the window (`/props`).
     #[tokio::test]
-    async fn a_native_request_and_both_probes_carry_the_model_servers_key() {
-        let server = MockServer::start().await;
+    async fn a_native_request_and_both_probes_carry_the_model_servers_key_over_its_socket() {
         let body = sse_body(&[r#"{"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}"#]);
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(body).insert_header("content-type", "text/event-stream"))
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/v1/models"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"object": "list", "data": [{"id": "qwen3.8-27b", "object": "model"}]})))
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/props"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"default_generation_settings": {"n_ctx": 65536}})))
-            .mount(&server)
-            .await;
         let (root, env) = crate::native_model::test_support::machine("server-key");
-        std::fs::create_dir_all(env.key.parent().unwrap()).unwrap();
+        let heads = crate::native_model::test_support::serve(
+            &env,
+            vec![
+                ("/v1/chat/completions", "text/event-stream", body),
+                ("/v1/models", "application/json", json!({"object": "list", "data": [{"id": "qwen3.8-27b", "object": "model"}]}).to_string()),
+                ("/props", "application/json", json!({"default_generation_settings": {"n_ctx": 65536}}).to_string()),
+            ],
+        );
         std::fs::write(&env.key, "stand-in-key\n").unwrap();
-        let native = OpenAICompatProvider::new(OpenAiCompatPreset::Native, server.uri(), None, "qwen3.8-27b".to_string()).with_native_env(env);
+        let base = embra_boot::native_model::BASE_URL.to_string();
+        let native = OpenAICompatProvider::new(OpenAiCompatPreset::Native, base.clone(), None, "qwen3.8-27b".to_string()).with_native_env(env.clone());
         let turn = [ApiMessage::User { content: vec![Block::Text("hello".into())] }];
         let manifest = ToolManifest { wire_json: json!([]) };
-        let _ = collect_events(native.stream_turn(&turn, &system_bundle(), &manifest, LlmRequestOptions::default()).await.unwrap()).await;
-        let target = crate::provider::health::ProbeTarget { kind: ProviderKind::Native, model: "qwen3.8-27b".into(), key: "stand-in-key".into(), endpoint: server.uri() };
-        let probed = crate::provider::health::probe(Some(&target)).await;
+        let events = collect_events(native.stream_turn(&turn, &system_bundle(), &manifest, LlmRequestOptions::default()).await.unwrap()).await;
+        assert!(events.iter().any(|event| matches!(event, StreamEvent::Complete(_))), "{events:?}");
+        assert_eq!(native.validate_key("stand-in-key").await, ValidationResult::Valid);
+        let target = crate::provider::health::ProbeTarget { kind: ProviderKind::Native, model: "qwen3.8-27b".into(), key: "stand-in-key".into(), endpoint: base };
+        let probed = crate::provider::health::probe_on(Some(&target), &env).await;
         assert!(matches!(probed.context_window, Some(crate::provider::health::ContextWindow::Loaded { tokens: 65536, .. })), "{probed:?}");
-        let requests = server.received_requests().await.unwrap();
-        let mut paths: Vec<&str> = requests.iter().map(|r| r.url.path()).collect();
-        paths.sort_unstable();
-        paths.dedup();
-        assert_eq!(paths, ["/props", "/v1/chat/completions", "/v1/models"]);
-        for request in &requests {
-            assert_eq!(request.headers.get("authorization").and_then(|v| v.to_str().ok()), Some("Bearer stand-in-key"), "{} {}", request.method, request.url.path());
+        let heads = heads.lock().unwrap().clone();
+        let paths: Vec<&str> = heads.iter().filter_map(|head| head.split_whitespace().nth(1)).collect();
+        assert_eq!(paths, ["/v1/chat/completions", "/v1/models", "/v1/models", "/props"]);
+        for head in &heads {
+            assert!(head.lines().any(|line| line.eq_ignore_ascii_case("authorization: Bearer stand-in-key")), "{head}");
         }
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -2365,43 +2399,49 @@ mod tests {
     }
 
     /// A native model's server that embrad has started does not listen
-    /// until its backends have started. A request that finds nobody on the
-    /// port reads embrad's records at each refusal: it waits while they say
-    /// the server is coming, and ends in embrad's words once they say none
-    /// will come. With one retry a resume briefing at a boot was cut in that
-    /// window. (The wait that ends with an answer is `native`'s own test.)
+    /// until its backends have started. A request that finds nobody at its
+    /// socket (no file yet, or one a server that was killed left) reads
+    /// embrad's records at each refusal: it waits while they say the server
+    /// is coming, and ends in embrad's words once they say none will come.
+    /// With one retry a resume briefing at a boot was cut in that window.
+    /// (The wait that ends with an answer is `native`'s own test.)
     #[tokio::test(start_paused = true)]
     async fn a_native_request_that_finds_nobody_listening_waits_for_embrads_word() {
         use embra_boot::native_model::{self as contract, ServiceState, Wanted};
-        // A port nobody listens on.
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let (_root, env) = crate::native_model::test_support::machine("nobody-listens");
-        let wanted = Wanted::new(contract::by_id("qwen3.8-27b").unwrap());
-        let status = crate::native_model::test_support::status;
-        contract::write_settings(&env.settings, Some(&wanted)).unwrap();
-        // embrad has started the server, whose port is not open yet.
-        contract::write_status(&env.status, &status(ServiceState::Loading, Some(wanted), "")).unwrap();
-        let provider = OpenAICompatProvider::new(OpenAiCompatPreset::Native, format!("http://127.0.0.1:{port}"), None, "qwen3.8-27b".to_string())
-            .with_native_env(env.clone());
-        let (system, tools) = (system_bundle(), empty_manifest());
-        let turn = [ApiMessage::user_text("hi")];
-        let said = "the model server ended 3 times before it answered (signal 6: aborted); nothing more is tried until the settings change";
-        let start = tokio::time::Instant::now();
-        let embrad = async {
-            // The server ends a third time before it answered, half a minute on.
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            contract::write_status(&env.status, &status(ServiceState::Halted, Some(wanted), said)).unwrap();
-        };
-        // A day on the paused clock: a wait without a bound is at it at once.
-        let (answer, ()) = tokio::time::timeout(Duration::from_secs(24 * 3600), async {
-            tokio::join!(provider.stream_turn(&turn, &system, &tools, LlmRequestOptions::default()), embrad)
-        })
-        .await
-        .expect("the request ends by its own bound");
-        let Err(err) = answer else { panic!("nobody listens, and a stream came back") };
-        assert!(matches!(err, ProviderError::Connect(_)), "{err:?}");
-        assert_eq!(err.to_string(), format!("the native model is not loaded: {said}. /native shows what the model server is doing"));
-        assert!(start.elapsed() >= Duration::from_secs(30), "it waited for embrad's word: {:?}", start.elapsed());
+        for left in [false, true] {
+            let (_root, env) = crate::native_model::test_support::machine("nobody-listens");
+            if left {
+                std::fs::create_dir_all(env.socket.parent().unwrap()).unwrap();
+                drop(std::os::unix::net::UnixListener::bind(&env.socket).unwrap());
+            }
+            assert_eq!(env.socket.exists(), left);
+            let wanted = Wanted::new(contract::by_id("qwen3.8-27b").unwrap());
+            let status = crate::native_model::test_support::status;
+            contract::write_settings(&env.settings, Some(&wanted)).unwrap();
+            // embrad has started the server, which does not listen yet.
+            contract::write_status(&env.status, &status(ServiceState::Loading, Some(wanted), "")).unwrap();
+            let provider = OpenAICompatProvider::new(OpenAiCompatPreset::Native, contract::BASE_URL.to_string(), None, "qwen3.8-27b".to_string())
+                .with_native_env(env.clone());
+            let (system, tools) = (system_bundle(), empty_manifest());
+            let turn = [ApiMessage::user_text("hi")];
+            let said = "the model server ended 3 times before it answered (signal 6: aborted); nothing more is tried until the settings change";
+            let start = tokio::time::Instant::now();
+            let embrad = async {
+                // The server ends a third time before it answered, half a minute on.
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                contract::write_status(&env.status, &status(ServiceState::Halted, Some(wanted), said)).unwrap();
+            };
+            // A day on the paused clock: a wait without a bound is at it at once.
+            let (answer, ()) = tokio::time::timeout(Duration::from_secs(24 * 3600), async {
+                tokio::join!(provider.stream_turn(&turn, &system, &tools, LlmRequestOptions::default()), embrad)
+            })
+            .await
+            .expect("the request ends by its own bound");
+            let Err(err) = answer else { panic!("nobody listens, and a stream came back") };
+            assert!(matches!(err, ProviderError::Connect(_)), "{err:?}");
+            assert_eq!(err.to_string(), format!("the native model is not loaded: {said}. /native shows what the model server is doing"));
+            assert!(start.elapsed() >= Duration::from_secs(30), "it waited for embrad's word: {:?}", start.elapsed());
+        }
     }
 
     #[tokio::test]

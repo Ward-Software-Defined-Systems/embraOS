@@ -2842,16 +2842,16 @@ mod web_token_tests {
     }
 
     /// Every port a service is started on or a health check dials is one
-    /// the kernel gives no client (`boot::LISTENED_PORTS`), the native
-    /// model's server's too, those the swarm service is started with (its
-    /// page's port is its bus's) and the two the ledger's database is
-    /// started with, and the list names no other.
+    /// the kernel gives no client (`boot::LISTENED_PORTS`), those the swarm
+    /// service is started with (its page's port is its bus's) and the two
+    /// the ledger's database is started with too, and the list names no
+    /// other. The native models' server is started with none.
     #[test]
     fn every_port_a_service_listens_on_is_given_to_no_clients_connection() {
         let mut sup = web_mode("ports");
         let dir = sup.web_token_dir.clone();
         sup.register_services_with(true, true, Path::new("/nonexistent/embrad-test/drm"));
-        let mut ports = std::collections::BTreeSet::from([embra_boot::native_model::PORT]);
+        let mut ports = std::collections::BTreeSet::new();
         for svc in &sup.services {
             match &svc.def.health_check {
                 HealthCheck::Grpc { port, .. } | HealthCheck::Door { port, .. } => {

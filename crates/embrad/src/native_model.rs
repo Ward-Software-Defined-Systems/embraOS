@@ -1,11 +1,11 @@
 //! The keeper of the model server (native models, experimental).
 //!
 //! One `llama-server` runs while the settings on STATE name a model
-//! (`embra_boot::native_model`): on loopback alone, with the model's file and
-//! the window the settings give it. The brain writes the settings (`/native
-//! use`, `/native off`); the keeper follows them at every tick of the
-//! reconcile loop and writes what it sees to the status under `/run`, which
-//! the brain reads.
+//! (`embra_boot::native_model`): on a UNIX socket root alone reaches and on no
+//! port, with the model's file and the window the settings give it. The
+//! brain writes the settings (`/native use`, `/native off`); the keeper
+//! follows them at every tick of the reconcile loop and writes what it sees
+//! to the status under `/run`, which the brain reads.
 //!
 //! The model server is no service of the supervisor's. A service is started
 //! once and awaited until it answers, and the loop stands still meanwhile; a
@@ -149,9 +149,9 @@ pub(crate) struct Paths {
     /// What a virtual machine's own card offers, asked of its render node
     /// ([`embra_boot::virtual_gpu::ask`]); a test has cards of its own.
     pub ask_card: crate::display::Ask,
-    /// Where the server listens and the keeper asks.
-    pub host: String,
-    pub port: u16,
+    /// The socket the server listens on and the keeper asks at
+    /// ([`native::SOCKET_PATH`]).
+    pub socket: PathBuf,
     /// The server's key ([`native::KEY_PATH`]): made anew at every start,
     /// handed to the server by its path.
     pub key: PathBuf,
@@ -172,8 +172,7 @@ impl Paths {
             sys_drm: PathBuf::from("/sys/class/drm"),
             cache: PathBuf::from(native::SHADER_CACHE_DIR),
             ask_card: virtual_gpu::ask,
-            host: native::HOST.to_string(),
-            port: native::PORT,
+            socket: PathBuf::from(native::SOCKET_PATH),
             key: PathBuf::from(native::KEY_PATH),
         }
     }
@@ -440,8 +439,10 @@ pub(crate) struct Keeper {
     draft: bool,
 }
 
-/// The server's arguments: one file, one name, one window, one slot, on
-/// loopback, without the web page, and no web page of any origin answered
+/// The server's arguments: one file, one name, one window, one slot, on its
+/// socket (a `--host` that ends in `.sock` is a path to llama.cpp's server,
+/// which then opens no port), without the web page, and no web page of any
+/// origin answered
 /// (`--cors-origins localhost`: same-origin requests alone, and a request
 /// without an `Origin`, which is every one of the brain's and embrad's; the
 /// server's default, `*`, answers a page of any site the machine's browser
@@ -454,9 +455,7 @@ pub(crate) fn server_args(wanted: &Wanted, paths: &Paths, images: bool, device: 
     let key = paths.key.to_string_lossy();
     [
         "--host",
-        paths.host.as_str(),
-        "--port",
-        &paths.port.to_string(),
+        &paths.socket.to_string_lossy(),
         "-m",
         &wanted.model.file_path(&paths.models).to_string_lossy(),
         "-a",
@@ -618,34 +617,29 @@ pub(crate) const KEYLESS_CHECK_LINE: &str = "native model: asking the model serv
 /// Whether the server refuses a request that carries no key: `GET /props`,
 /// which llama.cpp answers only with the key once the model is loaded.
 /// `Some(true)` for 401, `Some(false)` for an answer, `None` without one.
-async fn refuses_without_key(host: &str, port: u16) -> Option<bool> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let ask = async {
-        let mut stream = tokio::net::TcpStream::connect((host, port)).await.ok()?;
-        let request = format!("GET /props HTTP/1.0\r\nHost: {host}:{port}\r\n\r\n");
-        stream.write_all(request.as_bytes()).await.ok()?;
-        let mut buf = vec![0u8; 1024];
-        let n = stream.read(&mut buf).await.ok()?;
-        let head = String::from_utf8_lossy(&buf[..n]);
-        let code = head.lines().next()?.split_whitespace().nth(1)?.to_string();
-        Some(code == "401")
-    };
-    tokio::time::timeout(PROBE_TIMEOUT, ask).await.ok().flatten()
+async fn refuses_without_key(socket: &Path) -> Option<bool> {
+    let head = head_of(socket, "/props").await?;
+    Some(head.lines().next()?.split_whitespace().nth(1)? == "401")
 }
 
 /// One question to the server's health: whether it answers 200. Loading, it
-/// answers 503; not listening yet, the connection is refused.
-async fn answers(host: &str, port: u16) -> bool {
+/// answers 503; not listening yet, there is no socket, or nobody at it.
+async fn answers(socket: &Path) -> bool {
+    head_of(socket, "/health").await.is_some_and(|head| crate::supervisor::is_http_200(&head))
+}
+
+/// The beginning of the server's answer to a `GET` that carries no key;
+/// `None` when none came in [`PROBE_TIMEOUT`].
+async fn head_of(socket: &Path, path: &str) -> Option<String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let ask = async {
-        let mut stream = tokio::net::TcpStream::connect((host, port)).await.ok()?;
-        let request = format!("GET /health HTTP/1.0\r\nHost: {host}:{port}\r\n\r\n");
-        stream.write_all(request.as_bytes()).await.ok()?;
+        let mut stream = tokio::net::UnixStream::connect(socket).await.ok()?;
+        stream.write_all(format!("GET {path} HTTP/1.0\r\nHost: localhost\r\n\r\n").as_bytes()).await.ok()?;
         let mut buf = vec![0u8; 1024];
         let n = stream.read(&mut buf).await.ok()?;
-        Some(crate::supervisor::is_http_200(&String::from_utf8_lossy(&buf[..n])))
+        Some(String::from_utf8_lossy(&buf[..n]).into_owned())
     };
-    matches!(tokio::time::timeout(PROBE_TIMEOUT, ask).await, Ok(Some(true)))
+    tokio::time::timeout(PROBE_TIMEOUT, ask).await.ok().flatten()
 }
 
 impl Keeper {
@@ -715,9 +709,9 @@ impl Keeper {
     /// first look will find it, with nothing started and no program asked.
     /// A model that can be started is `starting`. The brain starts after
     /// this and reads the record from its first request on: without one it
-    /// took the machine for one without embrad and sent the request to a
-    /// port nobody listens on until the reconcile loop's first look has
-    /// started the server (a resume briefing at a boot did, and was cut).
+    /// took the machine for one without embrad and sent the request where
+    /// nobody listens until the reconcile loop's first look has started the
+    /// server (a resume briefing at a boot did, and was cut).
     pub(crate) fn announce(&mut self) {
         if !self.enabled {
             self.publish(ServiceState::Disabled, None, SWITCHED_OFF.to_string());
@@ -888,13 +882,13 @@ impl Keeper {
                 self.server = None;
             }
             Ok(None) => {
-                if !server.ready && answers(&self.paths.host, self.paths.port).await {
+                if !server.ready && answers(&self.paths.socket).await {
                     // Its key in force: a request without it is refused. A
                     // server that answers one is ended, and the next start
                     // has a new key; one that does not say yet is asked at
                     // the next look.
                     info!("{KEYLESS_CHECK_LINE}");
-                    match refuses_without_key(&self.paths.host, self.paths.port).await {
+                    match refuses_without_key(&self.paths.socket).await {
                         Some(true) => {}
                         None => return,
                         Some(false) => {
@@ -912,7 +906,7 @@ impl Keeper {
                     self.unready_exits = 0;
                     self.last_end.clear();
                     self.last_how.clear();
-                    info!("native model: {} answers on {}:{}", server.wanted.model.id, self.paths.host, self.paths.port);
+                    info!("native model: {} answers on {}", server.wanted.model.id, self.paths.socket.display());
                 }
             }
             Err(e) => warn!("native model: the model server's state could not be read: {e}"),
@@ -1057,11 +1051,22 @@ impl Keeper {
         }
         // The key first: a server is not started without one.
         if let Err(e) = crate::credentials::make_key(&self.paths.key) {
-            self.last_how = format!("its key could not be written ({}: {e})", self.paths.key.display());
-            self.last_end = format!("the model server's key could not be written ({}: {e}); it is not started", self.paths.key.display());
-            warn!("native model: {}", self.last_end);
-            self.exits += 1;
-            self.unready_exits += 1;
+            self.not_started(
+                format!("its key could not be written ({}: {e})", self.paths.key.display()),
+                format!("the model server's key could not be written ({}: {e}); it is not started", self.paths.key.display()),
+            );
+            return;
+        }
+        // Then its place, which has to be free: a server that was killed
+        // leaves its socket's file behind, and the next one could not listen
+        // there. The key's directory, which is there by now, is root's alone.
+        if let Err(e) = std::fs::remove_file(&self.paths.socket)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            self.not_started(
+                format!("its socket's place could not be cleared ({}: {e})", self.paths.socket.display()),
+                format!("the place of the model server's socket could not be cleared ({}: {e}); it is not started", self.paths.socket.display()),
+            );
             return;
         }
         let mut command = server_program(&self.paths.server);
@@ -1101,14 +1106,22 @@ impl Keeper {
                     self.backend = Backend::Unasked;
                 }
             }
-            Err(e) => {
-                self.last_how = format!("it could not be started, {}: {e}", self.paths.server.display());
-                self.last_end = format!("the model server could not be started ({}: {e})", self.paths.server.display());
-                warn!("native model: {}", self.last_end);
-                self.exits += 1;
-                self.unready_exits += 1;
-            }
+            Err(e) => self.not_started(
+                format!("it could not be started, {}: {e}", self.paths.server.display()),
+                format!("the model server could not be started ({}: {e})", self.paths.server.display()),
+            ),
         }
+    }
+
+    /// A start that came to nothing counts as a run that ended before it
+    /// answered: `how` stands in the sentence of a server that is left
+    /// alone, `end` is the status's reason.
+    fn not_started(&mut self, how: String, end: String) {
+        warn!("native model: {end}");
+        self.last_how = how;
+        self.last_end = end;
+        self.exits += 1;
+        self.unready_exits += 1;
     }
 
     /// End the server, if one runs: SIGTERM, then the grace every service
@@ -1201,10 +1214,6 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("embrad-native-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            // A port nobody listens on until a test does.
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = listener.local_addr().unwrap().port();
-            drop(listener);
             let paths = Paths {
                 settings: dir.join("state/native-model/settings"),
                 status: dir.join("run/native-model-status"),
@@ -1217,8 +1226,8 @@ mod tests {
                 sys_drm: dir.join("sys/class/drm"),
                 cache: dir.join("cache"),
                 ask_card: card_of_the_rig,
-                host: "127.0.0.1".to_string(),
-                port,
+                // Nobody listens there until a test does.
+                socket: dir.join("run/keys/model-server.sock"),
                 key: dir.join("run/keys/model-server.key"),
             };
             std::fs::create_dir_all(dir.join("run")).unwrap();
@@ -1411,9 +1420,11 @@ mod tests {
             panic!("the stand-in server did not start {count} times");
         }
 
-        /// A health endpoint on the rig's port: it answers every request
+        /// A health endpoint on the rig's socket: it answers every request
         /// with the status line it was last given, but `/props` without a
-        /// key, which it refuses as the server with its key does.
+        /// key, which it refuses as the server with its key does. The
+        /// stand-in for the server opens no socket itself, and each start
+        /// of it clears the place: a test listens after a start.
         fn health(&self, status_line: &'static str) -> Health {
             self.health_with(status_line, false)
         }
@@ -1422,7 +1433,7 @@ mod tests {
         /// server whose key is not in force.
         fn health_with(&self, status_line: &'static str, open: bool) -> Health {
             use std::io::{Read, Write};
-            let listener = std::net::TcpListener::bind(("127.0.0.1", self.paths.port)).unwrap();
+            let listener = std::os::unix::net::UnixListener::bind(&self.paths.socket).unwrap();
             let line = std::sync::Arc::new(std::sync::Mutex::new(status_line));
             let answering = line.clone();
             std::thread::spawn(move || {
@@ -1455,14 +1466,13 @@ mod tests {
     }
 
     #[test]
-    fn the_server_is_told_to_listen_on_loopback_and_to_load_one_file() {
+    fn the_server_is_told_to_listen_on_its_socket_and_to_load_one_file() {
         let paths = Paths::os();
-        assert_eq!((paths.host.as_str(), paths.port), ("127.0.0.1", 8091), "loopback alone, the contract's port");
         let args = server_args(&Wanted::new(MODEL), &paths, false, None);
         assert_eq!(
             args,
             [
-                "--host", "127.0.0.1", "--port", "8091",
+                "--host", "/run/embra/keys/model-server.sock",
                 "-m", "/embra/data/models/qwen3.8-27b/Qwen3.8-27B-Q4_K_M.gguf",
                 "-a", "qwen3.8-27b",
                 "-c", "65536",
@@ -1491,10 +1501,12 @@ mod tests {
             seeing[args.len()..],
             ["--mmproj", "/embra/data/models/qwen3.8-27b/mmproj-Qwen3.8-27B-F16.gguf", "--image-min-tokens", "1024", "--image-max-tokens", "1024"]
         );
-        // No flag that reaches outside the machine or loads a file that is
-        // not the model's own: an image reaches the server in the request
-        // (the brain sends its bytes), never by a path or an address.
+        // No flag that opens a port, reaches outside the machine or loads
+        // a file that is not the model's own: an image reaches the server
+        // in the request (the brain sends its bytes), never by a path or an
+        // address.
         for flag in [
+            "--port",
             "--hf-repo", "-hf", "--model-url", "-mu", "--mmproj-url", "-mmu", "--media-path", "--media-allow-private-urls",
             "--api-key", "--ssl-key-file", "--models-dir", "--webui", "--ui", "--no-webui",
         ] {
@@ -1907,13 +1919,43 @@ mod tests {
         assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none(), "nothing written where the link leads");
     }
 
+    /// The place of the server's socket is cleared before each start: what a
+    /// server that was killed left there is not taken for the new one, and
+    /// where something stands that cannot be taken away no server is started
+    /// and the status says why.
+    #[tokio::test]
+    async fn what_stands_at_the_servers_place_before_its_start_is_not_taken_for_it() {
+        let _children = crate::supervisor::test_support::CHILDREN.lock().await;
+        let rig = Rig::new("place", "exec sleep 30");
+        rig.want(Some(&Wanted::new(MODEL)));
+        std::fs::create_dir_all(rig.paths.socket.parent().unwrap()).unwrap();
+        let _before = rig.health("HTTP/1.1 200 OK");
+        let mut keeper = rig.keeper();
+        keeper.tick().await;
+        rig.started(1).await;
+        assert!(!rig.paths.socket.exists(), "the new server finds its place free");
+        keeper.tick().await;
+        assert_eq!(rig.status().state, ServiceState::Loading, "nobody answers for the server that was started");
+        keeper.stop().await;
+
+        let rig = Rig::new("taken", "exec sleep 30");
+        rig.want(Some(&Wanted::new(MODEL)));
+        std::fs::create_dir_all(&rig.paths.socket).unwrap();
+        let mut keeper = rig.keeper();
+        keeper.tick().await;
+        assert_eq!(rig.starts(), 0);
+        let status = rig.status();
+        assert_eq!((status.state, status.exits), (ServiceState::Unavailable, 1));
+        assert!(status.reason.starts_with("the place of the model server's socket could not be cleared (") && status.reason.ends_with("it is not started"), "{}", status.reason);
+    }
+
     /// embrad says in its own log, right before it, that the one request
     /// without the key is its check, so that the server's `Invalid API Key`
     /// for it has its explanation beside it.
     #[test]
     fn the_keyless_check_is_said_in_embrads_log_right_before_it_is_made() {
         let source = include_str!("native_model.rs");
-        let at = source.find("match refuses_without_key(&self.paths.host, self.paths.port).await").expect("the check");
+        let at = source.find("match refuses_without_key(&self.paths.socket).await").expect("the check");
         let said = source[..at].rfind("info!(\"{KEYLESS_CHECK_LINE}\");").expect("the line before it");
         assert!(source[said..at].lines().count() <= 2, "said right before the check");
         for words in ["/props", "without its key", "Invalid API Key", "embrad's check"] {
@@ -1931,11 +1973,11 @@ mod tests {
         let rig = Rig::new("open", "exec sleep 30");
         rig.want(Some(&Wanted::new(MODEL)));
         let mut keeper = rig.keeper();
-        let _open = rig.health_with("HTTP/1.1 200 OK", true);
         for start in 1..=3 {
             keeper.tick().await;
             rig.started(start).await;
             assert_ne!(rig.status().state, ServiceState::Ready, "start {start}");
+            let _open = rig.health_with("HTTP/1.1 200 OK", true);
         }
         keeper.tick().await;
         let status = rig.status();
@@ -1969,10 +2011,10 @@ mod tests {
         let rig = Rig::new("again", "exec sleep 30");
         rig.want(Some(&Wanted::new(MODEL)));
         let mut keeper = rig.keeper();
-        let _ready = rig.health("HTTP/1.1 200 OK");
         for round in 1..=4u32 {
             keeper.tick().await;
             rig.started(round as usize).await;
+            let _ready = rig.health("HTTP/1.1 200 OK");
             keeper.tick().await;
             assert_eq!(rig.status().state, ServiceState::Ready, "round {round}");
             // The kernel ends it, as it does when memory runs out.
@@ -2185,8 +2227,8 @@ mod tests {
     /// starts after it, and a request it sends early (a resume briefing at a
     /// boot) finds a server that is coming and waits for it. Without a record
     /// the brain took the machine for one without embrad and sent the request
-    /// to a port nobody listened on yet. The first look goes on from there
-    /// as it always did.
+    /// where nobody listened yet. The first look goes on from there as it
+    /// always did.
     #[tokio::test]
     async fn the_first_record_of_a_boot_is_written_before_the_services_and_starts_nothing() {
         let rig = Rig::new("announce", "exec sleep 30");

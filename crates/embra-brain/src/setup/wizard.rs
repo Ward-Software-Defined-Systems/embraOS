@@ -753,8 +753,9 @@ pub fn normalize_endpoint(input: &str, preset: OpenAiCompatPreset) -> Result<Str
     let default_port = match preset {
         OpenAiCompatPreset::Ollama => "11434",
         OpenAiCompatPreset::LmStudio => "1234",
-        // Never typed: a native model's endpoint is the model server's own.
-        OpenAiCompatPreset::Native => "8091",
+        // Never typed: a native model's endpoint is the model server's own,
+        // which has no port.
+        OpenAiCompatPreset::Native => "80",
     };
 
     // IPv6 bracketed host (e.g. `[::1]`) — only treat ':' after the

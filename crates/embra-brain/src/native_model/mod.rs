@@ -9,7 +9,7 @@
 //!   configuration and never the other way round ([`follow`]): after a
 //!   change, and at every start of the brain.
 //! - **embrad looks at the record every five seconds.** Until it has, its
-//!   status is about what was asked before, and the server on the port may
+//!   status is about what was asked before, and the server that runs may
 //!   hold another model: llama.cpp's server answers a request whatever model
 //!   the request names. So every request to a native model first waits for
 //!   the status to be about what the record asks ([`until_followed`]), and
@@ -57,12 +57,13 @@ pub(crate) struct Env {
     /// a stand-in needs before a command's own.
     pub(crate) updater: Vec<OsString>,
     /// The kernel's records of the machine and its processes: the brain
-    /// reads the machine's memory there, what the model server holds, and
-    /// who listens on its port.
+    /// reads the machine's memory there, and what the model server holds.
     pub(crate) proc: PathBuf,
     /// The model server's key, which embrad makes at every start of the
     /// server (`contract::KEY_PATH`).
     pub(crate) key: PathBuf,
+    /// The socket the model server listens on (`contract::SOCKET_PATH`).
+    pub(crate) socket: PathBuf,
 }
 
 impl Env {
@@ -74,6 +75,7 @@ impl Env {
             updater: vec![OsString::from(crate::grpc_service::UPDATER)],
             proc: PathBuf::from("/proc"),
             key: PathBuf::from(contract::KEY_PATH),
+            socket: PathBuf::from(contract::SOCKET_PATH),
         }
     }
 
@@ -84,31 +86,15 @@ impl Env {
         contract::read_key(&self.key)
     }
 
-    /// The key a request to the model server carries: the key file's, while
-    /// a request may go to the server's own address ([`Env::may_send`]).
-    pub(crate) fn bearer(&self) -> Option<String> {
-        self.may_send(contract::BASE_URL).ok().and_then(|()| self.key())
-    }
-
-    /// Whether a request may go to `url`. To the model server's own address
-    /// it goes only while nobody listens on the server's port (the
-    /// connection then fails, and the request waits as embrad's records
-    /// say) or root does, as embrad's server: a process of another user
-    /// that took the port while the server loads is sent neither the key
-    /// nor a turn. Another address (a development host's) is not asked
-    /// about. The error is the sentence the operator reads.
-    pub(crate) fn may_send(&self, url: &str) -> Result<(), String> {
-        let own = format!("http://{}:{}", contract::HOST, contract::PORT);
-        if !(url == own || url.starts_with(&format!("{own}/"))) {
-            return Ok(());
-        }
-        let tables: Vec<String> = ["net/tcp", "net/tcp6"].iter().filter_map(|table| std::fs::read_to_string(self.proc.join(table)).ok()).collect();
-        match listener_owner(&tables, contract::PORT) {
-            None | Some(0) => Ok(()),
-            Some(uid) => Err(format!(
-                "The model server's port {} is held by a process that is not the model server's (its user is {uid}): nothing was sent to it. embrad starts the server again; /native shows it.",
-                contract::PORT
-            )),
+    /// `builder` for a client whose requests go to `url`. The model server's
+    /// own address (`contract::BASE_URL`) is its socket: every connection of
+    /// that client is made there, whatever a name server or a proxy would
+    /// say, and nothing is sent anywhere when nobody listens. Another address
+    /// (a development host's, a test's) is reached as it is written.
+    pub(crate) fn reach(&self, url: &str, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+        match url.strip_prefix(contract::BASE_URL) {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => builder.unix_socket(self.socket.as_path()),
+            _ => builder,
         }
     }
 
@@ -138,20 +124,6 @@ impl Env {
     pub(crate) fn reads_images(&self, model: &str) -> bool {
         self.records().1.is_some_and(|status| status.images && status.state.runs() && status.model.is_some_and(|m| m.id == model))
     }
-}
-
-/// The user of the process that listens on `port`, from the kernel's
-/// tables of TCP sockets (`/proc/net/tcp`, `/proc/net/tcp6`: a line a
-/// socket, its local address and port in hexadecimal, its state, `0A` for
-/// one that listens, and its user's id); `None` when nobody listens there.
-pub(crate) fn listener_owner(tables: &[String], port: u16) -> Option<u32> {
-    let wanted = format!("{port:04X}");
-    tables.iter().flat_map(|table| table.lines().skip(1)).find_map(|line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        let (local, state, uid) = (fields.get(1)?, fields.get(3)?, fields.get(7)?);
-        let (_, local_port) = local.rsplit_once(':')?;
-        (local_port.eq_ignore_ascii_case(&wanted) && *state == "0A").then(|| uid.parse().ok()).flatten()
-    })
 }
 
 /// A size as the updater's lines say it.
@@ -896,14 +868,14 @@ fn said_of_server(asked: Option<&Wanted>, status: &Status, with_backend: bool) -
     }
 }
 
-/// What the records say of a model server that does not answer on its port.
+/// What the records say of a model server that does not answer.
 /// The provider probe asks it, and a request that found nobody listening
 /// (`openai_compat::native::until_loaded`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum NoAnswer {
     /// One is coming: embrad has not followed the record yet, or it started
-    /// the server and the server does not listen yet (it opens its port once
-    /// its backends have started).
+    /// the server and the server does not listen yet (it opens its socket
+    /// once its backends have started).
     Starting,
     /// None will come, and why: the probe says its reason (`why`), a
     /// request its sentence.
@@ -945,6 +917,7 @@ pub(crate) mod test_support {
             // unless a test writes one (`memory`).
             proc: root.join("proc"),
             key: root.join("run").join("keys").join("model-server.key"),
+            socket: root.join("run").join("keys").join("model-server.sock"),
         };
         (root, env)
     }
@@ -968,6 +941,42 @@ pub(crate) mod test_support {
         let meta = std::fs::metadata(model.file_path(&env.models)).unwrap();
         contract::write_verified(&model.verified_path(&env.models), &contract::Verified::of(model, &meta)).unwrap();
         assert_eq!(contract::installed(model, &env.models), contract::Installed::Verified);
+    }
+
+    /// A stand-in for the model server on the socket of `env`: it answers a
+    /// request by its path with the type and the text that `answers` give
+    /// it, another path with a 404, and keeps the heads of the requests it
+    /// was sent.
+    pub(crate) fn serve(env: &Env, answers: Vec<(&'static str, &'static str, String)>) -> Arc<Mutex<Vec<String>>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        std::fs::create_dir_all(env.socket.parent().unwrap()).unwrap();
+        let listener = tokio::net::UnixListener::bind(&env.socket).unwrap();
+        let heads = Arc::new(Mutex::new(Vec::new()));
+        let kept = heads.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                let head = loop {
+                    let mut part = [0u8; 4096];
+                    match stream.read(&mut part).await {
+                        Ok(n) if n > 0 => request.extend_from_slice(&part[..n]),
+                        _ => break None,
+                    }
+                    let Some(end) = request.windows(4).position(|four| four == b"\r\n\r\n") else { continue };
+                    let head = String::from_utf8_lossy(&request[..end]).into_owned();
+                    let body = head.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse::<usize>().ok());
+                    if request.len() >= end + 4 + body.unwrap_or(0) {
+                        break Some(head);
+                    }
+                };
+                let Some(head) = head else { continue };
+                let answer = answers.iter().find(|(path, ..)| head.split_whitespace().nth(1) == Some(path));
+                kept.lock().unwrap().push(head);
+                let (status, kind, text) = answer.map_or(("404 Not Found", "text/plain", ""), |(_, kind, text)| ("200 OK", kind, text));
+                let _ = stream.write_all(format!("HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}", text.len()).as_bytes()).await;
+            }
+        });
+        heads
     }
 
     /// A stand-in for the updater: a shell script, run as `/bin/sh <script>`
@@ -995,38 +1004,29 @@ mod tests {
     use super::*;
     use embra_boot::native_model::by_id;
 
-    /// A request and the key go to the model server's port only while
-    /// nobody listens there or root does, as embrad's server: a process of
-    /// another user that took the port is sent neither. The kernel's tables
-    /// say who listens: a line a socket, the local address and port in
-    /// hexadecimal, the state (`0A` listens), the user's id.
-    #[test]
-    fn the_key_is_sent_to_a_listener_that_is_roots_and_to_no_other() {
-        let header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode";
-        let line = |local: &str, state: &str, uid: u32| format!("   0: {local} 00000000:0000 {state} 00000000:00000000 00:00000000 00000000 {uid:>5}        0 4242 1 0000000000000000 100 0 0 10 0");
-        let table = |lines: &[String]| format!("{header}\n{}\n", lines.join("\n"));
-        assert_eq!(listener_owner(&[table(&[line("0100007F:1F9B", "0A", 0)])], 8091), Some(0));
-        assert_eq!(listener_owner(&[table(&[line("0100007F:1F9B", "0A", 65534)])], 8091), Some(65534));
-        assert_eq!(listener_owner(&[table(&[line("0100007F:1F9B", "01", 65534), line("0100007F:1F9A", "0A", 65534)])], 8091), None, "a connection is no listener, nor another port's");
-        let v6 = table(&[line("00000000000000000000000000000000:1F9B", "0A", 3346)]);
-        assert_eq!(listener_owner(&[table(&[]), v6], 8091), Some(3346), "over IPv6, on any address");
-
-        let (root, env) = test_support::machine("listener");
-        std::fs::create_dir_all(env.proc.join("net")).unwrap();
-        std::fs::create_dir_all(env.key.parent().unwrap()).unwrap();
-        std::fs::write(&env.key, "stand-in-key\n").unwrap();
-        let own = format!("{}/v1/chat/completions", contract::BASE_URL);
-        assert_eq!(env.may_send(&own), Ok(()), "nobody listens: the connection fails, and the request waits as embrad's records say");
-        std::fs::write(env.proc.join("net/tcp"), table(&[line("0100007F:1F9B", "0A", 0)])).unwrap();
-        assert_eq!((env.may_send(&own), env.bearer().as_deref()), (Ok(()), Some("stand-in-key")), "root's: embrad's server, and its key");
-        std::fs::write(env.proc.join("net/tcp"), table(&[line("0100007F:1F9B", "0A", 65534)])).unwrap();
-        let refused = env.may_send(&own).unwrap_err();
-        assert!(refused.starts_with("The model server's port 8091 is held by a process that is not the model server's (its user is 65534): nothing was sent to it."), "{refused}");
-        assert_eq!(env.bearer(), None, "and no key");
-        assert_eq!(env.may_send(contract::BASE_URL), Err(refused));
-        assert_eq!(env.may_send("http://127.0.0.1:49152/v1/chat/completions"), Ok(()), "another address is not asked about");
-        let code = include_str!("../provider/openai_compat/mod.rs");
-        assert!(code.contains("self.native_env.may_send(url).map_err(ProviderError::Connect)?;\n                    self.post_once(url, body).await"), "every native send asks first");
+    /// A request to the model server's own address is made on its socket,
+    /// whatever that name would lead to, and one to another address where
+    /// that address leads.
+    #[tokio::test]
+    async fn the_model_servers_own_address_is_its_socket() {
+        use wiremock::matchers::any;
+        let (root, env) = machine("socket");
+        let on_the_socket = test_support::serve(&env, vec![("/", "text/plain", "the socket".into()), ("/v1/models", "text/plain", "the socket".into())]);
+        let elsewhere = wiremock::MockServer::start().await;
+        wiremock::Mock::given(any()).respond_with(wiremock::ResponseTemplate::new(200).set_body_string("another address")).mount(&elsewhere).await;
+        let ask = async |url: String| {
+            // The name leads to loopback without a question to a name server.
+            let client = env.reach(&url, reqwest::Client::builder().no_proxy().resolve("model-server.localhost", *elsewhere.address())).build().unwrap();
+            client.get(url).send().await.unwrap().text().await.unwrap()
+        };
+        let own = contract::BASE_URL;
+        for url in [own.to_string(), format!("{own}/"), format!("{own}/v1/models")] {
+            assert_eq!(ask(url.clone()).await, "the socket", "{url}");
+        }
+        for url in [elsewhere.uri(), format!("{own}:{}/v1/models", elsewhere.address().port())] {
+            assert_eq!(ask(url.clone()).await, "another address", "{url}");
+        }
+        assert_eq!(on_the_socket.lock().unwrap().len(), 3);
         std::fs::remove_dir_all(root).unwrap();
     }
 

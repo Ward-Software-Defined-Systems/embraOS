@@ -1,7 +1,7 @@
 //! Native models (experimental): what embrad, the brain and the updater
 //! agree on. A native model is a GGUF file on DATA that a build of
-//! llama.cpp's server runs on this machine, on loopback alone; the brain
-//! reaches it as one more OpenAI-compatible endpoint.
+//! llama.cpp's server runs on this machine, on a socket root alone reaches;
+//! the brain asks it as one more OpenAI-compatible endpoint.
 //!
 //! The catalogue names the models: each is two files of one revision of a
 //! repository, the model itself and the file it reads images through (its
@@ -46,16 +46,22 @@
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-/// The address the model server listens on: loopback alone. The brain is
-/// its one client, and it sends the server's key ([`KEY_PATH`]).
-pub const HOST: &str = "127.0.0.1";
-/// Its port, beside the database's 8090.
-pub const PORT: u16 = 8091;
-/// The base the brain's requests are built on.
-pub const BASE_URL: &str = "http://127.0.0.1:8091";
 /// Where the services' keys are kept while the machine runs: root's alone
 /// (0700), on the tmpfs, made by embrad.
 pub const KEYS_DIR: &str = "/run/embra/keys";
+/// The UNIX socket the model server listens on, beside its key in the
+/// directory root alone enters: a process of another user can neither reach
+/// the server nor stand in its place, which on a port of loopback any
+/// process could while the server was away. llama.cpp's server takes a
+/// `--host` that ends in `.sock` for such a path. The brain is its one
+/// client, beside embrad's looks at it, and sends the server's key
+/// ([`KEY_PATH`]).
+pub const SOCKET_PATH: &str = "/run/embra/keys/model-server.sock";
+/// The base the brain's requests are built on: a name of the model server's
+/// own under `localhost`, as the other services have. It names no port: a
+/// request built on it goes over the socket ([`SOCKET_PATH`]) and over
+/// nothing else.
+pub const BASE_URL: &str = "http://model-server.localhost";
 /// The model server's API key (llama.cpp's `--api-key-file`): embrad makes
 /// a new one at every start of the server, the server reads it by its path
 /// and the brain sends it; no other user reads it, and no argument carries
@@ -2097,8 +2103,19 @@ mod tests {
             assert_eq!(by_id(gone), None, "{gone}");
         }
         assert_eq!(by_id(""), None);
-        assert_eq!(BASE_URL, format!("http://{HOST}:{PORT}"));
         assert!(SETTINGS_PATH.starts_with(SETTINGS_DIR));
+    }
+
+    /// The server's socket stands beside its key, in the directory root
+    /// alone enters. llama.cpp's server takes a host for a socket's path by
+    /// its end and splits a list of hosts at its commas, and the kernel
+    /// takes a path of 107 bytes at most.
+    #[test]
+    fn the_servers_socket_stands_beside_its_key() {
+        let keys = Some(Path::new(KEYS_DIR));
+        assert_eq!((Path::new(SOCKET_PATH).parent(), Path::new(KEY_PATH).parent()), (keys, keys));
+        assert_ne!(SOCKET_PATH, KEY_PATH);
+        assert!(SOCKET_PATH.ends_with(".sock") && !SOCKET_PATH.contains(',') && SOCKET_PATH.len() <= 107, "{SOCKET_PATH}");
     }
 
     #[test]

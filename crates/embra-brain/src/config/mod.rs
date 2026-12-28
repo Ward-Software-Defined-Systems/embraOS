@@ -339,8 +339,8 @@ pub struct OpenAiCompatConfig {
     pub model_wait_minutes: Option<u64>,
     /// The native model in use (experimental): an id of the catalogue
     /// (`embra_boot::native_model`), empty while none is chosen. It has no
-    /// endpoint to store: its server is on loopback. Serde-additive, absent
-    /// when empty, as the two maps below are.
+    /// endpoint to store: its server is on this machine. Serde-additive,
+    /// absent when empty, as the two maps below are.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub native_model: String,
     /// The `/effort` level per native model.
@@ -3325,7 +3325,7 @@ mod openai_compat_route_tests {
     }
 
     #[test]
-    fn a_native_model_keeps_its_loopback_base_whatever_the_gateway_is() {
+    fn a_native_model_keeps_its_own_base_whatever_the_gateway_is() {
         let base = embra_boot::native_model::BASE_URL;
         let none = OpenAiCompatConfig::default();
         assert_eq!(none.fields(Native), (base, ""));

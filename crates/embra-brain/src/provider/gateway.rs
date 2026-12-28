@@ -942,7 +942,7 @@ mod tests {
         assert_eq!(prefix(ProviderKind::Ollama), Some("ollama"));
         assert_eq!(prefix(ProviderKind::LmStudio), Some("lmstudio"));
         assert_eq!(prefix(ProviderKind::Native), None);
-        // A native model keeps its loopback base whatever the gateway is.
+        // A native model keeps its own base whatever the gateway is.
         let on = ProviderGateway { url: "http://gw:4000".into(), enabled: true };
         let base = embra_boot::native_model::BASE_URL;
         assert_eq!(base_for(Some(&on), ProviderKind::Native, base), base);

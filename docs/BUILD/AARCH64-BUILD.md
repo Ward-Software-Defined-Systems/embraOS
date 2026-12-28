@@ -253,7 +253,7 @@ backfilled (see `docs/BUILD/QUICK-START.md`).
 > Mac it runs in the container with the rest of the build. The build fails if the model is
 > missing from the rootfs rather than shipping keyword-only retrieval.
 
-> **Port forwarding:** QEMU forwards 8443 (REST) on the host's loopback only (the gRPC ports, 50000 to 50003, the database's, 8090, the model server's, 8091, of a native model, and the API of the ledger's database, 8092, bind the machine's loopback and are not forwarded),
+> **Port forwarding:** QEMU forwards 8443 (REST) on the host's loopback only (the gRPC ports, 50000 to 50003, the database's, 8090, and the API of the ledger's database, 8092, bind the machine's loopback and are not forwarded),
 > and 3345 (HTTPS — https://localhost:3345/embraOS, behind the console's access token) on every host interface, in both UI modes, with the swarm's three ports beside it (embraOS-Epoch-Swarm, experimental: 3346 for its page, 3347 for the links between the machines of an epoch, 3348 for the ledger's database);
 > other machines on the host's network reach the web console, only with the URL embraOS printed at boot, and those three ports, and nothing else. apid's REST port answers `/health`
 > to any caller, and nothing else (the version and the brain's status, the LLM provider's

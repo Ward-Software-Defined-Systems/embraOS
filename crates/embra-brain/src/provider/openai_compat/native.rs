@@ -36,7 +36,7 @@
 //!   image is a line that says one was attached and how the file is got.
 //! - While the server reads the model's file it answers 503: the request
 //!   waits and is sent again, as long as the model wait allows. Before that
-//!   it does not listen at all: embrad has started it, and it opens its port
+//!   it does not listen at all: embrad has started it, and it opens its socket
 //!   once its backends have started (CUDA's and Vulkan's first, when it is
 //!   given a GPU). A request that finds nobody listening asks embrad's
 //!   records each time: it waits the same way while they say a server is
@@ -440,7 +440,7 @@ pub(super) fn still_loading_sentence(waited: Duration) -> String {
 /// reading the model's file the request waits a second and goes again,
 /// until the model wait has run out since the first sending. A server that
 /// did not listen is waited for the same way while the records say one is
-/// coming: embrad has started it and it opens its port once its backends
+/// coming: embrad has started it and it opens its socket once its backends
 /// have started, or embrad has not followed the record yet. Records that say
 /// none will come end the request at once, in embrad's words. Any other
 /// failure is the presets' own rule: a server that could not be reached and
@@ -892,9 +892,9 @@ mod tests {
         Err(ProviderError::Http { status: 503, body: r#"{"error":{"code":503,"message":"Loading model","type":"unavailable_error"}}"#.into() })
     }
 
-    /// Nobody listened on the port.
+    /// Nobody listened at the server's socket.
     fn refused() -> Answer {
-        Err(ProviderError::Connect("could not connect to 127.0.0.1:8091".into()))
+        Err(ProviderError::Connect("could not connect to model-server.localhost".into()))
     }
 
     /// What embrad's records say in a test, at every look.
@@ -983,7 +983,7 @@ mod tests {
         assert_eq!(calls.get(), 0);
     }
 
-    /// A server embrad has just started opens its port only once its
+    /// A server embrad has just started opens its socket only once its
     /// backends have started (CUDA's and Vulkan's first, when it is given a
     /// GPU). While embrad's records say the server is coming, a request that
     /// finds nobody listening waits a second and goes again, as it waits

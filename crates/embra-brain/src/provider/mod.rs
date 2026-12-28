@@ -41,7 +41,7 @@ pub enum ProviderKind {
     Ollama,
     LmStudio,
     /// A model that runs on this machine (experimental): the model server
-    /// embrad keeps on loopback (`embra_boot::native_model`).
+    /// embrad keeps on a socket of its own (`embra_boot::native_model`).
     Native,
 }
 

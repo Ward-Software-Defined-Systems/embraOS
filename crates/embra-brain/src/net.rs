@@ -1501,8 +1501,9 @@ mod tests {
         assert_eq!(callers, vec!["src/ca/fetch.rs".to_string()], "who asks for the unverified client");
     }
 
-    /// A provider keeps no client of its own: each request takes the
-    /// long-lived client of the roots in force. A client kept in the struct
+    /// A provider keeps no client of its own, but for the one that asks the
+    /// native models' server over its socket, without TLS and so without a
+    /// root: each request takes the long-lived client of the roots in force. A client kept in the struct
     /// was built on the roots of the day the instance was made, and Learning
     /// Mode makes one instance for its whole loop: a certificate authority
     /// imported meanwhile would not have reached it.
@@ -1522,7 +1523,8 @@ mod tests {
             for line in source.lines().map(str::trim) {
                 // A field or a by-value parameter of the client's type; a
                 // function that sends takes `&Client`.
-                let kept = line.ends_with(": Client,") || line.ends_with(": reqwest::Client,");
+                let kept = line.ends_with(": Client,") || line.ends_with("reqwest::Client,") || (line.contains("Client>") && line.ends_with(','));
+                let kept = kept && line != "native_client: std::sync::OnceLock<reqwest::Client>,";
                 assert!(!kept, "{}: a client kept by value: {line}", file.display());
                 if line.contains("net::shared()") || line.contains("shared_client()") {
                     asked += 1;

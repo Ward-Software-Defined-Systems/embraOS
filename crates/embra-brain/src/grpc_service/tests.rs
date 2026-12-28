@@ -693,7 +693,7 @@ mod native_loop_tests {
     }
 
     #[test]
-    fn a_native_models_provider_is_built_on_loopback_without_a_key() {
+    fn a_native_models_provider_is_built_on_the_model_server_without_a_key() {
         let base = embra_boot::native_model::BASE_URL;
         let mut cfg = empty_config();
         cfg.api_provider = "native".to_string();
