@@ -641,12 +641,54 @@ mod this_machine {
     /// (the brain writes a new file and renames it), its time and its size.
     type Stamp = Option<(u64, Option<std::time::SystemTime>, u64)>;
 
+    /// A file of the operator's settings, read when it is another one than
+    /// at the look before.
+    pub(super) struct Watched {
+        path: std::path::PathBuf,
+        /// The file as it was when it was last read.
+        seen: Option<Stamp>,
+        /// It could not be read, and that was logged.
+        unread: bool,
+    }
+
+    impl Watched {
+        pub(super) fn new(path: impl Into<std::path::PathBuf>) -> Watched {
+            Watched { path: path.into(), seen: None, unread: false }
+        }
+
+        /// What the file holds, when it changed; its lines that were not
+        /// accepted are logged. A file that cannot be read changes nothing:
+        /// what was applied from it stands, the reason is logged once, and
+        /// the next look reads it again.
+        pub(super) fn changed<T>(&mut self, read: impl FnOnce(&Path) -> std::io::Result<(T, Vec<String>)>) -> Option<T> {
+            use std::os::unix::fs::MetadataExt;
+            let stamp: Stamp = std::fs::metadata(&self.path).ok().map(|m| (m.ino(), m.modified().ok(), m.len()));
+            if self.seen.as_ref() == Some(&stamp) {
+                return None;
+            }
+            match read(&self.path) {
+                Ok((stored, refused)) => {
+                    self.seen = Some(stamp);
+                    self.unread = false;
+                    for line in refused {
+                        warn!("{}: {line}", self.path.display());
+                    }
+                    Some(stored)
+                }
+                Err(e) => {
+                    if !std::mem::replace(&mut self.unread, true) {
+                        warn!("{} could not be read ({e}): what was applied from it stands", self.path.display());
+                    }
+                    None
+                }
+            }
+        }
+    }
+
     pub(super) struct ThisMachine {
         children: BTreeMap<u32, Child>,
-        /// The settings file as it was when it was last read.
-        settings_seen: Option<Stamp>,
-        /// The stored Wi-Fi networks, the same way.
-        wifi_seen: Option<Stamp>,
+        settings: Watched,
+        wifi: Watched,
     }
 
     impl ThisMachine {
@@ -654,7 +696,7 @@ mod this_machine {
             if let Err(e) = std::fs::create_dir_all(net_lease::NET_DIR) {
                 warn!("{} could not be made: {e}", net_lease::NET_DIR);
             }
-            ThisMachine { children: BTreeMap::new(), settings_seen: None, wifi_seen: None }
+            ThisMachine { children: BTreeMap::new(), settings: Watched::new(embra_boot::net_settings::SETTINGS_PATH), wifi: Watched::new(embra_boot::wifi::WIFI_PATH) }
         }
 
         fn drop_child(&mut self, pid: u32) {
@@ -779,18 +821,7 @@ mod this_machine {
         }
 
         fn stored_wifi(&mut self) -> Option<embra_boot::wifi::Wifi> {
-            use std::os::unix::fs::MetadataExt;
-            let path = Path::new(embra_boot::wifi::WIFI_PATH);
-            let stamp: Stamp = std::fs::metadata(path).ok().map(|m| (m.ino(), m.modified().ok(), m.len()));
-            if self.wifi_seen.as_ref() == Some(&stamp) {
-                return None;
-            }
-            self.wifi_seen = Some(stamp);
-            let (wifi, refused) = embra_boot::wifi::Wifi::read(path);
-            for line in refused {
-                warn!("{}: {line}", embra_boot::wifi::WIFI_PATH);
-            }
-            Some(wifi)
+            self.wifi.changed(embra_boot::wifi::Wifi::read)
         }
 
         fn write_supplicant_config(&mut self, card: &str, text: &str) -> bool {
@@ -997,18 +1028,7 @@ mod this_machine {
         }
 
         fn settings(&mut self) -> Option<Settings> {
-            use std::os::unix::fs::MetadataExt;
-            let path = Path::new(embra_boot::net_settings::SETTINGS_PATH);
-            let stamp: Stamp = std::fs::metadata(path).ok().map(|m| (m.ino(), m.modified().ok(), m.len()));
-            if self.settings_seen.as_ref() == Some(&stamp) {
-                return None;
-            }
-            self.settings_seen = Some(stamp);
-            let (settings, refused) = embra_boot::net_settings::read(path);
-            for line in refused {
-                warn!("{}: {line}", embra_boot::net_settings::SETTINGS_PATH);
-            }
-            Some(settings)
+            self.settings.changed(embra_boot::net_settings::read)
         }
 
         fn in_use(&mut self, card: &str, ip: Ipv4Addr) -> bool {
@@ -1131,6 +1151,32 @@ mod tests {
         fn client_of(&self, card: &str) -> Option<u32> {
             self.started.iter().rev().find(|(c, _, _)| c == card).map(|(_, _, pid)| *pid)
         }
+    }
+
+    /// A settings file is read when it is another one than at the look
+    /// before. One that cannot be read changes nothing, and is read again at
+    /// the next look although it is the same file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_settings_file_that_cannot_be_read_leaves_what_was_applied() {
+        use std::{io, path::Path};
+        type Read = io::Result<(&'static str, Vec<String>)>;
+        let path = std::env::temp_dir().join(format!("embrad-watched-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut file = this_machine::Watched::new(&path);
+        let holds = |text: &'static str| move |_: &Path| -> Read { Ok((text, Vec::new())) };
+        let fails = |_: &Path| -> Read { Err(io::Error::other("a bad sector")) };
+        let unasked = |_: &Path| -> Read { panic!("it is the file of the look before") };
+        assert_eq!(file.changed(holds("none")), Some("none"), "the first look, without a file");
+        assert_eq!(file.changed(unasked), None);
+        std::fs::write(&path, "one").unwrap();
+        assert_eq!(file.changed(fails), None);
+        assert_eq!(file.changed(holds("one")), Some("one"));
+        assert_eq!(file.changed(unasked), None);
+        std::fs::write(&path, "another").unwrap();
+        assert_eq!(file.changed(holds("another")), Some("another"));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(file.changed(holds("none")), Some("none"), "a file that went is no setting");
     }
 
     /// What Wi-Fi asks of the machine: the stored networks and a

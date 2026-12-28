@@ -139,8 +139,12 @@ fn main() -> Result<()> {
         // operator's (`/network time`), else the time servers the leases
         // name and then the default.
         let kernel = clock::Kernel::from(cmdline.time_server());
-        let (settings, _) = embra_boot::net_settings::read(std::path::Path::new(embra_boot::net_settings::SETTINGS_PATH));
-        let targets = clock::targets(&kernel, &settings.time, &network.leases);
+        // Settings that cannot be read may say that nobody is to be asked.
+        let (targets, unread) = match clock::whom_to_ask(&kernel, std::path::Path::new(embra_boot::net_settings::SETTINGS_PATH), &network.leases) {
+            Ok(targets) => (targets, None),
+            Err(why) => (clock::targets(&kernel, &Default::default(), &network.leases), Some(why)),
+        };
+        let missing = missing.or(unread.as_deref());
         // What the network had counted before this request left: a first
         // address that comes after it brings the keeper's first check.
         let network_events = net::events();

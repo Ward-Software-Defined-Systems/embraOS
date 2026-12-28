@@ -147,7 +147,7 @@ fn door_takes(local: SocketAddr, mdns: impl FnOnce() -> bool) -> bool {
 /// [`door_takes`] with the operator's switch as it is now: read from the
 /// network's settings, for a connection to a link-local address alone.
 fn door_takes_now(local: SocketAddr) -> bool {
-    door_takes(local, || embra_boot::net_settings::read(std::path::Path::new(embra_boot::net_settings::SETTINGS_PATH)).0.mdns)
+    door_takes(local, || embra_boot::net_settings::read(std::path::Path::new(embra_boot::net_settings::SETTINGS_PATH)).unwrap_or_default().0.mdns)
 }
 
 /// One of the two doors: a listening socket embrad opened and handed over,

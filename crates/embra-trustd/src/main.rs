@@ -42,7 +42,12 @@ impl Seen {
 
     /// The machine, with the operator's settings read from `settings`.
     fn with(settings: &std::path::Path) -> Seen {
-        let (settings, _) = embra_boot::net_settings::read(settings);
+        // Settings that cannot be read name nothing: a certificate without
+        // the operator's name is better than none.
+        let (settings, _) = embra_boot::net_settings::read(settings).unwrap_or_else(|e| {
+            tracing::warn!("{} could not be read ({e}): the certificate goes without the operator's name for the machine", settings.display());
+            Default::default()
+        });
         Seen { hostname: names::hostname(), addresses: names::addresses(), operator: settings.hostname, mdns: settings.mdns }
     }
 }

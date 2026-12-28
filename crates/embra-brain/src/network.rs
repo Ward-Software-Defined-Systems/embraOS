@@ -356,11 +356,65 @@ fn asked_when(env: &NetEnv) -> String {
     }
 }
 
+/// The stored settings as a command finds them that changes one of them and
+/// writes the whole file again.
+struct Stored {
+    settings: Settings,
+    /// Why they are not all that is stored, if they are not: the file could
+    /// not be read, or lines of it were not accepted. No setting is then
+    /// said to stand already, and the file is kept when a new one is written
+    /// ([`kept_aside`]).
+    short: Option<String>,
+}
+
+fn stored(env: &NetEnv) -> Stored {
+    match net_settings::read(&env.settings) {
+        Ok((settings, refused)) => Stored { settings, short: lines_short(refused.len()) },
+        Err(e) => Stored { settings: Settings::default(), short: Some(unreadable(&e)) },
+    }
+}
+
+/// Why a file of settings is not whole in what was read of it.
+pub(crate) fn unreadable(e: &std::io::Error) -> String {
+    format!("it could not be read ({e})")
+}
+
+pub(crate) fn lines_short(refused: usize) -> Option<String> {
+    match refused {
+        0 => None,
+        1 => Some("a line of it was not accepted".to_string()),
+        n => Some(format!("{n} lines of it were not accepted")),
+    }
+}
+
+/// Keeps a file of settings that was not read whole, before a new one is
+/// written in its place: the sentence that says so, empty for a file that
+/// was. The error is the command's answer; nothing was written.
+pub(crate) fn kept_aside(path: &Path, short: Option<&str>) -> Result<String, Reply> {
+    let Some(short) = short else { return Ok(String::new()) };
+    match embra_boot::whole::set_aside(path) {
+        Ok(aside) => Ok(format!("\nThe file from before is kept as {}: {short}. What it held beyond the settings shown now is to be stored again.", aside.display())),
+        Err(e) => Err(Reply::refusal(format!("{} is not replaced: {short}, and it could not be kept beside a new one ({e}). Nothing changed.", path.display()))),
+    }
+}
+
+/// The stored settings for a view, and its lines on what of them could not
+/// be read.
+fn settings_shown(env: &NetEnv) -> (Settings, String) {
+    match net_settings::read(&env.settings) {
+        Ok((settings, refused)) => (settings, refused.iter().map(|line| format!("  A line of the settings file was not accepted: {line}\n")).collect()),
+        Err(e) => (
+            Settings::default(),
+            format!("  The settings file {} could not be read ({e}). embrad keeps what it applied before; a setting stored now goes into a new file, and this one is kept beside it.\n", env.settings.display()),
+        ),
+    }
+}
+
 fn show(env: &NetEnv) -> Reply {
     let found = cards::cards(&env.sys);
     let leases = net_lease::read_all(&env.net_dir);
     let statuses = env.statuses();
-    let (settings, refused) = net_settings::read(&env.settings);
+    let (settings, unread) = settings_shown(env);
     let mut text = String::from("Network\n");
     text.push_str(&format!("  Name: {}\n", name_words(env, &settings, &leases)));
     if found.is_empty() {
@@ -394,10 +448,8 @@ fn show(env: &NetEnv) -> Reply {
     text.push_str(&time_lines(env, &settings, &leases));
     text.push_str(&mdns_line(env, &settings));
     text.push_str(&certificate_lines(env, &settings));
-    for line in refused {
-        text.push_str(&format!("  A line of the settings file was not accepted: {line}\n"));
-    }
-    if found.iter().any(|c| c.kind == cards::Kind::Wifi) || !embra_boot::wifi::Wifi::read(&env.wifi).0.networks.is_empty() {
+    text.push_str(&unread);
+    if found.iter().any(|c| c.kind == cards::Kind::Wifi) || embra_boot::wifi::Wifi::read(&env.wifi).is_ok_and(|(stored, _)| !stored.networks.is_empty()) {
         text.push_str("  Wi-Fi: /network wifi shows the network a card is on, the stored networks and the ones in range\n");
     }
     text.push_str("  /network static <card> <address>/<prefix> [<gateway>] [dns <server> ...] · /network dhcp <card> · /network hostname <name>|auto · /network time <server> ...|default|off · /network wifi · /network mdns on|off");
@@ -415,9 +467,13 @@ fn card_named<'a>(found: &'a [Card], name: &str) -> Result<&'a Card, Reply> {
     })
 }
 
-fn store(env: &NetEnv, settings: &Settings, done: String) -> Reply {
-    match net_settings::write(&env.settings, settings) {
-        Ok(()) => Reply::said(done),
+fn store(env: &NetEnv, stored: &Stored, done: String) -> Reply {
+    let kept = match kept_aside(&env.settings, stored.short.as_deref()) {
+        Ok(kept) => kept,
+        Err(refusal) => return refusal,
+    };
+    match net_settings::write(&env.settings, &stored.settings) {
+        Ok(()) => Reply::said(done + &kept),
         Err(e) => Reply::refusal(format!("The settings could not be written to {}: {e}. Nothing changed.", env.settings.display())),
     }
 }
@@ -449,7 +505,7 @@ pub(crate) fn answer(args: &str, env: &NetEnv) -> Reply {
                 Ok(s) => s,
                 Err(reason) => return Reply::refusal(format!("Not stored: {reason}.\n{}", USAGE.lines().next().unwrap_or(USAGE))),
             };
-            let (mut settings, _) = net_settings::read(&env.settings);
+            let mut stored = stored(env);
             let mut done = format!("Stored: {} ({}) keeps {}/{}", target.name, target.mac, setting.ip, setting.prefix);
             match setting.gateway {
                 Some(gw) => done.push_str(&format!(", gateway {gw}")),
@@ -462,8 +518,8 @@ pub(crate) fn answer(args: &str, env: &NetEnv) -> Reply {
                 ".\nembrad applies it within a few seconds and no longer asks DHCP on {}; /network shows the result.\nIf this console is open through {}, it is at {} from then on: the same link with that address.",
                 target.name, target.name, setting.ip
             ));
-            settings.set_static(setting);
-            store(env, &settings, done)
+            stored.settings.set_static(setting);
+            store(env, &stored, done)
         }
         Action::Dhcp(card) => {
             let found = cards::cards(&env.sys);
@@ -471,27 +527,28 @@ pub(crate) fn answer(args: &str, env: &NetEnv) -> Reply {
                 Ok(c) => c,
                 Err(refusal) => return refusal,
             };
-            let (mut settings, _) = net_settings::read(&env.settings);
-            if !settings.remove_static(&target.mac) {
-                return Reply::said(format!("{} is on DHCP already. Nothing changed.", target.name));
-            }
-            let done = format!(
-                "Stored: {} goes back to DHCP.\nembrad takes the address off the card within a few seconds and asks for a lease; /network shows the result.\nIf this console is open through {}, it is at the leased address from then on.",
-                target.name, target.name
-            );
-            store(env, &settings, done)
+            let mut stored = stored(env);
+            let done = match (stored.settings.remove_static(&target.mac), &stored.short) {
+                (true, _) => format!(
+                    "Stored: {} goes back to DHCP.\nembrad takes the address off the card within a few seconds and asks for a lease; /network shows the result.\nIf this console is open through {}, it is at the leased address from then on.",
+                    target.name, target.name
+                ),
+                (false, None) => return Reply::said(format!("{} is on DHCP already. Nothing changed.", target.name)),
+                (false, Some(_)) => format!("Stored: {} is on DHCP. What could be read of the settings says no address for it.", target.name),
+            };
+            store(env, &stored, done)
         }
         Action::Time(TimeAction::Show) => {
-            let (settings, _) = net_settings::read(&env.settings);
-            Reply::said(time_lines(env, &settings, &net_lease::read_all(&env.net_dir)).trim_end().to_string())
+            let (settings, unread) = settings_shown(env);
+            Reply::said((time_lines(env, &settings, &net_lease::read_all(&env.net_dir)) + &unread).trim_end().to_string())
         }
         Action::Time(TimeAction::Default) => {
-            let (mut settings, _) = net_settings::read(&env.settings);
-            if settings.time == TimeSetting::Default {
+            let mut stored = stored(env);
+            if stored.settings.time == TimeSetting::Default && stored.short.is_none() {
                 return Reply::said("The time servers are automatic already: the ones a DHCP lease names, then the default. Nothing changed.");
             }
-            settings.time = TimeSetting::Default;
-            store(env, &settings, format!("Stored: the time servers are automatic again, the ones a DHCP lease names and then {}.\n{}", embra_boot::clock::DEFAULT_TIME_SERVER, asked_when(env)))
+            stored.settings.time = TimeSetting::Default;
+            store(env, &stored, format!("Stored: the time servers are automatic again, the ones a DHCP lease names and then {}.\n{}", embra_boot::clock::DEFAULT_TIME_SERVER, asked_when(env)))
         }
         Action::Time(TimeAction::Set(words)) => {
             let words: Vec<&str> = words.iter().map(String::as_str).collect();
@@ -504,49 +561,49 @@ pub(crate) fn answer(args: &str, env: &NetEnv) -> Reply {
                 TimeSetting::Servers(list) => format!("Stored: the clock is checked against {}, in that order, and no other.\n{}", list.join(", "), asked_when(env)),
                 TimeSetting::Default => String::new(),
             };
-            let (mut settings, _) = net_settings::read(&env.settings);
-            settings.time = setting;
-            store(env, &settings, done)
+            let mut stored = stored(env);
+            stored.settings.time = setting;
+            store(env, &stored, done)
         }
         Action::Mdns(None) => {
-            let (settings, _) = net_settings::read(&env.settings);
-            Reply::said(mdns_line(env, &settings).trim().to_string())
+            let (settings, unread) = settings_shown(env);
+            Reply::said((mdns_line(env, &settings) + &unread).trim().to_string())
         }
         Action::Mdns(Some(on)) => {
-            let (mut settings, _) = net_settings::read(&env.settings);
-            let name = local_name(env, &settings);
-            if settings.mdns == on {
+            let mut stored = stored(env);
+            let name = local_name(env, &stored.settings);
+            if stored.settings.mdns == on && stored.short.is_none() {
                 return Reply::said(match (on, name) {
                     (true, Some(name)) => format!("mDNS is on already: this machine answers to {name}. Nothing changed."),
                     (true, None) => "mDNS is on already. Nothing changed.".to_string(),
                     (false, _) => "mDNS is off already. Nothing changed.".to_string(),
                 });
             }
-            settings.mdns = on;
+            stored.settings.mdns = on;
             let done = if on {
                 mdns_on_words(env, name.as_deref())
             } else {
                 let name = name.unwrap_or_else(|| "its name under .local".to_string());
                 format!("Stored: mDNS is off. Within a few seconds this machine stops answering to {name} and takes its records back. Its CA keeps admitting the name: nothing is to be imported.")
             };
-            store(env, &settings, done)
+            store(env, &stored, done)
         }
         Action::Hostname(None) => {
-            let (mut settings, _) = net_settings::read(&env.settings);
-            if settings.hostname.take().is_none() {
+            let mut stored = stored(env);
+            if stored.settings.hostname.take().is_none() && stored.short.is_none() {
                 return Reply::said("The name is automatic already: the one a DHCP server assigns, or embraos. Nothing changed.");
             }
-            store(env, &settings, "Stored: the name is automatic again, the one a DHCP server assigns, or embraos. embrad sets it within a few seconds.".to_string())
+            store(env, &stored, "Stored: the name is automatic again, the one a DHCP server assigns, or embraos. embrad sets it within a few seconds.".to_string())
         }
         Action::Hostname(Some(name)) => {
             if !cards::hostname_ok(&name) {
                 return Reply::refusal(format!("Not stored: {name} is not a hostname. Letters, digits and hyphens, 63 at most, no hyphen at either end, not digits alone (a browser takes those for an address), and not local or localhost (names of the OS's own stand under them)."));
             }
-            let (mut settings, _) = net_settings::read(&env.settings);
-            settings.hostname = Some(name.clone());
+            let mut stored = stored(env);
+            stored.settings.hostname = Some(name.clone());
             store(
                 env,
-                &settings,
+                &stored,
                 format!(
                     "Stored: the machine is named {name}.\nembrad sets it within a few seconds. A DHCP server is told the name when a card next starts asking: at the next boot at the latest.{}",
                     certificate_after_naming(env, &name)
@@ -692,17 +749,17 @@ mod tests {
         assert!(!reply.refused, "{}", reply.text);
         assert!(reply.text.starts_with(&format!("Stored: eth1 ({MAC1}) keeps 192.168.1.50/24, gateway 192.168.1.1, resolvers 192.168.1.1.")), "{}", reply.text);
         assert!(reply.text.contains("it is at 192.168.1.50 from then on"), "the operator's own connection may be the one that changes");
-        let (settings, refused) = net_settings::read(&env.settings);
+        let (settings, refused) = net_settings::read(&env.settings).unwrap();
         assert!(refused.is_empty());
         assert_eq!(settings.statics.len(), 1);
         assert_eq!(settings.static_for(MAC1).unwrap().ip.to_string(), "192.168.1.50");
         // The same card again: one entry, the new address.
         assert!(!answer("static eth1 192.168.1.60/24", &env).refused);
-        assert_eq!(net_settings::read(&env.settings).0.statics.len(), 1);
+        assert_eq!(net_settings::read(&env.settings).unwrap().0.statics.len(), 1);
         // Back to DHCP, and once more: nothing to change.
         let back = answer("dhcp eth1", &env);
         assert!(back.text.starts_with("Stored: eth1 goes back to DHCP."), "{}", back.text);
-        assert!(net_settings::read(&env.settings).0.statics.is_empty());
+        assert!(net_settings::read(&env.settings).unwrap().0.statics.is_empty());
         assert_eq!(answer("dhcp eth1", &env), Reply::said("eth1 is on DHCP already. Nothing changed."));
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -732,16 +789,66 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// A settings file that cannot be read, or not all of it, is never
+    /// written over with what was read of it: it is kept beside the new
+    /// one, the answer says so, and no setting is said to stand already.
+    /// One that cannot be kept is not replaced. (The file that cannot be
+    /// read is a link that leads to itself.)
+    #[cfg(unix)]
+    #[test]
+    fn a_settings_file_that_was_not_read_whole_is_kept() {
+        let (root, env) = machine("kept");
+        let kept = env.settings.with_file_name("settings.unread");
+        std::fs::create_dir_all(env.settings.parent().unwrap()).unwrap();
+        for (command, said) in [
+            ("hostname auto", "Stored: the name is automatic again"),
+            ("time default", "Stored: the time servers are automatic again"),
+            ("mdns off", "Stored: mDNS is off."),
+            ("dhcp eth0", "Stored: eth0 is on DHCP. What could be read of the settings says no address for it."),
+            ("hostname sextant", "Stored: the machine is named sextant."),
+        ] {
+            let _ = std::fs::remove_file(&env.settings);
+            std::os::unix::fs::symlink("settings", &env.settings).unwrap();
+            for view in ["", "time", "mdns"] {
+                assert!(answer(view, &env).text.contains(&format!("The settings file {} could not be read (", env.settings.display())), "{view:?}");
+            }
+            let reply = answer(command, &env);
+            assert!(!reply.refused && reply.text.starts_with(said), "{command}: {}", reply.text);
+            assert!(reply.text.contains(&format!("\nThe file from before is kept as {}: it could not be read (", kept.display())), "{command}: {}", reply.text);
+            assert!(std::fs::symlink_metadata(&kept).unwrap().file_type().is_symlink());
+            assert!(net_settings::read(&env.settings).unwrap().1.is_empty(), "the new one is whole");
+        }
+        // One line was not accepted: the others stand, and the file from
+        // before still has it.
+        let was = "hostname=orrery\nstatic=garbage\n";
+        std::fs::write(&env.settings, was).unwrap();
+        let reply = answer("time off", &env);
+        assert!(reply.text.contains(&format!("\nThe file from before is kept as {}: a line of it was not accepted.", kept.display())), "{}", reply.text);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), was);
+        let (settings, refused) = net_settings::read(&env.settings).unwrap();
+        assert_eq!((settings.hostname.as_deref(), settings.time, refused.len()), (Some("orrery"), TimeSetting::Off, 0));
+        // The next command finds a whole file and keeps nothing.
+        assert!(!answer("time default", &env).text.contains("The file from before"));
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), was);
+        // A directory takes no second name: nothing is changed.
+        std::fs::remove_file(&env.settings).unwrap();
+        std::fs::create_dir(&env.settings).unwrap();
+        let reply = answer("hostname sextant", &env);
+        assert!(reply.refused && reply.text.starts_with(&format!("{} is not replaced: it could not be read (", env.settings.display())), "{}", reply.text);
+        assert!(env.settings.is_dir());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn the_name_is_stored_and_auto_takes_it_away() {
         let (root, env) = machine("name");
-        let reply = answer("hostname axiom", &env);
-        assert!(reply.text.starts_with("Stored: the machine is named axiom."), "{}", reply.text);
-        assert_eq!(net_settings::read(&env.settings).0.hostname.as_deref(), Some("axiom"));
+        let reply = answer("hostname sextant", &env);
+        assert!(reply.text.starts_with("Stored: the machine is named sextant."), "{}", reply.text);
+        assert_eq!(net_settings::read(&env.settings).unwrap().0.hostname.as_deref(), Some("sextant"));
         // A card's address beside it is kept.
         assert!(!answer("static eth0 10.0.0.9/8", &env).refused);
         assert!(answer("hostname auto", &env).text.starts_with("Stored: the name is automatic again"));
-        let (settings, _) = net_settings::read(&env.settings);
+        let (settings, _) = net_settings::read(&env.settings).unwrap();
         assert_eq!((settings.hostname, settings.statics.len()), (None, 1));
         assert!(answer("hostname auto", &env).text.starts_with("The name is automatic already"));
         std::fs::remove_dir_all(&root).unwrap();
@@ -786,14 +893,14 @@ mod tests {
             stored.text,
             "Stored: the clock is checked against ntp.example.org, 10.0.2.2:11123, in that order, and no other.\nembrad asks within a few seconds, then every hour, when the network returns and at every boot; /network time shows the answer."
         );
-        assert_eq!(net_settings::read(&env.settings).0.time, TimeSetting::Servers(vec!["ntp.example.org".into(), "10.0.2.2:11123".into()]));
+        assert_eq!(net_settings::read(&env.settings).unwrap().0.time, TimeSetting::Servers(vec!["ntp.example.org".into(), "10.0.2.2:11123".into()]));
         assert!(answer("time", &env).text.ends_with("Time servers: ntp.example.org, 10.0.2.2:11123 (set by you)"));
         // Off, and back; a name stored beside it is kept.
         assert!(!answer("hostname axiom", &env).refused);
         assert!(answer("time off", &env).text.starts_with("Stored: no time server is asked"));
         assert!(answer("time default", &env).text.starts_with("Stored: the time servers are automatic again"));
         assert!(answer("time default", &env).text.starts_with("The time servers are automatic already"));
-        let (settings, _) = net_settings::read(&env.settings);
+        let (settings, _) = net_settings::read(&env.settings).unwrap();
         assert_eq!((settings.time, settings.hostname.as_deref()), (TimeSetting::Default, Some("axiom")));
         // What is not a server is refused, and the clock's record is shown as embrad wrote it.
         for bad in ["time not_a_name", "time a b c d e", "time host:0"] {
@@ -844,15 +951,15 @@ mod tests {
         assert!(!on.refused);
         assert!(on.text.starts_with("Stored: mDNS is on (experimental). Within a few seconds this machine answers to embraos-3fa9.local on the networks its cards are on"), "{}", on.text);
         assert!(on.text.ends_with("Its CA is issued again to admit the name, so a browser that imported the CA imports it once more (/api/ca.crt): until then it warns at every address of the console, not at embraos-3fa9.local alone."), "{}", on.text);
-        assert!(net_settings::read(&env.settings).0.mdns);
+        assert!(net_settings::read(&env.settings).unwrap().0.mdns);
         assert_eq!(answer("mdns on", &env).text, "mDNS is on already: this machine answers to embraos-3fa9.local. Nothing changed.");
         // The operator's name is the name.
-        let (mut settings, _) = net_settings::read(&env.settings);
+        let (mut settings, _) = net_settings::read(&env.settings).unwrap();
         settings.hostname = Some("orrery".into());
         net_settings::write(&env.settings, &settings).unwrap();
         let off = answer("mdns off", &env);
         assert_eq!(off.text, "Stored: mDNS is off. Within a few seconds this machine stops answering to orrery.local and takes its records back. Its CA keeps admitting the name: nothing is to be imported.");
-        assert!(!net_settings::read(&env.settings).0.mdns);
+        assert!(!net_settings::read(&env.settings).unwrap().0.mdns);
         assert_eq!(answer("mdns off", &env).text, "mDNS is off already. Nothing changed.");
         // Held off by the kernel line: said.
         std::fs::write(&env.cmdline, "console=ttyS0 embra.swarm=0\n").unwrap();

@@ -174,11 +174,14 @@ impl Wifi {
         words.next().is_none().then_some(WifiNetwork { ssid, key, hidden })
     }
 
-    /// What is stored at `path`; nothing when there is no file.
-    pub fn read(path: &Path) -> (Wifi, Vec<String>) {
-        match std::fs::read_to_string(path) {
-            Ok(text) => Wifi::parse(&text),
-            Err(_) => (Wifi::default(), Vec::new()),
+    /// What is stored at `path`; nothing when there is no file. A file that
+    /// is there and cannot be read is an error, as with the network's other
+    /// settings ([`crate::net_settings::read`]).
+    pub fn read(path: &Path) -> std::io::Result<(Wifi, Vec<String>)> {
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(Wifi::parse(&String::from_utf8_lossy(&bytes))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+            Err(e) => Err(e),
         }
     }
 
@@ -564,14 +567,22 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("embra-wifi-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("network").join("wifi");
-        assert_eq!(Wifi::read(&path), (Wifi::default(), vec![]));
+        assert_eq!(Wifi::read(&path).unwrap(), (Wifi::default(), vec![]));
         let wifi = Wifi { country: Some("US".into()), networks: vec![net("Home", Some("12345678"), false)] };
         wifi.write(&path).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        assert_eq!(Wifi::read(&path).0, wifi);
+        assert_eq!(Wifi::read(&path).unwrap().0, wifi);
         // Written again over itself, and no temporary file stays.
         wifi.write(&path).unwrap();
         assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        // Bytes that are no text spoil their own line alone; a file that is
+        // there and cannot be read is no empty list.
+        std::fs::write(&path, b"country=\xff\xfe\nnetwork=41 open\n").unwrap();
+        let (read, refused) = Wifi::read(&path).unwrap();
+        assert_eq!((read.networks, refused.len()), (vec![net("A", None, false)], 1));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(Wifi::read(&path).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

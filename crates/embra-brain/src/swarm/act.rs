@@ -864,7 +864,7 @@ async fn step_out(planned: Planned, form: &str, deps: &Deps<'_>) -> Done {
                 return Done::Said(Reply::refusal(format!("The setting could not be written to {} ({e}). Nothing changed.", deps.paths.settings.display())));
             }
             let kernel_line = matches!(hub.standing(), Standing::Off(Off::KernelLine));
-            let mdns = embra_boot::net_settings::read(&deps.paths.network).0.mdns;
+            let mdns = embra_boot::net_settings::read(&deps.paths.network).unwrap_or_default().0.mdns;
             said(match (on, was == Some(switch)) {
                 (true, _) if kernel_line => "embraOS-Epoch-Swarm (experimental) is switched on in the settings, and off on the kernel line for this boot (embra.swarm=0): its service runs from a boot without that knob.",
                 (true, true) => "embraOS-Epoch-Swarm (experimental) is on already: /swarm shows where it stands.",

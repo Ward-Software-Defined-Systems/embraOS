@@ -280,11 +280,16 @@ pub fn parse(text: &str) -> (Settings, Vec<String>) {
     (settings, refused)
 }
 
-/// The settings on this machine; none when there is no file.
-pub fn read(path: &Path) -> (Settings, Vec<String>) {
-    match std::fs::read_to_string(path) {
-        Ok(text) => parse(&text),
-        Err(_) => (Settings::default(), Vec::new()),
+/// The settings on this machine; none when there is no file. A file that is
+/// there and cannot be read is an error and never "none": a card would go
+/// back to DHCP, a clock whose operator said `off` would be set by the
+/// default server, and the next command would write its one setting over all
+/// the others. A byte that is no text spoils its own line alone.
+pub fn read(path: &Path) -> std::io::Result<(Settings, Vec<String>)> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(parse(&String::from_utf8_lossy(&bytes))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(e) => Err(e),
     }
 }
 
@@ -438,13 +443,29 @@ mod tests {
     fn the_file_is_written_whole_and_a_missing_one_is_no_setting() {
         let dir = crate::net::tests::scratch("settings");
         let path = dir.join("network").join("settings");
-        assert_eq!(read(&path).0, Settings::default());
+        assert_eq!(read(&path).unwrap(), (Settings::default(), vec![]));
         let mut settings = Settings::default();
         settings.set_static(StaticCard::new(MAC, "192.168.1.50/24", Some("192.168.1.1"), &["192.168.1.1"]).unwrap());
         write(&path, &settings).unwrap();
-        assert_eq!(read(&path).0, settings);
+        assert_eq!(read(&path).unwrap().0, settings);
         assert!(!path.with_extension("tmp").exists(), "the temporary file is gone");
         assert!(std::fs::read_to_string(&path).unwrap().starts_with("# embraOS network settings"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file that is there and cannot be read is an error, never "no
+    /// settings"; bytes that are no text spoil their own line alone.
+    #[test]
+    fn settings_that_cannot_be_read_are_not_no_settings() {
+        let dir = crate::net::tests::scratch("settings-unread");
+        let path = dir.join("settings");
+        std::fs::write(&path, b"hostname=orrery\nstatic=\xff\xfe\ntime=off\n").unwrap();
+        let (settings, refused) = read(&path).unwrap();
+        assert_eq!((settings.hostname.as_deref(), settings.time), (Some("orrery"), TimeSetting::Off));
+        assert_eq!(refused.len(), 1);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(read(&path).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

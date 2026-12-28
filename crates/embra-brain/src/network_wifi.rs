@@ -370,7 +370,10 @@ fn stored_words(network: &WifiNetwork) -> String {
 }
 
 fn show(env: &NetEnv) -> Reply {
-    let (stored, refused) = Wifi::read(&env.wifi);
+    let (stored, refused) = match Wifi::read(&env.wifi) {
+        Ok(read) => read,
+        Err(e) => (Wifi::default(), vec![format!("the file {} could not be read ({e}). embrad keeps the ones it applied before; a network stored now goes into a new file, and this one is kept beside it", env.wifi.display())]),
+    };
     let radios: Vec<_> = cards::cards(&env.sys).into_iter().filter(|c| c.kind == Kind::Wifi).collect();
     let mut text = String::from("Wi-Fi\n");
     if radios.is_empty() {
@@ -484,9 +487,22 @@ fn show(env: &NetEnv) -> Reply {
     Reply::said(text)
 }
 
-fn store(env: &NetEnv, stored: &Wifi, done: String) -> Reply {
+/// The stored networks as a command finds them that changes them, and why
+/// they are not all that is stored, if they are not (as `network::Stored`).
+fn stored(env: &NetEnv) -> (Wifi, Option<String>) {
+    match Wifi::read(&env.wifi) {
+        Ok((stored, refused)) => (stored, crate::network::lines_short(refused.len())),
+        Err(e) => (Wifi::default(), Some(crate::network::unreadable(&e))),
+    }
+}
+
+fn store(env: &NetEnv, stored: &Wifi, short: Option<&str>, done: String) -> Reply {
+    let kept = match crate::network::kept_aside(&env.wifi, short) {
+        Ok(kept) => kept,
+        Err(refusal) => return refusal,
+    };
     match stored.write(&env.wifi) {
-        Ok(()) => Reply::said(done),
+        Ok(()) => Reply::said(done + &kept),
         Err(e) => Reply::refusal(format!("The networks could not be written to {}: {e}. Nothing changed.", env.wifi.display())),
     }
 }
@@ -497,7 +513,7 @@ pub(crate) fn answer(rest: &str, env: &NetEnv) -> Reply {
         Action::Show => show(env),
         Action::Refused(sentence) => Reply::refusal(sentence),
         Action::Join(network) => {
-            let (mut stored, _) = Wifi::read(&env.wifi);
+            let (mut stored, short) = stored(env);
             let name = wifi::ssid_shown(&network.ssid);
             let with = match (&network.key, network.hidden) {
                 (Some(_), false) => "with its passphrase",
@@ -514,19 +530,23 @@ pub(crate) fn answer(rest: &str, env: &NetEnv) -> Reply {
             } else {
                 "No Wi-Fi card is here now: the network is joined when one appears."
             };
-            store(env, &stored, format!("Stored: {name}, {with}.\n{next}"))
+            store(env, &stored, short.as_deref(), format!("Stored: {name}, {with}.\n{next}"))
         }
         Action::Forget(ssid) => {
-            let (mut stored, _) = Wifi::read(&env.wifi);
-            if !stored.forget(&ssid) {
-                return Reply::refusal(format!("No stored network is named {}. Nothing changed.", wifi::ssid_shown(&ssid)));
-            }
-            store(env, &stored, format!("Forgotten: {}. A card that is on it leaves it within a few seconds.", wifi::ssid_shown(&ssid)))
+            let (mut stored, short) = stored(env);
+            let name = wifi::ssid_shown(&ssid);
+            let done = match (stored.forget(&ssid), &short) {
+                (true, _) => format!("Forgotten: {name}. A card that is on it leaves it within a few seconds."),
+                (false, None) => return Reply::refusal(format!("No stored network is named {name}. Nothing changed.")),
+                // It may stand in what could not be read: a file without it is written.
+                (false, Some(_)) => format!("{name} is none of the networks that could be read, and those alone are stored from now on."),
+            };
+            store(env, &stored, short.as_deref(), done)
         }
         Action::Country(code) => {
-            let (mut stored, _) = Wifi::read(&env.wifi);
+            let (mut stored, short) = stored(env);
             stored.country = Some(code.clone());
-            store(env, &stored, format!("Stored: the regulatory domain is {code}. The supplicant reads it within a few seconds."))
+            store(env, &stored, short.as_deref(), format!("Stored: the regulatory domain is {code}. The supplicant reads it within a few seconds."))
         }
     }
 }
@@ -709,13 +729,40 @@ mod tests {
         rx
     }
 
+    /// The stored networks are kept as the other settings are when their
+    /// file cannot be read (`network::kept_aside`), with their mode.
+    #[cfg(unix)]
+    #[test]
+    fn networks_that_could_not_be_read_are_kept_beside_the_new_list() {
+        use std::os::unix::fs::PermissionsExt;
+        let (root, env) = machine("unread", false);
+        let kept = env.wifi.with_file_name("wifi.unread");
+        std::fs::create_dir_all(env.wifi.parent().unwrap()).unwrap();
+        for (command, said) in [("join Home --open", "Stored: Home,"), ("forget Home", "Home is none of the networks that could be read, and those alone are stored from now on."), ("country de", "Stored: the regulatory domain is DE.")] {
+            let _ = std::fs::remove_file(&env.wifi);
+            std::os::unix::fs::symlink("wifi", &env.wifi).unwrap();
+            assert!(answer("", &env).text.contains(&format!("the file {} could not be read (", env.wifi.display())));
+            let reply = answer(command, &env);
+            assert!(!reply.refused && reply.text.starts_with(said), "{command}: {}", reply.text);
+            assert!(reply.text.contains(&format!("The file from before is kept as {}: it could not be read (", kept.display())), "{command}: {}", reply.text);
+        }
+        assert!(!answer("join Home --open", &env).refused);
+        let was = std::fs::read_to_string(&env.wifi).unwrap() + "network=zz open\n";
+        std::fs::write(&env.wifi, &was).unwrap();
+        assert!(answer("forget Home", &env).text.contains("a line of it was not accepted"));
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), was);
+        assert_eq!(std::fs::metadata(&kept).unwrap().permissions().mode() & 0o777, 0o600, "as private as before");
+        assert!(Wifi::read(&env.wifi).unwrap().0.networks.is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn a_network_is_stored_with_its_passphrase_and_never_said_back() {
         let (root, env) = machine("store", true);
         let stored = answer("join Home Net --key correct horse battery", &env);
         assert_eq!(stored.text, "Stored: Home Net, with its passphrase.\nembrad has the supplicant read it within a few seconds; /network wifi shows whether the card is on it, and /network its address.");
         assert!(!stored.refused);
-        assert_eq!(Wifi::read(&env.wifi).0.networks, [net("Home Net", Some("correct horse battery"), false)]);
+        assert_eq!(Wifi::read(&env.wifi).unwrap().0.networks, [net("Home Net", Some("correct horse battery"), false)]);
         // The file is private, and the passphrase is not in it as typed.
         #[cfg(unix)]
         {
@@ -727,7 +774,7 @@ mod tests {
         assert_eq!(answer("country de", &env).text, "Stored: the regulatory domain is DE. The supplicant reads it within a few seconds.");
         // Joined again with another passphrase: replaced, and preferred.
         assert!(!answer("join Home Net --key another passphrase", &env).refused);
-        let (now, _) = Wifi::read(&env.wifi);
+        let (now, _) = Wifi::read(&env.wifi).unwrap();
         assert_eq!(now.networks, [net("guest", None, true), net("Home Net", Some("another passphrase"), false)]);
         assert_eq!(now.country.as_deref(), Some("DE"));
         // Taken away; a name that is not stored changes nothing.

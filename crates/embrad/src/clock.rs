@@ -713,6 +713,24 @@ pub fn targets(kernel: &Kernel, setting: &TimeSetting, leases: &[Lease]) -> Opti
     }
 }
 
+/// Whom the clock asks ([`targets`]), from the operator's settings as they
+/// stand; `Err` is why nobody is asked: the choice is not known, and it may
+/// be `off`. That is so of a file that cannot be read and of one whose line
+/// about the time says nothing that can be used. The kernel line's choice
+/// stands above both.
+pub fn whom_to_ask(kernel: &Kernel, settings: &std::path::Path, leases: &[embra_boot::net_lease::Lease]) -> Result<Option<Vec<Target>>, String> {
+    if *kernel != Kernel::Unset {
+        return Ok(targets(kernel, &TimeSetting::Default, leases));
+    }
+    match embra_boot::net_settings::read(settings) {
+        Err(e) => Err(format!("the network's settings could not be read ({e}), and they may name other servers or none")),
+        Ok((stored, refused)) => match refused.iter().find(|line| line.starts_with("time=")) {
+            Some(line) => Err(format!("a line of the network's settings was not accepted ({line}), and it may name other servers or none")),
+            None => Ok(targets(kernel, &stored.time, leases)),
+        },
+    }
+}
+
 /// Step 2. The time from a time server, applied to the clock and, when
 /// that was a second or more off, to the hardware clock. Each server of the
 /// list is asked in turn inside the boot's one wait; a lease's server is one
@@ -915,9 +933,12 @@ pub fn keep_checked(status: ClockStatus, kernel: Kernel, built: Option<i64>, net
             if !keeper.due(now, crate::net::events()) {
                 continue;
             }
-            let (settings, _) = embra_boot::net_settings::read(std::path::Path::new(embra_boot::net_settings::SETTINGS_PATH));
             let leases = embra_boot::net_lease::read();
-            let Some(targets) = targets(&kernel, &settings.time, &leases).filter(|list| !list.is_empty() && !leases.is_empty()) else {
+            let asked = whom_to_ask(&kernel, std::path::Path::new(embra_boot::net_settings::SETTINGS_PATH), &leases).unwrap_or_else(|why| {
+                warn!("clock: no time server is asked: {why}; the next look is in {} min", RETRY_AFTER.as_secs() / 60);
+                None
+            });
+            let Some(targets) = asked.filter(|list| !list.is_empty() && !leases.is_empty()) else {
                 // Nobody to ask, or no address to ask from: the network's
                 // return or other servers bring the next check.
                 keeper.wait(now);
@@ -978,6 +999,43 @@ mod tests {
         fn at(secs: i64) -> Fake {
             Fake { now: Cell::new(Timestamp { secs, nanos: 0 }), sets: RefCell::new(Vec::new()), slews: RefCell::new(Vec::new()), rtc_writes: RefCell::new(Vec::new()), rtc: Rtc::Written, refuses_set: false }
         }
+    }
+
+    /// Whom the operator lets the clock ask is read from the settings. A
+    /// file that cannot be read, or a line about the time that says nothing,
+    /// may stand for `off`: nobody is asked, with the reason. What the
+    /// kernel line says is asked all the same.
+    #[test]
+    fn settings_that_cannot_be_read_name_no_time_server() {
+        let path = std::env::temp_dir().join(format!("embrad-clock-settings-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let asked = |kernel: &Kernel| whom_to_ask(kernel, &path, &[]).map(|list| list.map(|list| list.into_iter().map(|t| t.host).collect::<Vec<_>>()));
+        let default = || Ok(Some(vec![DEFAULT_TIME_SERVER.to_string()]));
+        assert_eq!(asked(&Kernel::Unset), default(), "no file, no choice");
+        for (text, said) in [("time=off\n", Ok(None)), ("time=time.example\n", Ok(Some(vec!["time.example".to_string()]))), ("hostname=-\n", default())] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(asked(&Kernel::Unset), said, "{text}");
+        }
+        let on_the_line = Kernel::from(TimeServer::Named { host: "line.example", port: 123 });
+        for text in ["time=\u{fffd}ff\n", "time=o ff !\n"] {
+            std::fs::write(&path, text).unwrap();
+            assert!(asked(&Kernel::Unset).unwrap_err().starts_with("a line of the network's settings was not accepted (time="), "{text}");
+            assert_eq!(asked(&on_the_line), Ok(Some(vec!["line.example".to_string()])), "the kernel line's own");
+            assert_eq!(asked(&Kernel::Off), Ok(None));
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(asked(&Kernel::Unset).unwrap_err().starts_with("the network's settings could not be read ("));
+        assert_eq!(asked(&on_the_line), Ok(Some(vec!["line.example".to_string()])));
+        std::fs::remove_dir(&path).unwrap();
+        // The boot's request goes by it, and its reason keeps the request
+        // back; so do the keeper's checks.
+        let main = include_str!("main.rs");
+        let at = |text: &str| main.find(text).unwrap_or_else(|| panic!("{text}"));
+        let order = ["match clock::whom_to_ask(&kernel, ", "let missing = missing.or(unread.as_deref());", "clock::sync_at_boot_from(&clock::ThisMachine, targets.as_deref(), floored, built, missing)"].map(at);
+        assert!(order[0] < order[1] && order[1] < order[2], "{order:?}");
+        let keeper = include_str!("clock.rs").split("pub fn keep_checked(").nth(1).and_then(|rest| rest.split("\n}\n").next()).unwrap();
+        assert_eq!((keeper.matches("whom_to_ask(").count(), keeper.matches("targets(&").count()), (1, 0));
     }
 
     /// The boot's sync as the kernel line alone decides it: no setting of

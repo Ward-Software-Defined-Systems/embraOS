@@ -474,15 +474,16 @@ impl Keeper {
             Ok(Switch::On) => Swarm::On,
         };
         // A line of the network's settings that is not taken is the
-        // network's to say (its thread logs it); mDNS is off then.
-        let (network, _) = net_settings::read(&self.paths.network);
-        let mdns = if !network.mdns {
-            Mdns::Off
-        } else {
-            match names::local_name(network.hostname.as_deref(), names::ca_id(&self.paths.pki).as_deref()) {
+        // network's to say (its thread logs it). So is a file that cannot be
+        // read, which says nothing of mDNS: what it said before holds, and
+        // the service that runs goes on.
+        let mdns = match net_settings::read(&self.paths.network) {
+            Err(_) => self.followed.as_ref().map_or(Mdns::Off, |followed| followed.mdns.clone()),
+            Ok((network, _)) if !network.mdns => Mdns::Off,
+            Ok((network, _)) => match names::local_name(network.hostname.as_deref(), names::ca_id(&self.paths.pki).as_deref()) {
                 Some(name) => Mdns::On(name),
                 None => Mdns::Nameless,
-            }
+            },
         };
         Followed { swarm, mdns }
     }
@@ -490,7 +491,7 @@ impl Keeper {
     /// mDNS's record under `embra.swarm=0`: held off while its switch is
     /// on, and off otherwise, as for any machine that never switched it on.
     fn held_off(&self) -> mdns::Status {
-        if net_settings::read(&self.paths.network).0.mdns {
+        if net_settings::read(&self.paths.network).unwrap_or_default().0.mdns {
             mdns_record(mdns::State::Disabled, None, Some(MDNS_SWITCHED_OFF.to_string()))
         } else {
             mdns::Status::of(mdns::State::Off)
@@ -1742,6 +1743,13 @@ mod tests {
         keeper.tick().await;
         rig.started(3).await;
         assert_eq!(rig.args()[12..14], ["--mdns-name", "orrery.local"]);
+        // The settings cannot be read (a link that leads to itself): that is
+        // no change of a switch, and what runs goes on.
+        std::fs::remove_file(&rig.paths.network).unwrap();
+        std::os::unix::fs::symlink(rig.paths.network.file_name().unwrap(), &rig.paths.network).unwrap();
+        keeper.tick().await;
+        assert_eq!((rig.starts(), keeper.follow().local()), (3, Some("orrery.local")));
+        std::fs::remove_file(&rig.paths.network).unwrap();
         // mDNS off: the swarm's alone.
         rig.network(false, Some("orrery"));
         keeper.tick().await;

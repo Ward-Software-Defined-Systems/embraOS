@@ -106,7 +106,7 @@ fn this_machine() -> LeafNames {
 /// [`this_machine`], with the network's settings and the authority's
 /// directory (its key's fingerprint) where a test keeps them.
 fn this_machine_with(settings: &std::path::Path, pki: &std::path::Path) -> LeafNames {
-    let (settings, _) = embra_boot::net_settings::read(settings);
+    let (settings, _) = embra_boot::net_settings::read(settings).unwrap_or_default();
     let local = settings.mdns.then(|| names::local_name(settings.hostname.as_deref(), names::ca_id(pki).as_deref())).flatten();
     names::leaf_names(&CaSet::Unconstrained, names::hostname().as_deref(), local.as_deref(), &names::addresses())
 }

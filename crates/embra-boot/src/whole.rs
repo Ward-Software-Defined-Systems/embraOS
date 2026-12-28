@@ -53,6 +53,21 @@ pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
 }
 
+/// The file at `path` kept under a second name beside it (`<name>.unread`),
+/// in the place of one kept earlier: for a writer that could not read it, or
+/// not all of it, and is about to write a new one. It is a second name for
+/// the same file, so nothing of it is read, and `path` is there all the time.
+pub fn set_aside(path: &Path) -> io::Result<PathBuf> {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".unread");
+    let aside = path.with_file_name(name);
+    match std::fs::remove_file(&aside) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => std::fs::hard_link(path, &aside)?,
+    }
+    Ok(aside)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,6 +125,32 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "the seal\n", "a link at the record's place is replaced");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "sextant\n");
         assert!(!std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file that is about to be replaced is kept under a second name: its
+    /// bytes stand under it once the new file is there, and one kept earlier
+    /// makes room. A file that cannot be read is kept as well (here a link
+    /// that leads to itself).
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_is_replaced_is_kept_beside_the_new_one() {
+        let dir = dir("aside");
+        let (path, kept) = (dir.join("settings"), dir.join("settings.unread"));
+        assert!(set_aside(&path).is_err(), "there is nothing to keep");
+        for was in ["first", "second"] {
+            std::fs::write(&path, was).unwrap();
+            assert_eq!(set_aside(&path).unwrap(), kept);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), was, "it is in its place until the new one is");
+            write(&path, b"new").unwrap();
+            assert_eq!(std::fs::read_to_string(&kept).unwrap(), was);
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("settings", &path).unwrap();
+        set_aside(&path).unwrap();
+        write(&path, b"new").unwrap();
+        assert!(std::fs::symlink_metadata(&kept).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
