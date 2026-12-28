@@ -226,7 +226,10 @@ fn invitation_line(row: &wire::InvitationRow, invites_this_one: bool, cards: &[C
             shown(&row.code, 12),
             if row.name.is_empty() { String::new() } else { format!(" {}", shown(&row.name, 64)) }
         ),
-        wire::InviteStanding::Pairing => "is being paired: its operator compares the code".to_string(),
+        // This side knows that machine, or its operator answered: the code
+        // is shown all the same, for the operator there to compare.
+        wire::InviteStanding::Pairing if !row.code.is_empty() => format!("is being paired: its operator compares the code there with the one here, {}", shown(&row.code, 12)),
+        wire::InviteStanding::Pairing => "is being paired".to_string(),
         wire::InviteStanding::Paired => "is paired".to_string(),
         wire::InviteStanding::Proposed => "has the charter before it".to_string(),
         wire::InviteStanding::Accepted => "accepted".to_string(),
@@ -468,6 +471,8 @@ fn peers_text(deps: &Deps) -> String {
             }
             if peer.known {
                 words.push("paired with this one before".to_string());
+            } else if !peer.known_as.is_empty() {
+                words.push(format!("paired with this one before as {}: its code is compared again", shown(&peer.known_as, 64)));
             }
             text.push_str(&format!(
                 "\n- {}  {}  {}{}",
@@ -868,7 +873,7 @@ async fn step_out(planned: Planned, form: &str, deps: &Deps<'_>) -> Done {
             said(match (on, was == Some(switch)) {
                 (true, _) if kernel_line => "embraOS-Epoch-Swarm (experimental) is switched on in the settings, and off on the kernel line for this boot (embra.swarm=0): its service runs from a boot without that knob.",
                 (true, true) => "embraOS-Epoch-Swarm (experimental) is on already: /swarm shows where it stands.",
-                (true, false) => "embraOS-Epoch-Swarm (experimental) is switched on. Its service starts within a few seconds: other embraOS instances on the network can then find this one, and until you open it (/swarm open) or invite them (/swarm form) only a machine it was paired with before can invite it. /swarm shows where it stands.",
+                (true, false) => "embraOS-Epoch-Swarm (experimental) is switched on. Its service starts within a few seconds: other embraOS instances on the network can then find this one, and until you open it (/swarm open) or invite them (/swarm form) only a machine it was paired with before under the same name can invite it. /swarm shows where it stands.",
                 (false, true) => "embraOS-Epoch-Swarm (experimental) is off already.",
                 (false, false) if mdns => "embraOS-Epoch-Swarm (experimental) is switched off. Within a few seconds its links and its bus close, and nothing of the swarm listens on the network; its service goes on answering for mDNS, which is on (/network mdns off ends that).",
                 (false, false) => "embraOS-Epoch-Swarm (experimental) is switched off. Its service stops within a few seconds, and nothing of it listens on the network.",
@@ -1129,6 +1134,10 @@ mod tests {
         let peers = rig.run(&hub, "peers").await.text;
         assert!(peers.contains("\n- cirrus  0a0a0a0a  192.0.2.14  (runs build 0.37.0-phase2 ffffffffff: named for no epoch here; takes an invitation now)"), "{peers}");
         assert!(peers.contains("\n- boreas  07070707  192.0.2.11  (takes an invitation now)"), "a machine of this build is not marked: {peers}");
+        // One that was paired and calls itself something else now is no machine this one knows by that name.
+        hub.told(event(4, Change::Peer(wire::FoundPeer { known_as: "delos".into(), build: BUILD.into(), ..peer(11, "dione", 15) })));
+        let peers = rig.run(&hub, "peers").await.text;
+        assert!(peers.contains("\n- dione  0b0b0b0b  192.0.2.15  (takes an invitation now; paired with this one before as delos: its code is compared again)"), "{peers}");
 
         let held = embra_swarm::builds::held_apart(BUILD, "0.37.0-phase2 ffffffffff");
         let this = wire::ThisMachine { id: vec![1; 32], name: "atlas".into(), build: "0.37.0-phase2 ffffffffff".into(), not_taken_up: held.clone(), ..Default::default() };
@@ -1213,8 +1222,9 @@ mod tests {
         let on = rig.run(&hub, "on").await;
         assert!(!on.refused && on.text.starts_with("embraOS-Epoch-Swarm (experimental) is switched on. Its service starts within a few seconds"), "{}", on.text);
         // As the lobby takes an invitation: from a machine it was paired
-        // with at any time, from another only while its operator opened it.
-        assert!(on.text.contains("until you open it (/swarm open) or invite them (/swarm form) only a machine it was paired with before can invite it."), "{}", on.text);
+        // with, under its name, at any time, from another only while its
+        // operator opened it.
+        assert!(on.text.contains("until you open it (/swarm open) or invite them (/swarm form) only a machine it was paired with before under the same name can invite it."), "{}", on.text);
         assert_eq!(embra_boot::swarm::read_settings(&rig.paths.settings), Ok(embra_boot::swarm::Switch::On));
         assert_eq!(rig.run(&hub, "on").await.text, "embraOS-Epoch-Swarm (experimental) is on already: /swarm shows where it stands.");
         let off = rig.run(&hub, "off").await;
@@ -1680,6 +1690,11 @@ mod tests {
         // called by digits of it.
         hub.told(event(5, Change::Invitation(row(9, &"0a".repeat(32), "300300", true))));
         hub.told(event(6, Change::Invitation(row(10, "delta", "118204", true))));
+        // The side that is not asked shows its code too, for the operator at the other to compare.
+        hub.told(event(7, Change::Invitation(row(11, "eurus", "640031", false))));
+        let shown = rig.run(&hub, "").await.text;
+        assert!(shown.contains("
+- eurus at 192.0.2.11 is being paired: its operator compares the code there with the one here, 640031"), "{shown}");
         assert_eq!(rig.run(&hub, &format!("code confirm {}", "0a".repeat(32))).await.text, "Done.");
         assert_eq!(rig.run(&hub, &format!("code confirm {}", "0b".repeat(32))).await.text, format!("Not run: /swarm code. No code waits to be compared with {}.", "0b".repeat(32)));
         let sent: Vec<Control> = link.controls.lock().unwrap().iter().filter_map(|request| request.control.clone()).collect();

@@ -11,7 +11,7 @@
 //! every wait, the wall clock for what is shown and for a certificate's
 //! dates.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -47,14 +47,23 @@ use crate::{bus, trust};
 const MEMBER_QUIET: Duration = Duration::from_secs(20);
 const CALL_WITHIN: Duration = Duration::from_secs(4);
 const HANDSHAKE_WITHIN: Duration = Duration::from_secs(10);
-/// How many connections are in their handshake at once at most.
+/// How many connections are in their handshake at once at most, how many of
+/// one address, and how many of those places are kept for the machines this
+/// one has to do with (`Node::addresses_of_ours`): anyone who reaches the
+/// port holds the others by saying nothing.
 const HANDSHAKES: usize = 32;
+const HANDSHAKES_OF_ONE_ADDRESS: usize = 4;
+const HANDSHAKES_KEPT: usize = 8;
 /// How long a link to a machine that is no member lasts at most: the time
 /// an invitation is open for, and a minute.
 const CANDIDATE_LIFE: Duration = Duration::from_millis(PAIRING_WINDOW_MS + 60_000);
 /// How many machines that are no members are linked at once by their own
 /// call: four for each member an epoch can have.
 const CALLERS_AT_ONCE: usize = 4 * embra_swarm::MAX_MEMBERS;
+/// How many of those places are kept for the machines this one has to do
+/// with: a member that hands a charter over calls so, and one that inherits
+/// an invitation.
+const CALLERS_KEPT: usize = embra_swarm::MAX_MEMBERS;
 /// And how many of them from one address: a call, its retry, and the two
 /// a machine that hands a charter over makes beside them.
 pub(crate) const CALLERS_OF_ONE_ADDRESS: usize = 4;
@@ -377,6 +386,9 @@ struct Driver {
     hello: Option<BrainHello>,
     node: Option<Node>,
     links: HashMap<LinkId, Up>,
+    /// The addresses of the machines this one has to do with, as the last
+    /// tick found them: the port's listener goes by them.
+    ours: Arc<std::sync::RwLock<BTreeSet<Vec<u8>>>>,
     next_link: LinkId,
     calling: HashSet<(bool, u64)>,
     bus: mpsc::Sender<Vec<u8>>,
@@ -410,11 +422,50 @@ const LEDGER_TOLD_EVERY: Duration = Duration::from_secs(1);
 
 /// Whether one more machine that is no member is linked by its own call
 /// from `caller`, beside the `callers` that are: fewer than
-/// [`CALLERS_AT_ONCE`] in all, and fewer than [`CALLERS_OF_ONE_ADDRESS`]
+/// [`CALLERS_AT_ONCE`] in all, the last [`CALLERS_KEPT`] for a machine this
+/// one has to do with (`ours`), and fewer than [`CALLERS_OF_ONE_ADDRESS`]
 /// from that address.
-fn room_for_a_caller<'a>(callers: impl Iterator<Item = &'a [u8]>, caller: &[u8]) -> bool {
+fn room_for_a_caller<'a>(callers: impl Iterator<Item = &'a [u8]>, caller: &[u8], ours: bool) -> bool {
     let (all, here) = callers.fold((0, 0), |(all, here), other| (all + 1, here + usize::from(other == caller)));
-    all < CALLERS_AT_ONCE && here < CALLERS_OF_ONE_ADDRESS
+    all < CALLERS_AT_ONCE - if ours { 0 } else { CALLERS_KEPT } && here < CALLERS_OF_ONE_ADDRESS
+}
+
+/// Whether one more connection is taken into its handshake while `free` of
+/// the [`HANDSHAKES`] places are, and `here` of its address are in theirs:
+/// the last [`HANDSHAKES_KEPT`] are for a machine this one has to do with.
+fn room_for_a_handshake(free: usize, here: usize, ours: bool) -> bool {
+    here < HANDSHAKES_OF_ONE_ADDRESS && free > if ours { 0 } else { HANDSHAKES_KEPT }
+}
+
+/// The connections that are in their handshake, by address.
+type Shaking = Arc<std::sync::Mutex<HashMap<Vec<u8>, usize>>>;
+
+/// One of them: it is counted until this goes.
+struct Shakes {
+    of: Shaking,
+    ip: Vec<u8>,
+}
+
+impl Shakes {
+    fn hands(of: &Shaking, ip: Vec<u8>) -> Self {
+        if let Ok(mut held) = of.lock() {
+            *held.entry(ip.clone()).or_default() += 1;
+        }
+        Self { of: of.clone(), ip }
+    }
+}
+
+impl Drop for Shakes {
+    fn drop(&mut self) {
+        if let Ok(mut held) = self.of.lock()
+            && let Some(count) = held.get_mut(&self.ip)
+        {
+            *count -= 1;
+            if *count == 0 {
+                held.remove(&self.ip);
+            }
+        }
+    }
 }
 
 fn call_key(to: DialTo) -> (bool, u64) {
@@ -897,6 +948,8 @@ impl Driver {
         let (Some(listener), Some(tls)) = (self.listener.take(), self.tls.clone()) else { return };
         let inputs = self.inputs.clone();
         let bind = self.config.link_bind;
+        let ours = self.ours.clone();
+        let shaking = Shaking::default();
         tokio::spawn(async move {
             let handshakes = Arc::new(tokio::sync::Semaphore::new(HANDSHAKES));
             loop {
@@ -908,11 +961,19 @@ impl Driver {
                     tracing::debug!(%from, "a caller on an IPv6 address that is not the link's own is closed");
                     continue;
                 }
-                // More callers than this at once are not waited for.
+                // More callers than this at once are not waited for. No other
+                // task takes a place, so one that is free now stays free.
+                let ip = endpoint_of(from).ip;
+                let is_ours = ours.read().is_ok_and(|ours| ours.contains(&ip));
+                let here = shaking.lock().map_or(0, |held| held.get(&ip).copied().unwrap_or(0));
+                if !room_for_a_handshake(handshakes.available_permits(), here, is_ours) {
+                    continue;
+                }
                 let Ok(permit) = handshakes.clone().try_acquire_owned() else { continue };
+                let shakes = Shakes::hands(&shaking, ip);
                 let (tls, inputs) = (tls.clone(), inputs.clone());
                 tokio::spawn(async move {
-                    let _permit = permit;
+                    let _held = (permit, shakes);
                     let _ = tcp.set_nodelay(true);
                     match tokio::time::timeout(HANDSHAKE_WITHIN, tls.accept(tcp, wall_ms() / 1000)).await {
                         Ok(Ok((stream, peer))) => {
@@ -962,7 +1023,7 @@ impl Driver {
         // caller held every descriptor of the service for good.
         let caller = (member.is_none() && !mine).then(|| from.ip.clone());
         if let Some(caller) = &caller
-            && !room_for_a_caller(self.links.values().filter_map(|up| up.caller.as_deref()), caller)
+            && !room_for_a_caller(self.links.values().filter_map(|up| up.caller.as_deref()), caller, self.ours.read().is_ok_and(|ours| ours.contains(caller)))
         {
             tracing::debug!("a caller that is no member is not taken: too many are here");
             return;
@@ -1170,6 +1231,12 @@ impl Driver {
     /// good at the time a clock that was set shows ([`stops_for`]).
     fn tick(&mut self) -> bool {
         self.with_node(|node, now, wall, outs| node.tick(now, wall, outs));
+        let ours = self.node.as_ref().map(Node::addresses_of_ours).unwrap_or_default();
+        if let Ok(mut held) = self.ours.write()
+            && *held != ours
+        {
+            *held = ours;
+        }
         self.tell_the_ledger_its_epoch();
         if self.brain_gone.is_some_and(|since| since.elapsed() >= Duration::from_millis(AWAY_AFTER_MS)) {
             self.brain_gone = None;
@@ -1368,6 +1435,7 @@ pub async fn run(sources: Sources) -> anyhow::Result<()> {
         hello: None,
         node: None,
         links: HashMap::new(),
+        ours: Arc::default(),
         next_link: 1,
         calling: HashSet::new(),
         bus: bus_send,
@@ -1568,7 +1636,8 @@ mod tests {
     fn callers_that_are_no_members_are_bounded_from_one_address_and_in_all() {
         let address = |n: usize| vec![192, 0, 2, n as u8];
         let from = |addresses: &[usize]| addresses.iter().map(|n| address(*n)).collect::<Vec<_>>();
-        let room = |linked: &[Vec<u8>], caller: usize| room_for_a_caller(linked.iter().map(Vec::as_slice), &address(caller));
+        let room = |linked: &[Vec<u8>], caller: usize| room_for_a_caller(linked.iter().map(Vec::as_slice), &address(caller), true);
+        let strangers = |linked: &[Vec<u8>], caller: usize| room_for_a_caller(linked.iter().map(Vec::as_slice), &address(caller), false);
         assert!(room(&[], 1));
         let of_one = from(&[1; CALLERS_OF_ONE_ADDRESS - 1]);
         assert!(room(&of_one, 1), "one fewer than an address may have");
@@ -1579,6 +1648,33 @@ mod tests {
         let spread: Vec<usize> = (0..CALLERS_AT_ONCE).map(|n| 10 + n / (CALLERS_OF_ONE_ADDRESS - 1)).collect();
         assert!(room(&from(&spread[..CALLERS_AT_ONCE - 1]), 200), "one fewer than there may be in all");
         assert!(!room(&from(&spread), 200), "as many as there may be in all, and a new address");
+        // The last of them are for a machine this one has to do with.
+        let taken = from(&spread[..CALLERS_AT_ONCE - CALLERS_KEPT]);
+        assert!(strangers(&taken[1..], 200) && !strangers(&taken, 200) && room(&taken, 200));
+        assert!(!strangers(&from(&[1; CALLERS_OF_ONE_ADDRESS]), 1) && strangers(&[], 1));
+    }
+
+    /// Silent callers hold no more places of the handshakes than the ones
+    /// that are not kept for the machines this one calls.
+    #[test]
+    fn the_last_handshakes_are_kept_for_the_machines_this_one_has_to_do_with() {
+        assert!(room_for_a_handshake(HANDSHAKES, 0, false) && room_for_a_handshake(HANDSHAKES_KEPT + 1, 0, false));
+        assert!(!room_for_a_handshake(HANDSHAKES_KEPT, 0, false) && room_for_a_handshake(HANDSHAKES_KEPT, 0, true));
+        assert!(room_for_a_handshake(1, 0, true) && !room_for_a_handshake(0, 0, true));
+        const { assert!(HANDSHAKES_KEPT < HANDSHAKES && CALLERS_KEPT < CALLERS_AT_ONCE) };
+        // One address holds a few of them, whosever it is.
+        for ours in [true, false] {
+            assert!(room_for_a_handshake(HANDSHAKES, HANDSHAKES_OF_ONE_ADDRESS - 1, ours) && !room_for_a_handshake(HANDSHAKES, HANDSHAKES_OF_ONE_ADDRESS, ours));
+        }
+        // It is counted for as long as its handshake runs.
+        let shaking = Shaking::default();
+        let count = |ip: &[u8]| shaking.lock().unwrap().get(ip).copied();
+        let (one, two) = (Shakes::hands(&shaking, vec![1; 4]), Shakes::hands(&shaking, vec![1; 4]));
+        assert_eq!((count(&[1; 4]), count(&[2; 4])), (Some(2), None));
+        drop(one);
+        assert_eq!(count(&[1; 4]), Some(1));
+        drop(two);
+        assert!(shaking.lock().unwrap().is_empty());
     }
 
     fn form_of(invite: Vec<Whom>) -> ControlRequest {

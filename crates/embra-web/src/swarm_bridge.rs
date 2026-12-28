@@ -552,8 +552,8 @@ pub(crate) mod tests {
                 not_taken_up: String::new(),
             }),
             peers: vec![
-                wire::FoundPeer { id: vec![0xd4; 32], name: "Delta".into(), reach: v4([192, 0, 2, 114], 3347), release: "0.33.0".into(), open: true, busy: false, known: false, seen_ms: 1_784_505_599_500, build: "0.36.0-phase2 0a1b2c3d4e".into(), other_build: false },
-                wire::FoundPeer { id: vec![0xe5; 32], name: "Echo".into(), reach: v4([192, 0, 2, 115], 3347), release: "0.33.0".into(), open: true, busy: false, known: true, seen_ms: 1_784_505_599_400, build: "0.37.0-phase2 ffffffffff".into(), other_build: true },
+                wire::FoundPeer { id: vec![0xd4; 32], name: "Delta".into(), reach: v4([192, 0, 2, 114], 3347), release: "0.33.0".into(), open: true, busy: false, known: false, seen_ms: 1_784_505_599_500, build: "0.36.0-phase2 0a1b2c3d4e".into(), other_build: false, known_as: String::new() },
+                wire::FoundPeer { id: vec![0xe5; 32], name: "Echo".into(), reach: v4([192, 0, 2, 115], 3347), release: "0.33.0".into(), open: true, busy: false, known: true, seen_ms: 1_784_505_599_400, build: "0.37.0-phase2 ffffffffff".into(), other_build: true, known_as: String::new() },
             ],
             epoch: Some(wire::EpochInfo {
                 id: charter.epoch_id.clone(),

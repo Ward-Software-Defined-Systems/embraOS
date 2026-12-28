@@ -632,10 +632,11 @@ message FoundPeer {
   string release = 4;
   bool open = 5;
   bool busy = 6;                // it is in an epoch
-  bool known = 7;               // paired with this machine before
+  bool known = 7;               // paired with this machine before, under the name it says now
   uint64 seen_ms = 8;           // this machine's clock
   string build = 9;             // the build its beacon says it runs; empty from a release before builds were compared
   bool other_build = 10;        // that build is not this machine's: it is named for no epoch formed here
+  string known_as = 11;         // the name it was paired under, where it says another now: its code is compared again
 }
 
 message EpochInfo {

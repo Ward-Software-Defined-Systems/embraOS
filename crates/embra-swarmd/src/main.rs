@@ -1378,6 +1378,27 @@ mod tests {
         assert_eq!((health.service_name.as_str(), health.details.get("phase").map(String::as_str)), ("embra-swarmd", Some("running")));
     }
 
+    /// One address has a few handshakes at the links' port at once: a further
+    /// caller from it is closed as it comes, and the few when their time is
+    /// over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn silent_callers_of_one_address_are_closed_past_a_few() {
+        use tokio::io::AsyncReadExt as _;
+        let machine = Machine::start("silent", "Embra", &Ca::new("Embra")).await;
+        let mut calls = tokio::task::JoinSet::new();
+        for _ in 0..10 {
+            let mut call = tokio::net::TcpStream::connect(("127.0.0.1", machine.link_port)).await.unwrap();
+            calls.spawn(async move {
+                let _ = call.read(&mut [0u8; 1]).await;
+                std::time::Instant::now()
+            });
+        }
+        let mut closed = calls.join_all().await;
+        closed.sort();
+        let kept = closed[6] - closed[5];
+        assert!(kept > Duration::from_secs(2), "six are closed at once, and four {kept:?} later");
+    }
+
     /// A service that is stopped and started again is in its epoch from
     /// its store, links to the members again, and hands its brain what it
     /// had not acknowledged.

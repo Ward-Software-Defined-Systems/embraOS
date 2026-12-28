@@ -318,6 +318,10 @@ pub struct Node {
     beacons: Beacons,
     /// Where each machine was reached, the last place first.
     reach: BTreeMap<KeyFp, Vec<Endpoint>>,
+    /// The addresses at which a machine this one has to do with showed its
+    /// key on a link since this start, the last first
+    /// ([`Self::addresses_of_ours`]).
+    shown_at: BTreeMap<KeyFp, Vec<Vec<u8>>>,
     reach_kept: Vec<PeerEndpoints>,
     run: Option<Box<Run>>,
     links: BTreeMap<LinkId, Linked>,
@@ -449,6 +453,7 @@ impl Node {
             lobby,
             beacons: Beacons::default(),
             reach: BTreeMap::new(),
+            shown_at: BTreeMap::new(),
             reach_kept: Vec::new(),
             run: None,
             links: BTreeMap::new(),
@@ -761,15 +766,7 @@ impl Node {
             let tag = self.run.as_ref().map(|run| run.member.epoch().tag().to_vec()).unwrap_or_default();
             out.push(Do::Datagram(Beacons::datagram(&self.machine, &self.me, self.start, &self.bus, now, &tag, self.lobby.is_open(now))));
             for fp in self.beacons.expire(now) {
-                // Where it was heard goes with it, unless this machine
-                // still calls it: a member of its epoch, or a machine it is
-                // paired with. A place was kept for every key a beacon ever
-                // named, for as long as the service ran.
-                let member = self.run.as_ref().is_some_and(|run| run.fps.contains(&fp));
-                if !member && !self.lobby.knows(&fp) {
-                    self.reach.remove(&fp);
-                }
-                self.watch(wall_ms, Change::PeerGone(fp.0.to_vec()), out);
+                self.listed_no_longer(&fp, wall_ms, out);
             }
         }
         if self.run.is_some() {
@@ -786,6 +783,45 @@ impl Node {
             self.lobby_did(outs, now, wall_ms, out);
         }
         self.tell(now, wall_ms, out);
+    }
+
+    /// Whether this machine calls that one: a member of its epoch, or a
+    /// machine it is paired with.
+    fn is_ours(&self, fp: &KeyFp) -> bool {
+        self.lobby.knows(fp) || self.run.as_ref().is_some_and(|run| run.fps.contains(fp))
+    }
+
+    /// A machine heard on the bus is listed no longer. Where it was heard
+    /// goes with it, unless this machine still calls it. A place was kept
+    /// for every key a beacon ever named, for as long as the service ran.
+    fn listed_no_longer(&mut self, fp: &KeyFp, wall_ms: u64, out: &mut Vec<Do>) {
+        if !self.is_ours(fp) {
+            self.reach.remove(fp);
+        }
+        self.watch(wall_ms, Change::PeerGone(fp.0.to_vec()), out);
+    }
+
+    /// A link under a machine's own key came up with `ip`.
+    fn showed_its_key(&mut self, fp: &KeyFp, ip: &[u8]) {
+        if !self.is_ours(fp) {
+            return;
+        }
+        let places = self.shown_at.entry(*fp).or_default();
+        places.retain(|held| held != ip);
+        places.insert(0, ip.to_vec());
+        places.truncate(REACH_MAX);
+    }
+
+    /// The addresses of the machines this one has to do with: where a link
+    /// under the key of a member in effect, or of a machine it is paired
+    /// with, came up since this start, and the ones of what is being formed.
+    /// The service keeps places at the links' port for their calls. A beacon
+    /// is not asked: it names a key and shows none.
+    pub fn addresses_of_ours(&self) -> BTreeSet<Vec<u8>> {
+        let view = self.run.as_ref().map(|run| (run, run.member.state().current()));
+        let in_effect = |fp: &KeyFp| view.as_ref().is_some_and(|(run, view)| run.fps.iter().position(|other| other == fp).is_some_and(|member| view.is_member(member)));
+        let shown = self.shown_at.iter().filter(|(fp, _)| self.lobby.knows(fp) || in_effect(fp)).flat_map(|(_, places)| places.iter().cloned());
+        shown.chain(self.lobby.addresses().map(<[u8]>::to_vec)).collect()
     }
 
     /// A machine that accepted is handed the sealed charter until it is
@@ -850,7 +886,11 @@ impl Node {
     pub fn datagram(&mut self, now: Time, wall_ms: u64, from: &Endpoint, bytes: &[u8], out: &mut Vec<Do>) {
         match wire::read(bytes) {
             Ok(Datagram::Beacon(signed)) => {
-                let heard = self.beacons.take(now, &self.me, from, signed);
+                let ours = |fp: &KeyFp| self.lobby.knows(fp) || self.run.as_ref().is_some_and(|run| run.fps.contains(fp));
+                let heard = self.beacons.take(now, &self.me, from, signed, &ours);
+                if let Some(gone) = heard.gone {
+                    self.listed_no_longer(&gone, wall_ms, out);
+                }
                 if let Some((fp, place)) = heard.also {
                     self.reached_too(&fp, place);
                 }
@@ -858,12 +898,13 @@ impl Node {
                     self.reached(&found.fp, found.reach.clone());
                     let peer = FoundPeer {
                         id: found.fp.0.to_vec(),
-                        name: found.name,
+                        name: found.name.clone(),
                         reach: Some(found.reach),
                         release: found.release,
                         open: found.open,
                         busy: found.busy,
-                        known: self.lobby.knows(&found.fp),
+                        known: self.lobby.knows_as(&found.fp, &found.name),
+                        known_as: self.lobby.known_as_another(&found.fp, &found.name).unwrap_or_default().to_string(),
                         seen_ms: wall_ms,
                         other_build: self.other_build(&found.build),
                         build: found.build,
@@ -899,6 +940,7 @@ impl Node {
         // Where it was reached: the connection's address, with the port it
         // listens on when one is known.
         if let Some(fp) = fps.get(member).copied() {
+            self.showed_its_key(&fp, &from.ip);
             let port = self.reach.get(&fp).and_then(|places| places.first()).map(|place| place.port);
             if let Some(port) = port {
                 self.reached(&fp, Endpoint { ip: from.ip.clone(), scope: from.scope, port });
@@ -924,6 +966,10 @@ impl Node {
     /// A candidate link is up: TLS showed the other end's certificate and
     /// its CA's.
     pub fn candidate_link_up(&mut self, now: Time, wall_ms: u64, link: LinkId, shown: Shown, dialled: Option<u64>, out: &mut Vec<Do>) {
+        let fp = self.parts.trust.key_fp(&shown.ca_certificate).filter(|_| self.parts.trust.chains(&shown.leaf, &shown.ca_certificate, wall_ms / 1000));
+        if let Some(fp) = fp {
+            self.showed_its_key(&fp, &shown.from.ip);
+        }
         if self.run.is_none() {
             self.links.insert(link, Linked::Candidate);
             let mut outs = Vec::new();
@@ -934,7 +980,6 @@ impl Node {
         }
         // In an epoch a candidate link is for one thing: a machine that
         // accepted is handed the sealed charter.
-        let fp = self.parts.trust.key_fp(&shown.ca_certificate).filter(|_| self.parts.trust.chains(&shown.leaf, &shown.ca_certificate, wall_ms / 1000));
         let (Some(fp), Some(run)) = (fp, &mut self.run) else {
             out.push(Do::LinkClose { link, reason: "its certificate does not hold together".to_string() });
             return;
@@ -1057,7 +1102,12 @@ impl Node {
             }
             Some(Linked::Handing(fp)) => {
                 let fp = *fp;
-                let Some(link_frame::Frame::PairHello(hello)) = &frame.frame else { return };
+                // Such a caller greets, and has nothing else to say here.
+                let Some(link_frame::Frame::PairHello(hello)) = &frame.frame else {
+                    out.push(Do::LinkClose { link, reason: "a caller greets first".to_string() });
+                    self.links.remove(&link);
+                    return;
+                };
                 let Some(run) = &self.run else { return };
                 let sealed = run.member.sealed();
                 // The sealed charter is for a member of this epoch that
@@ -1133,6 +1183,9 @@ impl Node {
                     self.watch(wall_ms, Change::Invitation(row_of(&row)), out);
                 }
                 LobbyOut::Event(LobbyEvent::Paired { fp, name, ca_certificate }) => {
+                    if let Some(reach) = self.lobby.reach_of(&fp).cloned() {
+                        self.showed_its_key(&fp, &reach.ip);
+                    }
                     self.watch(wall_ms, Change::Paired(PairedMachine { id: fp.0.to_vec(), name, ca_certificate }), out);
                 }
                 LobbyOut::Event(LobbyEvent::Charter { charter, member, leads }) => {
@@ -1899,7 +1952,8 @@ impl Node {
                 release: found.release.clone(),
                 open: found.open,
                 busy: found.busy,
-                known: self.lobby.knows(&found.fp),
+                known: self.lobby.knows_as(&found.fp, &found.name),
+                known_as: self.lobby.known_as_another(&found.fp, &found.name).unwrap_or_default().to_string(),
                 seen_ms: wall_ms.saturating_sub(now.since(found.seen)),
                 build: found.build.clone(),
                 other_build: self.other_build(&found.build),
@@ -2911,6 +2965,44 @@ mod tests {
         town.run(20_000);
         assert!(town.snapshot(0).epoch.unwrap().paused, "the pause holds once a majority holds it");
         assert_eq!(line(&town).refused, refused, "the line keeps its sentence");
+    }
+
+    /// In an epoch a caller that is no member greets, or is closed. And the
+    /// places the service keeps are for the machines this one calls: its
+    /// members, the ones it was paired with, the ones it invites; a machine
+    /// that is only heard has none.
+    #[test]
+    fn a_caller_that_does_not_greet_is_closed_in_an_epoch_too_and_a_stranger_has_no_place_kept() {
+        let mut town = Town::formed_among(3, 2);
+        town.run(BEACON_EVERY_MS);
+        let link = town.next_link;
+        town.next_link += 1;
+        town.links.insert(link, (2, 1, false));
+        let shown = Shown { leaf: fake::leaf(NAMES[2], town.starts[2]), ca_certificate: fake::ca(NAMES[2]), exporter: vec![9; 32], from: reach_of(2) };
+        let (now, wall) = (Time(town.now), town.wall());
+        let mut outs = Vec::new();
+        let node = town.nodes[1].as_mut().unwrap();
+        node.candidate_link_up(now, wall, link, shown, None, &mut outs);
+        assert!(!outs.iter().any(|out| matches!(out, Do::LinkClose { .. })));
+        node.link_frame(now, wall, link, frame_of(link_frame::Frame::Pulse(crate::proto::Signed::default())), &mut outs);
+        assert!(outs.iter().any(|out| matches!(out, Do::LinkClose { link: closed, .. } if *closed == link)), "{outs:?}");
+
+        assert!(town.node(1).beacons.get(&town.node(2).me()).is_some(), "the third machine is heard");
+        assert_eq!(town.node(1).addresses_of_ours(), BTreeSet::from([reach_of(0).ip]), "and the first alone is a member");
+        assert!(town.node(2).addresses_of_ours().is_empty());
+
+        // A beacon names a key and shows none: one in a member's name, from
+        // another place, is where that machine is called too, and no place
+        // is kept for who calls from there.
+        let (member, bus) = (town.node(0).machine.clone(), BusKey::from_seed(&[77; 32]));
+        let beacon = Beacons::datagram(&member, &town.node(0).me(), StartId(4_242), &bus, Time(town.now), &[], false);
+        let elsewhere = Endpoint { ip: vec![192, 0, 2, 200], ..reach_of(0) };
+        let mut outs = Vec::new();
+        let (now, wall) = (Time(town.now), town.wall());
+        town.nodes[1].as_mut().unwrap().datagram(now, wall, &elsewhere, &beacon, &mut outs);
+        let member = town.node(0).me();
+        assert!(town.node(1).reach[&member].iter().any(|place| place.ip == elsewhere.ip));
+        assert_eq!(town.node(1).addresses_of_ours(), BTreeSet::from([reach_of(0).ip]));
     }
 
     /// The words an operator declines an invitation with reach the
@@ -4170,6 +4262,10 @@ mod tests {
         town.control(0, Control::Form(FormEpoch { name: "second".into(), goal: "Again.".into(), bound: 6, frame: None, invite })).unwrap();
         // What is being formed goes on as it began, whatever the brain says meanwhile.
         assert_eq!(town.snapshot(1).invitations.len(), 1, "the invitation is before it");
+        // The machine that knows it under its earlier name asks its operator to compare the code, and both show it.
+        let (there, here) = (town.snapshot(0).invitations[0].clone(), town.snapshot(1).invitations[0].clone());
+        assert!(there.asks_code && !here.asks_code && there.code.len() == 6 && there.code == here.code, "{there:?} {here:?}");
+        town.control(0, Control::Confirm(crate::proto::ConfirmCode { peer: there.peer, same: true })).unwrap();
         town.nodes[1].as_mut().unwrap().brain_is("Aspen-3".into(), vec![43; 32]);
         town.run(1_000);
         assert_eq!((town.node(1).machine.instance.as_str(), &town.node(1).machine.soul_sha256), ("Aspen-2", &vec![42; 32]), "it answers under the name it was invited by");

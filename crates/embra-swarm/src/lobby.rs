@@ -120,6 +120,8 @@ pub struct Found {
 pub struct Heard {
     pub news: Option<Found>,
     pub also: Option<(KeyFp, Endpoint)>,
+    /// The machine that is listed no longer, to make room for this one.
+    pub gone: Option<KeyFp>,
 }
 
 /// Two places are one when their address and port are: the scope says only
@@ -186,11 +188,16 @@ impl Beacons {
     /// (see [`rank`]), and otherwise only once the shown one has not been
     /// heard for [`SHOWN_WHILE_HEARD_MS`]. A copy of a beacon taken already
     /// says nothing new and can still be heard at a better place.
-    pub fn take(&mut self, now: Time, me: &KeyFp, from: &Endpoint, signed: &[u8]) -> Heard {
-        self.take_one(now, me, from, signed).unwrap_or_default()
+    ///
+    /// `ours` says which machines this one has to do with (it is paired with
+    /// them, or in an epoch with them). A beacon is signed by a key it
+    /// carries itself, so anyone on the network fills the list with machines
+    /// that are not there: one of ours takes the place of one that is not.
+    pub fn take(&mut self, now: Time, me: &KeyFp, from: &Endpoint, signed: &[u8], ours: &dyn Fn(&KeyFp) -> bool) -> Heard {
+        self.take_one(now, me, from, signed, ours).unwrap_or_default()
     }
 
-    fn take_one(&mut self, now: Time, me: &KeyFp, from: &Endpoint, signed: &[u8]) -> Option<Heard> {
+    fn take_one(&mut self, now: Time, me: &KeyFp, from: &Endpoint, signed: &[u8], ours: &dyn Fn(&KeyFp) -> bool) -> Option<Heard> {
         let signed = Signed::decode(signed).ok()?;
         let beacon = Beacon::decode(signed.body.as_slice()).ok()?;
         let fp = KeyFp::from_slice(&beacon.ca_key_sha256)?;
@@ -207,9 +214,13 @@ impl Beacons {
         if held.is_some_and(|held| held.start == beacon.start_id && beacon.session_ms < held.session_ms) {
             return None;
         }
-        if held.is_none() && self.found.len() >= FOUND_MAX {
-            return None;
-        }
+        let gone = if held.is_none() && self.found.len() >= FOUND_MAX {
+            // The one heard longest ago gives way.
+            let gives_way = self.found.values().filter(|found| ours(&fp) && !ours(&found.fp)).min_by_key(|found| found.seen).map(|found| found.fp);
+            Some(gives_way?)
+        } else {
+            None
+        };
         // Where it is shown, and since when it was heard there.
         let (reach, heard, also) = match held {
             Some(held) if held.reach == place => (place, now, None),
@@ -232,8 +243,11 @@ impl Beacons {
         let news = held.is_none_or(|held| {
             (&held.name, &held.reach, &held.release, &held.build, held.open, held.busy) != (&found.name, &found.reach, &found.release, &found.build, found.open, found.busy)
         });
+        if let Some(gone) = &gone {
+            self.found.remove(gone);
+        }
         self.found.insert(fp, found.clone());
-        Some(Heard { news: news.then_some(found), also })
+        Some(Heard { news: news.then_some(found), also, gone })
     }
 
     /// The machines that were not heard for a while: they are listed no
@@ -675,6 +689,40 @@ impl Lobby {
 
     pub fn knows(&self, fp: &KeyFp) -> bool {
         self.known.contains_key(fp)
+    }
+
+    /// Whether this machine was paired with that one under the name it says
+    /// now. One that says another is asked for its code again, as a machine
+    /// that is not known: the name is what its operator goes by, and any
+    /// machine that was paired once could take another's. The name it was
+    /// paired under stays until the two operators compared a code again.
+    pub fn knows_as(&self, fp: &KeyFp, name: &str) -> bool {
+        self.known.get(fp).is_some_and(|known| known.name == name)
+    }
+
+    /// The name a machine was paired under, where it says another now.
+    pub fn known_as_another(&self, fp: &KeyFp, name: &str) -> Option<&str> {
+        self.known.get(fp).map(|known| known.name.as_str()).filter(|known| *known != name)
+    }
+
+    /// Whether the machine of a pairing on `link` is known under the name it
+    /// greeted with.
+    fn knows_who_greeted(&mut self, link: LinkId, fp: &KeyFp) -> bool {
+        let name = self.relation_of_link(link).and_then(|relation| relation.identity.as_ref()).map(|identity| identity.instance.clone());
+        name.is_some_and(|name| self.knows_as(fp, &name))
+    }
+
+    /// Where a machine of what is being formed is reached.
+    pub fn reach_of(&self, fp: &KeyFp) -> Option<&Endpoint> {
+        let relations = self.draft.iter().flat_map(|draft| draft.invited.iter()).chain(self.invited.iter().map(|invited| &invited.inviter));
+        relations.into_iter().find(|relation| relation.fp.as_ref() == Some(fp)).and_then(|relation| relation.reach.as_ref())
+    }
+
+    /// The addresses this machine calls, or is called from, for what is
+    /// being formed.
+    pub fn addresses(&self) -> impl Iterator<Item = &[u8]> {
+        let relations = self.draft.iter().flat_map(|draft| draft.invited.iter()).chain(self.invited.iter().map(|invited| &invited.inviter));
+        relations.filter_map(|relation| relation.reach.as_ref()).map(|reach| reach.ip.as_slice())
     }
 
     /// The machines this one was paired with, each by its id.
@@ -1267,10 +1315,19 @@ impl Lobby {
     pub fn link_frame(&mut self, now: Time, wall_ms: u64, link: LinkId, frame: LinkFrame, out: &mut Vec<LobbyOut>) {
         let Some(candidate) = self.links.get(&link) else { return };
         let (fp, exporter) = (candidate.fp, candidate.exporter.clone());
+        // A caller greets first, and a link nobody greeted on is for nothing
+        // else: one that says another thing is closed, and holds none of the
+        // places callers have. A sealed charter alone comes bare.
+        let first = matches!(frame.frame, Some(link_frame::Frame::PairHello(_) | link_frame::Frame::SealedCharter(_) | link_frame::Frame::Bye(_)));
+        if !first && self.relation_of_link(link).is_none() {
+            bye(link, "a caller greets first", out);
+            self.links.remove(&link);
+            return;
+        }
         match frame.frame {
             Some(link_frame::Frame::PairHello(hello)) => self.greeted(now, link, hello, out),
             Some(link_frame::Frame::PairCommit(commit)) => {
-                let stranger = !self.knows(&fp);
+                let stranger = !self.knows_who_greeted(link, &fp);
                 let Some(invited) = &mut self.invited else { return };
                 if invited.inviter.link != Some(link) || !matches!(invited.inviter.pair, Pair::New) {
                     return;
@@ -1307,7 +1364,7 @@ impl Lobby {
             }
             Some(link_frame::Frame::PairNonce(nonce)) => {
                 let me = self.me;
-                let knows = self.knows(&fp);
+                let knows = self.knows_who_greeted(link, &fp);
                 let Some(relation) = self.relation_of_link(link) else { return };
                 let Pair::Committed(_) = &relation.pair else { return };
                 let Pair::Committed(inviter) = std::mem::replace(&mut relation.pair, Pair::New) else { return };
@@ -1325,7 +1382,7 @@ impl Lobby {
             }
             Some(link_frame::Frame::PairReveal(reveal)) => {
                 let me = self.me;
-                let knows = self.knows(&fp);
+                let knows = self.knows_who_greeted(link, &fp);
                 let Some(invited) = &mut self.invited else { return };
                 if invited.inviter.link != Some(link) {
                     return;
@@ -1485,7 +1542,7 @@ impl Lobby {
             }
             return;
         }
-        if !self.is_open(now) && !self.knows(&fp) {
+        if !self.is_open(now) && !self.knows_as(&fp, &hello.instance) {
             bye(link, "this instance is not open to an invitation: its operator opens it on its swarm page", out);
             self.links.remove(&link);
             return;
@@ -1515,7 +1572,8 @@ impl Lobby {
         out.push(LobbyOut::Event(LobbyEvent::Invitation(relation.row())));
         // A pairing that is finished takes one off, where it was counted: at
         // the invited machine.
-        if self.known.insert(*peer, Known { name: identity.instance, ca_certificate: identity.ca_certificate }).is_none() && self.invited.is_some() {
+        let held = self.known.insert(*peer, Known { name: identity.instance.clone(), ca_certificate: identity.ca_certificate });
+        if held.is_none_or(|held| held.name != identity.instance) && self.invited.is_some() {
             self.begun_since_opened = self.begun_since_opened.saturating_sub(1);
         }
         self.propose_when_all_are_paired(wall_ms, out);
@@ -1695,10 +1753,17 @@ impl Lobby {
             out.push(LobbyOut::Handed { link, fp: *fp, sealed });
             return;
         }
-        let Some(invited) = &self.invited else { return };
         // An answer that is kept beside an invitation is an acceptance: a
-        // decline ends it.
-        let (Some(view), Some(own)) = (&invited.charter, &invited.own) else { return };
+        // decline ends it. Without one a sealed charter is nothing to this
+        // machine, and a link that brought it alone is done.
+        let accepted = self.invited.as_ref().and_then(|invited| Some((invited.charter.as_ref()?, invited.own.as_ref()?)));
+        let Some((view, own)) = accepted else {
+            if self.relation_of_link(link).is_none() {
+                bye(link, "this instance accepted no such charter", out);
+                self.links.remove(&link);
+            }
+            return;
+        };
         // It is taken on any link, not the inviter's alone: the inviter may
         // have started again since and forgotten whom it owed, and another
         // member hands it. The charter is the one accepted here, with this
@@ -1724,7 +1789,12 @@ impl Lobby {
                 out.push(LobbyOut::Keep(self.pending()));
                 out.push(LobbyOut::Sealed { sealed, read: Box::new(read), owed: Vec::new() });
             }
-            Err(why) => self.fail(fp, &format!("the sealed charter it sent does not hold: {why}"), out),
+            Err(why) => {
+                self.fail(fp, &format!("the sealed charter it sent does not hold: {why}"), out);
+                if self.links.remove(&link).is_some() {
+                    out.push(LobbyOut::LinkClose { link, reason: "the sealed charter it brought does not hold".to_string() });
+                }
+            }
         }
     }
 
@@ -2131,8 +2201,8 @@ mod tests {
                 let datagram = Beacons::datagram(lobby.machine(), &lobby.me(), lobby.start, &self.bus[from], self.time(), &[], lobby.is_open(self.time()));
                 let Ok(wire::Datagram::Beacon(signed)) = wire::read(&datagram) else { panic!("a beacon") };
                 for to in (0..self.lobbies.len()).filter(|to| *to != from) {
-                    let me = self.lobbies[to].me();
-                    self.beacons[to].take(Time(self.now), &me, &reach_of(from), signed);
+                    let lobby = &self.lobbies[to];
+                    self.beacons[to].take(Time(self.now), &lobby.me(), &reach_of(from), signed, &|fp| lobby.knows(fp));
                 }
             }
         }
@@ -2246,6 +2316,41 @@ mod tests {
         }
     }
 
+    impl Beacons {
+        /// A beacon as a machine takes it that has to do with nobody.
+        fn hears(&mut self, now: Time, me: &KeyFp, from: &Endpoint, signed: &[u8]) -> Heard {
+            self.take(now, me, from, signed, &|_| false)
+        }
+    }
+
+    /// A machine of this instance's takes the place of one that is not in a
+    /// list that is full: a beacon is signed by a key it carries itself, so
+    /// one host fills the list with machines that are not there, and no
+    /// machine that came after was listed.
+    #[test]
+    fn a_machine_that_is_known_takes_a_strangers_place_in_a_full_list() {
+        let room = Room::new(2);
+        let (lobby, them, mine) = (&room.lobbies[1], room.lobbies[1].me(), room.lobbies[0].me());
+        let signed_of = |machine: &Machine, fp: &KeyFp| match wire::read(&Beacons::datagram(machine, fp, lobby.start, &room.bus[1], Time(1_000), &[], false)) {
+            Ok(wire::Datagram::Beacon(signed)) => signed.to_vec(),
+            other => panic!("a beacon: {other:?}"),
+        };
+        let stranger = |n: u8| KeyFp([n + 1; 32]);
+        let mut heard = Beacons::default();
+        for n in 0..FOUND_MAX as u8 {
+            assert!(heard.hears(Time(u64::from(n)), &mine, &reach_of(2), &signed_of(lobby.machine(), &stranger(n))).news.is_some(), "{n}");
+        }
+        assert_eq!(heard.hears(Time(100), &mine, &reach_of(2), &signed_of(lobby.machine(), &stranger(200))), Heard::default(), "one more stranger has no place");
+        assert_eq!(heard.hears(Time(100), &mine, &reach_of(1), &signed_of(lobby.machine(), &them)), Heard::default());
+
+        let taken = heard.take(Time(100), &mine, &reach_of(1), &signed_of(lobby.machine(), &them), &|fp| *fp == them);
+        assert_eq!((taken.news.map(|found| found.fp), taken.gone), (Some(them), Some(stranger(0))), "the one that was heard longest ago gives way");
+        assert!(heard.found().count() == FOUND_MAX && heard.get(&stranger(0)).is_none());
+        // A list of machines that are all this one's is full to the next.
+        let taken = heard.take(Time(100), &mine, &reach_of(1), &signed_of(lobby.machine(), &stranger(201)), &|_| true);
+        assert_eq!(taken, Heard::default());
+    }
+
     /// Every machine with the swarm on says so on the bus, and the others
     /// list it with the address its beacon came from. What changes is
     /// news; the same again is not; a machine that falls silent is listed
@@ -2265,24 +2370,24 @@ mod tests {
         };
         let mine = room.lobbies[0].me();
         let mut heard = Beacons::default();
-        assert!(heard.take(Time(0), &mine, &reach_of(1), &signed_of(&beacon(1_000, false, &[]))).news.is_some(), "a machine that is new");
-        assert!(heard.take(Time(100), &mine, &reach_of(1), &signed_of(&beacon(2_000, false, &[]))).news.is_none(), "the same again is no news");
-        assert_eq!(heard.take(Time(200), &mine, &reach_of(1), &signed_of(&beacon(1_500, true, &[]))), Heard::default(), "an older one is not taken");
-        let opened = heard.take(Time(300), &mine, &reach_of(1), &signed_of(&beacon(3_000, true, &[]))).news.expect("it is open now");
+        assert!(heard.hears(Time(0), &mine, &reach_of(1), &signed_of(&beacon(1_000, false, &[]))).news.is_some(), "a machine that is new");
+        assert!(heard.hears(Time(100), &mine, &reach_of(1), &signed_of(&beacon(2_000, false, &[]))).news.is_none(), "the same again is no news");
+        assert_eq!(heard.hears(Time(200), &mine, &reach_of(1), &signed_of(&beacon(1_500, true, &[]))), Heard::default(), "an older one is not taken");
+        let opened = heard.hears(Time(300), &mine, &reach_of(1), &signed_of(&beacon(3_000, true, &[]))).news.expect("it is open now");
         assert!(opened.open && !opened.busy);
-        assert!(heard.take(Time(400), &mine, &reach_of(1), &signed_of(&beacon(4_000, true, &[9; 8]))).news.is_some_and(|found| found.busy), "it is in an epoch");
+        assert!(heard.hears(Time(400), &mine, &reach_of(1), &signed_of(&beacon(4_000, true, &[9; 8]))).news.is_some_and(|found| found.busy), "it is in an epoch");
         // Another address while the one it is shown at is heard is kept for
         // calling; once that one is not heard, the machine is shown there.
-        assert_eq!(heard.take(Time(500), &mine, &reach_of(3), &signed_of(&beacon(5_000, true, &[9; 8]))), Heard { news: None, also: Some((me, reach_of(3))) });
-        let moved = heard.take(Time(401 + SHOWN_WHILE_HEARD_MS), &mine, &reach_of(3), &signed_of(&beacon(6_000, true, &[9; 8])));
+        assert_eq!(heard.hears(Time(500), &mine, &reach_of(3), &signed_of(&beacon(5_000, true, &[9; 8]))), Heard { also: Some((me, reach_of(3))), ..Heard::default() });
+        let moved = heard.hears(Time(401 + SHOWN_WHILE_HEARD_MS), &mine, &reach_of(3), &signed_of(&beacon(6_000, true, &[9; 8])));
         assert!(moved.news.is_some_and(|found| found.reach == reach_of(3)), "its address changed");
 
         // A beacon someone altered, and one's own.
         let mut altered = signed_of(&beacon(9_000, false, &[]));
         let last = altered.len() - 70;
         altered[last] ^= 1;
-        assert_eq!(heard.take(Time(7_500), &mine, &reach_of(1), &altered), Heard::default());
-        assert_eq!(heard.take(Time(7_500), &me, &reach_of(1), &signed_of(&beacon(9_000, false, &[]))), Heard::default(), "a machine does not list itself");
+        assert_eq!(heard.hears(Time(7_500), &mine, &reach_of(1), &altered), Heard::default());
+        assert_eq!(heard.hears(Time(7_500), &me, &reach_of(1), &signed_of(&beacon(9_000, false, &[]))), Heard::default(), "a machine does not list itself");
 
         assert!(heard.expire(Time(401 + SHOWN_WHILE_HEARD_MS + FOUND_FOR_MS)).is_empty());
         assert_eq!(heard.expire(Time(402 + SHOWN_WHILE_HEARD_MS + FOUND_FOR_MS)), [me]);
@@ -2319,13 +2424,13 @@ mod tests {
 
         // First heard on a link-local address; its copy from the IPv4
         // address, a better place, is shown at once.
-        assert!(heard.take(Time(0), &mine, &card3, &signed(1_000)).news.is_some());
-        assert!(heard.take(Time(0), &mine, &v4, &signed(1_000)).news.is_some_and(|found| found.reach == v4), "a better place, from a copy");
+        assert!(heard.hears(Time(0), &mine, &card3, &signed(1_000)).news.is_some());
+        assert!(heard.hears(Time(0), &mine, &v4, &signed(1_000)).news.is_some_and(|found| found.reach == v4), "a better place, from a copy");
         // Every later beacon, in either order: shown at the IPv4 address, the others kept for calling.
         for (n, order) in [[&card3, &v4], [&v4, &card3], [&v6, &v4], [&card4, &v6]].into_iter().enumerate() {
             let at = Time(3_000 * (n as u64 + 1));
             for place in order {
-                let taken = heard.take(at, &mine, place, &signed(1_000 + at.0));
+                let taken = heard.hears(at, &mine, place, &signed(1_000 + at.0));
                 assert!(taken.news.is_none(), "{n}: {place:?}");
                 assert_eq!(taken.also, (*place != v4).then(|| (them, place.clone())), "{n}");
             }
@@ -2335,19 +2440,19 @@ mod tests {
         // shown place holds for two beacons and a second from then: one
         // beacon lost there moves nothing.
         let last_heard = 9_000;
-        assert_eq!(heard.take(Time(15_000), &mine, &v6, &signed(16_000)), Heard { news: None, also: Some((them, v6.clone())) }, "the next beacon, 6 s after");
-        let taken = heard.take(Time(last_heard + SHOWN_WHILE_HEARD_MS), &mine, &v6, &signed(20_000));
-        assert_eq!(taken, Heard { news: None, also: Some((them, v6.clone())) }, "a worse place while the shown one was heard 7 s ago");
-        let taken = heard.take(Time(last_heard + SHOWN_WHILE_HEARD_MS + 1), &mine, &card3, &signed(20_001));
+        assert_eq!(heard.hears(Time(15_000), &mine, &v6, &signed(16_000)), Heard { also: Some((them, v6.clone())), ..Heard::default() }, "the next beacon, 6 s after");
+        let taken = heard.hears(Time(last_heard + SHOWN_WHILE_HEARD_MS), &mine, &v6, &signed(20_000));
+        assert_eq!(taken, Heard { also: Some((them, v6.clone())), ..Heard::default() }, "a worse place while the shown one was heard 7 s ago");
+        let taken = heard.hears(Time(last_heard + SHOWN_WHILE_HEARD_MS + 1), &mine, &card3, &signed(20_001));
         assert!(taken.news.is_some_and(|found| found.reach == card3), "the shown one is not heard: the place that is");
         // An IPv6 address is better than a link-local one, a card of the
         // same address no better: it waits for the shown card to be unheard.
         let at = last_heard + SHOWN_WHILE_HEARD_MS + 1;
-        assert_eq!(heard.take(Time(at + 100), &mine, &card4, &signed(20_100)).also, Some((them, card4.clone())));
+        assert_eq!(heard.hears(Time(at + 100), &mine, &card4, &signed(20_100)).also, Some((them, card4.clone())));
         assert_eq!(shown(&heard), Some(card3.clone()));
-        assert!(heard.take(Time(at + 200), &mine, &v6, &signed(20_200)).news.is_some_and(|found| found.reach == v6));
+        assert!(heard.hears(Time(at + 200), &mine, &v6, &signed(20_200)).news.is_some_and(|found| found.reach == v6));
         // The IPv4 address again: at once.
-        assert!(heard.take(Time(at + 300), &mine, &v4, &signed(20_300)).news.is_some_and(|found| found.reach == v4));
+        assert!(heard.hears(Time(at + 300), &mine, &v4, &signed(20_300)).news.is_some_and(|found| found.reach == v4));
     }
 
     /// The whole way to an epoch: an instance forms one with two machines
@@ -2514,6 +2619,77 @@ mod tests {
         room.with(2, |lobby, _, now, outs| lobby.confirm(&inviter, true, now, WALL, outs)).unwrap();
         assert_eq!(room.row(0, 2).standing, Standing::Proposed);
         assert!(room.lobbies[2].knows(&inviter), "paired once, it is known");
+    }
+
+    /// A machine is known under the name it was paired under. One that says
+    /// another is asked for its code, is taken by no machine that is closed,
+    /// and is known by that name once the two operators compared the code.
+    #[test]
+    fn a_paired_machine_that_says_another_name_is_asked_for_its_code_again() {
+        let mut room = Room::new(2);
+        let known = |machine: usize, name: &str| Known { name: name.to_string(), ca_certificate: fake::ca(NAMES[machine]) };
+        room.lobbies[0].set_known([known(1, "Boreas")]);
+        room.lobbies[1].set_known([known(0, "Orrery")]);
+        assert_eq!(room.lobbies[0].known_as_another(&room_fp(1), NAMES[1]), Some("Boreas"));
+        assert!(room.lobbies[0].knows(&room_fp(1)) && !room.lobbies[0].knows_as(&room_fp(1), NAMES[1]));
+        room.form(&[1]).unwrap();
+        assert_eq!(room.lobbies[1].phase(), LobbyPhase::Idle, "closed, it takes no invitation of a machine by another name");
+        room.with(1, |lobby, _, now, _| lobby.open(now));
+        room.run(CALL_EVERY_MS + 200);
+        if room.lobbies[0].phase() == LobbyPhase::Idle {
+            room.form(&[1]).unwrap();
+        }
+        let rows = [room.row(0, 1), room.row(1, 0)];
+        assert!(rows.iter().all(|row| row.standing == Standing::Pairing && row.asks_code), "{rows:?}");
+        room.confirm_both(0, 1);
+        assert_eq!(room.row(0, 1).standing, Standing::Proposed);
+        assert!(room.lobbies[0].knows_as(&room_fp(1), NAMES[1]) && room.lobbies[1].knows_as(&room_fp(0), NAMES[0]));
+        assert_eq!(room.lobbies[0].known_as_another(&room_fp(1), NAMES[1]), None);
+    }
+
+    /// A caller greets first. One that says another thing is closed, and
+    /// one that greeted is not: a stranger's link that said one frame the
+    /// lobby had no use for held a caller's place for six minutes.
+    #[test]
+    fn a_caller_that_says_another_thing_before_it_greeted_is_closed() {
+        let said = [
+            link_frame::Frame::PairVerdict(PairVerdict { answer: PairAnswer::Confirm as i32 }),
+            link_frame::Frame::Pulse(Signed::default()),
+            link_frame::Frame::Acceptance(Acceptance::default()),
+        ];
+        for frame in said {
+            let mut room = Room::new(2);
+            room.with(1, |lobby, _, now, _| lobby.open(now));
+            let shown = Shown { leaf: fake::leaf(NAMES[0], 1), ca_certificate: fake::ca(NAMES[0]), exporter: vec![1; EXPORT_LEN], from: reach_of(0) };
+            let mut outs = Vec::new();
+            room.lobbies[1].link_up(Time(0), WALL, 77, shown, None, &mut outs);
+            assert!(outs.is_empty() && room.lobbies[1].links.len() == 1);
+            room.lobbies[1].link_frame(Time(0), WALL, 77, frame_of(frame), &mut outs);
+            assert!(outs.iter().any(|out| matches!(out, LobbyOut::LinkClose { link: 77, .. })), "{outs:?}");
+            assert!(room.lobbies[1].links.is_empty());
+        }
+        // A sealed charter comes bare, and is for a machine that forms
+        // nothing or accepted it. Another is done with the link that
+        // brought it.
+        let mut room = Room::new(2);
+        room.with(1, |lobby, _, now, _| lobby.open(now));
+        room.form(&[1]).unwrap();
+        let invitations = room.lobbies[1].links.len();
+        for machine in [0, 1] {
+            let shown = Shown { leaf: fake::leaf(NAMES[2], 1), ca_certificate: fake::ca(NAMES[2]), exporter: vec![1; EXPORT_LEN], from: reach_of(2) };
+            let mut outs = Vec::new();
+            room.lobbies[machine].link_up(Time(0), WALL, 77, shown, None, &mut outs);
+            room.lobbies[machine].link_frame(Time(0), WALL, 77, frame_of(link_frame::Frame::SealedCharter(SealedCharter::default())), &mut outs);
+            assert!(outs.iter().any(|out| matches!(out, LobbyOut::LinkClose { link: 77, .. })), "machine {machine}: {outs:?}");
+            assert!(!room.lobbies[machine].links.contains_key(&77));
+        }
+        assert_eq!((room.lobbies[1].phase(), room.lobbies[1].links.len()), (LobbyPhase::Invited, invitations), "its own invitation stands");
+        // A pairing that greeted goes its way.
+        let mut room = Room::new(2);
+        room.with(1, |lobby, _, now, _| lobby.open(now));
+        room.form(&[1]).unwrap();
+        room.confirm_both(0, 1);
+        assert_eq!(room.row(0, 1).standing, Standing::Proposed);
     }
 
     fn room_fp(machine: usize) -> KeyFp {
