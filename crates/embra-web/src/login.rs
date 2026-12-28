@@ -85,6 +85,9 @@ pub const MAX_WAITING: usize = 4;
 pub const LOGIN_BODY_LIMIT: usize = 8 * 1024;
 /// How often the keeper looks.
 pub const KEEPER_TICK: Duration = Duration::from_secs(1);
+/// How long the frame that closes a socket at the end of its session may
+/// wait for a browser that takes nothing (an estimate, William's to change).
+pub const CLOSE_WITHIN: Duration = Duration::from_secs(2);
 
 /// The console login of this embra-web: where its record and its lock stamp
 /// are, its sessions and the wrong answers it counts.
@@ -181,6 +184,16 @@ impl Admission {
             End::Open(rx) => {
                 let _ = rx.changed().await;
             }
+        }
+    }
+
+    /// Whether it has ended by now. What a browser sent before stands in the
+    /// socket still, and the task that reads it can be ahead of the one that
+    /// ends it.
+    pub fn is_over(&self) -> bool {
+        match &self.end {
+            End::Session(rx) => rx.has_changed().is_err(),
+            End::Open(rx) => rx.has_changed().unwrap_or(true),
         }
     }
 }

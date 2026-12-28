@@ -3,6 +3,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -17,10 +18,17 @@ use super::*;
 use crate::assets::Door;
 use crate::server::Peer;
 use crate::state::AppState;
+use crate::status::tests::stand_in::Gateway;
 
 const T: &str = "0123456789abcdef0123456789abcdef";
 const PASSPHRASE: &str = "open sesame now";
 const SMALL: Cost = Cost { kib: 64, passes: 1, lanes: 1 };
+
+/// What a test waits for, under a deadline that is only for a run that would
+/// never end.
+async fn within<T>(waited: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(120), waited).await.expect("within the deadline")
+}
 
 /// A passphrase's record in the directory, hashed at a small cost: the hash.
 fn set_passphrase(dir: &Path, passphrase: &str, idle: Idle) -> String {
@@ -369,9 +377,12 @@ async fn a_check_whose_client_goes_away_keeps_its_lock_and_is_counted() {
         {
             let mut asked = std::pin::pin!(gate.log_in(from, "a wrong one".to_string()));
             // Until the check has begun and its lock is taken.
-            while futures_util::poll!(asked.as_mut()).is_pending() && !gate.checks_now() {
-                others_go_on().await;
-            }
+            within(async {
+                while futures_util::poll!(asked.as_mut()).is_pending() && !gate.checks_now() {
+                    others_go_on().await;
+                }
+            })
+            .await;
         }
         // The client is gone, the check is not.
         let counted = gate.wrong_in_a_row(from);
@@ -379,9 +390,12 @@ async fn a_check_whose_client_goes_away_keeps_its_lock_and_is_counted() {
             continue;
         }
         assert_eq!(counted, 0, "nothing is counted before the check has ended");
-        while gate.checks_now() {
-            others_go_on().await;
-        }
+        within(async {
+            while gate.checks_now() {
+                others_go_on().await;
+            }
+        })
+        .await;
         assert_eq!(gate.wrong_in_a_row(from), 1, "a wrong answer nobody waited for is one");
         return;
     }
@@ -608,13 +622,14 @@ async fn a_feed_socket_ends_when_its_session_does() {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::{Error, Message as WsMessage};
 
-    let (state, hash) = state_with(Some(Idle::After(30)));
+    let (mut state, hash) = state_with(Some(Idle::After(30)));
+    state.gateway = Gateway { most: Some(1), ..Gateway::default() }.start().await;
     let gate = state.login.clone();
     let hash = hash.unwrap();
     // Each door's sockets, over a listener of its own.
     let mut servers = Vec::new();
     let mut sockets = Vec::new();
-    for (door, routes) in [(Door::Console, vec!["/ws/activity", "/ws/tools", "/ws/terminal"]), (Door::Swarm, vec!["/ws/swarm", "/ws/activity"])] {
+    for (door, routes) in [(Door::Console, vec!["/ws/activity", "/ws/tools", "/ws/terminal", "/ws/chat"]), (Door::Swarm, vec!["/ws/swarm", "/ws/activity", "/ws/chat"])] {
         let app = match door {
             Door::Console => crate::server::router(state.clone()),
             Door::Swarm => crate::server::swarm_router(state.clone()),
@@ -660,6 +675,194 @@ async fn a_feed_socket_ends_when_its_session_does() {
     for server in servers {
         server.abort();
     }
+}
+
+/// A terminal whose browser has stopped reading ends with its session as
+/// any other does, and at once: what it sends after the lock takes no
+/// control and types nothing. The task that writes to the browser waits in
+/// its write then, and looks for the end between two writes alone.
+#[tokio::test]
+async fn a_browser_that_stopped_reading_types_nothing_once_its_session_has_ended() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let (state, mut typed) = AppState::stub();
+    let hash = set_passphrase(state.login.dir(), PASSPHRASE, Idle::After(30));
+    let gate = state.login.clone();
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let app = crate::server::router(state.clone());
+    let server = tokio::spawn(async move { axum::serve(tcp, app.into_make_service_with_connect_info::<Peer>()).await });
+
+    let id = gate.open_session(&hash, console_login::lock_stamp(gate.lock_path())).unwrap();
+    let mut req = format!("ws://{addr}/ws/terminal?token={T}").into_client_request().unwrap();
+    req.headers_mut().insert(header::COOKIE, format!("{SESSION_COOKIE}={id}").parse().unwrap());
+    let (mut socket, _) = tokio_tungstenite::connect_async(req).await.expect("the session opens the socket");
+    assert!(matches!(socket.next().await, Some(Ok(_))), "it is up");
+    // It writes, as the first console does.
+    socket.send(WsMessage::binary(b"before".to_vec())).await.unwrap();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(30), typed.recv()).await.unwrap(), Some(b"before".to_vec()));
+
+    // The browser reads nothing from here on, and the console writes until
+    // no byte of it is taken any more: its last screen stays in the queue.
+    let screen = bytes::Bytes::from(vec![b'x'; 1 << 20]);
+    within(async {
+        let mut looks = 0;
+        while looks < 50 {
+            if state.bridge.waiting() == 0 {
+                state.bridge.publish(screen.clone());
+                looks = 0;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            looks += 1;
+        }
+    })
+    .await;
+
+    assert_eq!(gate.lock().status(), StatusCode::OK);
+    // The socket's place among the consoles is free, though nothing of the
+    // close was read.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while state.arbiter.is_writer(1) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the socket's end does not wait for its browser");
+    let _ = socket.send(WsMessage::text(r#"{"t":"takeover"}"#)).await;
+    let _ = socket.send(WsMessage::binary(b"after".to_vec())).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!state.arbiter.is_writer(1), "no control is taken");
+    assert!(typed.try_recv().is_err(), "nothing is typed");
+    server.abort();
+}
+
+/// Waits until a count has stood still for a while: what is written to a
+/// browser that reads nothing waits by then.
+async fn stands_still(count: &AtomicUsize) {
+    within(async {
+        let (mut last, mut looks) = (0, 0);
+        while looks < 50 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            let now = count.load(Ordering::Relaxed);
+            looks = if now == last && now > 0 { looks + 1 } else { 0 };
+            last = now;
+        }
+    })
+    .await;
+}
+
+/// What a browser sent, and the console had not read when the session ended,
+/// is not acted on after it: here a takeover, which any console may ask for.
+#[tokio::test]
+async fn what_stands_in_a_socket_when_its_session_ends_is_not_acted_on() {
+    use embra_common::open_port::{self, Held, Keeps, Places};
+    use futures_util::{FutureExt, SinkExt};
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tower::Layer;
+
+    let keeps = Keeps { in_all: 8, of_one: 8, patience: Duration::from_secs(600) };
+    let from: SocketAddr = "192.0.2.7:40000".parse().unwrap();
+    for route in ["/ws/terminal", "/ws/chat"] {
+        let (mut state, hash) = state_with(Some(Idle::After(30)));
+        state.gateway = Gateway { most: Some(1), ..Gateway::default() }.start().await;
+        let gate = state.login.clone();
+        let (writer, _its_frames) = state.arbiter.connect();
+        let id = gate.open_session(&hash.unwrap(), console_login::lock_stamp(gate.lock_path())).unwrap();
+        let mut req = format!("ws://localhost:3345{route}?token={T}").into_client_request().unwrap();
+        req.headers_mut().insert(header::COOKIE, format!("{SESSION_COOKIE}={id}").parse().unwrap());
+        // A pipe: what is written to it wakes the task that reads it at
+        // once, before the session's end wakes the one that ends it.
+        let (theirs, ours) = tokio::io::duplex(1 << 16);
+        let held = Held::over(ours, Places::new(keeps).take(from.ip()).unwrap(), keeps);
+        let stage = held.stage();
+        let app = axum::Extension(ConnectInfo(Peer(from))).layer(crate::server::router(state.clone()));
+        tokio::spawn(open_port::serve(held, keeps, stage, app));
+        let (mut socket, _) = tokio_tungstenite::client_async(req, theirs).await.expect("the session opens the socket");
+        assert!(matches!(within(socket.next()).await, Some(Ok(_))), "{route}: it is up");
+
+        socket.send(WsMessage::text(r#"{"t":"takeover"}"#)).now_or_never().expect("written at once").unwrap();
+        assert_eq!(gate.lock().status(), StatusCode::OK);
+        within(async { while let Some(Ok(_)) = socket.next().await {} }).await;
+        assert!(state.arbiter.is_writer(writer), "{route}: the console that writes is the one it was");
+    }
+}
+
+/// The chat's socket, whose browser takes nothing of a long conversation,
+/// ends with its session too, and is no console from there on.
+#[tokio::test]
+async fn a_chat_whose_browser_stopped_reading_ends_with_its_session() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let (mut state, hash) = state_with(Some(Idle::After(30)));
+    let gate = state.login.clone();
+    let brain = Gateway::default();
+    let said = brain.said.clone();
+    state.gateway = brain.start().await;
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let app = crate::server::router(state.clone());
+    let server = tokio::spawn(async move { axum::serve(tcp, app.into_make_service_with_connect_info::<Peer>()).await });
+    let id = gate.open_session(&hash.unwrap(), console_login::lock_stamp(gate.lock_path())).unwrap();
+    let mut req = format!("ws://{addr}/ws/chat?token={T}").into_client_request().unwrap();
+    req.headers_mut().insert(header::COOKIE, format!("{SESSION_COOKIE}={id}").parse().unwrap());
+    let (_unread, _) = tokio_tungstenite::connect_async(req).await.expect("the session opens the socket");
+    stands_still(&said).await;
+    assert!(state.arbiter.is_writer(1), "it is the console that writes");
+
+    assert_eq!(gate.lock().status(), StatusCode::OK);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while state.arbiter.is_writer(1) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the socket's end does not wait for its browser");
+    server.abort();
+}
+
+/// A feed that always has more to say, and counts it.
+struct Endless(Arc<AtomicUsize>);
+
+impl crate::ws_feed::Feed for Endless {
+    async fn next(&mut self) -> Option<String> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Some("x".repeat(1 << 16))
+    }
+}
+
+/// And a socket that shows a feed.
+#[tokio::test]
+async fn a_feed_whose_browser_takes_nothing_ends_with_its_session() {
+    use axum::extract::ws::WebSocketUpgrade;
+
+    let (state, hash) = state_with(Some(Idle::After(30)));
+    let gate = state.login.clone();
+    let id = gate.open_session(&hash.unwrap(), None).unwrap();
+    let Admit::Pass(admission) = gate.admit(&cookies(Some(&id))) else { panic!("the session admits") };
+    let said = Arc::new(AtomicUsize::new(0));
+    let (done, mut ended) = tokio::sync::mpsc::channel(1);
+    let shown = {
+        let said = said.clone();
+        async move |ws: WebSocketUpgrade| {
+            ws.on_upgrade(move |socket| async move {
+                crate::ws_feed::show(socket, admission, Vec::new(), Endless(said)).await;
+                let _ = done.send(()).await;
+            })
+        }
+    };
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(tcp, axum::Router::new().route("/feed", axum::routing::get(shown))).await });
+    let (_unread, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/feed")).await.expect("the socket");
+    stands_still(&said).await;
+    assert!(ended.try_recv().is_err(), "it waits for its browser");
+
+    assert_eq!(gate.lock().status(), StatusCode::OK);
+    tokio::time::timeout(Duration::from_secs(30), ended.recv()).await.expect("and its end does not").unwrap();
+    server.abort();
 }
 
 #[test]

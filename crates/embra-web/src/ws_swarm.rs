@@ -8,17 +8,32 @@
 
 use axum::Extension;
 use axum::extract::State;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::WebSocketUpgrade;
 use axum::response::Response;
-use futures_util::{SinkExt, StreamExt};
 use tokio::sync::broadcast::{self, error::RecvError};
 
 use crate::login::Admission;
 use crate::state::AppState;
 use crate::swarm_feed::SwarmFeed;
+use crate::ws_feed::{Feed, show};
 
-pub async fn ws_swarm(ws: WebSocketUpgrade, State(st): State<AppState>, Extension(mut admission): Extension<Admission>) -> Response {
-    crate::ws::bounded(ws).on_upgrade(move |socket| async move { handle_swarm_socket(socket, st.swarm, &mut admission).await })
+pub async fn ws_swarm(ws: WebSocketUpgrade, State(st): State<AppState>, Extension(admission): Extension<Admission>) -> Response {
+    crate::ws::bounded(ws).on_upgrade(move |socket| async move {
+        let (first, rx) = st.swarm.subscribe();
+        show(socket, admission, vec![first], Whole { feed: st.swarm, rx }).await
+    })
+}
+
+/// The swarm feed as one socket is shown it.
+struct Whole {
+    feed: SwarmFeed,
+    rx: broadcast::Receiver<String>,
+}
+
+impl Feed for Whole {
+    async fn next(&mut self) -> Option<String> {
+        next(&self.feed, &mut self.rx).await
+    }
 }
 
 /// What a socket is sent next: the feed's next message, or, after it
@@ -33,36 +48,6 @@ async fn next(feed: &SwarmFeed, rx: &mut broadcast::Receiver<String>) -> Option<
             Some(feed.whole())
         }
         Err(RecvError::Closed) => None,
-    }
-}
-
-/// Until the browser leaves, or the console login ends its session.
-async fn handle_swarm_socket(socket: WebSocket, feed: SwarmFeed, admission: &mut Admission) {
-    let (mut sender, mut receiver) = socket.split();
-    let (first, mut rx) = feed.subscribe();
-    if sender.send(Message::Text(first.into())).await.is_err() {
-        return;
-    }
-    loop {
-        tokio::select! {
-            msg = next(&feed, &mut rx) => match msg {
-                Some(json) => {
-                    if sender.send(Message::Text(json.into())).await.is_err() {
-                        break;
-                    }
-                }
-                None => break,
-            },
-            inbound = receiver.next() => match inbound {
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                // Nothing is accepted from the browser on this socket.
-                Some(Ok(_)) => {}
-            },
-            () = admission.ended() => {
-                let _ = sender.send(crate::login::lock_close()).await;
-                break;
-            }
-        }
     }
 }
 

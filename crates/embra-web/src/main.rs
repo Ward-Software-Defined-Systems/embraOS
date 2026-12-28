@@ -52,6 +52,7 @@ mod tool_feed;
 mod ws;
 mod ws_activity;
 mod ws_chat;
+mod ws_feed;
 mod ws_swarm;
 mod ws_tools;
 

@@ -400,7 +400,7 @@ mod database_probe_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -609,37 +609,61 @@ mod tests {
         use embra_common::tls::test_support::{TestCa, Usage};
         use embra_common::tls::{self, Callers};
         let ca = TestCa::new();
-        let gateway_at = |callers: Callers| {
-            let ca = &ca;
-            async move {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let address = listener.local_addr().unwrap();
-                let connections = tls::serving(listener, &ca.authority(), &ca.service("embra-apid", Usage::Server), callers).unwrap();
-                tokio::spawn(tonic::transport::Server::builder().add_service(embra_common::proto::apid::embra_api_server::EmbraApiServer::new(stand_in::Gateway)).serve_with_incoming(connections));
-                address
-            }
-        };
         let web = tls::client_config(&ca.authority(), Some(&ca.service("embra-web", Usage::Client)), tls::ALPN_H2).unwrap();
-        let takes_web = gateway_at(Callers::Only(vec!["embra-web".into()])).await;
+        let takes_web = stand_in::Gateway::default().serve(&ca, Callers::Only(vec!["embra-web".into()])).await;
         let (version, services) = from_the_gateway(&crate::gateway::Gateway::with(takes_web, web.clone())).await;
         assert_eq!(version.as_deref(), Some("0.0.0-stand-in"));
         assert_eq!(services.and_then(|services| services.get("llm-provider").cloned()).as_deref(), Some("up"));
-        let takes_console = gateway_at(Callers::Only(vec!["embra-console".into()])).await;
+        let takes_console = stand_in::Gateway::default().serve(&ca, Callers::Only(vec!["embra-console".into()])).await;
         assert_eq!(from_the_gateway(&crate::gateway::Gateway::with(takes_console, web)).await, (None, None));
         assert_eq!(from_the_gateway(&crate::gateway::Gateway::unreachable(takes_web)).await, (None, None));
     }
 
-    mod stand_in {
-        //! The gateway as far as the status strip asks it.
+    pub(crate) mod stand_in {
+        //! The gateway as far as the status strip and the chat's socket ask
+        //! it.
+        use embra_common::tls::test_support::{TestCa, Usage};
+        use embra_common::tls::{self, Callers};
         use embra_common::proto::apid::embra_api_server::EmbraApi;
         use embra_common::proto::apid::*;
         use embra_common::proto::common;
         use prost::Message as _;
+        use std::net::SocketAddr;
         use std::pin::Pin;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio_stream::Stream;
         use tonic::{Request, Response, Status, Streaming};
 
-        pub struct Gateway;
+        /// In a conversation it says one long thing after the other, for as
+        /// long as they are taken.
+        #[derive(Default)]
+        pub(crate) struct Gateway {
+            /// How many it has said.
+            pub said: Arc<AtomicUsize>,
+            /// How many it says before it falls silent; none: without an end.
+            pub most: Option<usize>,
+        }
+
+        impl Gateway {
+            /// Serves these callers, with the gateway's certificate of this
+            /// CA: where it is.
+            pub async fn serve(self, ca: &TestCa, callers: Callers) -> SocketAddr {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                let connections = tls::serving(listener, &ca.authority(), &ca.service("embra-apid", Usage::Server), callers).unwrap();
+                tokio::spawn(tonic::transport::Server::builder().add_service(embra_api_server::EmbraApiServer::new(self)).serve_with_incoming(connections));
+                address
+            }
+
+            /// Serves the web console: the way to it.
+            pub async fn start(self) -> crate::gateway::Gateway {
+                let ca = TestCa::new();
+                let address = self.serve(&ca, Callers::Only(vec!["embra-web".into()])).await;
+                let web = tls::client_config(&ca.authority(), Some(&ca.service("embra-web", Usage::Client)), tls::ALPN_H2).unwrap();
+                crate::gateway::Gateway::with(address, web)
+            }
+        }
 
         fn not_here() -> Status {
             Status::unimplemented("stand-in gateway")
@@ -649,7 +673,15 @@ mod tests {
         impl EmbraApi for Gateway {
             type ConverseStream = Pin<Box<dyn Stream<Item = Result<ConversationResponse, Status>> + Send>>;
             async fn converse(&self, _: Request<Streaming<ConversationRequest>>) -> Result<Response<Self::ConverseStream>, Status> {
-                Err(not_here())
+                use embra_common::proto::brain::{self, conversation_response::ResponseType};
+                let said = self.said.clone();
+                let token = brain::ConversationResponse { response_type: Some(ResponseType::Token(brain::StreamToken { text: "x".repeat(1 << 16) })) }.encode_to_vec();
+                let says = std::iter::repeat_with(move || {
+                    said.fetch_add(1, Ordering::Relaxed);
+                    Ok(ConversationResponse { payload: token.clone() })
+                });
+                let says = tokio_stream::iter(says.take(self.most.unwrap_or(usize::MAX)));
+                Ok(Response::new(Box::pin(tokio_stream::StreamExt::chain(says, tokio_stream::pending()))))
             }
             async fn list_sessions(&self, _: Request<ListSessionsRequest>) -> Result<Response<ListSessionsResponse>, Status> {
                 Err(not_here())

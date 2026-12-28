@@ -139,7 +139,7 @@ fn terminal_action(frame: TerminalFrame, writer: bool) -> TerminalAction {
 
 async fn handle_socket(socket: WebSocket, st: AppState, admission: Admission) {
     let (mut sender, mut receiver) = socket.split();
-    let mut ended = admission.clone();
+    let (mut ended, mut over) = (admission.clone(), admission.clone());
     let mut output = st.bridge.subscribe();
     let (id, mut ctrl_rx) = st.arbiter.connect();
     // The receipt lines (Embra #21): a browser attaching, taking over and
@@ -214,6 +214,9 @@ async fn handle_socket(socket: WebSocket, st: AppState, admission: Admission) {
                 Some(Err(_)) => break "the socket failed",
                 None => break "the socket ended",
             };
+            if admission.is_over() {
+                continue;
+            }
             let frame = match msg {
                 Message::Binary(b) => TerminalFrame::Binary(b.to_vec()),
                 Message::Text(t) => match serde_json::from_str::<ClientControl>(&t) {
@@ -250,6 +253,16 @@ async fn handle_socket(socket: WebSocket, st: AppState, admission: Admission) {
         ended = &mut to_client => {
             from_client.abort();
             tracing::info!(client = id, reason = ended.unwrap_or("the output task failed"), "terminal detached");
+        }
+        // The task that writes looks for the end between two writes, and a
+        // browser that takes nothing holds it in one: nothing is read from
+        // that browser any more, and the close frame has a moment to go.
+        () = over.ended() => {
+            from_client.abort();
+            if tokio::time::timeout(crate::login::CLOSE_WITHIN, &mut to_client).await.is_err() {
+                to_client.abort();
+            }
+            tracing::info!(client = id, reason = "the console login ended the session", "terminal detached");
         }
         ended = &mut from_client => {
             to_client.abort();

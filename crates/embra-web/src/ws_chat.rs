@@ -105,7 +105,7 @@ pub async fn ws_chat(ws: WebSocketUpgrade, State(st): State<AppState>, Extension
 
 async fn handle_chat_socket(socket: WebSocket, st: AppState, admission: Admission, reading: bool) {
     let (mut sender, mut receiver) = socket.split();
-    let mut ended = admission.clone();
+    let (mut ended, mut over) = (admission.clone(), admission.clone());
 
     // The channel to the gateway connects at its first call, which is the
     // very next: `converse`. One that cannot be made is said as a single
@@ -213,6 +213,9 @@ async fn handle_chat_socket(socket: WebSocket, st: AppState, admission: Admissio
     let arbiter = st.arbiter.clone();
     let mut from_client = tokio::spawn(async move {
         while let Some(Ok(msg)) = receiver.next().await {
+            if admission.is_over() {
+                continue;
+            }
             match msg {
                 Message::Text(t) => {
                     let Ok(client_msg) = serde_json::from_str::<ClientMsg>(&t) else {
@@ -265,6 +268,15 @@ async fn handle_chat_socket(socket: WebSocket, st: AppState, admission: Admissio
         _ = &mut from_client => {
             to_client.abort();
             "the browser's side ended"
+        }
+        // As in `ws.rs`: a browser that takes nothing holds the task that
+        // writes in its write, and nothing more is read from it.
+        () = over.ended() => {
+            from_client.abort();
+            if tokio::time::timeout(crate::login::CLOSE_WITHIN, &mut to_client).await.is_err() {
+                to_client.abort();
+            }
+            "the console login ended the session"
         }
     };
     if let Some(id) = id {

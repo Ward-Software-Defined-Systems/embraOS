@@ -189,6 +189,18 @@ impl PtyBridge {
         (bridge, input_rx)
     }
 
+    /// Output of the stub's console.
+    #[cfg(test)]
+    pub(crate) fn publish(&self, bytes: Bytes) {
+        let _ = self.output_tx.send(bytes);
+    }
+
+    /// How much of the stub's output the slowest browser has yet to take.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        self.output_tx.len()
+    }
+
     /// Subscribe to the PTY output stream (one receiver per WS client).
     pub fn subscribe(&self) -> broadcast::Receiver<Bytes> {
         self.output_tx.subscribe()
