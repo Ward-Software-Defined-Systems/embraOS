@@ -27,6 +27,9 @@ const OTHER_TTL: u32 = 4500;
 /// A record answered to a question from another port is kept no longer
 /// than this (RFC 6762 6.7).
 const LEGACY_TTL: u32 = 10;
+/// How many questions of one message are read. A resolver asks a few at a
+/// time; one message has room for many hundreds.
+const QUESTIONS_READ: usize = 32;
 /// Probes, a quarter second apart, three of them (8.1); two announcements
 /// a second apart (8.3); the wait after a lost tiebreak (8.2).
 const PROBE_EVERY_MS: u64 = 250;
@@ -372,7 +375,8 @@ impl Responder {
         let mut additional: Vec<Record> = Vec::new();
         let mut any_shared = false;
         let mut unicast = legacy;
-        for question in message.questions.iter().filter(|q| q.class == CLASS_IN) {
+        let mut answered = Vec::new();
+        for question in message.questions.iter().take(QUESTIONS_READ).filter(|q| q.class == CLASS_IN) {
             let matching = |r: &&Record| r.name == question.name && (question.qtype == TYPE_ANY || question.qtype == r.data.rtype());
             let from_unique: Vec<Record> = unique.iter().filter(matching).cloned().collect();
             let from_shared: Vec<Record> = shared.iter().filter(matching).cloned().collect();
@@ -380,9 +384,11 @@ impl Responder {
                 // A name it holds, a type it does not have: no such record.
                 if self.unique_names().contains(&question.name) && question.qtype != TYPE_NSEC {
                     answers.push(self.nsec(card, &question.name));
+                    answered.push(question.clone());
                 }
                 continue;
             }
+            answered.push(question.clone());
             unicast |= question.unicast;
             any_shared |= !from_shared.is_empty();
             for found in from_shared.iter().chain(&from_unique) {
@@ -413,12 +419,13 @@ impl Responder {
         }
         if legacy {
             // A question from another port: its id and its question back, no
-            // flush bit, a short life (6.7).
+            // flush bit, a short life (6.7). What was asked beside it and is
+            // answered by nobody here is not repeated.
             for r in answers.iter_mut().chain(additional.iter_mut()) {
                 r.flush = false;
                 r.ttl = r.ttl.min(LEGACY_TTL);
             }
-            let reply = Message { id: message.id, response: true, authoritative: true, questions: message.questions.clone(), answers, additional, ..Message::default() };
+            let reply = Message { id: message.id, response: true, authoritative: true, questions: answered, answers, additional, ..Message::default() };
             return vec![Send { card: card.index, to: To::Unicast(from), message: reply }];
         }
         let reply = Message { response: true, authoritative: true, answers, additional, ..Message::default() };
@@ -583,6 +590,25 @@ mod tests {
         // The unicast bit on a question from mDNS's port: unicast as well, with its id unset.
         let sent = r.arrived(Time(4_100), 2, asker(5353), &query(vec![(host(), TYPE_A, true)]));
         assert_eq!(sent[0].to, To::Unicast(asker(5353)));
+    }
+
+    /// A message has room for many hundreds of questions. The first few are
+    /// read, and an answer by unicast repeats the ones it answers: it is no
+    /// longer than what was asked for, whatever stood beside it.
+    #[test]
+    fn an_answer_repeats_the_questions_it_answers_and_no_others() {
+        let mut r = running();
+        let other = |n: usize| (Name::dotted(&format!("sextant{n}.local")).unwrap(), TYPE_A, false);
+        let mut asked: Vec<_> = (0..QUESTIONS_READ - 1).map(other).collect();
+        asked.push((host(), TYPE_A, false));
+        asked.extend((0..400).map(|n| other(1_000 + n)));
+        let sent = r.arrived(Time(4_000), 2, asker(40_000), &query(asked));
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].message.questions, [Question { name: host(), qtype: TYPE_A, class: CLASS_IN, unicast: false }]);
+        // A question past the ones that are read is not answered.
+        let mut asked: Vec<_> = (0..QUESTIONS_READ).map(other).collect();
+        asked.push((host(), TYPE_A, false));
+        assert!(r.arrived(Time(4_100), 2, asker(40_000), &query(asked)).is_empty());
     }
 
     #[test]

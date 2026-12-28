@@ -71,13 +71,51 @@ pub(crate) fn answering_cards(planned: Vec<bus::Card>, leases: &[Lease], link_lo
     (planned, cards)
 }
 
-fn look(which: &BusCards) -> (Vec<bus::Card>, Vec<Card>) {
+fn look(which: &BusCards) -> Looked {
     if *which == BusCards::Off {
-        return (Vec::new(), Vec::new());
+        return Looked::default();
     }
     let (leases, link_locals) = (net_lease::read(), net::link_locals(Path::new(net::PROC_NET_IF_INET6)));
     let planned = bus::cards_in(which, Path::new(net::SYS_CLASS_NET), &leases, &link_locals);
-    answering_cards(planned, &leases, &link_locals)
+    let networks = networks_of(&planned, &leases);
+    let (planned, cards) = answering_cards(planned, &leases, &link_locals);
+    Looked { planned, cards, networks }
+}
+
+/// What a look found: the cards to have sockets on, what each answers with,
+/// and the IPv4 networks of each.
+#[derive(Default)]
+struct Looked {
+    planned: Vec<bus::Card>,
+    cards: Vec<Card>,
+    networks: Networks,
+}
+
+/// The IPv4 networks of a card, by its index: an address of each with the
+/// length of its prefix.
+type Networks = BTreeMap<u32, Vec<(Ipv4Addr, u8)>>;
+
+fn networks_of(planned: &[bus::Card], leases: &[Lease]) -> Networks {
+    let mut networks = Networks::new();
+    for card in planned.iter().filter(|card| card.family == Family::V4) {
+        let held = leases.iter().filter(|lease| lease.interface == card.name).filter_map(|lease| Some((lease.ip.parse().ok()?, lease.prefix.parse().ok()?)));
+        networks.entry(card.index).or_default().extend(held);
+    }
+    networks
+}
+
+/// Whether a machine at `to` is on the network of the card `card`: at an
+/// address of one of its IPv4 networks, or at a link-local one. mDNS is a
+/// link's own, and a question's source is written by who sends it: an answer
+/// by unicast to anywhere else goes to somebody who asked nothing.
+fn on_the_link(networks: &Networks, card: u32, to: IpAddr) -> bool {
+    match to.to_canonical() {
+        IpAddr::V4(to) => networks.get(&card).into_iter().flatten().any(|(own, prefix)| {
+            let mask = u32::MAX.checked_shl(32 - u32::from((*prefix).min(32))).unwrap_or(0);
+            u32::from(*own) & mask == u32::from(to) & mask
+        }),
+        IpAddr::V6(to) => to.is_unicast_link_local(),
+    }
 }
 
 /// The responder's consoles: `<machine> <word>` each.
@@ -101,7 +139,7 @@ async fn receive(socket: Arc<UdpSocket>, card: u32, heard: mpsc::Sender<(u32, So
     }
 }
 
-fn send(sockets: &Sockets, groups: Groups, sends: Vec<Send>) {
+fn send(sockets: &Sockets, networks: &Networks, groups: Groups, sends: Vec<Send>) {
     for out in sends {
         let bytes = wire::write(&out.message);
         match out.to {
@@ -112,6 +150,7 @@ fn send(sockets: &Sockets, groups: Groups, sends: Vec<Send>) {
                     }
                 }
             }
+            To::Unicast(to) if !on_the_link(networks, out.card, to.ip()) => {}
             To::Unicast(to) => {
                 let family = if matches!(to.ip(), IpAddr::V4(_)) { Family::V4 } else { Family::V6 };
                 if let Some((socket, _)) = sockets.get(&(out.card, family)) {
@@ -131,6 +170,7 @@ pub async fn run(mdns: Mdns, which: BusCards, says: watch::Sender<Option<Says>>,
     let (heard_tx, mut heard) = mpsc::channel(256);
     let mut plan = Plan::default();
     let mut sockets: Sockets = BTreeMap::new();
+    let mut networks = Networks::new();
     let mut responder: Option<Responder> = None;
     let started = tokio::time::Instant::now();
     let now = || Time(started.elapsed().as_millis() as u64);
@@ -141,7 +181,8 @@ pub async fn run(mdns: Mdns, which: BusCards, says: watch::Sender<Option<Says>>,
         tokio::select! {
             _ = looks.tick() => {
                 let which = which.clone();
-                let (planned, cards) = tokio::task::spawn_blocking(move || look(&which)).await.unwrap_or_default();
+                let Looked { planned, cards, networks: now_on } = tokio::task::spawn_blocking(move || look(&which)).await.unwrap_or_default();
+                networks = now_on;
                 for step in plan.step(now().0, &planned) {
                     match step {
                         bus::Step::Open(card) => match bus::open(&card, groups) {
@@ -175,17 +216,17 @@ pub async fn run(mdns: Mdns, which: BusCards, says: watch::Sender<Option<Says>>,
             }
             _ = ticks.tick() => {
                 if let Some(responder) = &mut responder {
-                    send(&sockets, groups, responder.tick(now()));
+                    send(&sockets, &networks, groups, responder.tick(now()));
                 }
             }
             Some((card, from, bytes)) = heard.recv() => {
                 if let Some(responder) = &mut responder {
-                    send(&sockets, groups, responder.arrived(now(), card, from, &bytes));
+                    send(&sockets, &networks, groups, responder.arrived(now(), card, from, &bytes));
                 }
             }
             _ = stop.changed() => {
                 if let Some(responder) = &mut responder {
-                    send(&sockets, groups, responder.stop());
+                    send(&sockets, &networks, groups, responder.stop());
                 }
                 for (_, (_, task)) in std::mem::take(&mut sockets) {
                     task.abort();
@@ -256,7 +297,7 @@ fn one_shot(card: &bus::Card) -> io::Result<UdpSocket> {
 pub async fn ask(name: &Name, which: &BusCards, port: u16, within: Duration, id: u16) -> Heard {
     let planned = {
         let which = which.clone();
-        tokio::task::spawn_blocking(move || look(&which)).await.unwrap_or_default().0
+        tokio::task::spawn_blocking(move || look(&which)).await.unwrap_or_default().planned
     };
     let question = wire::write(&resolver::question(name, id));
     let (heard_tx, mut heard_rx) = mpsc::channel::<(u32, Vec<u8>)>(64);
@@ -336,6 +377,20 @@ mod tests {
             Card { index: 3, v4: vec!["192.0.2.17".parse().unwrap()], v6: vec![ll(3, 2).address] },
             Card { index: 4, v4: vec![], v6: vec![ll(4, 3).address] },
         ]);
+    }
+
+    /// An answer by unicast goes to the card's own network and nowhere else:
+    /// the source of a question is what its sender wrote.
+    #[test]
+    fn an_answer_by_unicast_goes_to_the_cards_own_network_alone() {
+        let planned = [bus::Card { name: "eth1".into(), index: 3, family: Family::V4 }, bus::Card { name: "eth1".into(), index: 3, family: Family::V6 }];
+        let networks = networks_of(&planned, &[lease("eth1", "192.0.2.17"), lease("eth2", "198.51.100.7")]);
+        assert_eq!(networks, BTreeMap::from([(3, vec![("192.0.2.17".parse().unwrap(), 24)])]));
+        let near = |to: &str| on_the_link(&networks, 3, to.parse().unwrap());
+        assert!(near("192.0.2.200") && near("::ffff:192.0.2.200") && near("fe80::200:5eff:fe00:5301"));
+        assert!(!near("192.0.3.1") && !near("198.51.100.7") && !near("2001:db8::1"));
+        assert!(!on_the_link(&networks, 4, "192.0.2.200".parse().unwrap()), "a card with no network of its own");
+        assert!(on_the_link(&BTreeMap::from([(3, vec![("192.0.2.17".parse().unwrap(), 32)])]), 3, "192.0.2.17".parse().unwrap()));
     }
 
     /// A name's question goes once to each card and family the bus is on:
