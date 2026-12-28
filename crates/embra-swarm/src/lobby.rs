@@ -426,6 +426,8 @@ struct Relation {
     identity: Option<Machine_>,
     reach: Option<Endpoint>,
     link: Option<LinkId>,
+    /// When `link` came up, where this machine called.
+    called_up: Option<Time>,
     dial: Option<u64>,
     called_at: Option<Time>,
     since: Time,
@@ -446,6 +448,7 @@ impl Relation {
             identity: None,
             reach,
             link: None,
+            called_up: None,
             dial: None,
             called_at: None,
             since: now,
@@ -571,7 +574,15 @@ struct Decline {
     machine: KeyFp,
     invite_id: Vec<u8>,
     answer: Option<Acceptance>,
+    /// What the machine is told where there is no answer.
+    why: String,
 }
+
+/// Two calls for one invitation came about at one moment when the second
+/// greeting comes within this time of the first link: less than a machine
+/// waits between two calls, so one that lost that link is taken at its
+/// second at the latest.
+const CROSSED_WITHIN_MS: u64 = RECALL_EVERY_MS / 2;
 
 /// How many declines are given again.
 const DECLINES_KEPT: usize = 8;
@@ -934,7 +945,7 @@ impl Lobby {
             if !accept {
                 // The inviter is told, now or when it calls again; nothing
                 // more is kept of it here.
-                let declined = invited.inviter.fp.map(|machine| Decline { machine, invite_id: invited.inviter.invite_id.clone(), answer: Some(acceptance) });
+                let declined = invited.inviter.fp.map(|machine| Decline { machine, invite_id: invited.inviter.invite_id.clone(), answer: Some(acceptance), why: String::new() });
                 if let Some(link) = invited.inviter.link {
                     out.push(LobbyOut::LinkClose { link, reason: "declined".to_string() });
                     self.links.remove(&link);
@@ -1024,7 +1035,7 @@ impl Lobby {
             let clearance = declined_by_its_operator(invited.inviter.clearance.clone(), note, wall_ms);
             return self.give(false, clearance, out);
         }
-        let declined = invited.inviter.fp.map(|machine| Decline { machine, invite_id: invited.inviter.invite_id.clone(), answer: None });
+        let declined = invited.inviter.fp.map(|machine| Decline { machine, invite_id: invited.inviter.invite_id.clone(), answer: None, why: DECLINED_EARLY.to_string() });
         if let Some(link) = invited.inviter.link {
             bye(link, DECLINED_EARLY, out);
             self.links.remove(&link);
@@ -1168,11 +1179,26 @@ impl Lobby {
             self.links.remove(&link);
             return;
         }
+        // The other machine called at the same moment, and its greeting was
+        // here first. One link carries an invitation, and it is the call of
+        // the machine that forms the epoch.
+        if !leads && relation.link.is_some() {
+            out.push(LobbyOut::LinkClose { link, reason: "the other machine's call came about first".to_string() });
+            self.links.remove(&link);
+            return;
+        }
         relation.fp = Some(fp);
-        relation.link = Some(link);
+        relation.called_up = Some(now);
+        let before = relation.link.replace(link);
         let invite_id = relation.invite_id.clone();
         let standing = relation.standing;
         let answer = if leads { None } else { relation.answer.clone() };
+        // One link carries an invitation: what is said on the one before is
+        // for nothing any more.
+        if let Some(before) = before {
+            out.push(LobbyOut::LinkClose { link: before, reason: "this machine's own call takes its place".to_string() });
+            self.links.remove(&before);
+        }
         let hello = self.hello(&invite_id, &epoch_name, leads);
         out.push(LobbyOut::LinkSend { link, frame: hello });
         if leads && standing == Standing::Calling {
@@ -1223,6 +1249,7 @@ impl Lobby {
         self.links.remove(&link);
         if let Some(relation) = self.relation_of_link(link) {
             relation.link = None;
+            relation.called_up = None;
             // A pairing that was not finished starts again with the call.
             if matches!(relation.standing, Standing::Pairing) {
                 relation.standing = Standing::Calling;
@@ -1331,9 +1358,15 @@ impl Lobby {
             Some(link_frame::Frame::SealedCharter(sealed)) => self.sealed(link, &fp, sealed, out),
             Some(link_frame::Frame::Bye(said)) => {
                 let why = format!("the other machine ended it, saying: {}", said.reason.chars().filter(|c| !c.is_control()).take(RELAYED_MAX).collect::<String>());
+                // It ends what this link was for. On another it says nothing
+                // of the invitation: a call that was meant for a machine
+                // that had this address before, or one that was replaced.
+                let is_its_link = self.relation_of_link(link).is_some();
                 self.links.remove(&link);
                 out.push(LobbyOut::LinkClose { link, reason: "the other machine said goodbye".to_string() });
-                self.fail(&fp, &why, out);
+                if is_its_link {
+                    self.fail(&fp, &why, out);
+                }
             }
             // What a candidate link does not carry.
             _ => {}
@@ -1355,8 +1388,10 @@ impl Lobby {
 
         // The answer to a call this machine made.
         if let Some(relation) = self.relation_of_link(link) {
-            if relation.identity.as_ref().is_some_and(|held| held.instance != identity.instance) {
-                // A machine keeps its name while an invitation stands.
+            if relation.identity.as_ref().is_some_and(|held| !is_name_in_epoch(&held.instance, &identity.instance)) {
+                // A machine keeps its name while an invitation stands. What
+                // is held is the charter's name for it after a restart: one
+                // of two that call themselves the same has a number there.
                 let fp = relation.fp;
                 if let Some(fp) = fp {
                     self.fail(&fp, "it calls itself by another name than before", out);
@@ -1378,6 +1413,15 @@ impl Lobby {
                 return;
             };
             let relation = &mut draft.invited[place];
+            // Both called at one moment: the call of the machine that forms
+            // the epoch stands at both ends. Each took the other's, and
+            // closed its own, for as long as the two called in step.
+            if relation.link.is_some() && relation.called_up.is_some_and(|at| now.since(at) < CROSSED_WITHIN_MS) {
+                out.push(LobbyOut::LinkClose { link, reason: "this machine's own call came about at the same moment".to_string() });
+                self.links.remove(&link);
+                return;
+            }
+            relation.called_up = None;
             if let Some(old) = relation.link.replace(link) {
                 out.push(LobbyOut::LinkClose { link: old, reason: "the machine called again".to_string() });
                 self.links.remove(&old);
@@ -1405,7 +1449,7 @@ impl Lobby {
         // An invitation; one that was declined here is answered again.
         if let Some(declined) = self.declined.iter().find(|declined| declined.machine == fp && declined.invite_id == hello.invite_id) {
             let Some(answer) = &declined.answer else {
-                bye(link, DECLINED_EARLY, out);
+                bye(link, &declined.why, out);
                 self.links.remove(&link);
                 return;
             };
@@ -1754,7 +1798,7 @@ impl Lobby {
     /// What is kept for a restart of the service: what is formed here, once
     /// its charter is proposed, and the last declines.
     pub fn pending(&self) -> Option<Pending> {
-        let given = |declined: &Decline| DeclinedInvitation { machine: declined.machine.0.to_vec(), invite_id: declined.invite_id.clone(), answer: declined.answer.clone() };
+        let given = |declined: &Decline| DeclinedInvitation { machine: declined.machine.0.to_vec(), invite_id: declined.invite_id.clone(), answer: declined.answer.clone(), why: declined.why.clone() };
         let declined: Vec<DeclinedInvitation> = self.declined.iter().map(given).collect();
         match self.formed() {
             None if declined.is_empty() => None,
@@ -1796,11 +1840,28 @@ impl Lobby {
         })
     }
 
+    /// Ends what was formed here, or accepted, on another build than this
+    /// start's: an epoch's machines all run one (`builds`), and its charter
+    /// names the one it was written under. An epoch that had begun is held
+    /// apart; what had not is over, and the machine that forms it reads why
+    /// when it calls. The operator is left with the same words.
+    pub fn end_what_another_build_formed(&mut self, out: &mut Vec<LobbyOut>) {
+        let of_another = self.charter().map(|view| &view.charter.build).filter(|build| !builds::same_build(build, &self.machine.build));
+        let Some(why) = of_another.map(|build| builds::not_this_build(build, &self.machine.build)) else { return };
+        if self.draft.is_some() {
+            self.drop_draft(&why, out);
+            return;
+        }
+        let declined = self.invited.as_ref().and_then(|invited| invited.inviter.fp.map(|machine| Decline { machine, invite_id: invited.inviter.invite_id.clone(), answer: None, why: why.clone() }));
+        self.keep_decline(declined);
+        self.drop_invitation(&why, out);
+    }
+
     /// Takes up what was kept before the service was restarted. The links
     /// are gone: the machines are called again.
     pub fn resume(&mut self, pending: &Pending, now: Time) -> Result<(), String> {
         for declined in &pending.declined {
-            self.keep_decline(KeyFp::from_slice(&declined.machine).map(|machine| Decline { machine, invite_id: declined.invite_id.clone(), answer: declined.answer.clone() }));
+            self.keep_decline(KeyFp::from_slice(&declined.machine).map(|machine| Decline { machine, invite_id: declined.invite_id.clone(), answer: declined.answer.clone(), why: declined.why.clone() }));
         }
         if pending.charter.is_empty() {
             return Ok(());
@@ -3085,6 +3146,200 @@ mod tests {
             assert!(said.contains("Not this week."), "{said}");
             assert_eq!(said.contains("Within what this soul allows."), answered_first, "{said}");
         }
+    }
+
+    /// The two ends of a link between machines `a`, that called, and `b`.
+    fn linked(room: &mut Room, a: usize, token: u64, b: usize, outs: &mut VecDeque<(usize, LobbyOut)>) {
+        let (link, now) = (room.next_link, room.time());
+        room.next_link += 1;
+        room.links.insert(link, (a, b));
+        let shown = |of: usize| Shown { leaf: fake::leaf(NAMES[of], 1), ca_certificate: fake::ca(NAMES[of]), exporter: vec![link as u8; EXPORT_LEN], from: reach_of(of) };
+        for (end, other, dialled) in [(a, b, Some(token)), (b, a, None)] {
+            let mut made = Vec::new();
+            room.lobbies[end].link_up(now, WALL, link, shown(other), dialled, &mut made);
+            outs.extend(made.into_iter().map(|out| (end, out)));
+        }
+    }
+
+    /// Carries what the machines send each other in the order it was sent,
+    /// as two links carry it at one time. The goodbyes among it.
+    fn carried(room: &mut Room, mut outs: VecDeque<(usize, LobbyOut)>) -> Vec<String> {
+        let mut goodbyes = Vec::new();
+        while let Some((machine, out)) = outs.pop_front() {
+            let mut made = Vec::new();
+            match out {
+                LobbyOut::LinkSend { link, frame } => {
+                    let Some((a, b)) = room.links.get(&link).copied() else { continue };
+                    if let Some(link_frame::Frame::Bye(said)) = &frame.frame {
+                        goodbyes.push(said.reason.clone());
+                    }
+                    let to = if a == machine { b } else { a };
+                    room.lobbies[to].link_frame(Time(room.now), WALL, link, frame, &mut made);
+                    outs.extend(made.into_iter().map(|out| (to, out)));
+                }
+                LobbyOut::LinkClose { link, .. } => {
+                    if let Some((a, b)) = room.links.remove(&link) {
+                        for end in [a, b] {
+                            room.lobbies[end].link_down(link);
+                        }
+                    }
+                }
+                LobbyOut::Dial { .. } => panic!("nobody is called meanwhile"),
+                LobbyOut::Keep(kept) => room.kept[machine] = kept,
+                LobbyOut::Event(event) => room.events[machine].push(event),
+                LobbyOut::Sealed { .. } | LobbyOut::Handed { .. } => {}
+            }
+        }
+        goodbyes
+    }
+
+    /// The token of the call a machine makes now.
+    fn dialled(room: &mut Room, machine: usize) -> u64 {
+        let mut outs = Vec::new();
+        room.lobbies[machine].tick(Time(room.now), WALL, &mut outs);
+        let tokens: Vec<u64> = outs.iter().filter_map(|out| if let LobbyOut::Dial { token, .. } = out { Some(*token) } else { None }).collect();
+        assert_eq!(tokens.len(), 1, "machine {machine} calls: {outs:?}");
+        tokens[0]
+    }
+
+    /// The machine that forms an epoch and one that accepted call each other
+    /// at one moment, as they do where a link between them ends at both ends
+    /// together. One link is left, the forming machine's, whichever order
+    /// what the two say arrives in; the acceptance stands at both. Each
+    /// machine closed its own call for the other's, again and again for as
+    /// long as the two called in step.
+    #[test]
+    fn two_calls_at_one_moment_leave_one_link_and_end_no_acceptance() {
+        for order in 0..4 {
+            let mut room = Room::new(2);
+            room.with(1, |lobby, _, now, _| lobby.open(now));
+            room.form(&[1]).unwrap();
+            room.confirm_both(0, 1);
+            room.with(1, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap();
+            room.cut(0);
+            room.now += RECALL_EVERY_MS + 100;
+            let (forming, invited) = (dialled(&mut room, 0), dialled(&mut room, 1));
+            let mut outs = VecDeque::new();
+            // Which call comes about first, and whether the other's begins
+            // before anything that was said on the first is read.
+            let calls = if order % 2 == 0 { [(0, forming, 1), (1, invited, 0)] } else { [(1, invited, 0), (0, forming, 1)] };
+            let mut goodbyes = Vec::new();
+            for (a, token, b) in calls {
+                linked(&mut room, a, token, b, &mut outs);
+                if order >= 2 && let Some((machine, first)) = outs.pop_front() {
+                    // Its greeting alone arrives before the other call.
+                    let rest = std::mem::take(&mut outs);
+                    goodbyes.extend(carried(&mut room, VecDeque::from([(machine, first)])));
+                    outs = rest;
+                }
+            }
+            goodbyes.extend(carried(&mut room, outs));
+            assert_eq!(goodbyes, Vec::<String>::new(), "order {order}");
+            assert_eq!(room.links.len(), 1, "order {order}: {:?}", room.links);
+            assert_eq!((room.row(0, 1).standing, room.row(1, 0).standing), (Standing::Accepted, Standing::Accepted), "order {order}");
+            let (link, ends) = room.links.iter().next().map(|(link, ends)| (*link, *ends)).unwrap();
+            assert_eq!(ends, (0, 1), "order {order}: the forming machine's call stands");
+            assert!(room.lobbies.iter_mut().all(|lobby| lobby.relation_of_link(link).is_some()), "order {order}: at both ends");
+            // A machine that lost the link calls again, and is taken.
+            room.cut(1);
+            room.run(RECALL_EVERY_MS + 200);
+            assert_eq!((room.row(0, 1).standing, room.links.len()), (Standing::Accepted, 1), "order {order}");
+        }
+    }
+
+    /// A call that reaches another machine than the one it was for says
+    /// nothing of that machine's own invitation.
+    #[test]
+    fn a_goodbye_on_another_link_ends_no_invitation() {
+        let mut room = Room::new(3);
+        for machine in [1, 2] {
+            room.with(machine, |lobby, _, now, _| lobby.open(now));
+        }
+        room.form(&[1, 2]).unwrap();
+        for machine in [1, 2] {
+            room.confirm_both(0, machine);
+        }
+        for machine in [1, 2] {
+            room.with(machine, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap();
+        }
+        // The first machine has the address the second had: the call for the second reaches it.
+        room.cut(2);
+        room.now += RECALL_EVERY_MS + 100;
+        let token = dialled(&mut room, 0);
+        let mut outs = VecDeque::new();
+        linked(&mut room, 0, token, 1, &mut outs);
+        assert_eq!(carried(&mut room, outs), ["another machine was called"]);
+        assert_eq!((room.row(1, 0).standing, room.row(0, 1).standing, room.row(0, 2).standing), (Standing::Accepted, Standing::Accepted, Standing::Accepted));
+    }
+
+    /// Two instances of one name are told apart in the charter by a number.
+    /// After a restart the forming machine holds that name for the second,
+    /// which greets with its own as before.
+    #[test]
+    fn an_instance_with_a_numbered_name_keeps_its_place_over_a_restart_of_the_forming_machine() {
+        let mut room = Room::called(&["Embra", "Embra", "Cerulean"]);
+        for machine in [1, 2] {
+            room.with(machine, |lobby, _, now, _| lobby.open(now));
+        }
+        room.form(&[1, 2]).unwrap();
+        for machine in [1, 2] {
+            room.confirm_both(0, machine);
+        }
+        room.with(1, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap();
+        room.cut(0);
+        let (mut lobby, bus) = Room::lobby_called(0, 2, "Embra");
+        lobby.resume(room.kept[0].as_ref().unwrap(), room.time()).unwrap();
+        (room.lobbies[0], room.bus[0]) = (lobby, bus);
+        assert_eq!(room.row(0, 1).name, "Embra-2");
+        room.run(RECALL_EVERY_MS + 200);
+        let row = room.row(0, 1);
+        assert_eq!((row.standing, row.why.as_str()), (Standing::Accepted, ""));
+        assert_eq!(room.lobbies[1].phase(), LobbyPhase::Invited);
+    }
+
+    /// What was formed or accepted on another build is over at a start on
+    /// this one, as an epoch that had begun is held apart. The machine that
+    /// forms the epoch reads why when it calls.
+    #[test]
+    fn an_invitation_of_another_build_is_over_at_a_start_and_its_inviter_reads_why() {
+        let other = "0.37.0-phase2 ffffffffff";
+        let updated = |room: &mut Room, machine: usize, start: u64| {
+            room.cut(machine);
+            let (mut lobby, bus) = Room::lobby_of(machine, start);
+            lobby.machine.build = other.to_string();
+            lobby.resume(room.kept[machine].as_ref().unwrap(), room.time()).unwrap();
+            (room.lobbies[machine], room.bus[machine]) = (lobby, bus);
+            room.with(machine, |lobby, _, _, outs| lobby.end_what_another_build_formed(outs));
+        };
+        let mut room = Room::new(2);
+        room.with(1, |lobby, _, now, _| lobby.open(now));
+        room.form(&[1]).unwrap();
+        room.confirm_both(0, 1);
+        for machine in [1, 0] {
+            room.with(machine, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap();
+        }
+        // A start on the same build ends nothing.
+        room.with(1, |lobby, _, _, outs| lobby.end_what_another_build_formed(outs));
+        assert_eq!(room.lobbies[1].phase(), LobbyPhase::Invited);
+        updated(&mut room, 1, 2);
+        assert_eq!(room.lobbies[1].phase(), LobbyPhase::Idle);
+        assert!(room.kept[1].as_ref().is_some_and(|kept| kept.charter.is_empty() && kept.declined.len() == 1));
+        room.run(RECALL_EVERY_MS + 200);
+        let row = room.row(0, 1);
+        assert_eq!(row.standing, Standing::Failed);
+        assert!(row.why.contains(other) && !room.lobbies[0].startable(), "{}", row.why);
+
+        // At the forming machine it is over for the ones it had invited.
+        let mut room = Room::new(2);
+        room.with(1, |lobby, _, now, _| lobby.open(now));
+        room.form(&[1]).unwrap();
+        room.confirm_both(0, 1);
+        room.with(1, |lobby, _, _, outs| lobby.answer(true, allow(), outs)).unwrap();
+        updated(&mut room, 0, 2);
+        assert_eq!(room.lobbies[0].phase(), LobbyPhase::Idle);
+        assert!(room.events[0].iter().any(|event| matches!(event, LobbyEvent::Dropped(why) if why.contains(other))));
+        room.run(RECALL_EVERY_MS + 200);
+        assert_eq!(room.lobbies[1].phase(), LobbyPhase::Idle);
     }
 
     /// An answer that was given outlasts a restart of the service on

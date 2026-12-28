@@ -514,6 +514,9 @@ impl Node {
             if node.lobby.resume(pending, now).is_err() {
                 out.push(Do::Keep(node.lobby.pending()));
             }
+            let mut outs = Vec::new();
+            node.lobby.end_what_another_build_formed(&mut outs);
+            node.lobby_did(outs, now, wall_ms, &mut out);
         }
         Ok((node, out))
     }

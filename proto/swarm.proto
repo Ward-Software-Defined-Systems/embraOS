@@ -459,6 +459,7 @@ message DeclinedInvitation {
   bytes machine = 1;                  // that machine's id
   bytes invite_id = 2;
   Acceptance answer = 3;              // the signed decline; absent where no charter had come
+  string why = 4;                     // what that machine is told where there is no answer
 }
 
 // ---------------------------------------------------------------------------
