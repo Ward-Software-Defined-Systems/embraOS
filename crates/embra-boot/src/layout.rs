@@ -64,6 +64,21 @@ pub fn sgdisk_create_args(disk: &str, sector: u64) -> Vec<String> {
     args
 }
 
+/// The arguments that make the ESP's FAT16 on `part`, a partition of a disk
+/// with sectors of `sector` bytes. mkfs.fat takes a number of sectors for a
+/// cluster, four of them for this size: 2 KiB where a sector has 512 bytes.
+/// Where it has 4096 the ESP comes to about as many clusters as a FAT16 has
+/// at the least, and the geometry a disk reports decides on which side: on
+/// QEMU's virtio disk mkfs.fat refuses. A cluster is one sector there.
+pub fn esp_format_args(part: &str, sector: u64) -> Vec<String> {
+    let mut args = vec!["-F".to_string(), "16".to_string()];
+    if sector > 512 {
+        args.extend(["-s".to_string(), "1".to_string()]);
+    }
+    args.extend(["-n".to_string(), "ESP".to_string(), part.to_string()]);
+    args
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,5 +142,22 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-n".to_string(), format!("2:0:+{SLOT_MIB}M")]));
         assert!(args.windows(2).any(|w| w == ["-n", "5:0:0"]), "DATA takes the rest");
         assert_eq!(args.last().map(String::as_str), Some("/dev/sda"));
+    }
+
+    /// FAT16 has between 4085 and 65524 clusters, and mkfs.fat refuses to
+    /// make one that has not. Its own choice for an ESP of this size is four
+    /// sectors to a cluster.
+    #[test]
+    fn the_esp_is_a_fat16_whatever_the_disks_sectors_are() {
+        assert_eq!(esp_format_args("/dev/sda1", 512), ["-F", "16", "-n", "ESP", "/dev/sda1"]);
+        assert_eq!(esp_format_args("/dev/sda1", 4096), ["-F", "16", "-s", "1", "-n", "ESP", "/dev/sda1"]);
+        for sector in [512, 4096] {
+            let args = esp_format_args("/dev/sda1", sector);
+            let asked = args.iter().position(|a| a == "-s").map_or(4, |at| args[at + 1].parse::<u64>().unwrap());
+            let clusters = ESP_MIB * MIB / (sector * asked);
+            // The tables, the root directory and the reserved sectors take
+            // some of them.
+            assert!((4085 + 200..=65524).contains(&clusters), "{sector}: {clusters}");
+        }
     }
 }

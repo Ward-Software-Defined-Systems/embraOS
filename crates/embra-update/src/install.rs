@@ -870,6 +870,11 @@ pub fn install_command(media: &Path, wanted: Wanted<'_>, force: bool, op: &mut O
     Outcome::Done
 }
 
+/// The size of a disk's own sectors in bytes ([`disks::logical_sector_in`]).
+fn sector_of(disk: &str) -> Result<u64, String> {
+    disks::logical_sector_in(Path::new("/sys/block"), disk).map_err(|e| format!("the size of /dev/{disk}'s sectors could not be read: {e}"))
+}
+
 /// The steps on the machine.
 struct Real {
     media: PathBuf,
@@ -959,8 +964,7 @@ impl Steps for Real {
     fn partition(&mut self, disk: &str) -> Result<(), String> {
         let sgdisk = tool(&["/usr/sbin/sgdisk", "/sbin/sgdisk", "/usr/bin/sgdisk"])?;
         let dev = format!("/dev/{disk}");
-        let sector = disks::logical_sector_in(Path::new("/sys/block"), disk).map_err(|e| format!("the size of {dev}'s sectors could not be read: {e}"))?;
-        run(&sgdisk, &layout::sgdisk_create_args(&dev, sector))?;
+        run(&sgdisk, &layout::sgdisk_create_args(&dev, sector_of(disk)?))?;
         {
             let f = std::fs::File::open(&dev).map_err(|e| format!("open {dev}: {e}"))?;
             use std::os::unix::io::AsRawFd;
@@ -992,7 +996,8 @@ impl Steps for Real {
 
     fn format_esp(&mut self, part: &str) -> Result<(), String> {
         let mkfs = tool(&["/sbin/mkfs.fat", "/usr/sbin/mkfs.fat", "/sbin/mkfs.vfat", "/usr/sbin/mkfs.vfat"])?;
-        run(&mkfs, &["-F".into(), "16".into(), "-n".into(), "ESP".into(), part.to_string()])
+        let disk = disks::parent_disk_in(Path::new("/sys/block"), part.strip_prefix("/dev/").unwrap_or(part));
+        run(&mkfs, &layout::esp_format_args(part, sector_of(&disk)?))
     }
 
     fn hold_rootfs(&mut self, part: &str) -> Result<(), String> {
