@@ -105,15 +105,18 @@ impl CaSet {
         }
     }
 
-    /// `None` for a text that names no set this image knows.
+    /// `None` for a text that names no set this image knows, and for one
+    /// that holds a name it does not take: the certificate beside the record
+    /// was made for that name, and the trust service issues it again.
     pub fn parse(text: &str) -> Option<CaSet> {
         let field = |key: &str| text.lines().filter_map(|l| l.split_once('=')).filter(|(k, _)| k.trim() == key).map(|(_, v)| v.trim()).next_back();
         match field("set")? {
             "none" => Some(CaSet::Unconstrained),
-            PRIVATE_SET => Some(CaSet::Private {
-                hostname: field("hostname").filter(|n| crate::net::hostname_ok(n)).map(str::to_string),
-                local: field("local").filter(|n| local_name_ok(n)).map(str::to_string),
-            }),
+            PRIVATE_SET => {
+                let (hostname, local) = (field("hostname"), field("local"));
+                let taken = hostname.is_none_or(crate::net::hostname_ok) && local.is_none_or(local_name_ok);
+                taken.then(|| CaSet::Private { hostname: hostname.map(str::to_string), local: local.map(str::to_string) })
+            }
             _ => None,
         }
     }
@@ -366,8 +369,12 @@ mod tests {
         for text in ["", "set=private.v9\n", "hostname=orrery\n", "not a record"] {
             assert_eq!(CaSet::parse(text), None, "{text:?}");
         }
-        // A name that is no host name is not taken from the file.
-        assert_eq!(CaSet::parse("set=private.v1\nhostname=bad name\nlocal=bad name.local\n"), Some(CaSet::Private { hostname: None, local: None }));
+        // A record that holds a name this release does not take says nothing
+        // either: the certificate beside it was made for that name, and is
+        // issued again. (Digits alone: an earlier release took them.)
+        for text in ["set=private.v1\nhostname=42\n", "set=private.v1\nhostname=42\nlocal=42.local\n", "set=private.v1\nlocal=42.local\n", "set=private.v1\nhostname=bad name\n"] {
+            assert_eq!(CaSet::parse(text), None, "{text:?}");
+        }
         assert_eq!(CaSet::Private { hostname: Some("orrery".into()), local: None }.permitted_names(), ["localhost", "embraos", "orrery"]);
         assert_eq!(CaSet::Private { hostname: Some("EmbraOS".into()), local: None }.permitted_names(), ["localhost", "embraos"]);
         assert!(CaSet::Unconstrained.permitted_names().is_empty());

@@ -258,7 +258,7 @@ pub fn parse(text: &str) -> (Settings, Vec<String>) {
         let value = value.trim();
         match key.trim() {
             "hostname" if hostname_ok(value) => settings.hostname = Some(value.to_string()),
-            "hostname" => refused.push(format!("{shown}: not a hostname (letters, digits and hyphens, 63 at most)")),
+            "hostname" => refused.push(format!("{shown}: not a hostname (letters, digits and hyphens, 63 at most, not digits alone, not local or localhost)")),
             "time" => match TimeSetting::from_words(&value.split_whitespace().collect::<Vec<_>>()) {
                 Ok(setting) => settings.time = setting,
                 Err(reason) => refused.push(format!("{shown}: {reason}")),
@@ -378,6 +378,13 @@ mod tests {
         let _ = parse(&bytes);
         let _ = parse(&format!("static={}", "x ".repeat(100_000)));
         assert_eq!(parse("").0, Settings::default());
+    }
+
+    #[test]
+    fn a_machine_is_not_named_by_digits_alone() {
+        let (settings, refused) = parse("hostname=42\ntime=off\n");
+        assert_eq!((settings.hostname, settings.time), (None, TimeSetting::Off), "the other lines stand");
+        assert_eq!(refused, ["hostname=42: not a hostname (letters, digits and hyphens, 63 at most, not digits alone, not local or localhost)"]);
     }
 
     #[test]

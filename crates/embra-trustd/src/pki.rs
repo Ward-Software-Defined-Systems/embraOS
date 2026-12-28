@@ -57,7 +57,11 @@ fn always() -> (time::OffsetDateTime, time::OffsetDateTime) {
 /// The name constraints (#10) are the set's: none for an authority from
 /// before them, and for every other one `localhost`, the default name, the
 /// operator's name when there is one, and the loopback and private address
-/// ranges. A public name or address is in no set.
+/// ranges. A public name or address is in no set. A limit to one label
+/// admits every name under it as well, and an operator may name a machine
+/// like a public domain (`studio`, `dev`), so what stands under the
+/// operator's name is excluded (a leading dot: the names under it and not
+/// the name itself). Under `localhost` stand the services' own names.
 fn ca_params(set: &CaSet) -> CertificateParams {
     let mut params = CertificateParams::default();
     let mut dn = DistinguishedName::new();
@@ -68,7 +72,7 @@ fn ca_params(set: &CaSet) -> CertificateParams {
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     params.name_constraints = match set {
         CaSet::Unconstrained => None,
-        CaSet::Private { .. } => Some(NameConstraints {
+        CaSet::Private { hostname, .. } => Some(NameConstraints {
             permitted_subtrees: set
                 .permitted_names()
                 .into_iter()
@@ -76,7 +80,7 @@ fn ca_params(set: &CaSet) -> CertificateParams {
                 .chain(PRIVATE_V4.iter().map(|(net, bits)| GeneralSubtree::IpAddress(CidrSubnet::from_addr_prefix(IpAddr::V4(*net), *bits))))
                 .chain(PRIVATE_V6.iter().map(|(net, bits)| GeneralSubtree::IpAddress(CidrSubnet::from_addr_prefix(IpAddr::V6(*net), *bits))))
                 .collect(),
-            excluded_subtrees: vec![],
+            excluded_subtrees: hostname.iter().map(|name| GeneralSubtree::DnsName(format!(".{name}"))).collect(),
         }),
     };
     params
@@ -138,6 +142,73 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+/// What a certificate is for: its common name, the names and addresses it
+/// carries, and the ends of a connection it is good for.
+struct Subject<'a> {
+    common_name: &'a str,
+    dns: &'a [String],
+    ips: &'a [IpAddr],
+    server: bool,
+    client: bool,
+}
+
+/// A certificate for `subject` with a key of its own, signed by `authority`.
+fn signed(authority: &Certificate, authority_key: &KeyPair, subject: &Subject<'_>, validity: Validity) -> Result<Minted> {
+    let mut params = CertificateParams::default();
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, DnValue::Utf8String(subject.common_name.to_string()));
+    dn.push(DnType::OrganizationName, DnValue::Utf8String("embraOS".to_string()));
+    params.distinguished_name = dn;
+    params.is_ca = IsCa::NoCa;
+
+    // Set key usages based on role
+    let mut extended_usages = Vec::new();
+    if subject.server {
+        extended_usages.push(ExtendedKeyUsagePurpose::ServerAuth);
+    }
+    if subject.client {
+        extended_usages.push(ExtendedKeyUsagePurpose::ClientAuth);
+    }
+    params.extended_key_usages = extended_usages;
+
+    // SANs
+    let mut sans = Vec::new();
+    for dns in subject.dns {
+        sans.push(SanType::DnsName(dns.clone().try_into()?));
+    }
+    sans.extend(subject.ips.iter().map(|ip| SanType::IpAddress(*ip)));
+    params.subject_alt_names = sans;
+
+    let key = KeyPair::generate()?;
+    let now = time::OffsetDateTime::now_utc();
+    let (not_before, not_after) = match validity {
+        Validity::Year => (now - DATED_BACK, now + LEAF_VALID),
+        Validity::Always => always(),
+    };
+    params.not_before = not_before;
+    params.not_after = not_after;
+    let (bytes, number) = serial_for(&key.public_key_der(), now);
+    params.serial_number = Some(number);
+    let cert = params.signed_by(&key, authority, authority_key)?;
+    Ok(Minted {
+        cert_pem: cert.pem().into_bytes(),
+        key_pem: key.serialize_pem().into_bytes(),
+        serial: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+        expires_at: not_after.unix_timestamp(),
+    })
+}
+
+/// Whether a service's certificate under this authority is one the other
+/// services take ([`embra_common::tls::verify_service`]): what an authority
+/// has to pass before it takes another's place.
+fn tried(authority: &Certificate, key: &KeyPair) -> Result<()> {
+    use embra_common::tls::{Authority, Identity, TRUST_SERVICE, name_of, verify_service};
+    let subject = Subject { common_name: TRUST_SERVICE, dns: &[name_of(TRUST_SERVICE)], ips: &[], server: true, client: true };
+    let minted = signed(authority, key, &subject, Validity::Always)?;
+    verify_service(&Authority::from_pem(authority.pem().as_bytes())?, &Identity::from_pem(&minted.cert_pem, &minted.key_pem)?, TRUST_SERVICE)?;
+    Ok(())
 }
 
 /// A certificate trustd minted, with what the caller needs to know of it.
@@ -240,7 +311,10 @@ impl PKIManager {
         // authority from before the record has none: one without name
         // constraints signs anything and is left as it is; one with them is
         // limited to the names of QEMU's own network and is issued again,
-        // once, with its key, for the names a machine on a network has.
+        // once, with its key, for the names a machine on a network has. So
+        // is one whose record holds a name this release does not take: it
+        // was made for that name (digits alone, under which nothing
+        // verifies).
         match CaSet::read(&self.pki_dir) {
             Some(set) => {
                 self.set = set;
@@ -254,7 +328,7 @@ impl PKIManager {
                     info!("The CA is from before the name constraints: it signs any name and stays as it is");
                 }
                 Some(_) => {
-                    info!("The CA is limited to the names of QEMU's own network: its certificate is issued again, with its key, for localhost, the machine's name and the private address ranges");
+                    info!("The CA's certificate has limits that no record this release takes describes: it is issued again, with its key, for localhost, the machine's name and the private address ranges");
                     self.reissue(CaSet::Private { hostname: None, local: None })?;
                 }
                 None => {
@@ -296,20 +370,34 @@ impl PKIManager {
         Ok(())
     }
 
-    /// The authority's certificate issued again for another set, with the
-    /// key it has: the same subject and the same key, so every certificate
-    /// it signed still chains, and a serial of its own. The certificate
-    /// first, then the record: a stop between the two is a certificate with
-    /// constraints and no record, which the next start issues again.
+    /// The authority's certificate issued again for another set
+    /// ([`Self::issued_for`]) and put in place ([`Self::put`]).
     fn reissue(&mut self, set: CaSet) -> Result<()> {
+        let (cert, pem) = self.issued_for(&set)?;
+        self.put(set, cert, pem)
+    }
+
+    /// An authority's certificate for another set, with the key it has: the
+    /// same subject and the same key, so every certificate it signed still
+    /// chains, and a serial of its own. It is tried on a service's
+    /// certificate ([`tried`]) before anything is written.
+    fn issued_for(&self, set: &CaSet) -> Result<(Certificate, Vec<u8>)> {
         let key = self.ca_key.as_ref().ok_or_else(|| anyhow::anyhow!("CA not initialized"))?;
         let now = time::OffsetDateTime::now_utc();
-        let mut params = ca_params(&set);
+        let mut params = ca_params(set);
         params.not_before = now - DATED_BACK;
         params.not_after = now + CA_VALID;
         params.serial_number = Some(serial_for(&key.public_key_der(), now).1);
         let cert = params.self_signed(key).context("Failed to issue the CA certificate again")?;
+        tried(&cert, key).context("a service's certificate does not verify under the CA certificate issued again")?;
         let pem = cert.pem().into_bytes();
+        Ok((cert, pem))
+    }
+
+    /// The certificate first, then the record: a stop between the two is a
+    /// certificate with constraints and a record that says less than it
+    /// permits, or none, and the next start issues it again.
+    fn put(&mut self, set: CaSet, cert: Certificate, pem: Vec<u8>) -> Result<()> {
         write_atomic(&self.pki_dir.join("ca.crt"), &pem, 0o644)?;
         write_atomic(&self.pki_dir.join(CA_NAMES_FILE), set.to_text().as_bytes(), 0o644)?;
         self.ca_cert_pem_bytes = Some(pem);
@@ -342,9 +430,24 @@ impl PKIManager {
         if wanted == self.set {
             return Ok(false);
         }
-        let named: Vec<String> = wanted.permitted_names().into_iter().filter(|name| !self.set.admits_name(name)).collect();
-        info!("The CA certificate is issued again, with its key, to admit {}", named.join(" and "));
-        self.reissue(wanted)?;
+        self.replace(wanted)
+    }
+
+    /// Puts an authority for `wanted` in the place of the one that stands;
+    /// `true` when it did. One under which a service's certificate does not
+    /// verify is logged and not used: a name nobody knew to do that costs
+    /// the machine that name on its certificate, and not its next boot.
+    fn replace(&mut self, wanted: CaSet) -> Result<bool> {
+        let named = wanted.permitted_names().into_iter().filter(|name| !self.set.admits_name(name)).collect::<Vec<_>>().join(" and ");
+        let (cert, pem) = match self.issued_for(&wanted) {
+            Ok(made) => made,
+            Err(e) => {
+                warn!("The CA certificate stays as it is, and the web console's certificate goes without {named}: {e:#}");
+                return Ok(false);
+            }
+        };
+        info!("The CA certificate is issued again, with its key, to admit {named}");
+        self.put(wanted, cert, pem)?;
         Ok(true)
     }
 
@@ -365,51 +468,10 @@ impl PKIManager {
     pub fn mint(&self, common_name: &str, san_dns: &[String], san_ip: &[IpAddr], is_server: bool, is_client: bool, validity: Validity) -> Result<Minted> {
         let ca_key = self.ca_key.as_ref().ok_or_else(|| anyhow::anyhow!("CA not initialized"))?;
         let ca_cert = self.ca_cert.as_ref().ok_or_else(|| anyhow::anyhow!("CA cert not available"))?;
-
-        let mut params = CertificateParams::default();
-        let mut dn = DistinguishedName::new();
-        dn.push(DnType::CommonName, DnValue::Utf8String(common_name.to_string()));
-        dn.push(DnType::OrganizationName, DnValue::Utf8String("embraOS".to_string()));
-        params.distinguished_name = dn;
-        params.is_ca = IsCa::NoCa;
-
-        // Set key usages based on role
-        let mut extended_usages = Vec::new();
-        if is_server {
-            extended_usages.push(ExtendedKeyUsagePurpose::ServerAuth);
-        }
-        if is_client {
-            extended_usages.push(ExtendedKeyUsagePurpose::ClientAuth);
-        }
-        params.extended_key_usages = extended_usages;
-
-        // SANs
-        let mut sans = Vec::new();
-        for dns in san_dns {
-            sans.push(SanType::DnsName(dns.clone().try_into()?));
-        }
-        sans.extend(san_ip.iter().map(|ip| SanType::IpAddress(*ip)));
-        params.subject_alt_names = sans;
-
-        let service_key = KeyPair::generate()?;
-        let now = time::OffsetDateTime::now_utc();
-        let (not_before, not_after) = match validity {
-            Validity::Year => (now - DATED_BACK, now + LEAF_VALID),
-            Validity::Always => always(),
-        };
-        params.not_before = not_before;
-        params.not_after = not_after;
-        let (serial, number) = serial_for(&service_key.public_key_der(), now);
-        params.serial_number = Some(number);
-        let cert = params.signed_by(&service_key, ca_cert, ca_key)?;
-
+        let subject = Subject { common_name, dns: san_dns, ips: san_ip, server: is_server, client: is_client };
+        let minted = signed(ca_cert, ca_key, &subject, validity)?;
         debug!("Generated certificate for {}", common_name);
-        Ok(Minted {
-            cert_pem: cert.pem().into_bytes(),
-            key_pem: service_key.serialize_pem().into_bytes(),
-            serial: serial.iter().map(|b| format!("{b:02x}")).collect(),
-            expires_at: not_after.unix_timestamp(),
-        })
+        Ok(minted)
     }
 
     /// Get the CA certificate PEM for distribution to clients.
@@ -486,12 +548,18 @@ mod tests {
     /// v0.24.0 (the names of QEMU's own network); without it, the CA of the
     /// releases before.
     fn ca_from_before(dir: &Path, constrained: bool) -> (Vec<u8>, Vec<u8>) {
+        ca_permitting(dir, constrained.then_some(["localhost", "embraos", "buildroot"].as_slice()))
+    }
+
+    /// A CA whose certificate permits these names and nothing is excluded
+    /// from under them, without a record; with no names, one without limits.
+    fn ca_permitting(dir: &Path, permitted: Option<&[&str]>) -> (Vec<u8>, Vec<u8>) {
         std::fs::create_dir_all(dir).unwrap();
         let key = KeyPair::generate().unwrap();
         let mut params = ca_params(&CaSet::Unconstrained);
-        if constrained {
+        if let Some(permitted) = permitted {
             params.name_constraints = Some(NameConstraints {
-                permitted_subtrees: ["localhost", "embraos", "buildroot"]
+                permitted_subtrees: permitted
                     .iter()
                     .map(|n| GeneralSubtree::DnsName(n.to_string()))
                     .chain(["127.0.0.1", "10.0.2.15"].iter().map(|a| GeneralSubtree::IpAddress(CidrSubnet::from_addr_prefix(a.parse().unwrap(), 32))))
@@ -788,6 +856,101 @@ mod tests {
         renamed.init(Some("meridian"), false).unwrap();
         assert_ne!(renamed.ca_cert_pem().unwrap(), second);
         assert_eq!(renamed.set(), &CaSet::Private { hostname: Some("meridian".into()), local: None });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Whether the certificate a service gets under this authority is one
+    /// the other services take, as its client and as the server it calls.
+    fn a_service_verifies(pki: &PKIManager) -> Result<(), rustls::Error> {
+        let name = embra_common::tls::name_of("embra-brain");
+        let minted = pki.mint("embra-brain", std::slice::from_ref(&name), &[], true, true, Validity::Always).unwrap();
+        verifies(&trusting(&pki.ca_cert_pem().unwrap()), &minted.cert_pem, &name, UnixTime::now())
+    }
+
+    /// A verifier takes a limit whose last label is digits alone for
+    /// malformed, and refuses every name under an authority that has one,
+    /// the services' own included: a machine named `42` would start no
+    /// service at its next boot, nor at any after it (#74).
+    #[test]
+    fn a_name_of_digits_alone_never_reaches_the_authority() {
+        for digits in ["42", "007", "2001"] {
+            let dir = temp_pki(&format!("digits-{digits}"));
+            let mut pki = PKIManager::new(dir.clone());
+            pki.init(None, false).expect("a fresh CA");
+            let first = pki.ca_cert_pem().unwrap();
+            assert!(!pki.admit(Some(digits), false).unwrap(), "{digits}");
+            assert_eq!(pki.ca_cert_pem().unwrap(), first, "{digits}");
+            a_service_verifies(&pki).unwrap_or_else(|e| panic!("{digits}: {e}"));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The machine an earlier release let be named so: its authority is
+    /// issued again at the first start, with its key and without the name,
+    /// whether its settings still hold the name or not.
+    #[test]
+    fn an_authority_made_for_digits_alone_is_issued_again_and_the_services_start() {
+        for (tag, record) in [("alone", "set=private.v1\nhostname=42\n"), ("mdns", "set=private.v1\nhostname=42\nlocal=42.local\n")] {
+            let dir = temp_pki(&format!("repaired-{tag}"));
+            let (old_cert, old_key) = ca_permitting(&dir, Some(&["localhost", "embraos", "42"]));
+            std::fs::write(dir.join(CA_NAMES_FILE), record).unwrap();
+            // What it was: a certificate for a service verifies under nothing that holds it.
+            let leaf_of = |pki: &PKIManager| pki.mint("embra-brain", &names(&["embra-brain.localhost"]), &[], true, true, Validity::Always).unwrap().cert_pem;
+
+            let mut pki = PKIManager::new(dir.clone());
+            pki.init(Some("42"), tag == "mdns").expect("the CA loads");
+            assert!(verifies(&trusting(&old_cert), &leaf_of(&pki), "embra-brain.localhost", UnixTime::now()).is_err(), "the premise: nothing verified under the old one");
+            a_service_verifies(&pki).unwrap_or_else(|e| panic!("{tag}: {e}"));
+            assert_eq!(std::fs::read(dir.join("ca.key")).unwrap(), old_key, "with the key it had");
+            assert!(!std::fs::read_to_string(dir.join(CA_NAMES_FILE)).unwrap().contains("42"));
+            // Once: the next start changes nothing.
+            let repaired = std::fs::read(dir.join("ca.crt")).unwrap();
+            let mut again = PKIManager::new(dir.clone());
+            again.init(Some("42"), tag == "mdns").unwrap();
+            assert_eq!(std::fs::read(dir.join("ca.crt")).unwrap(), repaired);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A limit to one label admits every name under it too, and a machine
+    /// may be named like a public domain (`studio`, `dev`): what stands
+    /// under the operator's name is excluded, so the key signs for no site
+    /// a browser that imported the certificate would then trust (#74).
+    #[test]
+    fn the_authority_signs_for_the_machines_name_and_for_nothing_under_it() {
+        let dir = temp_pki("under-the-name");
+        let mut pki = PKIManager::new(dir.clone());
+        pki.init(Some("studio"), true).expect("a fresh CA for a named machine, mDNS on");
+        let browser = trusting(&pki.ca_cert_pem().unwrap());
+        let own = pki.generate_service_cert("embra-web", &names(&["localhost", "studio", "studio.local"]), &ips(&["127.0.0.1", "10.0.2.9"]), true, false).unwrap().cert_pem;
+        for asked in ["localhost", "studio", "studio.local", "10.0.2.9"] {
+            verifies(&browser, &own, asked, UnixTime::now()).unwrap_or_else(|e| panic!("{asked}: {e}"));
+        }
+        a_service_verifies(&pki).expect("a service's name under localhost is none of these");
+        for site in ["www.studio", "a.b.studio"] {
+            let foreign = pki.generate_service_cert("embra-web", &names(&[site]), &[], true, false).unwrap().cert_pem;
+            assert!(verifies(&browser, &foreign, site, UnixTime::now()).is_err(), "{site}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An authority under which a service's certificate does not verify
+    /// takes nobody's place, whatever name made it so: the certificate, its
+    /// record and what this process signs with stay as they were.
+    #[test]
+    fn a_new_authority_is_tried_before_it_takes_the_old_ones_place() {
+        let dir = temp_pki("tried");
+        let mut pki = PKIManager::new(dir.clone());
+        pki.init(Some("orrery"), false).expect("a fresh CA");
+        let (cert, record) = (pki.ca_cert_pem().unwrap(), std::fs::read(dir.join(CA_NAMES_FILE)).unwrap());
+        let broken = || CaSet::Private { hostname: Some("42".into()), local: None };
+        let refused = pki.reissue(broken()).expect_err("nothing verifies under it");
+        assert!(format!("{refused:#}").contains("does not verify"), "{refused:#}");
+        assert!(!pki.replace(broken()).expect("the machine goes on without the name"), "the operator's name is left out");
+        assert_eq!((pki.ca_cert_pem().unwrap(), std::fs::read(dir.join("ca.crt")).unwrap()), (cert.clone(), cert));
+        assert_eq!(std::fs::read(dir.join(CA_NAMES_FILE)).unwrap(), record);
+        assert_eq!(pki.set(), &CaSet::Private { hostname: Some("orrery".into()), local: None });
+        a_service_verifies(&pki).expect("the one that stands");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

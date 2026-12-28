@@ -30,7 +30,7 @@ pub(crate) const USAGE: &str = "Usage: /network | /network static <card> <addres
   /network                 The cards, their links and addresses, the default route, the resolvers and the machine's name.\n\
   /network static ...      That card keeps this address; DHCP is no longer asked on it. Example: /network static eth0 192.168.1.50/24 192.168.1.1 dns 192.168.1.1\n\
   /network dhcp <card>     Back to DHCP.\n\
-  /network hostname <name> The machine's name (letters, digits and hyphens); auto takes the name a DHCP server assigns, or embraos.\n\
+  /network hostname <name> The machine's name (letters, digits and hyphens, not digits alone, not local or localhost); auto takes the name a DHCP server assigns, or embraos.\n\
   /network time ...        The time servers the clock is checked against, every hour and when the network returns: your own (four at most, host or host:port), default (the ones a DHCP lease names, then time.cloudflare.com), or off. Blank shows the clock.\n\
   /network wifi ...        Wi-Fi: blank shows the card, the network it is on and the ones in range; join <name> --key <passphrase> (or --open) stores one, forget <name> takes one away, country <CC> sets the regulatory domain.\n\
   /network mdns [on|off]   mDNS (experimental): the machine answers to its name under .local and announces its consoles; on issues the web console's CA again once to admit the name.\n\
@@ -540,7 +540,7 @@ pub(crate) fn answer(args: &str, env: &NetEnv) -> Reply {
         }
         Action::Hostname(Some(name)) => {
             if !cards::hostname_ok(&name) {
-                return Reply::refusal(format!("Not stored: {name} is not a hostname. Letters, digits and hyphens, 63 at most, no hyphen at either end."));
+                return Reply::refusal(format!("Not stored: {name} is not a hostname. Letters, digits and hyphens, 63 at most, no hyphen at either end, not digits alone (a browser takes those for an address), and not local or localhost (names of the OS's own stand under them)."));
             }
             let (mut settings, _) = net_settings::read(&env.settings);
             settings.hostname = Some(name.clone());
@@ -718,6 +718,8 @@ mod tests {
             ("dhcp eth9", "No card named eth9"),
             ("hostname not_a_name", "Not stored: not_a_name is not a hostname"),
             ("hostname bad", "Not stored: bad is not a hostname"),
+            ("hostname 42", "Not stored: 42 is not a hostname. Letters, digits and hyphens, 63 at most, no hyphen at either end, not digits alone"),
+            ("hostname local", "Not stored: local is not a hostname."),
             ("frobnicate", "Usage: /network"),
         ];
         for (args, said) in table {

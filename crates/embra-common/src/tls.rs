@@ -33,6 +33,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::ServerCertVerifier as _;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
@@ -416,6 +417,23 @@ pub fn client_config(authority: &Authority, identity: Option<&Identity>, alpn: &
     config.alpn_protocols = vec![alpn.to_vec()];
     config.resumption = rustls::client::Resumption::disabled();
     Ok(Arc::new(config))
+}
+
+/// Whether a service's certificate verifies under the authority the way the
+/// services verify one another: by the service's name, as its clients do
+/// ([`client_config`]), and as a caller, as the servers it calls do
+/// ([`Callers`]). The trust service asks it of an authority it is about to
+/// put in place of another: one under which this fails would start no
+/// service at the next boot.
+pub fn verify_service(authority: &Authority, identity: &Identity, service: &str) -> Result<(), TlsError> {
+    let leaf = identity.chain.first().ok_or_else(|| error("the identity holds no certificate"))?;
+    let name = ServerName::try_from(name_of(service)).map_err(|e| error(format!("{service} makes no name ({e})")))?;
+    let now = UnixTime::now();
+    let clients = WebPkiServerVerifier::builder_with_provider(authority.roots.clone(), provider()).build().map_err(error)?;
+    clients.verify_server_cert(leaf, &[], &name, &[], now).map_err(|e| error(format!("a client of {service} would refuse its certificate ({e})")))?;
+    let servers = WebPkiClientVerifier::builder_with_provider(authority.roots.clone(), provider()).build().map_err(error)?;
+    servers.verify_client_cert(leaf, &[], now).map_err(|e| error(format!("a service that {service} calls would refuse its certificate ({e})")))?;
+    Ok(())
 }
 
 /// The protocol gRPC runs on.
@@ -1129,7 +1147,6 @@ mod tests {
     use crate::proto::trust::trust_service_client::TrustServiceClient;
     use crate::proto::trust::trust_service_server::{TrustService, TrustServiceServer};
     use crate::proto::trust::*;
-    use rustls::client::danger::ServerCertVerifier as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     async fn listener() -> (TcpListener, SocketAddr) {
@@ -1575,7 +1592,7 @@ mod tests {
 
         let code = include_str!("tls.rs");
         let code = code.split("#[cfg(any(test, feature = \"test-support\"))]").next().unwrap();
-        assert_eq!(code.matches("builder_with_provider(").count(), 4, "two configs and their two verifiers");
+        assert_eq!(code.matches("builder_with_provider(").count(), 6, "two configs with their two verifiers, and the two an authority is tried with");
         let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut found = Vec::new();
         let mut read = 0;

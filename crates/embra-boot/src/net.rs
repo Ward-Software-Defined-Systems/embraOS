@@ -192,10 +192,10 @@ pub fn route_metric(card: &Card) -> u32 {
     base + card.index.min(499)
 }
 
-/// A hostname this OS will take: one label of letters, digits and hyphens,
-/// 63 at most, no hyphen at either end. `bad` is what BusyBox's DHCP client
-/// writes in place of a name it rejected (`dhcpc.c`), so it is no name.
-pub fn hostname_ok(name: &str) -> bool {
+/// One label of letters, digits and hyphens, 63 at most, no hyphen at
+/// either end. `bad` is what BusyBox's DHCP client writes in place of a name
+/// it rejected (`dhcpc.c`), so it is no name.
+fn label_ok(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 63
         && name != "bad"
@@ -204,10 +204,22 @@ pub fn hostname_ok(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-/// A domain a lease may name for the resolver's search list: labels as in
-/// [`hostname_ok`], joined by dots, 253 at most.
+/// A hostname this OS will take: one label ([`label_ok`]) that is not digits
+/// alone. A browser takes such a name for an address, and a certificate
+/// authority whose limits name one signs nothing that verifies (rustls-webpki
+/// calls the limit malformed), the services' certificates included.
+///
+/// `localhost` and `local` are no machine's name either: the services' own
+/// names stand under the one and mDNS's under the other, and an authority
+/// signs for nothing under the machine's name.
+pub fn hostname_ok(name: &str) -> bool {
+    label_ok(name) && !name.bytes().all(|b| b.is_ascii_digit()) && !["localhost", "local"].iter().any(|taken| name.eq_ignore_ascii_case(taken))
+}
+
+/// A domain a lease may name for the resolver's search list: labels
+/// ([`label_ok`]) joined by dots, 253 at most.
 pub fn domain_ok(domain: &str) -> bool {
-    !domain.is_empty() && domain.len() <= 253 && domain.split('.').all(hostname_ok)
+    !domain.is_empty() && domain.len() <= 253 && domain.split('.').all(label_ok)
 }
 
 fn read_trimmed(path: &Path) -> Option<String> {
@@ -417,8 +429,18 @@ fe8000000000000002005efffe005304 1a2 40 20 80 enx0011223344ff
         assert!(!hostname_ok("line\nbreak"));
         assert!(!hostname_ok(&"a".repeat(64)));
         assert!(hostname_ok(&"a".repeat(63)));
+        for digits in ["42", "007", "2001"] {
+            assert!(!hostname_ok(digits), "{digits}: an address to a browser, and no limit a certificate authority can have");
+        }
+        for taken in ["localhost", "local", "LOCAL"] {
+            assert!(!hostname_ok(taken), "{taken}: names of the OS's own stand under it");
+        }
+        for fine in ["4a", "7node", "node-7", "7-7", "local-1"] {
+            assert!(hostname_ok(fine), "{fine}");
+        }
         assert!(domain_ok("lan"));
         assert!(domain_ok("home.arpa"));
+        assert!(domain_ok("42.example"), "a domain's label may be digits alone");
         assert!(!domain_ok("home..arpa"));
         assert!(!domain_ok("evil.example\nnameserver 6.6.6.6"));
     }
