@@ -1,19 +1,26 @@
 //! The one HTTPS client of the updater: blocking, with the compiled-in
 //! roots and every certificate of the operator's CA bundle (`SSL_CERT_FILE`,
 //! which embrad merges from the STATE drop-ins and exports to every service),
-//! reqwest's default redirects (GitHub's release assets are two hops, the
-//! second cross-origin), a connect timeout, TCP keepalive and a limit on a
-//! server's silence, never on a download as a whole: the blocking client's
-//! `timeout` counts for the answer's head and then for each read of its body
-//! anew, and a slot image is many minutes at a slow link. A status other
-//! than 200 is a failure that names it, never silence. A model's file is the
-//! one body asked for from a byte on (`open_from`): 206 with the range asked
-//! for, or 200 with the whole from a server that takes no range.
+//! redirects to where a source could be itself (GitHub's release assets are
+//! two hops, the second cross-origin), a connect timeout, TCP keepalive and a
+//! limit on a server's silence, never on a download as a whole: the blocking
+//! client's `timeout` counts for the answer's head and then for each read of
+//! its body anew, and a slot image is many minutes at a slow link. A status
+//! other than 200 is a failure that names it, never silence. A model's file is
+//! the one body asked for from a byte on (`open_from`): 206 with the range
+//! asked for, or 200 with the whole from a server that takes no range.
+//!
+//! What a failure says reaches the brain's log and the intelligence: it names
+//! the URL that was asked without the user and the password in front of its
+//! host, and no address a redirect led to.
 
 use std::io::Read;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use reqwest::blocking::Client;
+use embra_boot::update_source::without_credentials;
+use reqwest::redirect::Policy;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const KEEPALIVE: Duration = Duration::from_secs(30);
@@ -22,15 +29,58 @@ const KEEPALIVE: Duration = Duration::from_secs(30);
 const SILENCE: Duration = Duration::from_secs(60);
 /// The manifest and its signature are small; a body past this is refused.
 pub const SMALL_MAX: u64 = 64 * 1024;
+/// How many redirects are followed, one after the other.
+const REDIRECTS: usize = 10;
 
-pub fn client() -> Result<Client, String> {
-    client_that_waits(SILENCE)
+/// The HTTP client, and whether the request it sent last was sent on by a
+/// redirect.
+pub struct Client {
+    http: reqwest::blocking::Client,
+    sent_on: Arc<AtomicBool>,
+}
+
+impl Client {
+    /// Sends one request; `named` is its URL as a failure may name it. One
+    /// that was sent on fails in few words: the address is the source's
+    /// choice, and a cause may name it (that a certificate is another host's
+    /// does).
+    fn send(&self, request: reqwest::blocking::RequestBuilder, named: &str) -> Result<reqwest::blocking::Response, String> {
+        self.sent_on.store(false, Ordering::SeqCst);
+        request.send().map_err(|e| {
+            if !self.sent_on.load(Ordering::SeqCst) || e.is_redirect() {
+                return format!("GET {named}: {}", error_chain(&e));
+            }
+            let what = if e.is_timeout() {
+                "it did not answer in time"
+            } else if e.is_connect() {
+                "no connection to it could be made"
+            } else {
+                "the request to it failed"
+            };
+            format!("GET {named}: the source sent the request on to another address, and {what}")
+        })
+    }
+}
+
+/// The client a source at `url` is asked with.
+pub fn client(url: &str) -> Result<Client, String> {
+    client_that_waits(url, SILENCE)
 }
 
 /// [`client`], with its own limit on a server's silence.
-fn client_that_waits(silence: Duration) -> Result<Client, String> {
-    let mut builder = Client::builder()
+fn client_that_waits(url: &str, silence: Duration) -> Result<Client, String> {
+    let secure = reqwest::Url::parse(url).is_ok_and(|url| url.scheme() == "https");
+    let sent_on = Arc::new(AtomicBool::new(false));
+    let followed = sent_on.clone();
+    let mut builder = reqwest::blocking::Client::builder()
         .user_agent(embra_tools_core::USER_AGENT)
+        .redirect(Policy::custom(move |hop| match follows(secure, hop.previous().len(), hop.url()) {
+            Ok(()) => {
+                followed.store(true, Ordering::SeqCst);
+                hop.follow()
+            }
+            Err(why) => hop.error(why),
+        }))
         .connect_timeout(CONNECT_TIMEOUT)
         .tcp_keepalive(KEEPALIVE)
         .timeout(silence);
@@ -47,15 +97,39 @@ fn client_that_waits(silence: Duration) -> Result<Client, String> {
             Err(e) => eprintln!("warning: the CA bundle {path} could not be read ({e}); the compiled-in roots alone are trusted"),
         }
     }
-    builder.build().map_err(|e| format!("the HTTPS client could not be built: {}", error_chain(&e)))
+    let http = builder.build().map_err(|e| format!("the HTTPS client could not be built: {}", error_chain(&e)))?;
+    Ok(Client { http, sent_on })
 }
 
-/// The error and its causes, joined.
-pub fn error_chain(e: &dyn std::error::Error) -> String {
-    let mut parts = vec![e.to_string()];
+/// Whether a redirect is followed to `next`, which `asked` requests came
+/// before: ten times, and to where the updater would fetch from by itself.
+/// From a source over TLS (`secure`) it leads to TLS alone. The reason names
+/// no address: it is the source's choice, and not the operator's.
+fn follows(secure: bool, asked: usize, next: &reqwest::Url) -> Result<(), String> {
+    if asked > REDIRECTS {
+        return Err(format!("more than {REDIRECTS} redirects, one after the other"));
+    }
+    if secure && next.scheme() != "https" {
+        return Err("an https:// source sent the request on to an address without TLS, which is not followed".to_string());
+    }
+    crate::source::allowed_url(next).map_err(|_| "the source sent the request on to an address that is neither https:// nor a private one, which is not followed".to_string())
+}
+
+/// The error and its causes, joined, without the URL the HTTP client names in
+/// its own: the one it asked, with the source's password, or the last one a
+/// redirect led to.
+pub fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    let said = |e: &(dyn std::error::Error + 'static)| {
+        let text = e.to_string();
+        match e.downcast_ref::<reqwest::Error>().and_then(reqwest::Error::url) {
+            Some(url) => text.replace(&format!(" for url ({url})"), ""),
+            None => text,
+        }
+    };
+    let mut parts = vec![said(e)];
     let mut cur = e.source();
     while let Some(s) = cur {
-        let text = s.to_string();
+        let text = said(s);
         if parts.last() != Some(&text) {
             parts.push(text);
         }
@@ -71,35 +145,33 @@ pub fn body_failure(e: &std::io::Error) -> String {
 }
 
 fn read_failure(e: &std::io::Error, silence: Duration) -> String {
-    let http = e.get_ref().and_then(|inner| inner.downcast_ref::<reqwest::Error>());
-    if http.is_some_and(reqwest::Error::is_timeout) {
-        return format!("the server sent nothing for {} s", silence.as_secs());
+    match e.get_ref().and_then(|inner| inner.downcast_ref::<reqwest::Error>()) {
+        Some(http) if http.is_timeout() => format!("the server sent nothing for {} s", silence.as_secs()),
+        Some(http) => error_chain(http),
+        None => error_chain(e),
     }
-    error_chain(e)
 }
 
 /// A small body whole, under `max` bytes.
 pub fn get_small(client: &Client, url: &str, max: u64) -> Result<Vec<u8>, String> {
-    let resp = client.get(url).send().map_err(|e| format!("GET {url}: {}", error_chain(&e)))?;
-    let status = resp.status();
-    if status != reqwest::StatusCode::OK {
-        return Err(format!("GET {url} → HTTP {}: {}", status.as_u16(), status.canonical_reason().unwrap_or("")));
-    }
+    let resp = open(client, url)?;
+    let named = without_credentials(url);
     let mut body = Vec::new();
     let mut taken = resp.take(max + 1);
-    taken.read_to_end(&mut body).map_err(|e| format!("GET {url}: reading the body: {}", body_failure(&e)))?;
+    taken.read_to_end(&mut body).map_err(|e| format!("GET {named}: reading the body: {}", body_failure(&e)))?;
     if body.len() as u64 > max {
-        return Err(format!("GET {url}: the body is over {max} bytes"));
+        return Err(format!("GET {named}: the body is over {max} bytes"));
     }
     Ok(body)
 }
 
 /// Open a GET whose body the caller streams; the status checked first.
 pub fn open(client: &Client, url: &str) -> Result<reqwest::blocking::Response, String> {
-    let resp = client.get(url).send().map_err(|e| format!("GET {url}: {}", error_chain(&e)))?;
+    let named = without_credentials(url);
+    let resp = client.send(client.http.get(url), &named)?;
     let status = resp.status();
     if status != reqwest::StatusCode::OK {
-        return Err(format!("GET {url} → HTTP {}: {}", status.as_u16(), status.canonical_reason().unwrap_or("")));
+        return Err(format!("GET {named} → HTTP {}: {}", status.as_u16(), status.canonical_reason().unwrap_or("")));
     }
     Ok(resp)
 }
@@ -125,14 +197,14 @@ fn content_range(value: &str) -> Option<(u64, u64, u64)> {
 /// Open a GET of `url` from byte `from` on (`Range: bytes=<from>-`; none for
 /// 0), the status checked first. A 206 has to be the rest of the file from
 /// that byte: any other range is an error, never bytes written at the wrong
-/// place. The error names `url` as it was given and no address a redirect
-/// led to (a signed one, on a file host).
+/// place.
 pub fn open_from(client: &Client, url: &str, from: u64) -> Result<Opened, String> {
-    let mut request = client.get(url);
+    let named = without_credentials(url);
+    let mut request = client.http.get(url);
     if from > 0 {
         request = request.header(reqwest::header::RANGE, format!("bytes={from}-"));
     }
-    let resp = request.send().map_err(|e| format!("GET {url}: {}", error_chain(&e.without_url())))?;
+    let resp = client.send(request, &named)?;
     let status = resp.status();
     if status == reqwest::StatusCode::OK {
         let length = resp.content_length();
@@ -142,10 +214,10 @@ pub fn open_from(client: &Client, url: &str, from: u64) -> Result<Opened, String
         let header = resp.headers().get(reqwest::header::CONTENT_RANGE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
         return match content_range(&header) {
             Some((start, end, total)) if start == from && end + 1 == total => Ok(Opened::Rest { body: resp, total }),
-            _ => Err(format!("GET {url} from byte {from} → HTTP 206 with the range {header:?}, which is not the rest of the file")),
+            _ => Err(format!("GET {named} from byte {from} → HTTP 206 with the range {header:?}, which is not the rest of the file")),
         };
     }
-    Err(format!("GET {url} → HTTP {}: {}", status.as_u16(), status.canonical_reason().unwrap_or("")))
+    Err(format!("GET {named} → HTTP {}: {}", status.as_u16(), status.canonical_reason().unwrap_or("")))
 }
 
 /// A scripted loopback server for the tests of this crate.
@@ -270,10 +342,93 @@ mod tests {
         format!("http://{addr}/embraos-x86_64-fjall.manifest.json")
     }
 
+    /// The client a source at `url` is asked with.
+    fn asking(url: &str) -> Client {
+        client(url).unwrap()
+    }
+
+    /// Where a redirect may lead: from a source over TLS to TLS alone, from
+    /// one on the operator's own network to a private address too, and ten
+    /// times at the most.
+    #[test]
+    fn a_redirect_leads_to_where_a_source_could_be() {
+        let to = |secure: bool, asked: usize, next: &str| follows(secure, asked, &reqwest::Url::parse(next).unwrap());
+        for (secure, next) in [(true, "https://files.example/x"), (false, "https://files.example/x"), (false, "http://10.0.2.100:8080/x"), (false, "http://localhost/x")] {
+            assert_eq!(to(secure, 1, next), Ok(()), "{secure} {next}");
+            assert_eq!(to(secure, 10, next), Ok(()), "{secure} {next}");
+            assert!(to(secure, 11, next).unwrap_err().contains("more than 10 redirects"));
+        }
+        for (secure, next) in [(true, "http://files.example/x"), (true, "http://10.0.2.100/x"), (true, "ftp://files.example/x"), (false, "http://files.example/x"), (false, "http://u:p@127.0.0.1/x"), (false, "ftp://10.0.2.100/x")] {
+            let why = to(secure, 1, next).expect_err(next);
+            assert!(why.contains("sent the request on") && !why.contains("files") && !why.contains("10.0.2.100"), "{secure} {next}: {why}");
+        }
+    }
+
+    /// What a failed request says reaches the brain's log and the
+    /// intelligence (`system_status`). It names the source without the user
+    /// and the password in front of its host, and never the address a
+    /// redirect led to: that one is the source's choice. A redirect is
+    /// followed ten times, and to no address a source could not be at.
+    #[test]
+    fn a_failure_names_neither_the_sources_password_nor_where_a_redirect_led() {
+        use test_support::{serve, step, Answer};
+        let sent_on = |to: &'static str| step(move |_| Answer::new("HTTP/1.1 302 Found", b"").header(format!("location: {to}")));
+        let mut script = vec![
+            sent_on("ftp://chosen.example/run-this"),
+            // An address of this machine that is neither private nor its loopback.
+            sent_on("http://0.0.0.0:1/run-this"),
+            // One that is followed, and where nothing listens.
+            sent_on("http://localhost:1/run-this"),
+        ];
+        script.extend((0..11).map(|_| sent_on("/run-this-again")));
+        script.push(step(|_| Answer::new("HTTP/1.1 404 Not Found", b"")));
+        let (plain, heads) = serve(script);
+        let url = plain.replacen("http://", "http://deploy:s3cret@", 1);
+        let client = asking(&url);
+        let said = |what: &str, failure: Option<String>| {
+            let why = failure.unwrap_or_else(|| panic!("{what}: no failure"));
+            for hidden in ["deploy", "s3cret", "run-this", "0.0.0.0", "chosen", "localhost"] {
+                assert!(!why.contains(hidden), "{what} names {hidden}: {why}");
+            }
+            assert!(why.starts_with(&format!("GET {plain}")), "{what}: {why}");
+            why
+        };
+        let small = |what: &str| said(what, get_small(&client, &url, SMALL_MAX).err());
+        assert!(small("another scheme").contains("sent the request on"));
+        assert!(small("an address in clear").contains("sent the request on"));
+        assert!(small("a closed port").ends_with("the source sent the request on to another address, and no connection to it could be made"));
+        assert!(small("a loop").contains("more than 10 redirects"));
+        assert!(small("no file").contains("HTTP 404"));
+        let heads: Vec<String> = heads.try_iter().collect();
+        assert_eq!(heads.len(), 15, "the two that were not followed and the one that led to a closed port, ten that were with the one before them, and the last: {heads:?}");
+        // The server is gone: nothing listens there any more.
+        small("nothing there");
+        said("nothing there, an image", open(&client, &url).err());
+        said("nothing there, the rest of a file", open_from(&client, &url, 5).err());
+
+        // One that stands inside another error is named without its URL too.
+        #[derive(Debug)]
+        struct Outer(reqwest::Error);
+        impl std::fmt::Display for Outer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("outer")
+            }
+        }
+        impl std::error::Error for Outer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let inner = client.http.get("ftp://chosen.example/run-this").send().expect_err("no scheme of this client's");
+        assert!(inner.to_string().contains("chosen"), "{inner}");
+        let why = error_chain(&Outer(inner));
+        assert!(why.starts_with("outer: ") && !why.contains("chosen"), "{why}");
+    }
+
     #[test]
     fn a_status_other_than_200_is_the_failure_and_never_an_empty_body() {
-        let client = client().unwrap();
         let url = serve_once("HTTP/1.1 404 Not Found", b"nope");
+        let client = asking(&url);
         let err = get_small(&client, &url, SMALL_MAX).unwrap_err();
         assert!(err.contains("HTTP 404"), "{err}");
         let url = serve_once("HTTP/1.1 200 OK", b"{\"ok\":true}");
@@ -314,7 +469,7 @@ mod tests {
     fn a_server_that_goes_silent_ends_the_download_and_a_slow_one_does_not() {
         const SILENT: Duration = Duration::from_secs(2);
         let read = |url: String| {
-            let mut body = open(&client_that_waits(SILENT).unwrap(), &url)?;
+            let mut body = open(&client_that_waits(&url, SILENT).unwrap(), &url)?;
             let mut got = Vec::new();
             body.read_to_end(&mut got).map(|_| got.len()).map_err(|e| format!("{} bytes, then: {}", got.len(), read_failure(&e, SILENT)))
         };
@@ -326,7 +481,8 @@ mod tests {
             assert_eq!(stops.join().unwrap(), Err("30 bytes, then: the server sent nothing for 2 s".to_string()));
             assert!(mute.join().unwrap().is_err_and(|e| e.starts_with("GET http://") && e.contains("timed out")), "no answer at all");
             // A small body, a manifest's, says the same.
-            let small = get_small(&client_that_waits(SILENT).unwrap(), &trickles(1_000, 3, Duration::from_millis(1)), SMALL_MAX);
+            let url = trickles(1_000, 3, Duration::from_millis(1));
+            let small = get_small(&client_that_waits(&url, SILENT).unwrap(), &url, SMALL_MAX);
             assert!(small.as_ref().is_err_and(|e| e.ends_with("reading the body: the server sent nothing for 60 s")), "{small:?}");
         });
         assert_eq!(SILENCE, Duration::from_secs(60));
@@ -346,7 +502,6 @@ mod tests {
     #[test]
     fn a_get_from_a_byte_on_is_the_rest_of_the_file_or_the_whole_or_an_error() {
         use test_support::{range_start, serve, step, Answer};
-        let client = client().unwrap();
         let part = || Answer::new("HTTP/1.1 206 Partial Content", b"56789");
         let (url, heads) = serve(vec![
             step(move |_| part().header("content-range: bytes 5-9/10".into())),
@@ -357,6 +512,7 @@ mod tests {
             step(move |_| part()),
             step(|_| Answer::new("HTTP/1.1 416 Range Not Satisfiable", b"")),
         ]);
+        let client = asking(&url);
         let Ok(Opened::Rest { mut body, total }) = open_from(&client, &url, 5) else {
             panic!("a 206 with the range asked for is the rest of the file");
         };

@@ -1146,7 +1146,13 @@ impl Drop for ApplyGuard {
 }
 
 /// The operator's update source override on STATE (`/update source`).
-pub(super) const UPDATE_SOURCE_FILE: &str = "/embra/state/update-source";
+pub(super) const UPDATE_SOURCE_FILE: &str = embra_boot::update_source::PATH;
+
+/// Stores the operator's source at `path`: root's alone from the file's first
+/// byte, since the URL may carry the mirror's password.
+pub(super) fn store_source(path: &str, url: &str) -> std::io::Result<()> {
+    crate::config::write_credential_state(path, &format!("{url}\n"))
+}
 
 /// What `/update source <value>` does; pure.
 #[derive(Debug, PartialEq, Eq)]
@@ -1157,6 +1163,13 @@ pub(super) enum SourceAction {
     Refused(String),
 }
 
+/// The operator's source as it is said back: without its user and its
+/// password, and that it has them.
+fn source_words(url: &str) -> String {
+    let shown = embra_boot::update_source::without_credentials(url);
+    if shown == url { shown } else { format!("{shown}, with a user or a password") }
+}
+
 pub(super) fn source_action(arg: &str) -> SourceAction {
     let v = arg.trim().trim_end_matches('/');
     if v.is_empty() {
@@ -1165,18 +1178,15 @@ pub(super) fn source_action(arg: &str) -> SourceAction {
     if v == "reset" {
         return SourceAction::Reset;
     }
-    if v.starts_with("https://") && v.len() > "https://".len() {
-        return SourceAction::Set(v.to_string());
+    // The updater's rule (`embra_update::source::allowed`), asked of the URL
+    // as the HTTP client of both reads it.
+    let judged = embra_boot::update_source::written_plainly(v)
+        .and_then(|()| reqwest::Url::parse(v).map_err(|e| embra_boot::update_source::no_url(&e.to_string())))
+        .and_then(|url| embra_boot::update_source::allowed(url.scheme(), url.host_str().unwrap_or_default(), !url.username().is_empty() || url.password().is_some()));
+    match judged {
+        Ok(()) => SourceAction::Set(v.to_string()),
+        Err(why) => SourceAction::Refused(format!("Not stored: {why}. (/update source reset returns to the default.)")),
     }
-    if let Some(rest) = v.strip_prefix("http://") {
-        let host = rest.split(['/', ':']).next().unwrap_or("");
-        let private = host == "localhost" || host.parse::<std::net::Ipv4Addr>().map(|ip| ip.is_private() || ip.is_loopback()).unwrap_or(false);
-        if private {
-            return SourceAction::Set(v.to_string());
-        }
-        return SourceAction::Refused(format!("http:// is for a private address only, not {host}; use https://"));
-    }
-    SourceAction::Refused(format!("not a source URL: {v} (https://…, or http:// to a private address, or reset)"))
 }
 
 const UPDATE_USAGE: &str = "Usage: /update [--tag <v…>] | apply [--tag <v…>] [--allow-downgrade] | status | rollback | source [<url>|reset] | auto [on|off]\n  /update checks the release published at the source against this one (the manifest's signature is verified first); apply writes the release into the inactive slot, verifies it and stages it for the next boot — /reboot now boots it, and GRUB falls back to this slot if it does not come up; --tag names one release of a GitHub releases source in place of the latest; --allow-downgrade applies a release older than this one, or another build of this version, which apply refuses without it; status shows both slots; rollback makes the other slot the default again; source shows, sets or resets the operator's own source (the default is the GitHub releases of the public mirror); auto shows, or turns on or off, the check the brain runs by itself a few minutes after boot and once a day (on unless turned off).";
@@ -1485,7 +1495,7 @@ pub(super) async fn handle_update_command(args: &str, tx: &mpsc::Sender<Result<C
         "source" => match source_action(rest) {
             SourceAction::Show => {
                 let text = match std::fs::read_to_string(UPDATE_SOURCE_FILE) {
-                    Ok(t) if !t.trim().is_empty() => format!("Update source: {} (the operator's own; /update source reset returns to the default).", t.trim()),
+                    Ok(t) if !t.trim().is_empty() => format!("Update source: {} (the operator's own; /update source reset returns to the default).", source_words(t.trim())),
                     _ => "Update source: the default, the GitHub releases of the public mirror (https://github.com/Ward-Software-Defined-Systems/embraOS/releases/latest/download). /update source <url> sets your own.".to_string(),
                 };
                 send(text, SystemMessageType::Info).await;
@@ -1496,9 +1506,8 @@ pub(super) async fn handle_update_command(args: &str, tx: &mpsc::Sender<Result<C
                 Err(e) => send(format!("The source could not be reset: {e}"), SystemMessageType::Error).await,
             },
             SourceAction::Set(url) => {
-                let tmp = format!("{UPDATE_SOURCE_FILE}.tmp");
-                match tokio::fs::write(&tmp, format!("{url}\n")).await.and_then(|()| std::fs::rename(&tmp, UPDATE_SOURCE_FILE)) {
-                    Ok(()) => send(format!("Update source set: {url}. /update checks it."), SystemMessageType::Info).await,
+                match store_source(UPDATE_SOURCE_FILE, &url) {
+                    Ok(()) => send(format!("Update source set: {}. /update checks it.", source_words(&url)), SystemMessageType::Info).await,
                     Err(e) => send(format!("The source could not be stored: {e}"), SystemMessageType::Error).await,
                 }
             }
@@ -1576,6 +1585,39 @@ mod update_tests {
         assert!(matches!(source_action("http://example.com/u"), SourceAction::Refused(m) if m.contains("private")));
         assert!(matches!(source_action("ftp://x"), SourceAction::Refused(_)));
         assert!(matches!(source_action("https://"), SourceAction::Refused(_)));
+        // The address is the host, and not a user's name before an at sign.
+        for elsewhere in ["http://10.0.2.100:x@mirror.example/u", "http://localhost@mirror.example/u", "http://deploy:s3cret@127.0.0.1/u"] {
+            assert!(matches!(source_action(elsewhere), SourceAction::Refused(m) if m.contains("no user and no password")), "{elsewhere}");
+        }
+        assert_eq!(source_action("https://deploy:s3cret@mirror.example/u"), SourceAction::Set("https://deploy:s3cret@mirror.example/u".into()));
+        assert!(matches!(source_action("https://deploy:open/sesame@mirror.example/u"), SourceAction::Refused(m) if m.contains("%2F") && !m.contains("sesame")));
+        // Nor a text the HTTP client would make a URL of.
+        for odd in ["https://deploy:open sesame@mirror.example/u", "https:/deploy:sesame@mirror.example/u"] {
+            assert!(matches!(source_action(odd), SourceAction::Refused(m) if m.contains("%20") && !m.contains("sesame")), "{odd}");
+        }
+        assert_eq!(source_words("https://mirror.example/u"), "https://mirror.example/u");
+        assert_eq!(source_words("https://deploy:s3cret@mirror.example/u"), "https://mirror.example/u, with a user or a password");
+    }
+
+    /// The source may carry the mirror's password: its file is its owner's
+    /// alone, a new one and one that replaces a file that stood open.
+    #[test]
+    fn a_source_is_stored_for_its_owner_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("embra-brain-update-source-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["new", "open"] {
+            let path = dir.join(name);
+            if name == "open" {
+                std::fs::write(&path, "https://before.example/x\n").unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            store_source(path.to_str().unwrap(), "https://deploy:s3cret@mirror.example/u").unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "https://deploy:s3cret@mirror.example/u\n", "{name}");
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600, "{name}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// `--tag` and `--allow-downgrade` were on the updater's command line

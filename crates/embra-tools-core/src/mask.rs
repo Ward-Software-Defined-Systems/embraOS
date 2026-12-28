@@ -1,9 +1,10 @@
 //! Masking of a credential typed on a command line, shared by the console
-//! and the mobile chat (#20). Five slash forms carry a secret as their last
+//! and the mobile chat (#20). Some slash forms carry a secret as their last
 //! argument — the rest of the line from where it starts, since a value may
-//! hold spaces (`Authorization Bearer <token>`, quoted or not); a client
-//! shows the line with that rest replaced, so neither its input box nor its
-//! echoed row ever carries the value. The brain sees the line as typed.
+//! hold spaces (`Authorization Bearer <token>`, quoted or not) — and one a
+//! URL with a user and a password in it; a client shows the line with that
+//! part replaced, so neither its input box nor its echoed row ever carries
+//! the value. The brain sees the line as typed.
 
 /// The character a masked secret is drawn with.
 pub const MASK_CHAR: char = '•';
@@ -82,12 +83,28 @@ const SECRET_FORMS: &[(&[&str], usize)] = &[
 /// found by the word before it: `/network wifi join <name> --key <passphrase>`.
 const MARKED_SECRET_FORMS: &[(&[&str], &str)] = &[(&["/network", "wifi", "join"], "--key")];
 
+/// The forms whose argument is a URL that may carry a user and a password in
+/// front of its host: the leading tokens. The secret is what stands behind
+/// the `://`, or behind the leading tokens where there is none, up to the
+/// last at sign of the line: a password typed with a slash or a blank in it
+/// is refused by the brain, and was typed all the same.
+const URL_FORMS: &[&[&str]] = &[&["/update", "source"]];
+
 /// The byte range of the secret on `line`, from its first token to the end
 /// of the last one, when the line is one of the forms and carries a value in
 /// that place. Trailing whitespace stays outside it.
 fn secret_span(line: &str) -> Option<(usize, usize)> {
     let tokens = token_spans(line);
     let word = |i: usize| tokens.get(i).map(|&(s, e)| &line[s..e]);
+    for lead in URL_FORMS {
+        if !lead.iter().enumerate().all(|(i, w)| word(i) == Some(w)) {
+            continue;
+        }
+        let &(from, _) = tokens.get(lead.len())?;
+        let start = line[from..].find("://").map_or(from, |at| from + at + 3);
+        let end = line.rfind('@').filter(|at| *at > start)?;
+        return Some((start, end));
+    }
     for (lead, marker) in MARKED_SECRET_FORMS {
         if !lead.iter().enumerate().all(|(i, w)| word(i) == Some(w)) {
             continue;
@@ -224,6 +241,10 @@ mod tests {
             ("/network wifi join Home --key a --key b", "/network wifi join Home --key ••••"),
             // Extra spacing is kept as typed around the masked value.
             ("/github-token   ghp_abc123  ", "/github-token   ••••  "),
+            // A mirror's user and password stand inside the URL: the rest of it is shown.
+            ("/update source https://deploy:sesame@mirror.example/embraos", "/update source https://••••@mirror.example/embraos"),
+            ("/update source https://deploy:se/s @me@mirror.example/embraos", "/update source https://••••@mirror.example/embraos"),
+            ("/update source deploy:sesame@mirror.example", "/update source ••••@mirror.example"),
         ] {
             assert_eq!(mask_secret_argument(line), masked, "{line}");
         }
@@ -241,6 +262,10 @@ mod tests {
             "/guardian secret api.example.com Authorization",
             "/guardian key",
             "/guardian secret",
+            "/update source",
+            "/update source https://mirror.example/embraos",
+            "/update source reset",
+            "/update apply",
             "/help",
             "hello there, the token is secret",
             "",

@@ -98,9 +98,9 @@ pub fn check(source_flag: Option<&str>, tag: Option<&str>, out: &mut impl Write)
     let release = Release::read().map_err(|e| refused(format!("refused: this is not an embraOS slot ({e})")))?;
     let source = source::resolve(source_flag, tag, Path::new(source::STATE_SOURCE_FILE)).map_err(|e| refused(format!("refused: {e}")))?;
     let engine = data_engine();
-    let client = fetch::client().map_err(|e| refused(format!("refused: {e}")))?;
+    let client = fetch::client(&source.base).map_err(|e| refused(format!("refused: {e}")))?;
     let manifest_url = source.manifest_url(&release.arch, engine.as_deref().unwrap_or(&release.engine));
-    let _ = writeln!(out, "source: {}", source.base);
+    let _ = writeln!(out, "source: {}", source.shown());
     let bytes = fetch::get_small(&client, &manifest_url, fetch::SMALL_MAX)
         .map_err(|e| refused(without_manifest(&e, &release.arch, engine.as_deref().unwrap_or(&release.engine))))?;
     let sig = fetch::get_small(&client, &source.signature_url(&release.arch, engine.as_deref().unwrap_or(&release.engine)), fetch::SMALL_MAX)
@@ -360,7 +360,7 @@ pub fn apply_command(
             return Outcome::Refused("apply: not confirmed; nothing was changed".into());
         }
     }
-    let client = match fetch::client() {
+    let client = match fetch::client(&checked.source.base) {
         Ok(c) => c,
         Err(e) => return Outcome::Refused(format!("refused: {e}")),
     };

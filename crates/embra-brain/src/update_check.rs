@@ -22,6 +22,8 @@ use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use embra_boot::status::{REASON_MAX, one_line};
+use embra_boot::update_source::without_credentials;
 use serde::Serialize;
 use tokio::sync::Notify;
 use tracing::{info, warn};
@@ -106,26 +108,13 @@ pub(crate) struct Answer {
     pub source: String,
 }
 
-/// A text without the credentials a URL in it carries before its host
-/// (`https://user:secret@host/…`). The updater shows its source this way in
-/// its object; the reason of a failed check is the updater's own sentence
-/// and its HTTP client's, which name the URL as it was asked. What is kept
-/// here reaches the model (`system_status`, the tool) and the brain's log,
-/// which the model reads too.
-pub(crate) fn without_credentials(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find("://") {
-        let (head, tail) = rest.split_at(at + 3);
-        out.push_str(head);
-        // The authority ends at the first character a host cannot hold.
-        let end = tail.find(|c: char| c == '/' || c == '?' || c == '#' || c == ')' || c == '"' || c == '\'' || c.is_whitespace()).unwrap_or(tail.len());
-        let authority = &tail[..end];
-        out.push_str(authority.rfind('@').map_or(authority, |i| &authority[i + 1..]));
-        rest = &tail[end..];
-    }
-    out.push_str(rest);
-    out
+/// The reason of a failed check as it is kept: the updater's sentence on one
+/// line, cut where a sentence would have ended, without the credentials a URL
+/// in it carries. The updater names its source without them already; what is
+/// kept here reaches the model (`system_status`, the tool) and the brain's
+/// log, which the model reads too.
+fn kept(reason: &str) -> String {
+    one_line(&without_credentials(reason), REASON_MAX, "no reason given")
 }
 
 /// Read a run of `check --json`: the object on standard output is the
@@ -142,7 +131,7 @@ pub(crate) fn read_run(code: Option<i32>, stdout: &str, reason: &str) -> Result<
         return Err(match (reason, code) {
             ("no reason given", Some(c)) => format!("the updater gave no answer and no reason (exit code {c})"),
             ("no reason given", None) => "the updater gave no answer and no reason".to_string(),
-            (said, _) => without_credentials(said),
+            (said, _) => kept(said),
         });
     };
     let text = |pointer: &str| object.pointer(pointer).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
@@ -443,7 +432,7 @@ pub(crate) fn updater_present() -> bool {
 async fn check_locked() {
     let result = match run_updater(&CHECK_ARGS).await {
         Ok(run) => read_run(run.code, &run.stdout, &run.reason()),
-        Err(e) => Err(without_credentials(&e)),
+        Err(e) => Err(kept(&e)),
     };
     match &result {
         Ok(answer) => info!(
@@ -738,6 +727,13 @@ mod tests {
         let reason = read_run(Some(2), "", said).unwrap_err();
         assert!(!reason.contains("s3cret") && !reason.contains("deploy"), "{reason}");
         assert_eq!(reason, said.replace("deploy:s3cret@", ""));
+        // A password may hold a sign that ends a word of a sentence.
+        for secret in ["s3)cret", "s3\"cret", "s3'cret"] {
+            assert_eq!(read_run(Some(2), "", &said.replace("s3cret", secret)).unwrap_err(), reason, "{secret}");
+        }
+        // One line of a sentence's length: a part of it may be the source's.
+        let long = read_run(Some(2), "", &format!("update check failed: \u{1b}[31m{}", "x".repeat(5_000))).unwrap_err();
+        assert!(long.starts_with("update check failed: ") && long.chars().count() <= 600 && !long.chars().any(char::is_control), "{long}");
         // What it leaves alone: a URL without credentials, an at sign after the host, text without a URL.
         for same in ["GET https://github.com/a/b: 404", "https://mirror.example/a@b/c?d=e@f", "no route to host", "", "a://"] {
             assert_eq!(without_credentials(same), same);

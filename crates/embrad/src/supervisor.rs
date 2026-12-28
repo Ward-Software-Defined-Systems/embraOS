@@ -403,9 +403,11 @@ impl Supervisor {
             "--wardsondb-url".to_string(), embra_common::tls::DATABASE_URL.to_string(),
         ];
 
-        // A GitHub token stored before with the default mode is narrowed to
-        // root's.
-        keep_private(&self.state_dir.join("github_token"));
+        // A GitHub token and an update source (its URL may carry a password)
+        // stored before with the default mode are narrowed to root's.
+        for name in ["github_token", embra_boot::update_source::NAME] {
+            keep_private(&self.state_dir.join(name));
+        }
         let mut brain_env: Vec<(String, String)> = Vec::new();
         // `embra.loglevel=<spec>`: the brain's `EMBRA_LOG`, an env-filter
         // Targets spec such as "info,kg::traversal=debug" (no spaces: kernel
@@ -1491,8 +1493,8 @@ pub(crate) fn brain_secrets(api_provider: &str, read: impl Fn(&str) -> Option<St
 }
 
 /// Narrows a credential file on STATE to its owner (0600) when it is a
-/// file: a release from before wrote the GitHub token with the default
-/// mode. A link there is left alone.
+/// file: a release from before wrote the GitHub token and the update source
+/// with the default mode. A link there is left alone.
 fn keep_private(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o077 != 0)
@@ -3028,6 +3030,29 @@ mod web_token_tests {
         assert_eq!(std::fs::metadata(&elsewhere).unwrap().permissions().mode() & 0o777, 0o644, "what a link leads to is left as it was");
         keep_private(&dir.join("absent"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The files on STATE that may hold a credential and that a release from
+    /// before stored open are root's alone once the services are registered.
+    #[test]
+    fn what_was_stored_open_before_is_roots_once_the_services_are_registered() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut sup = web_mode("narrowed");
+        let dir = std::env::temp_dir().join(format!("embrad-narrowed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        sup.state_dir = dir.clone();
+        let open = ["github_token", "update-source"].map(|name| dir.join(name));
+        for path in &open {
+            std::fs::write(path, "stand-in").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        sup.register_services_with(true, true, Path::new("/nonexistent/embrad-test/drm"));
+        for path in &open {
+            assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600, "{}", path.display());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&sup.web_token_dir);
     }
 
     /// The token is made once and kept: a second boot over the same STATE

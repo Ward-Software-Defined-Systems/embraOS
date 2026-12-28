@@ -3,7 +3,7 @@
 //! one (`tools/registry.rs::OUTBOUND_TOOLS`), and the Guardian broker
 //! refuses a request that carries one (`Capabilities.outbound_secrets`),
 //! both naming the kind and never the value. The set is collected per
-//! dispatch — the configuration, two small STATE files, the keys and tokens
+//! dispatch — the configuration, a few small STATE files, the keys and tokens
 //! embrad makes under `/run/embra`, and the environment — so a key stored a
 //! moment ago is in it.
 //!
@@ -20,7 +20,21 @@ use crate::config::SystemConfig;
 pub(crate) fn collect(cfg: Option<&SystemConfig>) -> SecretSet {
     let key_at = |path: &str| embra_common::tls::read_token(std::path::Path::new(path));
     let database_keys = [key_at(embra_common::tls::DATABASE_API_KEY), key_at(embra_common::tls::LEDGER_API_KEY)];
-    collect_with(cfg, crate::provider::image::stored_image_keys(), crate::native_model::Env::in_force().key(), database_keys, service_tokens(std::path::Path::new(embra_common::tls::TOKENS_DIR)))
+    let mut set = collect_with(cfg, crate::provider::image::stored_image_keys(), crate::native_model::Env::in_force().key(), database_keys, service_tokens(std::path::Path::new(embra_common::tls::TOKENS_DIR)));
+    if let Ok(source) = std::fs::read_to_string(embra_boot::update_source::PATH) {
+        add_password_of(&mut set, "the update source's password", source.trim());
+    }
+    set
+}
+
+/// The password a URL carries in front of its host, or the token in the
+/// user's place: as the URL writes it, and as the client sends it.
+fn add_password_of(set: &mut SecretSet, kind: &'static str, url: &str) {
+    if let Ok(url) = reqwest::Url::parse(url) {
+        let written = url.password().unwrap_or(url.username());
+        set.add(kind, written);
+        set.add(kind, &embra_tools_core::percent_decode(written));
+    }
 }
 
 /// Every service's token for the trust service that is in `dir`, as embrad
@@ -62,15 +76,9 @@ fn collect_with(cfg: Option<&SystemConfig>, image_keys: Vec<String>, model_serve
         for token in cfg.git_tokens.iter().flat_map(|hosts| hosts.values()) {
             set.add("a git host token", token);
         }
-        // An endpoint stored by an earlier release may carry a password, or
-        // a token in the user's place: as the URL writes it, and as the
-        // client sends it.
+        // An endpoint stored by an earlier release may carry a password.
         for endpoint in [&cfg.openai_compat.ollama_endpoint, &cfg.openai_compat.lm_studio_endpoint] {
-            if let Ok(url) = reqwest::Url::parse(endpoint) {
-                let written = url.password().unwrap_or(url.username());
-                set.add("a provider bearer", written);
-                set.add("a provider bearer", &embra_tools_core::percent_decode(written));
-            }
+            add_password_of(&mut set, "a provider bearer", endpoint);
         }
         for value in cfg
             .guardian_secrets
@@ -212,6 +220,20 @@ mod tests {
         for harmless in ["http://ollama.example:11434", "http://studio.example:1234", "a-user-name"] {
             assert_eq!(set.found_in(harmless), None, "{harmless}");
         }
+    }
+
+    /// So is the password of an update source of the operator's own, a
+    /// mirror's.
+    #[test]
+    fn the_update_sources_password_is_a_secret() {
+        let mut set = embra_tools_core::SecretSet::new();
+        super::add_password_of(&mut set, "the update source's password", "https://deploy:open!%40sesame-0123@mirror.example/embraos");
+        for leak in ["X-Mirror: open!@sesame-0123", "https://x.example/?t=open!%40sesame-0123"] {
+            assert_eq!(set.found_in(leak), Some("the update source's password"), "{leak}");
+        }
+        assert_eq!(set.found_in("https://mirror.example/embraos"), None);
+        let code = include_str!("secrets.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
+        assert!(code.contains("std::fs::read_to_string(embra_boot::update_source::PATH)"), "the stored source is collected");
     }
 
     /// The image keys are in the set whichever provider is selected, and a

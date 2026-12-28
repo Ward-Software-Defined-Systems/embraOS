@@ -4,30 +4,28 @@
 //! a URL inside the manifest, so a mirror behind the operator's CA serves
 //! the same signed manifest.
 
-use std::net::Ipv4Addr;
 use std::path::Path;
 
+use embra_boot::update_source;
+
 pub const DEFAULT_SOURCE: &str = "https://github.com/Ward-Software-Defined-Systems/embraOS/releases/latest/download";
-pub const STATE_SOURCE_FILE: &str = "/embra/state/update-source";
+pub const STATE_SOURCE_FILE: &str = update_source::PATH;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
     pub base: String,
 }
 
-/// `https://` anywhere; `http://` to a private address or localhost only
-/// (a mirror on the operator's own network).
+/// Whether the updater fetches from `url`: `update_source::allowed`, asked
+/// of the URL as the HTTP client reads it.
 pub fn allowed(url: &str) -> Result<(), String> {
-    if let Some(rest) = url.strip_prefix("https://") {
-        return if rest.is_empty() { Err("an empty https URL".into()) } else { Ok(()) };
-    }
-    if let Some(rest) = url.strip_prefix("http://") {
-        let host = rest.split(['/', ':']).next().unwrap_or("");
-        let private = host == "localhost"
-            || host.parse::<Ipv4Addr>().map(|ip| ip.is_private() || ip.is_loopback()).unwrap_or(false);
-        return if private { Ok(()) } else { Err(format!("http:// is for a private address only, not {host}; use https://")) };
-    }
-    Err(format!("not a URL this updater fetches from: {url} (https://, or http:// to a private address)"))
+    update_source::written_plainly(url)?;
+    allowed_url(&reqwest::Url::parse(url).map_err(|e| update_source::no_url(&e.to_string()))?)
+}
+
+/// [`allowed`], for a URL that is read already.
+pub fn allowed_url(url: &reqwest::Url) -> Result<(), String> {
+    update_source::allowed(url.scheme(), url.host_str().unwrap_or_default(), !url.username().is_empty() || url.password().is_some())
 }
 
 /// The base, its trailing slash dropped; a `--tag` rewrites a GitHub
@@ -72,14 +70,7 @@ impl Source {
     /// without the credentials a source of the operator's own may carry
     /// before its host (`https://user:secret@host/…`).
     pub fn shown(&self) -> String {
-        let Some((scheme, rest)) = self.base.split_once("://") else {
-            return self.base.clone();
-        };
-        let authority = rest.split('/').next().unwrap_or("");
-        match authority.rfind('@') {
-            Some(at) => format!("{scheme}://{}", &rest[at + 1..]),
-            None => self.base.clone(),
-        }
+        update_source::without_credentials(&self.base)
     }
 }
 
@@ -130,5 +121,32 @@ mod tests {
         assert!(allowed("ftp://x").is_err());
         assert!(allowed("https://").is_err());
         assert!(allowed("https://example.com").is_ok());
+        // One the client reads as another text than it looks: the user and
+        // the password would be shown with it.
+        for odd in ["https://deploy:open sesame@mirror.example/u", "https:/deploy:sesame@mirror.example/u"] {
+            assert!(allowed(odd).is_err_and(|why| why.contains("%20") && !why.contains("sesame")), "{odd}");
+        }
+    }
+
+    /// The address of an `http://` source is its host, as the client reads
+    /// the URL: what stands before an at sign is a user's name, and the
+    /// request goes to the host behind it. A user and a password are sent
+    /// over TLS alone, and a source that is no URL is refused without a word
+    /// of it: the sign the parser stops at may be in the password.
+    #[test]
+    fn an_http_source_is_judged_by_the_host_it_reaches() {
+        for elsewhere in [
+            "http://10.0.2.100:x@mirror.example/u",
+            "http://10.0.2.100@mirror.example/u",
+            "http://localhost:9000@mirror.example/u",
+            "http://deploy:s3cret@127.0.0.1:8080/u",
+        ] {
+            let why = allowed(elsewhere).expect_err(elsewhere);
+            assert!(why.contains("no user and no password") && !why.contains("s3cret"), "{elsewhere}: {why}");
+        }
+        assert!(allowed("https://deploy:s3cret@mirror.example/u").is_ok());
+        assert!(allowed("https://deploy:open%2Fsesame@mirror.example/u").is_ok());
+        let why = allowed("https://deploy:open/sesame@mirror.example/u").unwrap_err();
+        assert!(why.contains("no URL") && why.contains("%2F") && !why.contains("open") && !why.contains("sesame"), "{why}");
     }
 }

@@ -726,7 +726,7 @@ fn install_file(roots: &Roots, models: &Path, target: Target, url: &str, out: &m
     if done < file.bytes {
         let _ = writeln!(out, "{tag}: downloading {} ({} MB) from {url}", file.file, mb(file.bytes));
     }
-    let client = match fetch::client() {
+    let client = match fetch::client(url) {
         Ok(client) => client,
         Err(reason) => return ended(done, Outcome::Failed(reason)),
     };

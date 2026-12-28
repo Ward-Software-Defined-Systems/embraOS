@@ -18,8 +18,8 @@
 //! of a cryptsetup call. So has the swarm (experimental): the ports and the
 //! group its service speaks on, where its files are, the operator's setting
 //! and embrad's record of the service; the web console's two pages, with
-//! the URLs the banner prints for each; and what a program is handed of its
-//! parent's descriptors. No runtime
+//! the URLs the banner prints for each; what a program is handed of its
+//! parent's descriptors; and which URL the updater may fetch from. No runtime
 //! and no dependency but `libc`: embra-init runs it from the initramfs,
 //! before anything else exists.
 
@@ -58,6 +58,7 @@ pub mod wifi;
 pub mod state;
 pub mod status;
 pub mod swarm;
+pub mod update_source;
 pub mod web;
 
 pub use clock::ClockStatus;

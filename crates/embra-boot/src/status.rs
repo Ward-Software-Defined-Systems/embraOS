@@ -214,10 +214,7 @@ impl FailedJob {
     /// The record of a `job` for `name` that ended with `reason`: one line
     /// of printable characters, never empty.
     pub fn new(job: Job, name: &str, reason: &str) -> FailedJob {
-        let reason: String = reason.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-        let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
-        let reason = if reason.is_empty() { "no reason given".to_string() } else { reason.chars().take(REASON_MAX).collect() };
-        FailedJob { job, name: one_word(name, job), reason }
+        FailedJob { job, name: one_word(name, job), reason: one_line(reason, REASON_MAX, "no reason given") }
     }
 
     /// The file's text: three `key=value` lines.
@@ -362,9 +359,15 @@ impl DisplayConsole {
 /// characters, its runs of blanks one space each, cut at
 /// [`DISPLAY_WORDS_MAX`], and `unknown` for a text that has none.
 fn display_words(text: &str) -> String {
+    one_line(text, DISPLAY_WORDS_MAX, "unknown")
+}
+
+/// A text as one line of printable characters, its runs of blanks one space
+/// each and `max` characters at most; `nothing` for a text that has none.
+pub fn one_line(text: &str, max: usize, nothing: &str) -> String {
     let text: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if text.is_empty() { "unknown".to_string() } else { text.chars().take(DISPLAY_WORDS_MAX).collect() }
+    if text.is_empty() { nothing.to_string() } else { text.chars().take(max).collect() }
 }
 
 /// A label or a backup's name as the record keeps it: the characters either
