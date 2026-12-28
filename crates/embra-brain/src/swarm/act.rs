@@ -572,13 +572,21 @@ fn frame_lines(frame: &wire::Frame) -> String {
 }
 
 async fn settings_of(db: &WardsonDbClient) -> Result<crate::config::SystemConfig, Done> {
-    crate::config::load_config(db).await.map_err(|e| Done::Said(Reply::refusal(format!("The stored configuration could not be read ({e}). Nothing changed."))))
+    crate::config::load_config(db).await.map_err(|e| unread(&e))
 }
 
-async fn store(db: &WardsonDbClient, cfg: &crate::config::SystemConfig, done: String) -> Done {
-    match crate::config::save_config(db, cfg).await {
-        Ok(()) => said(done),
-        Err(e) => Done::Said(Reply::refusal(format!("The setting could not be stored ({e}). Nothing changed."))),
+fn unread(why: &anyhow::Error) -> Done {
+    Done::Said(Reply::refusal(format!("The stored configuration could not be read ({why}). Nothing changed.")))
+}
+
+/// Changes a setting of the swarm's where it is stored; `change` gives the
+/// words for what holds from here on.
+async fn set(db: &WardsonDbClient, change: impl FnOnce(&mut super::SwarmSettings) -> String) -> Done {
+    use crate::config::UpdateError;
+    match crate::config::update(db, |cfg| change(cfg.swarm.get_or_insert_with(Default::default))).await {
+        Ok((_, words)) => said(words),
+        Err(UpdateError::Read(e)) => unread(&e),
+        Err(UpdateError::Write(e)) => Done::Said(Reply::refusal(format!("The setting could not be stored ({e}). Nothing changed."))),
     }
 }
 
@@ -866,113 +874,88 @@ async fn step_out(planned: Planned, form: &str, deps: &Deps<'_>) -> Done {
                 (false, false) => "embraOS-Epoch-Swarm (experimental) is switched off. Its service stops within a few seconds, and nothing of it listens on the network.",
             })
         }
-        Step::SetBound(bound) => match settings_of(deps.db).await {
-            Ok(mut cfg) => {
-                cfg.swarm.get_or_insert_with(Default::default).bound = Some(bound);
-                let in_epoch = hub.standing().place().is_some();
-                store(
-                    deps.db,
-                    &cfg,
-                    format!(
-                        "An epoch formed here bounds each instance to {bound} swarm {} an hour.{}",
-                        if bound == 1 { "turn" } else { "turns" },
-                        if in_epoch { " The epoch this instance is in keeps the bound of its own charter." } else { "" }
-                    ),
+        Step::SetBound(bound) => {
+            let in_epoch = hub.standing().place().is_some();
+            set(deps.db, |swarm| {
+                swarm.bound = Some(bound);
+                format!(
+                    "An epoch formed here bounds each instance to {bound} swarm {} an hour.{}",
+                    if bound == 1 { "turn" } else { "turns" },
+                    if in_epoch { " The epoch this instance is in keeps the bound of its own charter." } else { "" }
                 )
-                .await
-            }
-            Err(done) => done,
-        },
-        Step::SetTools(policy) => match settings_of(deps.db).await {
-            Ok(mut cfg) => {
-                cfg.swarm.get_or_insert_with(Default::default).tools = Some(policy);
-                store(
-                    deps.db,
-                    &cfg,
-                    match policy {
-                        ToolPolicy::ReadOnly => "From its next swarm turn on, a swarm turn on this instance runs no tool that changes something.".to_string(),
-                        ToolPolicy::All => "From its next swarm turn on, a swarm turn on this instance runs every tool.".to_string(),
-                    },
-                )
-                .await
-            }
-            Err(done) => done,
-        },
-        Step::SetEnrich(on) => match settings_of(deps.db).await {
-            Ok(mut cfg) => {
-                cfg.swarm.get_or_insert_with(Default::default).enrich = Some(on);
-                let said = if on {
-                    "From its next swarm turn on, a swarm turn on this instance is handed what its memory holds of the work's own text."
+            })
+            .await
+        }
+        Step::SetTools(policy) => {
+            set(deps.db, |swarm| {
+                swarm.tools = Some(policy);
+                match policy {
+                    ToolPolicy::ReadOnly => "From its next swarm turn on, a swarm turn on this instance runs no tool that changes something.".to_string(),
+                    ToolPolicy::All => "From its next swarm turn on, a swarm turn on this instance runs every tool.".to_string(),
+                }
+            })
+            .await
+        }
+        Step::SetEnrich(on) => {
+            set(deps.db, |swarm| {
+                swarm.enrich = Some(on);
+                if on {
+                    "From its next swarm turn on, a swarm turn on this instance is handed what its memory holds of the work's own text.".to_string()
                 } else {
-                    "From its next swarm turn on, a swarm turn on this instance is handed none of its memory: the intelligence looks up what it wants itself."
-                };
-                store(deps.db, &cfg, said.to_string()).await
-            }
-            Err(done) => done,
-        },
+                    "From its next swarm turn on, a swarm turn on this instance is handed none of its memory: the intelligence looks up what it wants itself.".to_string()
+                }
+            })
+            .await
+        }
         Step::SetJudge(judge) => {
             if let Some(name) = &judge
                 && !judges().contains(&name.as_str())
             {
                 return not_run("judge", format!("a judge is one of {}, and {} is none of them", judges().join(", "), shown(name, 40)));
             }
-            match settings_of(deps.db).await {
-                Ok(mut cfg) => {
-                    cfg.swarm.get_or_insert_with(Default::default).judge.clone_from(&judge);
-                    store(
-                        deps.db,
-                        &cfg,
-                        match judge {
-                            Some(name) => format!("{name} judges a charter from now on, whichever model leads: this instance's soul is sent to it for that judgment."),
-                            None => "The active model judges a charter from now on.".to_string(),
-                        },
-                    )
-                    .await
+            set(deps.db, |swarm| {
+                swarm.judge.clone_from(&judge);
+                match judge {
+                    Some(name) => format!("{name} judges a charter from now on, whichever model leads: this instance's soul is sent to it for that judgment."),
+                    None => "The active model judges a charter from now on.".to_string(),
                 }
-                Err(done) => done,
-            }
+            })
+            .await
         }
         Step::RollNow(paused) => {
             deps.hub.ask_roll();
             said(super::texts::roll_asked(paused).to_string())
         }
-        Step::SetRoll(size) => match settings_of(deps.db).await {
-            Ok(mut cfg) => {
+        Step::SetRoll(size) => {
+            set(deps.db, |swarm| {
                 // A size stands beside a share that is set, and `off` ends both.
-                let swarm = cfg.swarm.get_or_insert_with(Default::default);
                 swarm.roll = size;
                 let share = if size.is_some() { swarm.roll_auto } else { swarm.roll_auto.take() };
-                store(
-                    deps.db,
-                    &cfg,
-                    match (size, share) {
-                        (Some(size), None) => super::texts::rolls_at_size(size),
-                        (Some(size), Some(share)) => format!(
-                            "{} The share of the model's context window ({share}%, /swarm roll auto) stays set: the session goes on at whichever comes first.",
-                            super::texts::rolls_at_size(size)
-                        ),
-                        (None, None) => "No size is set: an epoch's session here goes on in a new one when the model says it no longer fits its context window.".to_string(),
-                        (None, Some(_)) => "No size and no share of the model's context window is set any more: an epoch's session here goes on in a new one when the model says it no longer fits its context window.".to_string(),
-                    },
-                )
-                .await
-            }
-            Err(done) => done,
-        },
-        Step::SetRollAuto(share) => match settings_of(deps.db).await {
-            Ok(mut cfg) => {
+                match (size, share) {
+                    (Some(size), None) => super::texts::rolls_at_size(size),
+                    (Some(size), Some(share)) => format!(
+                        "{} The share of the model's context window ({share}%, /swarm roll auto) stays set: the session goes on at whichever comes first.",
+                        super::texts::rolls_at_size(size)
+                    ),
+                    (None, None) => "No size is set: an epoch's session here goes on in a new one when the model says it no longer fits its context window.".to_string(),
+                    (None, Some(_)) => "No size and no share of the model's context window is set any more: an epoch's session here goes on in a new one when the model says it no longer fits its context window.".to_string(),
+                }
+            })
+            .await
+        }
+        Step::SetRollAuto(share) => {
+            set(deps.db, |swarm| {
                 // A share stands beside a size that is set.
-                let swarm = cfg.swarm.get_or_insert_with(Default::default);
                 swarm.roll_auto = Some(share);
                 let beside = match swarm.roll {
                     Some(1) => " The size of 1 turn stays set: the session goes on at whichever comes first.".to_string(),
                     Some(size) => format!(" The size of {size} turns stays set: the session goes on at whichever comes first."),
                     None => String::new(),
                 };
-                store(deps.db, &cfg, format!("{}{beside}", super::texts::rolls_at_share(share))).await
-            }
-            Err(done) => done,
-        },
+                format!("{}{beside}", super::texts::rolls_at_share(share))
+            })
+            .await
+        }
         Step::Invites(Invites::Clear) => {
             hub.set_invites(Vec::new());
             said("No machine is named for the epoch formed next.")

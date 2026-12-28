@@ -348,16 +348,8 @@ pub(crate) async fn sync_name_to_config(
     if new_name == config.name {
         return None;
     }
-    let mut cfg = match crate::config::load_config(db).await {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(target: "learning", error = %e, "name sync: config load failed");
-            return None;
-        }
-    };
-    cfg.name = new_name.clone();
-    if let Err(e) = crate::config::save_config(db, &cfg).await {
-        tracing::warn!(target: "learning", error = %e, "name sync: config save failed");
+    if let Err(e) = crate::config::update(db, |cfg| cfg.name = new_name.clone()).await {
+        tracing::warn!(target: "learning", error = %e, "the display name was not taken into the configuration");
         return None;
     }
     tracing::info!(

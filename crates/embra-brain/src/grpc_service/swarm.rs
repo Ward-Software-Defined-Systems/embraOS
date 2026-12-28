@@ -3379,9 +3379,7 @@ mod tests {
         /// The operator has another model of the same server lead from
         /// here (`/model`).
         async fn leads(&self, model: &str) {
-            let mut cfg = crate::config::load_config(&self.db).await.unwrap();
-            cfg.openai_compat.lm_studio_model = model.to_string();
-            crate::config::save_config(&self.db, &cfg).await.unwrap();
+            crate::config::update(&self.db, |cfg| cfg.openai_compat.lm_studio_model = model.to_string()).await.unwrap();
         }
 
         /// The swarm's runner on this brain, with a stream of its own.

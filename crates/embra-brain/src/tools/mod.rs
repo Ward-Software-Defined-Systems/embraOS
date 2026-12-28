@@ -838,18 +838,12 @@ impl SetNameArgs {
         let new_name = crate::config::validate_intelligence_name(&self.new_name)
             .map_err(|e| DispatchError::Handler(format!("set_name rejected: {e}")))?;
 
-        // Load fresh — ctx.config is the turn's snapshot and may be stale.
-        let mut cfg = crate::config::load_config(ctx.db)
+        let (_, old_name) = crate::config::update(ctx.db, |cfg| std::mem::replace(&mut cfg.name, new_name.clone()))
             .await
-            .map_err(|e| DispatchError::Handler(format!("set_name: config load failed: {e}")))?;
-        let old_name = cfg.name.clone();
+            .map_err(|e| DispatchError::Handler(format!("set_name: {e}")))?;
         if old_name == new_name {
             return Ok(format!("Name is already '{new_name}' — nothing changed."));
         }
-        cfg.name = new_name.clone();
-        crate::config::save_config(ctx.db, &cfg)
-            .await
-            .map_err(|e| DispatchError::Handler(format!("set_name: config save failed: {e}")))?;
 
         // Keep the identity portrait's Name: line in step. The identity
         // doc is unsealed and mutable (unlike the soul — which never

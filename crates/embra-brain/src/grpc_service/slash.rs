@@ -749,16 +749,10 @@ pub(super) async fn handle_slash_command(
                     send_msg(tx, "Warning: token doesn't look like a GitHub token (expected ghp_/gho_/github_pat_ prefix). Saving anyway.".to_string()).await;
                 }
                 // Save to WardSONDB config.system
-                match config::load_config(db).await {
-                    Ok(mut cfg) => {
-                        cfg.github_token = Some(token.clone());
-                        if let Err(e) = config::save_config(db, &cfg).await {
-                            send_msg(tx, format!("Failed to save token: {}", e)).await;
-                            return None;
-                        }
-                    }
-                    Err(_) => {
-                        send_msg(tx, "No system config found. Run config wizard first.".to_string()).await;
+                match config::update(db, |cfg| cfg.github_token = Some(token.clone())).await {
+                    Ok(_) => {}
+                    Err(why) => {
+                        send_msg(tx, token_not_stored(why)).await;
                         return None;
                     }
                 }
@@ -799,30 +793,23 @@ pub(super) async fn handle_slash_command(
                         return None;
                     }
                     let remove = *token_or_remove == "remove";
-                    match config::load_config(db).await {
-                        Ok(mut cfg) => {
-                            let mut tokens = cfg.git_tokens.take().unwrap_or_default();
-                            let msg = if remove {
-                                if tokens.remove(&host).is_some() {
-                                    format!("Git token for {} removed.", host)
-                                } else {
-                                    format!("No git token configured for {}.", host)
-                                }
+                    let stored = config::update(db, |cfg| {
+                        let mut tokens = cfg.git_tokens.take().unwrap_or_default();
+                        let msg = if remove {
+                            if tokens.remove(&host).is_some() {
+                                format!("Git token for {} removed.", host)
                             } else {
-                                tokens.insert(host.clone(), token_or_remove.to_string());
-                                format!("Git token for {} saved. git_clone/git_push/git_pull now authenticate to it (oauth2 over HTTPS).", host)
-                            };
-                            cfg.git_tokens = if tokens.is_empty() { None } else { Some(tokens) };
-                            if let Err(e) = config::save_config(db, &cfg).await {
-                                send_msg(tx, format!("Failed to save token: {}", e)).await;
-                                return None;
+                                format!("No git token configured for {}.", host)
                             }
-                            send_msg(tx, msg).await;
-                        }
-                        Err(_) => {
-                            send_msg(tx, "No system config found. Run config wizard first.".to_string()).await;
-                        }
-                    }
+                        } else {
+                            tokens.insert(host.clone(), token_or_remove.to_string());
+                            format!("Git token for {} saved. git_clone/git_push/git_pull now authenticate to it (oauth2 over HTTPS).", host)
+                        };
+                        cfg.git_tokens = if tokens.is_empty() { None } else { Some(tokens) };
+                        msg
+                    })
+                    .await;
+                    send_msg(tx, stored.map_or_else(token_not_stored, |(_, msg)| msg)).await;
                 }
                 _ => {
                     send_msg(tx, "Usage: /git-token <host> <token>  or  /git-token <host> remove".to_string()).await;
@@ -1044,7 +1031,7 @@ pub(super) async fn handle_iter_cap_command(
         }
     };
 
-    let mut cfg = match config::load_config(db).await {
+    let cfg = match config::load_config(db).await {
         Ok(c) => c,
         Err(e) => {
             send_msg(
@@ -1081,13 +1068,8 @@ pub(super) async fn handle_iter_cap_command(
 
     // Reset / default → clear the override
     if trimmed.eq_ignore_ascii_case("reset") || trimmed.eq_ignore_ascii_case("default") {
-        cfg.max_tool_iterations = None;
-        if let Err(e) = config::save_config(db, &cfg).await {
-            send_msg(
-                format!("/iter-cap: failed to save: {e}"),
-                SystemMessageType::Error,
-            )
-            .await;
+        if let Err(e) = config::update(db, |cfg| cfg.max_tool_iterations = None).await {
+            send_msg(format!("/iter-cap: {e}"), SystemMessageType::Error).await;
             return;
         }
         send_msg(
@@ -1104,13 +1086,8 @@ pub(super) async fn handle_iter_cap_command(
     // Numeric set
     match parse_iter_cap_value(trimmed) {
         Ok(n) => {
-            cfg.max_tool_iterations = Some(n);
-            if let Err(e) = config::save_config(db, &cfg).await {
-                send_msg(
-                    format!("/iter-cap: failed to save: {e}"),
-                    SystemMessageType::Error,
-                )
-                .await;
+            if let Err(e) = config::update(db, |cfg| cfg.max_tool_iterations = Some(n)).await {
+                send_msg(format!("/iter-cap: {e}"), SystemMessageType::Error).await;
                 return;
             }
             send_msg(
@@ -1235,20 +1212,15 @@ pub(super) async fn handle_model_wait_command(
             return;
         }
     };
-    let mut cfg = match config::load_config(db).await {
-        Ok(c) => c,
-        Err(e) => {
-            send_system(tx, format!("/model-wait: failed to load config: {e}"), SystemMessageType::Error).await;
-            return;
-        }
-    };
-    let active = ProviderKind::from_str(&cfg.api_provider).unwrap_or(ProviderKind::Anthropic);
-    let (changed, said) = apply_model_wait(action, &mut cfg.openai_compat, active);
-    if changed && let Err(e) = config::save_config(db, &cfg).await {
-        send_system(tx, format!("/model-wait: failed to save: {e}"), SystemMessageType::Error).await;
-        return;
+    let stored = config::update(db, |cfg| {
+        let active = ProviderKind::from_str(&cfg.api_provider).unwrap_or(ProviderKind::Anthropic);
+        apply_model_wait(action, &mut cfg.openai_compat, active)
+    })
+    .await;
+    match stored {
+        Ok((_, (_, said))) => send_system(tx, said, SystemMessageType::Info).await,
+        Err(e) => send_system(tx, format!("/model-wait: {e}"), SystemMessageType::Error).await,
     }
-    send_system(tx, said, SystemMessageType::Info).await;
 }
 
 /// `/show-reasoning [on|off]` — show, set, or reset whether reasoning
@@ -1280,7 +1252,7 @@ pub(super) async fn handle_show_reasoning_command(
         }
     };
 
-    let mut cfg = match config::load_config(db).await {
+    let cfg = match config::load_config(db).await {
         Ok(c) => c,
         Err(e) => {
             send_msg(
@@ -1331,13 +1303,8 @@ pub(super) async fn handle_show_reasoning_command(
         }
     };
 
-    cfg.show_reasoning = new_value;
-    if let Err(e) = config::save_config(db, &cfg).await {
-        send_msg(
-            format!("/show-reasoning: failed to save: {e}"),
-            SystemMessageType::Error,
-        )
-        .await;
+    if let Err(e) = config::update(db, |cfg| cfg.show_reasoning = new_value).await {
+        send_msg(format!("/show-reasoning: {e}"), SystemMessageType::Error).await;
         return;
     }
 
@@ -1445,7 +1412,7 @@ pub(super) async fn handle_gateway_command(
             return;
         }
     };
-    let mut cfg = match config::load_config(db).await {
+    let cfg = match config::load_config(db).await {
         Ok(c) => c,
         Err(e) => {
             send_msg(format!("/local-ai-gateway: failed to load config: {e}"), SystemMessageType::Error)
@@ -1453,8 +1420,9 @@ pub(super) async fn handle_gateway_command(
             return;
         }
     };
-    let version = match gateway::url_to_identify(&cfg, &action) {
-        Some(url) => match gateway::identify(&url).await {
+    let asked = gateway::url_to_identify(&cfg, &action);
+    let version = match &asked {
+        Some(url) => match gateway::identify(url).await {
             Ok(version) => Some(version),
             Err(reason) => {
                 send_msg(gateway::refusal(&reason), SystemMessageType::Error).await;
@@ -1463,18 +1431,21 @@ pub(super) async fn handle_gateway_command(
         },
         None => None,
     };
-    let message = match gateway::apply(&mut cfg, &action, version.as_deref()) {
-        Ok(message) => message,
-        Err(msg) => {
-            send_msg(msg, SystemMessageType::Error).await;
-            return;
+    // Asking the listener took its time: the change is made in what is
+    // stored now, and `on` turns on the gateway that was asked, no other.
+    let applied = config::update(db, |cfg| {
+        if gateway::url_to_identify(cfg, &action) != asked {
+            return Err("/local-ai-gateway: Another gateway was stored while this one was asked. Nothing was turned on; /local-ai-gateway on asks the one that is stored now.".to_string());
         }
+        gateway::apply(cfg, &action, version.as_deref())
+    })
+    .await;
+    let message = match applied {
+        Ok((_, Ok(message))) => message,
+        Ok((_, Err(msg))) => return send_msg(msg, SystemMessageType::Error).await,
+        Err(e) => return send_msg(format!("/local-ai-gateway: {e}"), SystemMessageType::Error).await,
     };
     if action != GatewayAction::Show {
-        if let Err(e) = config::save_config(db, &cfg).await {
-            send_msg(format!("/local-ai-gateway: failed to save: {e}"), SystemMessageType::Error).await;
-            return;
-        }
         crate::provider::health::request_probe();
     }
     send_msg(message, SystemMessageType::Info).await;
@@ -1765,7 +1736,7 @@ pub(super) async fn handle_embeddings_command(
         }
     };
 
-    let mut cfg = match config::load_config(db).await {
+    let cfg = match config::load_config(db).await {
         Ok(c) => c,
         Err(e) => {
             send(format!("Failed to load config: {}", e), SystemMessageType::Error).await;
@@ -1839,8 +1810,7 @@ pub(super) async fn handle_embeddings_command(
         }
         ["on"] | ["off"] => {
             let on = parts[0] == "on";
-            cfg.embedding_enabled = Some(on);
-            match config::save_config(db, &cfg).await {
+            match config::update(db, |cfg| cfg.embedding_enabled = Some(on)).await {
                 Ok(_) => {
                     send(
                         format!(
@@ -1852,7 +1822,7 @@ pub(super) async fn handle_embeddings_command(
                     )
                     .await
                 }
-                Err(e) => send(format!("Failed to save config: {}", e), SystemMessageType::Error).await,
+                Err(e) => send(format!("/embeddings: {e}"), SystemMessageType::Error).await,
             }
         }
         ["backfill"] | ["backfill", "--force"] => {
@@ -1969,30 +1939,25 @@ pub(super) async fn handle_image_provider_command(
                 .await;
         }
     };
-    let mut cfg = match config::load_config(db).await {
-        Ok(c) => c,
-        Err(e) => {
-            send(format!("/image-provider: failed to load config: {e}"), SystemMessageType::Error).await;
-            return;
-        }
+    let decided = config::update(db, |cfg| {
+        let sources: Vec<(ImageProviderKind, Option<&'static str>)> =
+            ImageProviderKind::ALL.iter().map(|kind| (*kind, resolve_image_key(cfg, *kind).map(|(_, source)| source))).collect();
+        let source = |kind: ImageProviderKind| sources.iter().find(|(k, _)| *k == kind).and_then(|(_, s)| *s);
+        let stored = |kind: ImageProviderKind| {
+            std::fs::read_to_string(kind.key_path()).map(|s| !s.trim().is_empty()).unwrap_or(false)
+        };
+        image_provider_step(cfg, args, &ImageKeyFacts { source: &source, stored: &stored })
+    })
+    .await;
+    let step = match decided {
+        Ok((_, step)) => step,
+        Err(e) => return send(format!("/image-provider: {e}"), SystemMessageType::Error).await,
     };
-    let sources: Vec<(ImageProviderKind, Option<&'static str>)> =
-        ImageProviderKind::ALL.iter().map(|kind| (*kind, resolve_image_key(&cfg, *kind).map(|(_, source)| source))).collect();
-    let source = |kind: ImageProviderKind| sources.iter().find(|(k, _)| *k == kind).and_then(|(_, s)| *s);
-    let stored = |kind: ImageProviderKind| {
-        std::fs::read_to_string(kind.key_path()).map(|s| !s.trim().is_empty()).unwrap_or(false)
-    };
-    // Decided in a statement of its own: the facts borrow closures that
-    // are not held across an await.
-    let step = image_provider_step(&mut cfg, args, &ImageKeyFacts { source: &source, stored: &stored });
     match step {
         ImageProviderStep::Say { text, error } => {
             send(text, if error { SystemMessageType::Error } else { SystemMessageType::Info }).await
         }
-        ImageProviderStep::Save { text } => match config::save_config(db, &cfg).await {
-            Ok(()) => send(text, SystemMessageType::Info).await,
-            Err(e) => send(format!("/image-provider: failed to save config: {e}"), SystemMessageType::Error).await,
-        },
+        ImageProviderStep::Save { text } => send(text, SystemMessageType::Info).await,
         ImageProviderStep::WriteKey { kind, key } => match config::write_credential_state(kind.key_path(), &key) {
             Ok(()) => {
                 info!(target: "media", provider = kind.as_str(), "image-generation key saved to STATE");
@@ -2014,6 +1979,14 @@ pub(super) async fn handle_image_provider_command(
     }
 }
 
+/// Why a git host's token was not stored.
+fn token_not_stored(why: config::UpdateError) -> String {
+    match why {
+        config::UpdateError::Read(_) => "No system config found. Run config wizard first.".to_string(),
+        config::UpdateError::Write(e) => format!("Failed to save token: {e}"),
+    }
+}
+
 /// What `image_provider_step` reads of the keys, given by the caller.
 pub(super) struct ImageKeyFacts<'a> {
     /// Where the provider's key would come from now: `env`, `state`,
@@ -2028,7 +2001,7 @@ pub(super) struct ImageKeyFacts<'a> {
 pub(super) enum ImageProviderStep {
     /// An answer; nothing is stored.
     Say { text: String, error: bool },
-    /// The configuration was changed in place: save it, then say this.
+    /// The configuration was changed in place: once it is stored, say this.
     Save { text: String },
     /// Store this key in the provider's STATE file.
     WriteKey { kind: crate::provider::image::ImageProviderKind, key: String },
@@ -2200,7 +2173,7 @@ pub(super) async fn handle_effort_command(
         }
     };
 
-    let mut cfg = match config::load_config(db).await {
+    let cfg = match config::load_config(db).await {
         Ok(c) => c,
         Err(e) => {
             send(
@@ -2216,12 +2189,10 @@ pub(super) async fn handle_effort_command(
     // A native model thinks or it does not: it has no levels, and nothing
     // of the forms below is sent to it (experimental).
     if kind == ProviderKind::Native {
-        let (changed, said, how) = super::native::apply_native_effort(args, &mut cfg.openai_compat);
-        if changed && let Err(e) = config::save_config(db, &cfg).await {
-            send(format!("/effort: failed to save: {e}"), SystemMessageType::Error).await;
-            return;
+        match config::update(db, |cfg| super::native::apply_native_effort(args, &mut cfg.openai_compat)).await {
+            Ok((_, (_, said, how))) => send(said, how).await,
+            Err(e) => send(format!("/effort: {e}"), SystemMessageType::Error).await,
         }
-        send(said, how).await;
         return;
     }
     let label = kind.label();
@@ -2294,16 +2265,20 @@ pub(super) async fn handle_effort_command(
         return;
     }
 
+    // The model whose level it is, as the configuration names it then.
+    let set = |cfg: &mut config::SystemConfig, level: Option<&str>| {
+        set_effort_field(cfg, kind, level.map(str::to_string));
+        preset.and_then(|p| non_empty(cfg.openai_compat.fields(p).1))
+    };
+
     if trimmed.eq_ignore_ascii_case("reset") {
-        set_effort_field(&mut cfg, kind, None);
-        if let Err(e) = config::save_config(db, &cfg).await {
-            send(
-                format!("/effort: failed to save: {e}"),
-                SystemMessageType::Error,
-            )
-            .await;
-            return;
-        }
+        let local_model = match config::update(db, |cfg| set(cfg, None)).await {
+            Ok((_, model)) => model,
+            Err(e) => {
+                send(format!("/effort: {e}"), SystemMessageType::Error).await;
+                return;
+            }
+        };
         // On Ollama and LM Studio only the active model's level goes.
         let msg = match local_model.as_deref() {
             Some(m) => format!(
@@ -2328,15 +2303,13 @@ pub(super) async fn handle_effort_command(
         return;
     };
 
-    set_effort_field(&mut cfg, kind, Some(level.to_string()));
-    if let Err(e) = config::save_config(db, &cfg).await {
-        send(
-            format!("/effort: failed to save: {e}"),
-            SystemMessageType::Error,
-        )
-        .await;
-        return;
-    }
+    let local_model = match config::update(db, |cfg| set(cfg, Some(level))).await {
+        Ok((_, model)) => model,
+        Err(e) => {
+            send(format!("/effort: {e}"), SystemMessageType::Error).await;
+            return;
+        }
+    };
 
     match kind {
         ProviderKind::Anthropic => {

@@ -805,7 +805,54 @@ pub(crate) fn openai_model_from_label(label: &str) -> Option<String> {
     }
 }
 
-pub async fn save_config(db: &WardsonDbClient, config: &SystemConfig) -> Result<()> {
+/// Why a change of the stored configuration was not made ([`update`]).
+#[derive(Debug)]
+pub enum UpdateError {
+    /// What is stored could not be read, or nothing is.
+    Read(anyhow::Error),
+    /// The change was made and not stored.
+    Write(anyhow::Error),
+}
+
+impl std::fmt::Display for UpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read(e) => write!(f, "failed to load config: {e}"),
+            Self::Write(e) => write!(f, "failed to save: {e}"),
+        }
+    }
+}
+
+/// Changes the stored configuration, and gives back what is stored then,
+/// with what `change` says of itself.
+///
+/// One document holds every setting, and each command changes one or two of
+/// them. So a change is made in what is stored NOW, one change at a time,
+/// and only here: a command that wrote back the copy it had read earlier
+/// undid what another console had stored since, and some of them ask
+/// another host in between (a gateway what it is, a server for its models,
+/// a provider about a key), for as long as that host takes. Such a command
+/// asks first and names its change here afterwards; what the answer was
+/// about is looked at again in `change`, when it may have moved.
+///
+/// `change` decides and changes its fields, and asks no other host: the
+/// others wait for it. Settings it leaves as they are are not written.
+pub async fn update<T>(db: &WardsonDbClient, change: impl FnOnce(&mut SystemConfig) -> T) -> Result<(SystemConfig, T), UpdateError> {
+    static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = ONE_AT_A_TIME.lock().await;
+    let mut config = load_config(db).await.map_err(UpdateError::Read)?;
+    let document = |config: &SystemConfig| serde_json::to_value(config).map_err(|e| UpdateError::Write(e.into()));
+    let before = document(&config)?;
+    let said = change(&mut config);
+    if document(&config)? != before {
+        save_config(db, &config).await.map_err(UpdateError::Write)?;
+    }
+    Ok((config, said))
+}
+
+/// Writes the whole document. The setup wizard's, whose document is the
+/// first there is, and [`update`]'s.
+async fn save_config(db: &WardsonDbClient, config: &SystemConfig) -> Result<()> {
     if !db.collection_exists("config.system").await? {
         db.create_collection("config.system").await?;
     }
@@ -2687,6 +2734,59 @@ mod save_config_tests {
         let fallback = SystemConfig::boot_fallback("k".into(), "UTC".into());
         assert_eq!(fallback.deployment_mode, DEPLOYMENT_MODE);
         assert_eq!(fallback.version, version);
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::{UpdateError, load_config, save_config, tests_support::minimal_cfg, update};
+    use crate::db::mem::MemDb;
+
+    /// The document holds every setting, and a command changes one of
+    /// them. Two that had read it before either wrote it back undid one
+    /// another: the second wrote what the first had changed as it was.
+    #[tokio::test]
+    async fn changes_made_at_the_same_time_all_stand() {
+        let (_server, _mem, db) = MemDb::start().await;
+        save_config(&db, &minimal_cfg()).await.unwrap();
+        let (name, cap, zone, model, shown) = tokio::join!(
+            update(&db, |cfg| cfg.name = "Aster".into()),
+            update(&db, |cfg| cfg.max_tool_iterations = Some(40)),
+            update(&db, |cfg| cfg.timezone = "Europe/Paris".into()),
+            update(&db, |cfg| cfg.anthropic_model = Some("opus-5.6".into())),
+            update(&db, |cfg| cfg.show_reasoning = Some(false)),
+        );
+        for made in [name, cap, zone, model, shown] {
+            made.expect("the change is stored");
+        }
+        let stored = load_config(&db).await.unwrap();
+        assert_eq!(
+            (stored.name.as_str(), stored.max_tool_iterations, stored.timezone.as_str(), stored.anthropic_model.as_deref(), stored.show_reasoning),
+            ("Aster", Some(40), "Europe/Paris", Some("opus-5.6"), Some(false))
+        );
+    }
+
+    /// What is given back is what is stored, with what the change says of
+    /// itself. A change that leaves the settings as they are is not
+    /// written, so a command that only looks may ask this way too.
+    #[tokio::test]
+    async fn a_change_gives_back_what_is_stored_and_one_that_changes_nothing_is_not_written() {
+        let (_server, mem, db) = MemDb::start().await;
+        let nothing = update(&db, |cfg| cfg.name = "Aster".into()).await.expect_err("nothing is stored");
+        assert!(matches!(nothing, UpdateError::Read(_)) && nothing.to_string().starts_with("failed to load config: "), "{nothing}");
+        assert!(!mem.has("config.system"), "and nothing is made of it");
+
+        save_config(&db, &minimal_cfg()).await.unwrap();
+        let (stored, before) = update(&db, |cfg| std::mem::replace(&mut cfg.name, "Aster".into())).await.unwrap();
+        assert_eq!((stored.name.as_str(), before.as_str()), ("Aster", "Embra"));
+        assert_eq!(mem.docs("config.system")[0]["name"], "Aster");
+
+        mem.fail_writes("config.system", true);
+        let (stored, ()) = update(&db, |cfg| cfg.name = "Aster".into()).await.expect("nothing is written");
+        assert_eq!(stored.name, "Aster");
+        let refused = update(&db, |cfg| cfg.name = "Embra".into()).await.expect_err("the write is refused");
+        assert!(matches!(refused, UpdateError::Write(_)) && refused.to_string().starts_with("failed to save: "), "{refused}");
+        assert_eq!(mem.docs("config.system")[0]["name"], "Aster");
     }
 }
 

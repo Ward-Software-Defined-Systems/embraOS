@@ -126,6 +126,14 @@ pub(super) enum Loaded {
     Restarted,
 }
 
+/// Why the configuration is as it was, in the words of `/native`.
+fn not_changed(why: config::UpdateError) -> String {
+    match why {
+        config::UpdateError::Read(e) => format!("the configuration could not be read ({e})"),
+        config::UpdateError::Write(e) => format!("the configuration could not be saved ({e})"),
+    }
+}
+
 /// Ask for `model` to be kept loaded, with a window of `window` tokens when
 /// one is asked for with it: the stored configuration names the model and
 /// keeps the window as the model's own, the record embrad follows is
@@ -143,22 +151,20 @@ pub(super) async fn load_native_model(
     if !contract::terms_settled(model, &env.terms()) {
         return Err(contract::terms_open_words(model).unwrap_or_else(|| format!("the terms of {} are not accepted on this machine", model.id)));
     }
-    let mut cfg = config::load_config(db).await.map_err(|e| format!("the configuration could not be read ({e})"))?;
-    // The window the model is kept loaded with until now, when it is the
-    // model kept loaded.
-    let was = (cfg.openai_compat.native_model == model.id).then(|| cfg.openai_compat.native_context(model));
-    let mut save = was.is_none();
-    if was.is_none() {
-        cfg.openai_compat.set_model(OpenAiCompatPreset::Native, model.id);
-    }
-    if let Some(tokens) = window
-        && cfg.openai_compat.native_context_by_model.insert(model.id.to_string(), tokens) != Some(tokens)
-    {
-        save = true;
-    }
-    if save {
-        config::save_config(db, &cfg).await.map_err(|e| format!("the configuration could not be saved ({e})"))?;
-    }
+    let (cfg, was) = config::update(db, |cfg| {
+        // The window the model is kept loaded with until now, when it is
+        // the model kept loaded.
+        let was = (cfg.openai_compat.native_model == model.id).then(|| cfg.openai_compat.native_context(model));
+        if was.is_none() {
+            cfg.openai_compat.set_model(OpenAiCompatPreset::Native, model.id);
+        }
+        if let Some(tokens) = window {
+            cfg.openai_compat.native_context_by_model.insert(model.id.to_string(), tokens);
+        }
+        was
+    })
+    .await
+    .map_err(not_changed)?;
     // The record also when the configuration said it already: one that was
     // lost is written again.
     native_model::follow(env, &cfg.openai_compat)?;
@@ -924,14 +930,24 @@ async fn remove_other(typed: &str, tx: &mpsc::Sender<Result<ConversationResponse
 /// `/native off`: no model is kept loaded any more. Refused while a native
 /// model leads the session, which would be left without its model.
 async fn native_off(tx: &mpsc::Sender<Result<ConversationResponse, Status>>, db: &Arc<WardsonDbClient>, env: &Env) {
-    let mut cfg = match config::load_config(db).await {
-        Ok(cfg) => cfg,
-        Err(e) => return say(tx, format!("/native off: the configuration could not be read ({e}). Nothing was changed."), SystemMessageType::Error).await,
+    // The model that was kept loaded, and whether a native model leads.
+    let freed = config::update(db, |cfg| {
+        let model = non_empty(&cfg.openai_compat.native_model);
+        let leads = ProviderKind::from_str(&cfg.api_provider) == Some(ProviderKind::Native);
+        if !leads {
+            cfg.openai_compat.native_model.clear();
+        }
+        (model, leads)
+    })
+    .await;
+    let (cfg, (model, leads)) = match freed {
+        Ok(freed) => freed,
+        Err(why) => return say(tx, format!("/native off: {}. Nothing was changed.", not_changed(why)), SystemMessageType::Error).await,
     };
-    if ProviderKind::from_str(&cfg.api_provider) == Some(ProviderKind::Native) {
+    if leads {
         // The model stored for it may be one this release's catalogue does
         // not have: then it has none to lose, and another model is a way on.
-        let said = match non_empty(&cfg.openai_compat.native_model).filter(|stored| contract::by_id(stored).is_none()) {
+        let said = match model.filter(|stored| contract::by_id(stored).is_none()) {
             Some(stored) => format!(
                 "Not changed: a native model leads the session, and the one stored for it, {stored}, is no model of this release's catalogue. /native use <model> asks for a model the catalogue has; or switch to another provider first (/provider <name>, with no session open), then /native off."
             ),
@@ -939,15 +955,11 @@ async fn native_off(tx: &mpsc::Sender<Result<ConversationResponse, Status>>, db:
         };
         return say(tx, said, SystemMessageType::Error).await;
     }
-    let Some(model) = non_empty(&cfg.openai_compat.native_model) else {
+    let Some(model) = model else {
         // A record that asks for one all the same is put right.
         let _ = native_model::follow(env, &cfg.openai_compat);
         return say(tx, "No native model is kept loaded.".to_string(), SystemMessageType::Info).await;
     };
-    cfg.openai_compat.native_model.clear();
-    if let Err(e) = config::save_config(db, &cfg).await {
-        return say(tx, format!("/native off: the configuration could not be saved ({e}). Nothing was changed."), SystemMessageType::Error).await;
-    }
     match native_model::follow(env, &cfg.openai_compat) {
         // A model an earlier release's catalogue had: this release loaded
         // nothing for it, and no command loads it again.
@@ -981,9 +993,9 @@ async fn native_off(tx: &mpsc::Sender<Result<ConversationResponse, Status>>, db:
 /// now, and is set at once.
 async fn native_context(action: ContextAction, tx: &mpsc::Sender<Result<ConversationResponse, Status>>, db: &Arc<WardsonDbClient>, hands: &NativeHands) {
     let env = &hands.env;
-    let mut cfg = match config::load_config(db).await {
+    let cfg = match config::load_config(db).await {
         Ok(cfg) => cfg,
-        Err(e) => return say(tx, format!("/native context: the configuration could not be read ({e}). Nothing was changed."), SystemMessageType::Error).await,
+        Err(e) => return say(tx, format!("/native context: {}. Nothing was changed.", not_changed(config::UpdateError::Read(e))), SystemMessageType::Error).await,
     };
     let Some(model) = cfg.openai_compat.chosen_native_model() else {
         return say(tx, config::PresetNotReady::NoModel(OpenAiCompatPreset::Native).to_string(), SystemMessageType::Error).await;
@@ -1034,13 +1046,15 @@ async fn native_context(action: ContextAction, tx: &mpsc::Sender<Result<Conversa
     } else {
         None
     };
-    match keep {
+    let stored = config::update(db, |cfg| match keep {
         Some(tokens) => cfg.openai_compat.native_context_by_model.insert(model.id.to_string(), tokens),
         None => cfg.openai_compat.native_context_by_model.remove(model.id),
+    })
+    .await;
+    let cfg = match stored {
+        Ok((cfg, _)) => cfg,
+        Err(why) => return say(tx, format!("/native context: {}. Nothing was changed.", not_changed(why)), SystemMessageType::Error).await,
     };
-    if let Err(e) = config::save_config(db, &cfg).await {
-        return say(tx, format!("/native context: the configuration could not be saved ({e}). Nothing was changed."), SystemMessageType::Error).await;
-    }
     if let Err(why) = native_model::follow(env, &cfg.openai_compat) {
         return say(tx, format!("/native context: {why}. The brain writes the record again at its next start."), SystemMessageType::Error).await;
     }

@@ -2457,13 +2457,18 @@ mod gemini_model_tests {
 
     /// A WardSONDB that holds a config on `provider` and accepts a save.
     async fn config_db_on(provider: &str) -> MockServer {
+        config_db_with(json!({
+            "name": "Embra", "api_key": "k", "timezone": "UTC", "deployment_mode": "phase1",
+            "created_at": "", "version": "test", "api_provider": provider,
+        }))
+        .await
+    }
+
+    async fn config_db_with(stored: serde_json::Value) -> MockServer {
         let db_server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/config.system/docs/config"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "meta": {}, "data": {
-                "name": "Embra", "api_key": "k", "timezone": "UTC", "deployment_mode": "phase1",
-                "created_at": "", "version": "test", "api_provider": provider,
-            }})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "meta": {}, "data": stored})))
             .mount(&db_server)
             .await;
         Mock::given(method("GET"))
@@ -2558,7 +2563,11 @@ mod gemini_model_tests {
         assert!(said[0].contains("OpenAI") && said[0].contains("low"), "{}", said[0]);
         assert_eq!(saved[0]["openai_effort"], "low");
         assert!(saved[0].get("anthropic_effort").is_none() && saved[0].get("gemini_effort").is_none(), "the level is OpenAI's alone: {}", saved[0]);
-        let db_server = config_db_on("openai").await;
+        let db_server = config_db_with(json!({
+            "name": "Embra", "api_key": "k", "timezone": "UTC", "deployment_mode": "phase1",
+            "created_at": "", "version": "test", "api_provider": "openai", "openai_effort": "low",
+        }))
+        .await;
         let (said, saved) = effort(&db_server, "reset").await;
         assert_eq!(said, vec!["OpenAI effort reset to the default. Takes effect on your next message.".to_string()]);
         assert!(saved[0].get("openai_effort").is_none_or(serde_json::Value::is_null), "{}", saved[0]);
@@ -4934,5 +4943,140 @@ mod main_session_tests {
         Mock::given(method("POST")).and(path("/_collections")).respond_with(ResponseTemplate::new(507)).mount(&refusing).await;
         let store = SessionManager::new(WardsonDbClient::from_url(&refusing.uri())).store();
         assert!(matches!(ensure_main_session(&store).await, MainSession::NotCreated(e) if e.contains("507")));
+    }
+}
+
+#[cfg(test)]
+mod settings_beside_a_request_tests {
+    //! A command that asks another host before it stores its setting: what
+    //! was stored in the meantime stands.
+    use super::*;
+    use crate::db::mem::MemDb;
+    use serde_json::{Value, json};
+    use wiremock::{Mock, MockServer, Respond, ResponseTemplate};
+
+    /// A host that answers with `answer`. While it is asked, another
+    /// console changes a setting (`changed`, laid over what is stored).
+    struct Meanwhile {
+        mem: MemDb,
+        changed: Value,
+        answer: ResponseTemplate,
+    }
+
+    impl Respond for Meanwhile {
+        fn respond(&self, _asked: &wiremock::Request) -> ResponseTemplate {
+            let mut stored = self.mem.docs("config.system").remove(0);
+            for (field, value) in self.changed.as_object().expect("fields") {
+                stored[field] = value.clone();
+            }
+            self.mem.put("config.system", stored);
+            self.answer.clone()
+        }
+    }
+
+    /// The brain's database with a configuration that says `more`, and a
+    /// host whose every answer is `answer`, given while another console
+    /// makes the change `changed`.
+    async fn beside(more: Value, changed: Value, answer: ResponseTemplate) -> (MockServer, MemDb, Arc<WardsonDbClient>, MockServer, String) {
+        let (server, mem, db) = MemDb::start().await;
+        let (host, url) = crate::setup::wizard::test_support::reachable_mock_server().await;
+        let mut stored = json!({
+            "_id": "config", "name": "Embra", "api_key": "k", "timezone": "UTC", "deployment_mode": "phase1",
+            "created_at": "", "version": "test", "api_provider": "anthropic",
+        });
+        for (field, value) in more.as_object().expect("fields") {
+            stored[field] = value.clone();
+        }
+        // The host's own URL, where the configuration names it.
+        let stored: Value = serde_json::from_str(&stored.to_string().replace("@host@", &url)).expect("a document");
+        mem.put("config.system", stored);
+        Mock::given(wiremock::matchers::any()).respond_with(Meanwhile { mem: mem.clone(), changed, answer }).mount(&host).await;
+        (server, mem, Arc::new(db), host, url)
+    }
+
+    /// The system lines a command said.
+    async fn said(mut rx: mpsc::Receiver<Result<ConversationResponse, Status>>) -> String {
+        let mut said = String::new();
+        while let Some(Ok(answer)) = rx.recv().await {
+            if let Some(conversation_response::ResponseType::System(line)) = answer.response_type {
+                said.push_str(&line.content);
+                said.push('\n');
+            }
+        }
+        said
+    }
+
+    #[tokio::test]
+    async fn a_setting_stored_while_a_command_asks_another_host_stands() {
+        let renamed = json!({"name": "Aster"});
+        // `/local-ai-gateway <url>` asks the listener what it is.
+        let gateway = ResponseTemplate::new(200).insert_header(crate::provider::gateway::GATEWAY_HEADER, "0.3.0").set_body_string("{}");
+        let (_server, mem, db, _host, url) = beside(json!({}), renamed.clone(), gateway).await;
+        let (tx, rx) = mpsc::channel(64);
+        handle_gateway_command(&url, &tx, &db).await;
+        drop(tx);
+        let words = said(rx).await;
+        let stored = mem.docs("config.system").remove(0);
+        assert_eq!((stored["name"].as_str(), stored["provider_gateway"]["url"].as_str()), (Some("Aster"), Some(url.as_str())), "{words}");
+
+        // `/model <name>` on a server of the operator's asks for its models.
+        let models = ResponseTemplate::new(200).set_body_json(json!({"object": "list", "data": [{"id": "small"}, {"id": "large"}]}));
+        let local = json!({"api_provider": "lm_studio", "openai_compat": {"lm_studio_endpoint": "@host@", "lm_studio_model": "small"}});
+        let (_server, mem, db, _host, _url) = beside(local, renamed.clone(), models).await;
+        let (tx, rx) = mpsc::channel(64);
+        let session_mgr = Arc::new(RwLock::new(SessionManager::new(WardsonDbClient::from_url("http://127.0.0.1:1"))));
+        handle_model_command("large", &tx, &db, &session_mgr, &Arc::new(Mutex::new(None)), &Arc::new(AtomicBool::new(false))).await;
+        drop(tx);
+        let words = said(rx).await;
+        let stored = mem.docs("config.system").remove(0);
+        assert_eq!((stored["name"].as_str(), stored["openai_compat"]["lm_studio_model"].as_str()), (Some("Aster"), Some("large")), "{words}");
+
+        // A key is tried where the next turn would send it.
+        let on = json!({"provider_gateway": {"url": "@host@", "enabled": true}});
+        let (_server, mem, db, _host, _url) = beside(on, renamed, ResponseTemplate::new(200).set_body_string("{}")).await;
+        let (tx, rx) = mpsc::channel(64);
+        handle_pending_key_setup(ProviderKind::Anthropic, "sk-test".to_string(), &tx, &db, &Arc::new(Mutex::new(Some(KeySetupStep::Key(ProviderKind::Anthropic))))).await;
+        drop(tx);
+        let words = said(rx).await;
+        let stored = mem.docs("config.system").remove(0);
+        assert_eq!((stored["name"].as_str(), stored["anthropic_api_key"].as_str()), (Some("Aster"), Some("sk-test")), "{words}");
+    }
+
+    /// `/local-ai-gateway on` turns on the gateway that identified itself,
+    /// never one whose URL was stored while the other was asked.
+    #[tokio::test]
+    async fn a_gateway_stored_while_another_is_asked_is_not_turned_on_unasked() {
+        let gateway = ResponseTemplate::new(200).insert_header(crate::provider::gateway::GATEWAY_HEADER, "0.3.0").set_body_string("{}");
+        let off = json!({"provider_gateway": {"url": "@host@", "enabled": false}});
+        let other = json!({"provider_gateway": {"url": "http://192.0.2.7:4000", "enabled": false}});
+        let (_server, mem, db, _host, _url) = beside(off, other.clone(), gateway).await;
+        let (tx, rx) = mpsc::channel(64);
+        handle_gateway_command("on", &tx, &db).await;
+        drop(tx);
+        let words = said(rx).await;
+        assert!(words.contains("Another gateway was stored while this one was asked"), "{words}");
+        assert_eq!(mem.docs("config.system")[0]["provider_gateway"], other["provider_gateway"]);
+    }
+
+    /// A switch of the provider that could not be stored is not said to be
+    /// made: the next turn would go to the provider that still stands.
+    #[tokio::test]
+    async fn a_provider_switch_that_is_not_stored_is_said_to_have_failed() {
+        let (_server, mem, db, _host, _url) = beside(json!({"gemini_api_key": "g"}), json!({}), ResponseTemplate::new(404)).await;
+        for broken in [true, false] {
+            if broken {
+                mem.fail("config.system", true);
+            } else {
+                mem.fail("config.system", false);
+                mem.fail_writes("config.system", true);
+            }
+            let (tx, rx) = mpsc::channel(64);
+            let session_mgr = Arc::new(RwLock::new(SessionManager::new(WardsonDbClient::from_url("http://127.0.0.1:1"))));
+            perform_provider_swap(ProviderKind::Gemini, &db, &session_mgr, &tx).await;
+            drop(tx);
+            let words = said(rx).await;
+            assert!(words.contains("Failed to persist provider switch") && !words.contains("switched to"), "{words}");
+        }
+        assert_eq!(mem.docs("config.system")[0]["api_provider"], "anthropic");
     }
 }

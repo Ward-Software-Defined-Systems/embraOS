@@ -553,43 +553,56 @@ async fn secret_cmd(db: &Arc<WardsonDbClient>, rest: &str) -> String {
         Ok(op) => op,
         Err(e) => return format!("guardian: {e}"),
     };
-    let mut cfg = match crate::config::load_config(db).await {
-        Ok(c) => c,
-        Err(e) => return format!("guardian: could not load config — {e}"),
-    };
-    let mut secrets = cfg.guardian_secrets.take().unwrap_or_default();
-    // The host whose secret went: a connection opened with it is closed.
-    let mut revoked: Option<String> = None;
+    let done = crate::config::update(db, |cfg| {
+        let mut secrets = cfg.guardian_secrets.take().unwrap_or_default();
+        let done = secret_step(op, &mut secrets);
+        cfg.guardian_secrets = if secrets.is_empty() { None } else { Some(secrets) };
+        done
+    })
+    .await;
+    match done {
+        Ok((_, (reply, revoked))) => with_closed(reply, revoked.as_deref(), "the operator removed the host's secret"),
+        Err(why) => config_not_changed(why),
+    }
+}
+
+/// Why a list of the Guardian's stands as it was.
+fn config_not_changed(why: crate::config::UpdateError) -> String {
+    match why {
+        crate::config::UpdateError::Read(e) => format!("guardian: could not load config — {e}"),
+        crate::config::UpdateError::Write(e) => format!("guardian: could not save config — {e}"),
+    }
+}
+
+/// The stored secrets: host → header name → value.
+type HostSecrets = std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
+
+/// What `/guardian secret …` does to the stored secrets, and says; with the
+/// host whose secret went, to which a connection opened with it is closed.
+fn secret_step(op: SecretOp, secrets: &mut HostSecrets) -> (String, Option<String>) {
     let reply = match op {
+        SecretOp::List if secrets.is_empty() => "guardian: no secrets stored. /guardian secret <host> <header> <value> \
+             adds one; the host injects it into every http_request and websocket handshake to that host \
+             on its port (443, or the one in <host>:<port>), and the model never \
+             sees it."
+            .to_string(),
         SecretOp::List => {
-            if secrets.is_empty() {
-                return "guardian: no secrets stored. /guardian secret <host> <header> <value> \
-                        adds one; the host injects it into every http_request and websocket handshake to that host \
-                        on its port (443, or the one in <host>:<port>), and the model never \
-                        sees it."
-                    .to_string();
-            }
             let rows: Vec<String> = secrets
                 .iter()
                 .map(|(h, m)| format!("{h} ({})", m.keys().cloned().collect::<Vec<_>>().join(", ")))
                 .collect();
-            return format!("guardian: secrets stored for {} host(s): {}", secrets.len(), rows.join("; "));
+            format!("guardian: secrets stored for {} host(s): {}", secrets.len(), rows.join("; "))
         }
-        SecretOp::Show(host) => {
-            return match secrets.get(&host) {
-                Some(m) => format!(
-                    "guardian: secrets for {host}: {} (names only; values never shown)",
-                    m.keys().cloned().collect::<Vec<_>>().join(", ")
-                ),
-                None => format!("guardian: no secrets stored for {host}"),
-            };
-        }
+        SecretOp::Show(host) => match secrets.get(&host) {
+            Some(m) => format!(
+                "guardian: secrets for {host}: {} (names only; values never shown)",
+                m.keys().cloned().collect::<Vec<_>>().join(", ")
+            ),
+            None => format!("guardian: no secrets stored for {host}"),
+        },
         SecretOp::RemoveHost(host) => match secrets.remove(&host) {
-            Some(m) => {
-                revoked = Some(host.clone());
-                format!("guardian: {} secret(s) removed for {host}", m.len())
-            }
-            None => return format!("guardian: no secrets stored for {host}"),
+            Some(m) => return (format!("guardian: {} secret(s) removed for {host}", m.len()), Some(host)),
+            None => format!("guardian: no secrets stored for {host}"),
         },
         SecretOp::RemoveHeader(host, header) => {
             let removed = secrets.get_mut(&host).and_then(|m| m.remove(&header)).is_some();
@@ -598,22 +611,17 @@ async fn secret_cmd(db: &Arc<WardsonDbClient>, rest: &str) -> String {
             {
                 secrets.remove(&host);
             }
-            if !removed {
-                return format!("guardian: no secret '{header}' stored for {host}");
+            if removed {
+                return (format!("guardian: secret '{header}' removed for {host}"), Some(host));
             }
-            revoked = Some(host.clone());
-            format!("guardian: secret '{header}' removed for {host}")
+            format!("guardian: no secret '{header}' stored for {host}")
         }
         SecretOp::Set { host, header, value } => {
             secrets.entry(host.clone()).or_default().insert(header.clone(), value);
             secret_stored_reply(&host, &header)
         }
     };
-    cfg.guardian_secrets = if secrets.is_empty() { None } else { Some(secrets) };
-    match crate::config::save_config(db, &cfg).await {
-        Ok(()) => with_closed(reply, revoked.as_deref(), "the operator removed the host's secret"),
-        Err(e) => format!("guardian: could not save config — {e}"),
-    }
+    (reply, None)
 }
 
 /// A secret that is removed reaches a live connection: the WebSocket
@@ -786,27 +794,33 @@ async fn egress_cmd(db: &Arc<WardsonDbClient>, rest: &str) -> String {
         Ok(op) => op,
         Err(e) => return format!("guardian: {e}"),
     };
-    let mut cfg = match crate::config::load_config(db).await {
-        Ok(c) => c,
-        Err(e) => return format!("guardian: could not load config — {e}"),
-    };
-    let mut hosts = cfg.guardian_private_hosts.take().unwrap_or_default();
-    // A host that left the list: a connection to it is closed.
-    let mut revoked: Option<String> = None;
-    let reply = match op {
-        EgressOp::List => {
-            return if hosts.is_empty() {
-                "guardian: the egress allowlist is empty: tools reach public addresses only. \
-                 /guardian egress allow <host> admits a private host (loopback never)."
-                    .to_string()
-            } else {
-                format!("guardian: private hosts the tools may reach: {}", hosts.join(", "))
-            };
+    let done = crate::config::update(db, |cfg| {
+        let mut hosts = cfg.guardian_private_hosts.take().unwrap_or_default();
+        let done = egress_step(op, &mut hosts);
+        cfg.guardian_private_hosts = if hosts.is_empty() { None } else { Some(hosts) };
+        done
+    })
+    .await;
+    match done {
+        Ok((_, (reply, None))) => reply,
+        Ok((cfg, (reply, Some(entry)))) => {
+            let still = cfg.guardian_private_hosts.unwrap_or_default();
+            closing_note(reply, ws::registry().close_entry(&entry, &still, "the operator removed the host from the egress allowlist"))
         }
+        Err(why) => config_not_changed(why),
+    }
+}
+
+/// What `/guardian egress …` does to the stored list, and says; with the
+/// entry that left it, whose connections are closed.
+fn egress_step(op: EgressOp, hosts: &mut Vec<String>) -> (String, Option<String>) {
+    let reply = match op {
+        EgressOp::List if hosts.is_empty() => "guardian: the egress allowlist is empty: tools reach public addresses only. \
+             /guardian egress allow <host> admits a private host (loopback never)."
+            .to_string(),
+        EgressOp::List => format!("guardian: private hosts the tools may reach: {}", hosts.join(", ")),
+        EgressOp::Allow(host) if hosts.contains(&host) => format!("guardian: {host} is already on the egress allowlist"),
         EgressOp::Allow(host) => {
-            if hosts.iter().any(|h| h == &host) {
-                return format!("guardian: {host} is already on the egress allowlist");
-            }
             hosts.push(host.clone());
             hosts.sort();
             format!(
@@ -817,24 +831,13 @@ async fn egress_cmd(db: &Arc<WardsonDbClient>, rest: &str) -> String {
         EgressOp::Deny(host) => {
             let before = hosts.len();
             hosts.retain(|h| h != &host);
-            if hosts.len() == before {
-                return format!("guardian: {host} is not on the egress allowlist");
+            if hosts.len() != before {
+                return (format!("guardian: {host} removed from the egress allowlist"), Some(host));
             }
-            revoked = Some(host.clone());
-            format!("guardian: {host} removed from the egress allowlist")
+            format!("guardian: {host} is not on the egress allowlist")
         }
     };
-    let still = hosts.clone();
-    cfg.guardian_private_hosts = if hosts.is_empty() { None } else { Some(hosts) };
-    match crate::config::save_config(db, &cfg).await {
-        Ok(()) => {
-            let closed = revoked.map_or(0, |entry| {
-                ws::registry().close_entry(&entry, &still, "the operator removed the host from the egress allowlist")
-            });
-            closing_note(reply, closed)
-        }
-        Err(e) => format!("guardian: could not save config — {e}"),
-    }
+    (reply, None)
 }
 
 /// `work`, or `None` when `stopped` resolves first. The replicant check is a

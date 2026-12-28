@@ -454,82 +454,52 @@ pub(super) async fn perform_provider_swap(
     //    keeps working until a future change teaches embrad about
     //    per-provider STATE. OpenAI's key is mirrored nowhere: both hold
     //    nothing while it leads (`config::legacy_mirror_of`).
-    let mut left_loaded: Option<String> = None;
-    if let Ok(mut cfg) = config::load_config(db).await {
+    let switched = config::update(db, |cfg| -> Result<Option<String>, String> {
         // Sprint 5: OpenAI-compat presets are pre-checked for
         // endpoint + model configuration rather than api_key presence.
         // Bearer comes from runtime env; absence is OK (no-auth path).
         let target_key: String = match target.wire() {
             Wire::Anthropic | Wire::Gemini | Wire::OpenAi => match cfg.key_for(target) {
                 Some(k) => k.to_string(),
-                None => {
-                    let _ = tx
-                        .send(Ok(ConversationResponse {
-                            response_type: Some(conversation_response::ResponseType::System(
-                                SystemMessage {
-                                    content: format!(
-                                        "Cannot switch — no API key recorded for {}.",
-                                        target.as_str()
-                                    ),
-                                    msg_type: SystemMessageType::Error as i32,
-                                },
-                            )),
-                        }))
-                        .await;
-                    return;
-                }
+                None => return Err(format!("Cannot switch — no API key recorded for {}.", target.as_str())),
             },
             Wire::OpenAiCompat(preset) => {
                 if let Err(reason) = cfg
                     .openai_compat
                     .for_preset_routed(preset, cfg.provider_gateway.as_ref())
                 {
-                    let _ = tx
-                        .send(Ok(ConversationResponse {
-                            response_type: Some(conversation_response::ResponseType::System(
-                                SystemMessage {
-                                    content: format!("Cannot switch — {reason}"),
-                                    msg_type: SystemMessageType::Error as i32,
-                                },
-                            )),
-                        }))
-                        .await;
-                    return;
+                    return Err(format!("Cannot switch — {reason}"));
                 }
                 String::new()
             }
         };
         // Leaving a native model leaves it loaded: `/native off` is what
         // frees its memory, and the operator is told so below.
-        if target != ProviderKind::Native && ProviderKind::from_str(&cfg.api_provider) == Some(ProviderKind::Native) {
-            left_loaded = non_empty(&cfg.openai_compat.native_model);
-        }
+        let left_loaded = if target != ProviderKind::Native && ProviderKind::from_str(&cfg.api_provider) == Some(ProviderKind::Native) {
+            non_empty(&cfg.openai_compat.native_model)
+        } else {
+            None
+        };
         cfg.api_provider = target.as_str().to_string();
         cfg.api_key = config::legacy_mirror_of(target, &target_key);
-        if let Err(e) = config::save_config(db, &cfg).await {
-            let _ = tx
-                .send(Ok(ConversationResponse {
-                    response_type: Some(conversation_response::ResponseType::System(
-                        SystemMessage {
-                            content: format!("Failed to persist provider switch: {}", e),
-                            msg_type: SystemMessageType::Error as i32,
-                        },
-                    )),
-                }))
-                .await;
-            return;
+        Ok(left_loaded)
+    })
+    .await;
+    let (cfg, left_loaded) = match switched {
+        Ok((cfg, Ok(left_loaded))) => (cfg, left_loaded),
+        Ok((_, Err(refusal))) => return send_system(tx, refusal, SystemMessageType::Error).await,
+        Err(e) => return send_system(tx, format!("Failed to persist provider switch: {e}"), SystemMessageType::Error).await,
+    };
+    // The legacy file holds what the legacy field holds. A preset takes
+    // no key and leaves the file as it is: an empty write would clobber
+    // a previously-recorded Anthropic/Gemini key in STATE. OpenAI
+    // empties it, so that a release from before OpenAI never finds a
+    // key there that is not Anthropic's or Gemini's.
+    match target.wire() {
+        Wire::Anthropic | Wire::Gemini | Wire::OpenAi => {
+            let _ = config::write_credential_state("/embra/state/api_key", &cfg.api_key);
         }
-        // The legacy file holds what the legacy field holds. A preset takes
-        // no key and leaves the file as it is: an empty write would clobber
-        // a previously-recorded Anthropic/Gemini key in STATE. OpenAI
-        // empties it, so that a release from before OpenAI never finds a
-        // key there that is not Anthropic's or Gemini's.
-        match target.wire() {
-            Wire::Anthropic | Wire::Gemini | Wire::OpenAi => {
-                let _ = config::write_credential_state("/embra/state/api_key", &cfg.api_key);
-            }
-            Wire::OpenAiCompat(_) => {}
-        }
+        Wire::OpenAiCompat(_) => {}
     }
 
     // 2. Update active session's meta.provider / meta.model so
@@ -1365,59 +1335,33 @@ pub(super) async fn complete_openai_compat_setup(
         super::native::pick_native_model(picked, None, tx, db, hands).await;
         return SetupStepOutcome::Complete;
     }
-    // 1. Persist endpoint + model on config; api_provider untouched.
-    let mut cfg = match config::load_config(db).await {
-        Ok(c) => c,
-        Err(_) => {
-            let _ = tx
-                .send(Ok(ConversationResponse {
-                    response_type: Some(conversation_response::ResponseType::System(
-                        SystemMessage {
-                            content: "No system config — re-run setup wizard first.".to_string(),
-                            msg_type: SystemMessageType::Error as i32,
-                        },
-                    )),
-                }))
-                .await;
+    // 1. Persist endpoint + model on config; api_provider untouched. For
+    // `/model` on the active preset the model moves alone, and the endpoint
+    // and the bearer stay as they are.
+    let stored = config::update(db, |cfg| {
+        if !state.model_only {
+            cfg.openai_compat.set_endpoint(state.preset, &endpoint);
+        }
+        set_local_model(cfg, state.preset, &model);
+    })
+    .await;
+    let cfg = match stored {
+        Ok((cfg, ())) => cfg,
+        Err(why) => {
+            let why = match why {
+                config::UpdateError::Read(_) => "No system config — re-run setup wizard first.".to_string(),
+                config::UpdateError::Write(e) => format!("Failed to persist config: {e}"),
+            };
+            send_system(tx, why, SystemMessageType::Error).await;
             *pending.lock().await = None;
             return SetupStepOutcome::Error;
         }
     };
     if state.model_only {
-        // `/model` on the active preset: the model moves, and the endpoint
-        // and the bearer stay as they are.
-        set_local_model(&mut cfg, state.preset, &model);
-        let outcome = match config::save_config(db, &cfg).await {
-            Ok(()) => {
-                crate::provider::health::request_probe();
-                (local_model_set_message(&cfg, state.preset, &model), SystemMessageType::Info, SetupStepOutcome::Complete)
-            }
-            Err(e) => (format!("Failed to persist config: {e}"), SystemMessageType::Error, SetupStepOutcome::Error),
-        };
-        let _ = tx
-            .send(Ok(ConversationResponse {
-                response_type: Some(conversation_response::ResponseType::System(SystemMessage {
-                    content: outcome.0,
-                    msg_type: outcome.1 as i32,
-                })),
-            }))
-            .await;
+        crate::provider::health::request_probe();
+        send_system(tx, local_model_set_message(&cfg, state.preset, &model), SystemMessageType::Info).await;
         *pending.lock().await = None;
-        return outcome.2;
-    }
-    cfg.openai_compat.set_endpoint(state.preset, &endpoint);
-    set_local_model(&mut cfg, state.preset, &model);
-    if let Err(e) = config::save_config(db, &cfg).await {
-        let _ = tx
-            .send(Ok(ConversationResponse {
-                response_type: Some(conversation_response::ResponseType::System(SystemMessage {
-                    content: format!("Failed to persist config: {e}"),
-                    msg_type: SystemMessageType::Error as i32,
-                })),
-            }))
-            .await;
-        *pending.lock().await = None;
-        return SetupStepOutcome::Error;
+        return SetupStepOutcome::Complete;
     }
 
     // 2. Bearer STATE + env hot-reload.
@@ -1549,10 +1493,10 @@ pub(super) async fn handle_pending_key_setup(
         return;
     }
 
-    // The config first: the key is persisted into it, and the check goes
-    // where the next turn would (through the provider gateway when on).
-    let mut cfg = match config::load_config(db).await {
-        Ok(c) => c,
+    // The config first: the check goes where the next turn would (through
+    // the provider gateway when on).
+    let gateway = match config::load_config(db).await {
+        Ok(cfg) => cfg.provider_gateway,
         Err(_) => {
             send_msg(
                 "No system config found — re-run setup wizard first.".to_string(),
@@ -1567,7 +1511,7 @@ pub(super) async fn handle_pending_key_setup(
 
     // Validate via the same probe path the wizard uses.
     if let Err(msg) =
-        config::check_api_key(target, &candidate, cfg.provider_gateway.as_ref()).await
+        config::check_api_key(target, &candidate, gateway.as_ref()).await
     {
         send_msg(
             format!(
@@ -1580,7 +1524,7 @@ pub(super) async fn handle_pending_key_setup(
         ask_again().await;
         return;
     }
-    match target {
+    let stored = config::update(db, |cfg| match target {
         ProviderKind::Anthropic => cfg.anthropic_api_key = Some(candidate.clone()),
         ProviderKind::Gemini => cfg.gemini_api_key = Some(candidate.clone()),
         ProviderKind::OpenAi => cfg.openai_api_key = Some(candidate.clone()),
@@ -1591,15 +1535,15 @@ pub(super) async fn handle_pending_key_setup(
             // No-op: Stage 5 will route the bearer to STATE files instead
             // of SystemConfig fields.
         }
-    }
-    if let Err(e) = config::save_config(db, &cfg).await {
-        send_msg(
-            format!("Failed to persist key: {}", e),
-            SystemMessageType::Error,
-        )
-        .await;
-        return;
-    }
+    })
+    .await;
+    let cfg = match stored {
+        Ok((cfg, ())) => cfg,
+        Err(e) => {
+            send_msg(format!("Failed to persist key: {e}"), SystemMessageType::Error).await;
+            return;
+        }
+    };
     // A new key for this provider: re-probe now (the probe reads the key
     // from the config just saved, the same way a turn does).
     crate::provider::health::request_probe();
@@ -1760,7 +1704,7 @@ pub(super) async fn handle_setup_model_pick(
         }
     };
     let name = cloud_provider_name(target);
-    let mut cfg = match config::load_config(db).await {
+    let cfg = match config::load_config(db).await {
         Ok(c) => c,
         Err(e) => {
             send(
@@ -1791,19 +1735,19 @@ pub(super) async fn handle_setup_model_pick(
         .await;
         return;
     };
-    match target.wire() {
+    let stored = config::update(db, |cfg| match target.wire() {
         Wire::Gemini => cfg.gemini_model = Some(alias.clone()),
         Wire::OpenAi => cfg.openai_model = Some(alias.clone()),
         Wire::Anthropic | Wire::OpenAiCompat(_) => cfg.anthropic_model = Some(alias.clone()),
-    }
-    if let Err(e) = config::save_config(db, &cfg).await {
-        send(
-            format!("{name} model: failed to save: {e}"),
-            SystemMessageType::Error,
-        )
-        .await;
-        return;
-    }
+    })
+    .await;
+    let cfg = match stored {
+        Ok((cfg, ())) => cfg,
+        Err(e) => {
+            send(format!("{name} model: {e}"), SystemMessageType::Error).await;
+            return;
+        }
+    };
     crate::provider::health::request_probe();
     if cfg.api_provider == target.as_str() {
         send(
@@ -2192,7 +2136,7 @@ pub(super) async fn handle_model_command(
         }
     };
 
-    let mut cfg = match config::load_config(db).await {
+    let cfg = match config::load_config(db).await {
         Ok(c) => c,
         Err(e) => {
             send(
@@ -2263,15 +2207,13 @@ pub(super) async fn handle_model_command(
         return;
     };
 
-    cfg.anthropic_model = Some(display.to_string());
-    if let Err(e) = config::save_config(db, &cfg).await {
-        send(
-            format!("/model: failed to save: {e}"),
-            SystemMessageType::Error,
-        )
-        .await;
-        return;
-    }
+    let cfg = match config::update(db, |cfg| cfg.anthropic_model = Some(display.to_string())).await {
+        Ok((cfg, ())) => cfg,
+        Err(e) => {
+            send(format!("/model: {e}"), SystemMessageType::Error).await;
+            return;
+        }
+    };
     // The model is part of what the health probe checks: ask for a probe
     // now, as after every other change of the provider, so the status does
     // not describe the previous model until the next tick.
@@ -2291,7 +2233,7 @@ pub(super) async fn handle_model_command(
 /// and sends the new Brain to the status bar.
 pub(super) async fn handle_gemini_model_command(
     trimmed: &str,
-    mut cfg: config::SystemConfig,
+    cfg: config::SystemConfig,
     tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
     db: &Arc<WardsonDbClient>,
     session_mgr: &Arc<RwLock<SessionManager>>,
@@ -2332,15 +2274,13 @@ pub(super) async fn handle_gemini_model_command(
         .await;
         return;
     };
-    cfg.gemini_model = Some(alias.to_string());
-    if let Err(e) = config::save_config(db, &cfg).await {
-        send(
-            format!("/model: failed to save: {e}"),
-            SystemMessageType::Error,
-        )
-        .await;
-        return;
-    }
+    let cfg = match config::update(db, |cfg| cfg.gemini_model = Some(alias.to_string())).await {
+        Ok((cfg, ())) => cfg,
+        Err(e) => {
+            send(format!("/model: {e}"), SystemMessageType::Error).await;
+            return;
+        }
+    };
     crate::provider::health::request_probe();
     send(
         format!("Gemini model set to {alias}. Takes effect on your next message."),
@@ -2356,7 +2296,7 @@ pub(super) async fn handle_gemini_model_command(
 /// the status bar.
 pub(super) async fn handle_openai_model_command(
     trimmed: &str,
-    mut cfg: config::SystemConfig,
+    cfg: config::SystemConfig,
     tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
     db: &Arc<WardsonDbClient>,
     session_mgr: &Arc<RwLock<SessionManager>>,
@@ -2397,15 +2337,13 @@ pub(super) async fn handle_openai_model_command(
         .await;
         return;
     };
-    cfg.openai_model = Some(id.to_string());
-    if let Err(e) = config::save_config(db, &cfg).await {
-        send(
-            format!("/model: failed to save: {e}"),
-            SystemMessageType::Error,
-        )
-        .await;
-        return;
-    }
+    let cfg = match config::update(db, |cfg| cfg.openai_model = Some(id.to_string())).await {
+        Ok((cfg, ())) => cfg,
+        Err(e) => {
+            send(format!("/model: {e}"), SystemMessageType::Error).await;
+            return;
+        }
+    };
     crate::provider::health::request_probe();
     send(
         format!("OpenAI model set to {id}. Takes effect on your next message."),
@@ -2422,7 +2360,7 @@ pub(super) async fn handle_openai_model_command(
 pub(super) async fn handle_local_model_command(
     preset: crate::provider::openai_compat::OpenAiCompatPreset,
     wanted: &str,
-    mut cfg: config::SystemConfig,
+    cfg: config::SystemConfig,
     tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
     db: &Arc<WardsonDbClient>,
     session_mgr: &Arc<RwLock<SessionManager>>,
@@ -2511,11 +2449,14 @@ pub(super) async fn handle_local_model_command(
             return;
         }
     };
-    set_local_model(&mut cfg, preset, &model);
-    if let Err(e) = config::save_config(db, &cfg).await {
-        send(format!("/model: failed to save: {e}"), SystemMessageType::Error).await;
-        return;
-    }
+    // Asking the server took its time: the model is set in what is stored now.
+    let cfg = match config::update(db, |cfg| set_local_model(cfg, preset, &model)).await {
+        Ok((cfg, ())) => cfg,
+        Err(e) => {
+            send(format!("/model: {e}"), SystemMessageType::Error).await;
+            return;
+        }
+    };
     crate::provider::health::request_probe();
     send(local_model_set_message(&cfg, preset, &model), SystemMessageType::Info).await;
     send_brain_status(tx, &cfg, session_mgr, &model).await;
