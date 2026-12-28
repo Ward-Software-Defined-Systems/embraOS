@@ -4502,14 +4502,14 @@ mod ledgers {
         seed[..8].copy_from_slice(&key.body.start_id.to_le_bytes());
         seed[8..16].copy_from_slice(&world.seed.to_le_bytes());
         let binding = ledger::bind(&key, &BusKey::from_seed(&seed), &[7; 32]);
-        assert!(ledger::read_statement(&world.sealed, &FakeTrust, &statement).is_ok() && ledger::read_binding(&world.sealed, &FakeTrust, &binding).is_ok(), "a member's");
+        assert!(ledger::read_statement(&world.sealed, &FakeTrust, &statement).is_ok() && ledger::read_binding(&world.sealed, &FakeTrust, &binding, &[7; 32]).is_ok(), "a member's");
         let mut declined = world.sealed.clone();
         declined.answers[3].as_mut().unwrap().accepted = false;
         let mut silent = world.sealed.clone();
         silent.answers[3] = None;
         for sealed in [declined, silent] {
             assert_eq!(ledger::read_statement(&sealed, &FakeTrust, &statement).unwrap_err(), "its author did not join this epoch");
-            assert_eq!(ledger::read_binding(&sealed, &FakeTrust, &binding).unwrap_err(), "its author did not join this epoch");
+            assert_eq!(ledger::read_binding(&sealed, &FakeTrust, &binding, &[7; 32]).unwrap_err(), "its author did not join this epoch");
         }
     }
 
@@ -4662,7 +4662,7 @@ mod ledgers {
             world.run(50);
             let key = world.member(1).entry(1, at.seq).expect("it is on its author's disk").envelope.clone();
             let binding = crate::proto::LedgerBinding { key: Some(key.clone()), ..binding.clone() };
-            assert_eq!(ledger::read_binding(&sealed, &FakeTrust, &binding).unwrap_err(), "its key entry is not vouched for by a certificate of a machine of this epoch", "case {case}");
+            assert_eq!(ledger::read_binding(&sealed, &FakeTrust, &binding, &origin).unwrap_err(), "its key entry is not vouched for by a certificate of a machine of this epoch", "case {case}");
             assert_eq!(refused(&LedgerStatement { key: Some(key), ..statement.clone() }), "its key entry is not vouched for by a certificate of a machine of this epoch", "case {case}");
             assert!(world.member(2).heads()[1] < at.seq, "case {case}: no member takes it into its log");
         }
@@ -4671,12 +4671,15 @@ mod ledgers {
         let again = world.with(1, |member, wall, outs| member.write_unchecked(frame::KEY, &[], whole.encode_to_vec(), wall, outs)).unwrap();
         world.run(50);
         let key = world.member(1).entry(1, again.seq).unwrap().envelope.clone();
-        assert_eq!(ledger::read_binding(&sealed, &FakeTrust, &crate::proto::LedgerBinding { key: Some(key), ..binding.clone() }), Ok((1, origin)));
+        assert_eq!(ledger::read_binding(&sealed, &FakeTrust, &crate::proto::LedgerBinding { key: Some(key), ..binding.clone() }, &origin), Ok(1));
         let sealed = &sealed;
 
         // The binding: the second machine's word for a stream.
-        assert_eq!(ledger::read_binding(sealed, &FakeTrust, &binding), Ok((1, origin)));
-        let not = |binding: &crate::proto::LedgerBinding| ledger::read_binding(sealed, &FakeTrust, binding).unwrap_err();
+        assert_eq!(ledger::read_binding(sealed, &FakeTrust, &binding, &origin), Ok(1));
+        // It binds the stream it stands in: a member may sign the name of
+        // another's stream, and can write that word in its own alone.
+        assert_eq!(ledger::read_binding(sealed, &FakeTrust, &binding, &[7; ledger::NAME_LEN]).unwrap_err(), "it names another stream than the one it stands in");
+        let not = |binding: &crate::proto::LedgerBinding| ledger::read_binding(sealed, &FakeTrust, binding, &<[u8; ledger::NAME_LEN]>::try_from(binding.origin.as_slice()).unwrap_or(origin)).unwrap_err();
         assert_eq!(not(&crate::proto::LedgerBinding { member: 2, ..binding.clone() }), "it names another member than its key entry's author");
         assert_eq!(not(&crate::proto::LedgerBinding { origin: vec![8; ledger::NAME_LEN], ..binding.clone() }), "it is not signed with its member's key");
         assert_eq!(not(&crate::proto::LedgerBinding { origin: vec![9; 31], ..binding.clone() }), "it names no stream");

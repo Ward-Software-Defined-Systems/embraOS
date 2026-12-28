@@ -371,9 +371,12 @@ pub fn bind(key_entry: &Entry, bus: &BusKey, origin: &[u8; NAME_LEN]) -> LedgerB
     LedgerBinding { epoch_id: epoch, member, origin: origin.to_vec(), key: Some(key_entry.envelope.clone()), signature }
 }
 
-/// Reads a stream's binding with the charter alone: the member it is of
-/// and the stream's name.
-pub fn read_binding(sealed: &Sealed, trust: &dyn Trust, binding: &LedgerBinding) -> Result<(usize, [u8; NAME_LEN]), String> {
+/// Reads the binding that was found in the stream `within`, with the charter
+/// alone: the member that stream is of. The member's key signed the stream's
+/// name, and the stream's own key wrote the record it stands in: a member's
+/// word that another's stream is its own is written in its own stream, and
+/// says nothing.
+pub fn read_binding(sealed: &Sealed, trust: &dyn Trust, binding: &LedgerBinding, within: &[u8; NAME_LEN]) -> Result<usize, String> {
     if binding.epoch_id != sealed.view.epoch.0 {
         return Err("it is of another epoch".to_string());
     }
@@ -382,13 +385,16 @@ pub fn read_binding(sealed: &Sealed, trust: &dyn Trust, binding: &LedgerBinding)
     };
     let (author, _, public) = key_of(sealed, trust, key)?;
     let origin: [u8; NAME_LEN] = binding.origin.as_slice().try_into().map_err(|_| "it names no stream".to_string())?;
+    if origin != *within {
+        return Err("it names another stream than the one it stands in".to_string());
+    }
     if binding.member as usize != author {
         return Err("it names another member than its key entry's author".to_string());
     }
     if !crypto::verify(&public, CTX_LEDGER_STREAM, &binding_message(&binding.epoch_id, binding.member, &origin), &binding.signature) {
         return Err("it is not signed with its member's key".to_string());
     }
-    Ok((author, origin))
+    Ok(author)
 }
 
 #[cfg(test)]

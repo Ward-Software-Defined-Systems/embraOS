@@ -188,6 +188,8 @@ pub trait Db: Send + Sync + 'static {
     fn thaw(&self, collection: &str) -> impl Future<Output = Result<(), Fault>> + Send;
     fn freeze(&self, collection: &str, label: &str) -> impl Future<Output = Result<(), Fault>> + Send;
     fn seal(&self, collection: &str, heads: &[Head], statement: &Value) -> impl Future<Output = Result<(), Fault>> + Send;
+    /// A document by its id, as it is stored; `None` where there is none.
+    fn document(&self, collection: &str, id: &str) -> impl Future<Output = Result<Option<Value>, Fault>> + Send;
     /// Writes a document, and answers it as it is stored.
     fn insert(&self, collection: &str, document: Value) -> impl Future<Output = Result<Value, Fault>> + Send;
     /// The documents a query finds, and the answer's `meta`.
@@ -417,6 +419,14 @@ impl Db for HttpDb {
             Err(fault) => return Err(fault),
         }
         self.call(reqwest::Method::PUT, &format!("/{collection}/replication"), Some(&json!({"admit": "all", "append_only": true}))).await.map(|_| ())
+    }
+
+    async fn document(&self, collection: &str, id: &str) -> Result<Option<Value>, Fault> {
+        match self.call(reqwest::Method::GET, &format!("/{collection}/docs/{id}"), None).await {
+            Ok((data, _)) => Ok(Some(data)),
+            Err(fault) if fault.is("DOCUMENT_NOT_FOUND") => Ok(None),
+            Err(fault) => Err(fault),
+        }
     }
 
     async fn collections(&self) -> Result<Vec<String>, Fault> {
@@ -1220,8 +1230,7 @@ impl<D: Db> Worker<D> {
         // this machine's own entries that took effect.
         if open && epoch.formed_here && !self.charter_written && held_before > 0 {
             let id = format!("{}.charter", hex(&replica.origin));
-            let (found, _) = self.db.query(collection, json!({"filter": {"kind": KIND_CHARTER}, "limit": 1000})).await?;
-            self.charter_written = found.iter().any(|document| document["_id"] == id.as_str());
+            self.charter_written = self.db.document(collection, &id).await?.is_some();
         }
         if open && epoch.formed_here && !self.charter_written {
             let charter = &epoch.sealed.view.charter;
@@ -1286,18 +1295,16 @@ impl<D: Db> Worker<D> {
         told_by(epoch.me, epoch.members, &epoch.machines, collection, self.replica.as_ref(), &self.peers)
     }
 
-    /// The members a stream's bindings name, read anew when a stream is
-    /// met that has none here.
+    /// The member each of these streams is of, as the stream's own binding
+    /// says it: its record of that id, which nobody else can write. What a
+    /// stream was once found to be it stays.
     async fn bind_streams(&mut self, epoch: &Epoch, collection: &str, origins: impl Iterator<Item = [u8; NAME_LEN]>) {
-        if origins.filter(|origin| !self.streams.contains_key(origin)).count() == 0 {
-            return;
-        }
-        let Ok((found, _)) = self.db.query(collection, json!({"filter": {"kind": KIND_BINDING}, "limit": 1000})).await else { return };
-        for document in found {
+        let unknown: std::collections::BTreeSet<[u8; NAME_LEN]> = origins.filter(|origin| !self.streams.contains_key(origin)).collect();
+        for origin in unknown {
+            let Ok(Some(document)) = self.db.document(collection, &format!("{}.binding", hex(&origin))).await else { continue };
+            let Some(within) = document.get("_origin").and_then(Value::as_str).and_then(unhex) else { continue };
             let Some(binding) = document.get("binding").and_then(Value::as_str).and_then(bytes_of).and_then(|bytes| LedgerBinding::decode(bytes.as_slice()).ok()) else { continue };
-            // A binding is its member's word wherever it is read: the
-            // member's key signed the stream's name.
-            if let Ok((member, origin)) = rules::read_binding(&epoch.sealed, &X509, &binding) {
+            if within == origin && let Ok(member) = rules::read_binding(&epoch.sealed, &X509, &binding, &within) {
                 self.streams.insert(origin, member);
             }
         }
@@ -1769,6 +1776,10 @@ pub(crate) mod fake {
                 state.collections.entry(collection.to_string()).or_insert_with(|| Collection { origin: sha256(&[&me, collection.as_bytes()]), ..Collection::default() });
                 Ok(())
             })
+        }
+
+        async fn document(&self, collection: &str, id: &str) -> Result<Option<Value>, Fault> {
+            self.call("document", |state| Ok(Self::collection(state, collection)?.streams.values().flatten().find(|document| document["_id"] == id).cloned()))
         }
 
         async fn collections(&self) -> Result<Vec<String>, Fault> {
