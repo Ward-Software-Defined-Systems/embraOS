@@ -193,6 +193,14 @@ pub(crate) fn history_query_body() -> serde_json::Value {
     crate::db::client::first_doc_query_body()
 }
 
+/// [`history_query_body`] for the ids alone: a history can be 16 MiB, and a
+/// boot looks at every session's.
+pub(crate) fn doc_ids_query() -> serde_json::Value {
+    let mut body = history_query_body();
+    body["fields"] = serde_json::json!(["_id"]);
+    body
+}
+
 /// Operator-facing listing order: most recently active first. Stable
 /// sort, so sessions with identical timestamps keep the incoming
 /// collection-name (alphabetical) order as the deterministic tie-break.

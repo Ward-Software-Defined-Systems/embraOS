@@ -817,20 +817,7 @@ async fn uptime_report(db: &WardsonDbClient, session_name: &str) -> String {
         .and_then(|v| v.get("count").and_then(|c| c.as_u64()))
         .unwrap_or(0) as usize;
 
-    // Count total messages across all session histories
-    let mut total_messages = 0u64;
-    for col in &collections {
-        if col.starts_with("sessions.")
-            && col.ends_with(".history")
-            && let Ok(docs) = db.query(col, &crate::sessions::history_query_body()).await
-        {
-            for doc in &docs {
-                if let Some(turns) = doc.get("turns").and_then(|v| v.as_array()) {
-                    total_messages += turns.len() as u64;
-                }
-            }
-        }
-    }
+    let total_messages = super::sessions::turns_on_record(db).await;
 
     let healthy = db.health().await.unwrap_or(false);
     // The seal as every other status surface prints it (`system_status`,

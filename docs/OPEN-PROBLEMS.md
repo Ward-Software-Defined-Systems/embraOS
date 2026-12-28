@@ -142,6 +142,14 @@ The bus and mDNS are multicast on one segment, and a host there that is no membe
 
 **Still open.** A host on the segment can announce another machine's key at its own address, so that the machine is called there first, and reached later or not at all while the host goes on; it can answer to a name before the machine does; and one answer to a probe stops a machine's name until its operator changes it. Binding a beacon to the CA key it names needs the certificate in the beacon. Nothing bounds what a member makes the others keep: an entry is up to 1 MiB, every member holds each log in memory and on its disk, and the reserve the store leaves on DATA (256 MiB) is the one limit. The ledger is bounded in the size of a record alone (a title of 200 bytes, a body of 64 KiB, 16 references): every member's records are kept in every member's ledger database, and nothing bounds their number or looks at DATA's free space before one is written.
 
+## A session's history is one document
+
+A session's turns are one document, and the database holds a document of 16 MiB at most. Every saved turn writes it anew.
+
+**What exists.** A turn that does not fit is not saved, and the operator is told to go on in a new session. The session tools keep nothing of the tool steps a turn is saved with, count the turns from what the session records, and hold a few histories at a time at most.
+
+**Still open.** Most of the document is what tools returned, since a turn is kept with its steps. A document of its own for a turn's steps would keep the history small, and what a session's tools return would no longer be held to 16 MiB. It is a change of the schema: the release in the other slot would not start on that data. How large sessions grow in use is not measured.
+
 ## Two histories of a machine: what the members fold
 
 The members find a machine with two histories, every member is shown both, and that machine writes nothing more (`Member::take_entry`, `two_histories`). The fold of the epoch's state reads each member's own copy of every log, and does not look at whether an author was found with two.

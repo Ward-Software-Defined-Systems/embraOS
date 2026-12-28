@@ -83,12 +83,12 @@ fn meta_says_deleted(meta: &serde_json::Value) -> bool {
 /// `session_list` and of a search over all sessions, and refused by name by
 /// every tool that reads or writes a session.
 async fn session_is_deleted(db: &WardsonDbClient, name: &str) -> bool {
-    let meta_col = format!("sessions.{}.meta", name);
-    db.query(&meta_col, &history_query_body())
-        .await
-        .ok()
-        .and_then(|docs| docs.into_iter().next())
-        .is_some_and(|meta| meta_says_deleted(&meta))
+    meta_doc(db, name).await.is_some_and(|meta| meta_says_deleted(&meta))
+}
+
+/// A session's one meta document, or none.
+async fn meta_doc(db: &WardsonDbClient, name: &str) -> Option<serde_json::Value> {
+    db.query(&format!("sessions.{}.meta", name), &history_query_body()).await.ok()?.into_iter().next()
 }
 
 /// The sessions the operator has not deleted, by name.
@@ -151,16 +151,14 @@ mod deleted_session_tests {
     }
 }
 
-/// Fetch the turns array for a session. Returns (turns_vec, total_count).
-/// How many of a session's per-session reads run at once in a listing or a
-/// search: the reads are independent round trips to a loopback database,
-/// and the order of the results is kept (#48).
+/// How many of the per-session reads run at once in a listing or a search:
+/// the reads are independent round trips to a loopback database, and the
+/// order of the results is kept (#48).
 const SESSION_READ_FANOUT: usize = 8;
 
 /// The one history document of a session, or none. The single-document
 /// invariant is load-bearing: any extra documents are silently dropped,
-/// so a violation is made loud (FIX-5). The one read behind `fetch_turns`
-/// and `fetch_turn_count`.
+/// so a violation is made loud (FIX-5). The one read behind `fetch_turns`.
 async fn fetch_history_doc(db: &WardsonDbClient, name: &str) -> Option<serde_json::Value> {
     let collection = format!("sessions.{}.history", name);
     let results = db
@@ -178,24 +176,39 @@ async fn fetch_history_doc(db: &WardsonDbClient, name: &str) -> Option<serde_jso
     results.into_iter().next()
 }
 
-/// A session's turn count without its turns: for a meta document from
-/// before `turn_count` was stamped, and for the summary's staleness check
-/// (#48: `fetch_turns` cloned every turn to count them).
-async fn fetch_turn_count(db: &WardsonDbClient, name: &str) -> usize {
-    fetch_history_doc(db, name)
-        .await
-        .and_then(|doc| doc.get("turns").and_then(|t| t.as_array()).map(|a| a.len()))
-        .unwrap_or(0)
+/// How many turns a session holds: what its meta document says, where every
+/// save writes it. The history is read for a document from before the count
+/// alone.
+async fn turn_count(db: &WardsonDbClient, name: &str, meta: Option<&serde_json::Value>) -> usize {
+    match meta.and_then(|meta| meta.get("turn_count")).and_then(|v| v.as_u64()) {
+        Some(count) => count as usize,
+        None => fetch_turns(db, name).await.1,
+    }
 }
 
+/// How many turns all sessions hold, a deleted one's until it is gone.
+pub(crate) async fn turns_on_record(db: &WardsonDbClient) -> usize {
+    let names = session_names(db).await;
+    let counts: Vec<_> = names.iter().map(|name| async move { turn_count(db, name, meta_doc(db, name).await.as_ref()).await }).collect();
+    futures::stream::iter(counts).buffered(SESSION_READ_FANOUT).collect::<Vec<usize>>().await.into_iter().sum()
+}
+
+/// The turns of a session, and how many they are. A turn is what a session
+/// tool shows of it: who said what, and which files it carried. The rest of
+/// a saved turn is there for the model (the steps of its tools, what it was
+/// sent, its reasoning, an attached file's text), can be most of a document
+/// of 16 MiB, and is let go here.
 async fn fetch_turns(db: &WardsonDbClient, name: &str) -> (Vec<serde_json::Value>, usize) {
-    if let Some(doc) = fetch_history_doc(db, name).await
-        && let Some(turns) = doc.get("turns").and_then(|v| v.as_array())
-    {
-        let len = turns.len();
-        return (turns.clone(), len);
+    let turns = fetch_history_doc(db, name).await.and_then(|mut doc| doc.get_mut("turns").map(serde_json::Value::take));
+    let Some(serde_json::Value::Array(mut turns)) = turns else { return (Vec::new(), 0) };
+    for turn in turns.iter_mut().filter_map(|turn| turn.as_object_mut()) {
+        turn.retain(|field, _| matches!(field.as_str(), "role" | "content" | "attachments"));
+        for file in turn.get_mut("attachments").and_then(|files| files.as_array_mut()).into_iter().flatten() {
+            file.as_object_mut().map(|file| file.remove("text"));
+        }
     }
-    (Vec::new(), 0)
+    let len = turns.len();
+    (turns, len)
 }
 
 /// Format a single turn for output. `max_bytes = None` renders the full
@@ -580,48 +593,19 @@ pub async fn session_list(db: &WardsonDbClient) -> String {
     }
 
     // One row per session, the per-session reads a few at a time; a deleted
-    // session is no row. The stamped `turn_count` is read from the meta
-    // document; a document from before the stamp is counted without its
-    // turns being cloned (#48).
+    // session is no row, as in the operator's own session list.
     let reads: Vec<_> = names
         .iter()
         .map(|name| async move {
-            let meta_col = format!("sessions.{}.meta", name);
-            // One meta document per session: read like every single-document
-            // collection, with a limit and an order, so the first document
-            // returned is the canonical one.
-            let meta_docs = db
-                .query(&meta_col, &history_query_body())
-                .await
-                .unwrap_or_default();
-
-            let (status, provider, last_active, created_at, stamped) =
-                if let Some(meta) = meta_docs.into_iter().next() {
-                    // Deleted by the operator: not listed, as in the operator's own
-                    // session list.
-                    if meta_says_deleted(&meta) {
-                        return None;
-                    }
-                    let (status, provider, last_active, created_at) = meta_display_fields(name, &meta, "—");
-                    let stamped = meta.get("turn_count").and_then(|v| v.as_u64()).map(|n| n as usize);
-                    (status, provider, last_active, created_at, stamped)
-                } else {
-                    ("unknown".into(), "—".into(), "—".into(), "—".into(), None)
-                };
-
-            let turn_count = match stamped {
-                Some(n) => n,
-                None => fetch_turn_count(db, name).await,
+            let meta = meta_doc(db, name).await;
+            if meta.as_ref().is_some_and(meta_says_deleted) {
+                return None;
+            }
+            let (status, provider, last_active, created_at) = match &meta {
+                Some(meta) => meta_display_fields(name, meta, "—"),
+                None => ("unknown".into(), "—".into(), "—".into(), "—".into()),
             };
-
-            Some(SessionRow {
-                name: name.clone(),
-                status,
-                provider,
-                turns: turn_count,
-                last_active,
-                created_at,
-            })
+            Some(SessionRow { name: name.clone(), status, provider, turns: turn_count(db, name, meta.as_ref()).await, last_active, created_at })
         })
         .collect();
     let rows: Vec<Option<SessionRow>> = futures::stream::iter(reads).buffered(SESSION_READ_FANOUT).collect().await;
@@ -804,11 +788,11 @@ pub async fn session_search(
 
     let mut results = Vec::new();
 
-    // The histories a few at a time, in order (#48).
-    let reads: Vec<_> = names_to_search.iter().map(|name| async move { fetch_turns(db, name).await.0 }).collect();
-    let histories: Vec<Vec<serde_json::Value>> =
-        futures::stream::iter(reads).buffered(SESSION_READ_FANOUT).collect().await;
-    for (name, turns) in names_to_search.iter().zip(histories) {
+    // The histories a few at a time, in order (#48): each is let go once it
+    // was searched, and only those few can be read past the last find.
+    let reads: Vec<_> = names_to_search.iter().map(|name| async move { (name, fetch_turns(db, name).await.0) }).collect();
+    let mut histories = futures::stream::iter(reads).buffered(SESSION_READ_FANOUT);
+    while let Some((name, turns)) = histories.next().await {
         for (i, turn) in turns.iter().enumerate() {
             let content = turn
                 .get("content")
@@ -1736,7 +1720,7 @@ pub async fn session_summarize(db: &WardsonDbClient, param: &str) -> String {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0) as usize;
 
-            let current_count = fetch_turn_count(db, name).await;
+            let current_count = turn_count(db, name, meta_doc(db, name).await.as_ref()).await;
 
             if cached_count == current_count && cached_count > 0 {
                 // Return cached summary
@@ -2697,6 +2681,96 @@ mod session_query_plan_tests {
             .unwrap();
         // First token is "sweep" — its position in content_lower
         assert_eq!(&"the tool verification sweep".to_lowercase()[pos..pos + len], "sweep");
+    }
+}
+
+#[cfg(test)]
+mod history_read_tests {
+    //! What a session tool takes of a history out of the database.
+    use super::{SESSION_READ_FANOUT, fetch_turns, session_list, session_search, session_summarize};
+    use crate::db::WardsonDbClient;
+    use serde_json::{Value, json};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// A stand-in database that holds these sessions: a name, what its meta
+    /// document says beside the name, its turns.
+    async fn database(sessions: &[(String, Value, Value)]) -> (MockServer, WardsonDbClient) {
+        let server = MockServer::start().await;
+        let answer = |data: Value| ResponseTemplate::new(200).set_body_json(json!({"ok": true, "data": data, "meta": {}}));
+        let collections: Vec<Value> = sessions
+            .iter()
+            .flat_map(|(name, _, _)| [json!({"name": format!("sessions.{name}.meta")}), json!({"name": format!("sessions.{name}.history")})])
+            .collect();
+        Mock::given(method("GET")).and(path("/_collections")).respond_with(answer(json!(collections))).mount(&server).await;
+        for (name, meta, turns) in sessions {
+            let mut meta = meta.clone();
+            meta["name"] = json!(name);
+            Mock::given(method("POST")).and(path(format!("/sessions.{name}.meta/query"))).respond_with(answer(json!([meta]))).mount(&server).await;
+            let history = json!([{"_id": "h", "format_version": 2, "turns": turns}]);
+            Mock::given(method("POST")).and(path(format!("/sessions.{name}.history/query"))).respond_with(answer(history)).mount(&server).await;
+        }
+        let db = WardsonDbClient::from_url(&server.uri());
+        (server, db)
+    }
+
+    async fn histories_read(server: &MockServer) -> usize {
+        server.received_requests().await.unwrap_or_default().iter().filter(|r| r.url.path().ends_with(".history/query")).count()
+    }
+
+    /// A turn is saved with everything the model is shown of it again, which
+    /// can be most of a document of 16 MiB. A session tool shows who said
+    /// what and which files a turn carried, and holds no more than that.
+    #[tokio::test]
+    async fn a_turn_is_read_as_what_a_session_tool_shows_of_it() {
+        let saved = json!([
+            {"role": "user", "content": "read it", "sent": {"text": "a long block and the words"}, "attachments": [
+                {"id": "", "path": "/embra/workspace/a.md", "media_type": "text/markdown", "bytes": 12, "name": "a.md", "text": "The whole text."}]},
+            {"role": "assistant", "content": "done", "reasoning": "a thought", "steps": [{"model": {"text": "done"}}, {"tools": []}]},
+        ]);
+        let (_server, db) = database(&[("one".into(), json!({}), saved)]).await;
+        let (turns, total) = fetch_turns(&db, "one").await;
+        assert_eq!(total, 2);
+        assert_eq!(turns, [
+            json!({"role": "user", "content": "read it", "attachments": [
+                {"id": "", "path": "/embra/workspace/a.md", "media_type": "text/markdown", "bytes": 12, "name": "a.md"}]}),
+            json!({"role": "assistant", "content": "done"}),
+        ]);
+    }
+
+    /// A search over every session looks at each history as it comes and
+    /// ends with its twentieth find: before, it held all of them at once and
+    /// read them all whatever the first ones had.
+    #[tokio::test]
+    async fn a_search_reads_no_further_than_its_twentieth_find() {
+        let sessions: Vec<(String, Value, Value)> =
+            (0..60).map(|n| (format!("s{n:02}"), json!({}), json!([{"role": "user", "content": "the harbor is quiet"}]))).collect();
+        let (server, db) = database(&sessions).await;
+        let found = session_search(&db, "harbor", None, false).await;
+        assert!(found.contains("s00 turn #1 [user]") && found.contains("s19 turn #1 [user]") && !found.contains("s20 "), "in order: {found}");
+        let read = histories_read(&server).await;
+        assert!(read <= 20 + SESSION_READ_FANOUT, "{read} histories read for twenty finds");
+    }
+
+    /// The count every save writes on the session's meta document is the
+    /// count: the history is read for a document from before it alone.
+    #[tokio::test]
+    async fn turns_are_counted_from_what_the_session_records() {
+        let two = json!([{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}]);
+        let sessions = [("counted".to_string(), json!({"turn_count": 2}), two.clone()), ("older".to_string(), json!({}), two)];
+        let (server, db) = database(&sessions).await;
+        assert_eq!(super::turns_on_record(&db).await, 4);
+        assert_eq!(histories_read(&server).await, 1, "the older session's alone");
+        let listed = session_list(&db).await;
+        assert!(listed.contains("counted") && listed.contains("older"), "{listed}");
+        assert_eq!(histories_read(&server).await, 2);
+        // A summary's staleness check counts as well.
+        Mock::given(method("GET")).and(path("/sessions.counted.summary")).respond_with(ResponseTemplate::new(200)).mount(&server).await;
+        let summary = json!({"ok": true, "meta": {}, "data": [{"_id": "summary", "summary": "Two turns.", "turn_count_at_generation": 2}]});
+        Mock::given(method("POST")).and(path("/sessions.counted.summary/query")).respond_with(ResponseTemplate::new(200).set_body_json(summary)).mount(&server).await;
+        let shown = session_summarize(&db, "counted").await;
+        assert!(shown.starts_with("Cached summary for 'counted'"), "{shown}");
+        assert_eq!(histories_read(&server).await, 2, "and reads no history for it");
     }
 }
 

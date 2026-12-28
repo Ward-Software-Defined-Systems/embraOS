@@ -257,7 +257,7 @@ async fn dedupe_session_docs(db: &WardsonDbClient) {
             continue;
         }
         loop {
-            let docs = match db.query(&coll, &crate::sessions::history_query_body()).await {
+            let docs = match db.query(&coll, &crate::sessions::doc_ids_query()).await {
                 Ok(d) => d,
                 Err(_) => break,
             };
@@ -363,7 +363,7 @@ async fn sweep_reaped_sessions(db: &WardsonDbClient) {
 /// present (see sweep).
 async fn doc_present(db: &WardsonDbClient, collection: &str) -> bool {
     match db
-        .query(collection, &crate::sessions::history_query_body())
+        .query(collection, &crate::sessions::doc_ids_query())
         .await
     {
         Ok(docs) => !docs.is_empty(),
@@ -895,6 +895,26 @@ mod reaped_sweep_tests {
             .filter(|r| r.method == "DELETE")
             .map(|r| format!("{} {}", r.method, r.url.path()))
             .collect()
+    }
+
+    /// Both looks a boot takes at every session's documents ask for ids: a
+    /// history can be 16 MiB, and each boot read every one of them whole.
+    #[tokio::test]
+    async fn a_boot_reads_the_ids_of_the_session_documents_and_no_history() {
+        let server = reaped_session_server(done()).await;
+        let db = WardsonDbClient::from_url(&server.uri());
+        super::dedupe_session_docs(&db).await;
+        sweep_reaped_sessions(&db).await;
+        let asked: Vec<serde_json::Value> = server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path().ends_with(".history/query"))
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        assert_eq!(asked.len(), 2);
+        assert!(asked.iter().all(|body| body["fields"] == json!(["_id"]) && body["limit"] == json!(10)), "{asked:?}");
     }
 
     /// Every collection's policy goes before the collection, summary first
