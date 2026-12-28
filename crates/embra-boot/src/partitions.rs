@@ -8,10 +8,11 @@
 //! was read from by its GPT identifier (`embra.esp=`, which the kernel has
 //! as `PARTUUID=` in the same uevent), and the initramfs takes the slot,
 //! STATE and DATA from the disk that holds it ([`boot_disk_in`],
-//! [`find_partition_on`]). Once the root filesystem is mounted, the disk is
-//! the root's own ([`root_disk`], [`find_partition_beside_root`]). A name
-//! over every disk ([`find_partition`]) is what is left for a boot whose
-//! menu named nothing.
+//! [`find_partition_on`]); without that disk the boot stops. Once the root
+//! filesystem is mounted, the disk is the root's own ([`root_disk`],
+//! [`find_partition_beside_root`]). A boot whose menu named nothing has the
+//! names alone, and goes on where one disk carries the slot's
+//! ([`disk_with_in`]).
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -78,20 +79,31 @@ pub fn disks_with_in(sys_class_block: &Path, sys_block: &Path, name: &str) -> Ve
 }
 
 /// What an operator does about a boot menu that does not name its disk: the
-/// end of every warning of a second disk with the layout.
+/// end of every line about a second disk with the layout.
 pub const MENU_REMEDY: &str =
     "The boot menu of a current release names its disk; an upgrade in place from the installation medium writes that menu";
 
-/// What the initramfs says when it took the partitions by name and more
-/// than one disk carries the slot's (`disks`, the first being the one
-/// taken): nothing for one disk or none.
-pub fn several_disks_warning(disks: &[String]) -> Option<String> {
-    let [first, _, ..] = disks else { return None };
-    Some(format!(
-        "{} disks here carry the embraOS layout ({}), and this boot could not tell which one it was started from: it takes {first}, the first. {MENU_REMEDY}",
+/// Why a boot stops whose line names no disk while `disks`, more than one,
+/// carry the slot: a slot, STATE and DATA of another installation than the
+/// one that was started would run under its kernel.
+pub fn several_disks_refusal(disks: &[String]) -> String {
+    format!(
+        "{} disks here carry the embraOS layout ({}), and nothing on the boot line says which one was started, so none is taken: \
+         start the machine with that disk alone. {MENU_REMEDY}",
         disks.len(),
         disks.join(", ")
-    ))
+    )
+}
+
+/// Why a boot stops whose menu named a partition (`named`) that no disk here
+/// holds: the disk that was started is not there, or not yet. `others` are
+/// the disks that carry the layout and are not that one.
+pub fn no_boot_disk_refusal(named: &str, waited: Duration, others: &[String]) -> String {
+    let mut why = format!("no disk here holds the partition the boot menu was read from ({named}) after {} s", waited.as_secs());
+    if !others.is_empty() {
+        why.push_str(&format!(". The embraOS layout is on {}, and none but the disk that is named is taken", others.join(", ")));
+    }
+    why
 }
 
 /// The partition named `name` on the disk `disk`
@@ -113,14 +125,16 @@ pub fn find_partition_on_in(sys_block: &Path, dev: &Path, disk: &str, name: &str
     })
 }
 
-/// The disk a boot takes its slot, STATE and DATA from, by the partition
-/// the boot menu named ([`crate::Cmdline::boot_partition`]).
+/// The disk a boot takes its slot, STATE and DATA from: by the partition
+/// the boot menu named ([`crate::Cmdline::boot_partition`],
+/// [`boot_disk_in`]), or by the slot's name where it named none
+/// ([`disk_with_in`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BootDisk {
-    /// The one disk that holds a partition of that identifier.
+    /// The one disk that holds the partition.
     Named(String),
-    /// Several disks hold one (a disk copied whole keeps its identifiers):
-    /// the first in sysfs order is taken.
+    /// Several disks hold one of the same identifier (a disk copied whole
+    /// keeps its identifiers): the first in sysfs order is taken.
     NamedOnSeveral { taken: String, disks: Vec<String> },
     /// No disk here holds one.
     NotFound,
@@ -158,6 +172,38 @@ pub fn wait_for_boot_disk(identifier: &str, timeout: Duration) -> BootDisk {
         }
         std::thread::sleep(POLL);
     }
+}
+
+/// The disk of a boot whose line names no partition: the one that carries a
+/// partition named `name`, the slot's. The error holds the disks where more
+/// than one does and their partitions have identifiers of their own: each is
+/// an installation, and nothing says which of them was started. A disk and
+/// its copy share theirs, and so does one disk the kernel has twice.
+pub fn disk_with_in(sys_class_block: &Path, sys_block: &Path, name: &str) -> Result<BootDisk, Vec<String>> {
+    let mut found: Vec<(String, Option<String>)> = Vec::new();
+    for text in uevents_in(sys_class_block) {
+        let (Some(node), Some(partition)) = parse_uevent(&text) else { continue };
+        if partition != name {
+            continue;
+        }
+        let disk = disks::parent_disk_in(sys_block, node);
+        if !found.iter().any(|(known, _)| *known == disk) {
+            found.push((disk, partuuid_of(&text).map(str::to_ascii_lowercase)));
+        }
+    }
+    let copies = found.windows(2).all(|pair| pair[0].1.is_some() && pair[0].1 == pair[1].1);
+    let mut disks: Vec<String> = found.into_iter().map(|(disk, _)| disk).collect();
+    match disks.len() {
+        0 => Ok(BootDisk::NotFound),
+        1 => Ok(BootDisk::Named(disks.remove(0))),
+        _ if copies => Ok(BootDisk::NamedOnSeveral { taken: disks[0].clone(), disks }),
+        _ => Err(disks),
+    }
+}
+
+/// [`disk_with_in`] on this machine.
+pub fn disk_with(name: &str) -> Result<BootDisk, Vec<String>> {
+    disk_with_in(Path::new(SYS_CLASS_BLOCK), Path::new(SYS_BLOCK), name)
 }
 
 /// The first of `names` whose partition appears on `disk` (its name and
@@ -339,7 +385,8 @@ mod tests {
                 let pd = d.join(&node);
                 std::fs::create_dir_all(&pd).unwrap();
                 std::fs::write(pd.join("partition"), format!("{number}\n")).unwrap();
-                std::fs::write(pd.join("uevent"), format!("MAJOR=254\nMINOR={number}\nDEVNAME={node}\nDEVTYPE=partition\nPARTN={number}\nPARTNAME={name}\nPARTUUID={id}\n")).unwrap();
+                let id = if id.is_empty() { String::new() } else { format!("PARTUUID={id}\n") };
+                std::fs::write(pd.join("uevent"), format!("MAJOR=254\nMINOR={number}\nDEVNAME={node}\nDEVTYPE=partition\nPARTN={number}\nPARTNAME={name}\n{id}")).unwrap();
                 std::os::unix::fs::symlink(&pd, class.join(&node)).unwrap();
             }
         }
@@ -393,22 +440,57 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The warning of a second disk is one sentence after another, with the
-    /// disks, the one taken and what to do; one disk is no warning.
+    /// A line that names no partition has the slot's name alone. One disk
+    /// that carries it is the boot's; of two installations nothing says
+    /// which was started, and neither is taken; a disk and its copy are told
+    /// as they are where the line names one.
     #[test]
-    fn a_second_disk_with_the_layout_is_a_warning_that_names_the_disks_and_the_way_out() {
-        assert_eq!(several_disks_warning(&[]), None);
-        assert_eq!(several_disks_warning(&["vda".to_string()]), None);
+    fn a_line_that_names_no_disk_has_the_one_that_carries_the_slot() {
+        let dir = scratch("alone");
+        let other: &[Part] = &[(1, "data", "of-its-own")];
+        let (block, class) = disks_tree(&dir, &[("sda", other), ("sdb", SECOND)]);
+        assert_eq!(disk_with_in(&class, &block, "rootfs_a"), Ok(BootDisk::Named("sdb".into())), "whatever another disk calls a partition");
+        assert_eq!(disk_with_in(&class, &block, "rootfs"), Ok(BootDisk::NotFound));
+        // Two installations, and one with a copy of the other beside it.
+        let (block, class) = disks_tree(&dir, &[("vda", FIRST), ("vdb", SECOND)]);
+        assert_eq!(disk_with_in(&class, &block, "rootfs_b"), Err(vec!["vda".to_string(), "vdb".to_string()]));
+        let (block, class) = disks_tree(&dir, &[("sda", FIRST), ("sdb", FIRST), ("sdc", SECOND)]);
+        assert_eq!(disk_with_in(&class, &block, "rootfs_a"), Err(vec!["sda".to_string(), "sdb".to_string(), "sdc".to_string()]));
+        // A disk and its copy, or one disk the kernel has twice.
+        let (block, class) = disks_tree(&dir, &[("sda", FIRST), ("sdb", FIRST)]);
         assert_eq!(
-            several_disks_warning(&["nvme0n1".to_string(), "nvme1n1".to_string()]).as_deref(),
-            Some(
-                "2 disks here carry the embraOS layout (nvme0n1, nvme1n1), and this boot could not tell which one it was started from: \
-                 it takes nvme0n1, the first. The boot menu of a current release names its disk; an upgrade in place from the installation medium writes that menu"
-            )
+            disk_with_in(&class, &block, "rootfs_a"),
+            Ok(BootDisk::NamedOnSeveral { taken: "sda".into(), disks: vec!["sda".into(), "sdb".into()] })
         );
-        let three = several_disks_warning(&["sda".to_string(), "sdb".to_string(), "sdc".to_string()]).unwrap();
-        assert!(three.starts_with("3 disks here carry the embraOS layout (sda, sdb, sdc), "), "{three}");
-        assert!(!three.contains("  "), "two spaces in a row: {three:?}");
+        // Without identifiers nothing says that one is the other's copy.
+        let unsaid: &[Part] = &[(2, "rootfs_a", "")];
+        let (block, class) = disks_tree(&dir, &[("sda", unsaid), ("sdb", unsaid)]);
+        assert_eq!(disk_with_in(&class, &block, "rootfs_a"), Err(vec!["sda".to_string(), "sdb".to_string()]));
+        // A disk that carries the name twice is one disk.
+        let twice: &[Part] = &[(2, "rootfs_a", "one"), (3, "rootfs_a", "two")];
+        let (block, class) = disks_tree(&dir, &[("vda", twice)]);
+        assert_eq!(disk_with_in(&class, &block, "rootfs_a"), Ok(BootDisk::Named("vda".into())));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A boot that cannot tell its disk stops, and its line names the disks
+    /// that are there and what to do.
+    #[test]
+    fn a_boot_that_cannot_tell_its_disk_says_why_it_stops() {
+        assert_eq!(
+            several_disks_refusal(&["nvme0n1".to_string(), "nvme1n1".to_string()]),
+            "2 disks here carry the embraOS layout (nvme0n1, nvme1n1), and nothing on the boot line says which one was started, so none is taken: \
+             start the machine with that disk alone. The boot menu of a current release names its disk; an upgrade in place from the installation medium writes that menu"
+        );
+        let named = SECOND[0].2;
+        let why = format!("no disk here holds the partition the boot menu was read from ({named}) after 30 s");
+        assert_eq!(no_boot_disk_refusal(named, Duration::from_secs(30), &[]), why);
+        assert_eq!(
+            no_boot_disk_refusal(named, Duration::from_secs(30), &["sda".to_string()]),
+            why + ". The embraOS layout is on sda, and none but the disk that is named is taken"
+        );
+        let two = no_boot_disk_refusal(named, Duration::from_secs(30), &["sda".to_string(), "sdb".to_string()]);
+        assert!(two.ends_with(". The embraOS layout is on sda, sdb, and none but the disk that is named is taken"), "{two}");
     }
 
     /// The disk of a boot is the one that holds the partition its menu

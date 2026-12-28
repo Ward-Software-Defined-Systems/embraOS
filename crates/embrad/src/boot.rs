@@ -158,8 +158,9 @@ pub fn write_status(cmdline: &Cmdline, mode: BootMode, confirmed: &Confirmed, st
 pub enum DiskNote {
     /// The boot menu named its disk, and the partitions in use are that disk's.
     Told(String),
-    /// The partitions in use were taken by name: they are the first such
-    /// disk's, which may not be the one that was started.
+    /// The partitions in use were taken by name, from the one such disk that
+    /// was there when the initramfs looked, or are those of a disk with a
+    /// copy beside it: either may not be the one that was started.
     Untold(String),
 }
 

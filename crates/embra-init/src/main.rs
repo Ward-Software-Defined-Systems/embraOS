@@ -43,7 +43,7 @@ fn main() {
         eprintln!("[embra-init]   1. Mount /proc, /sys, /dev");
         eprintln!("[embra-init]   2. Mount the SquashFS rootfs of the slot the kernel line names (embra.slot=a|b,");
         eprintln!("[embra-init]      partition rootfs_a|rootfs_b by GPT name, on the disk that holds the partition the boot menu");
-        eprintln!("[embra-init]      was read from, embra.esp=<identifier>; without it the first disk that carries the name, the");
+        eprintln!("[embra-init]      was read from, embra.esp=<identifier>; without it the one disk that carries the name, the");
         eprintln!("[embra-init]      Phase 1 name rootfs, then /dev/vda2) → /mnt/root");
         eprintln!("[embra-init]   3. Find STATE and DATA (GPT names state and data on that disk, then /dev/vda4 and /dev/vda5,");
         eprintln!("[embra-init]      which are mounted only when plain) and tell each: plain ext4 or LUKS2 (cryptsetup's dump)");
@@ -135,9 +135,9 @@ fn boot(console: &mut BootConsole) -> Result<(), Box<dyn std::error::Error>> {
     // another. Every installed disk carries the same names, and GRUB reads
     // the kernel from its own disk; the menu names the partition it was read
     // from (embra.esp=<identifier>), and the three partitions are taken from
-    // the disk that holds it. A line that names none leaves the names over
-    // every disk, the first that carries one, as it was before the menu
-    // said: a second such disk is then said on both consoles.
+    // the disk that holds it: a disk that does not appear stops the boot. A
+    // line that names none has the slot's name alone: the one disk that
+    // carries it is the boot's, and two of them stop the boot.
     let booted = cmdline.slot()?;
     let rootfs_names: Vec<&str> = match booted {
         Some(s) => vec![s.partition_name()],
@@ -147,12 +147,14 @@ fn boot(console: &mut BootConsole) -> Result<(), Box<dyn std::error::Error>> {
         Some(s) => say!(console, "Waiting for block devices (slot {s})..."),
         None => say!(console, "Waiting for block devices (no slot on the kernel line)..."),
     }
-    let disk = boot_disk(console, &cmdline);
-    let disk = disk.as_deref();
-    let (rootfs_dev, _) = resolve_partition(console, disk, &rootfs_names, "/dev/vda2")?;
-    if disk.is_none() {
-        say_of_other_disks(console, &rootfs_names);
-    }
+    let named = boot_disk(console, &cmdline, &rootfs_names)?;
+    let (rootfs_dev, by_legacy) = resolve_partition(console, named.as_deref(), &rootfs_names, "/dev/vda2")?;
+    // STATE and DATA are the slot's disk's, whichever way that was found; a
+    // slot taken by its legacy node says nothing of a disk.
+    let disk = match named {
+        None if !by_legacy => disk_of_the_slot(console, &rootfs_names)?,
+        named => named,
+    };
 
     std::fs::create_dir_all(NEWROOT)?;
 
@@ -176,8 +178,8 @@ fn boot(console: &mut BootConsole) -> Result<(), Box<dyn std::error::Error>> {
     // Each partition's line is said where a boot of two plain volumes has
     // always said it, just before its mount, and before anything else on
     // every other boot.
-    let (state_dev, state_legacy, state_line) = find_partition(disk, &[slot::STATE_PARTITION], "/dev/vda4")?;
-    let (data_dev, data_legacy, data_line) = find_partition(disk, &[slot::DATA_PARTITION], "/dev/vda5")?;
+    let (state_dev, state_legacy, state_line) = find_partition(disk.as_deref(), &[slot::STATE_PARTITION], "/dev/vda4")?;
+    let (data_dev, data_legacy, data_line) = find_partition(disk.as_deref(), &[slot::DATA_PARTITION], "/dev/vda5")?;
     let mut view = View::default();
     let state = look(&mut view, "STATE", &state_dev, state_legacy)?;
     let data = look(&mut view, "DATA", &data_dev, data_legacy)?;
@@ -637,19 +639,20 @@ fn free_initramfs(root: &std::path::Path, newroot: &std::path::Path) -> std::io:
 /// holds the partition the boot menu was read from (`embra.esp=`, which the
 /// menu of an installed disk puts on the kernel line). `None` when the line
 /// names none (a menu from before it said, the direct-kernel path, a Phase 1
-/// disk) or a partition that no disk here holds: the partitions are then
-/// taken by name over every disk.
+/// disk). A partition that no disk here holds is an error: GRUB and the
+/// kernel read the same table, so the disk that was started is not there,
+/// and any other that carries `rootfs_names` is another installation.
 #[cfg(target_os = "linux")]
-fn boot_disk(console: &mut BootConsole, cmdline: &embra_boot::Cmdline) -> Option<String> {
+fn boot_disk(console: &mut BootConsole, cmdline: &embra_boot::Cmdline, rootfs_names: &[&str]) -> Result<Option<String>, String> {
     use embra_boot::partitions::{self, BootDisk};
     // A disk on USB appears seconds after the kernel starts: the wait is the
     // one the installer gives its medium. A disk that is there costs none.
     const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
-    let named = cmdline.boot_partition()?;
+    let Some(named) = cmdline.boot_partition() else { return Ok(None) };
     match partitions::wait_for_boot_disk(named, WAIT) {
         BootDisk::Named(disk) => {
             say!(console, "The boot menu was read from disk {disk}: this boot's partitions are that disk's");
-            Some(disk)
+            Ok(Some(disk))
         }
         BootDisk::NamedOnSeveral { taken, disks } => {
             say!(
@@ -658,39 +661,45 @@ fn boot_disk(console: &mut BootConsole, cmdline: &embra_boot::Cmdline) -> Option
                 disks.len(),
                 disks.join(", ")
             );
-            Some(taken)
+            Ok(Some(taken))
         }
-        BootDisk::NotFound => {
-            say!(
-                console,
-                "WARNING: no disk here holds the partition the boot menu was read from ({named}) after {} s; the partitions are taken by name, from the first disk that carries each",
-                WAIT.as_secs()
-            );
-            None
-        }
+        BootDisk::NotFound => Err(partitions::no_boot_disk_refusal(named, WAIT, &carrying(rootfs_names))),
     }
 }
 
-/// Said once on both consoles when the partitions were taken by name and
-/// more than one disk carries the slot's: the first was taken, and it may
-/// not be the disk that was started.
+/// The disks that carry the first of `rootfs_names` that any disk does.
 #[cfg(target_os = "linux")]
-fn say_of_other_disks(console: &mut BootConsole, rootfs_names: &[&str]) {
-    let Some(disks) = rootfs_names.iter().map(|name| embra_boot::partitions::disks_with(name)).find(|disks| !disks.is_empty()) else {
-        return;
-    };
-    if let Some(warning) = embra_boot::partitions::several_disks_warning(&disks) {
-        say!(console, "WARNING: {warning}");
-    }
+fn carrying(rootfs_names: &[&str]) -> Vec<String> {
+    rootfs_names.iter().map(|name| embra_boot::partitions::disks_with(name)).find(|disks| !disks.is_empty()).unwrap_or_default()
 }
 
-/// The partition of the first of `names` that appears within five seconds:
-/// on `disk` and on no other when the boot's disk is known, where a missing
-/// one is an error. Without a disk, over every disk, else `legacy` when
-/// that node exists (a disk without GPT names, under a printed warning),
-/// else an error naming what was looked for.
-/// A partition by its GPT name, said on both consoles; `true` beside it
-/// when the legacy name (`legacy`) was taken in its place.
+/// The disk of a boot whose line names none, once its slot was found by
+/// name: the one disk that carries it. Two installations are an error, since
+/// nothing says which of them was started.
+#[cfg(target_os = "linux")]
+fn disk_of_the_slot(console: &mut BootConsole, rootfs_names: &[&str]) -> Result<Option<String>, String> {
+    use embra_boot::partitions::{self, BootDisk};
+    for name in rootfs_names {
+        match partitions::disk_with(name) {
+            Ok(BootDisk::Named(disk)) => return Ok(Some(disk)),
+            Ok(BootDisk::NamedOnSeveral { taken, disks }) => {
+                say!(
+                    console,
+                    "WARNING: {} disks carry one and the same installation ({}): one is a copy of another. Taking {taken}, the first",
+                    disks.len(),
+                    disks.join(", ")
+                );
+                return Ok(Some(taken));
+            }
+            Ok(BootDisk::NotFound) => {}
+            Err(disks) => return Err(partitions::several_disks_refusal(&disks)),
+        }
+    }
+    Ok(None)
+}
+
+/// A partition by its GPT name ([`find_partition`]), said on both consoles;
+/// `true` beside it when the legacy name (`legacy`) was taken in its place.
 #[cfg(target_os = "linux")]
 fn resolve_partition(console: &mut BootConsole, disk: Option<&str>, names: &[&str], legacy: &str) -> Result<(std::path::PathBuf, bool), Box<dyn std::error::Error>> {
     let (path, by_legacy, line) = find_partition(disk, names, legacy)?;
@@ -698,8 +707,13 @@ fn resolve_partition(console: &mut BootConsole, disk: Option<&str>, names: &[&st
     Ok((path, by_legacy))
 }
 
-/// A partition by its GPT name, and the line that says where it is (or that
-/// the legacy name was taken), for the caller to say where it belongs.
+/// The partition of the first of `names` that appears within five seconds:
+/// on `disk` and on no other when the boot's disk is known, where a missing
+/// one is an error. Without a disk, over every disk, else `legacy` when
+/// that node exists (a disk without GPT names, under a printed warning),
+/// else an error naming what was looked for. Beside it whether the legacy
+/// name was taken, and the line that says where it is, for the caller to say
+/// where it belongs.
 #[cfg(target_os = "linux")]
 fn find_partition(disk: Option<&str>, names: &[&str], legacy: &str) -> Result<(std::path::PathBuf, bool, String), Box<dyn std::error::Error>> {
     const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -710,7 +724,7 @@ fn find_partition(disk: Option<&str>, names: &[&str], legacy: &str) -> Result<(s
                 Ok((path, false, line))
             }
             None => Err(format!(
-                "disk {disk}, which the boot menu was read from, has no partition named {} after {}s; another disk's is never taken in its place",
+                "disk {disk}, which this boot is of, has no partition named {} after {}s; another disk's is never taken in its place",
                 names.join(" or "),
                 WAIT.as_secs()
             )
@@ -726,6 +740,44 @@ fn find_partition(disk: Option<&str>, names: &[&str], legacy: &str) -> Result<(s
         return Ok((std::path::PathBuf::from(legacy), true, line));
     }
     Err(format!("no partition named {} appeared within {}s, and {legacy} does not exist", names.join(" or "), WAIT.as_secs()).into())
+}
+
+/// Every partition of a boot is one disk's. The rules are `embra_boot`'s
+/// (`partitions::boot_disk_in`, `disk_with_in`); what is held here is that
+/// `boot` has no way around them.
+#[cfg(test)]
+mod boot_disk_tests {
+    /// The body of the function that begins with `head`.
+    fn body(head: &str) -> &'static str {
+        let src = include_str!("main.rs");
+        let at = src.find(head).unwrap_or_else(|| panic!("{head}"));
+        let from = &src[at..];
+        &from[..from.find("\n}\n").expect("its end")]
+    }
+
+    #[test]
+    fn a_boots_three_partitions_are_one_disks() {
+        // The menu named a partition that no disk holds: the boot ends there.
+        let named = body("\nfn boot_disk(");
+        assert!(named.contains("BootDisk::NotFound => Err("), "a named disk that is not here stops the boot");
+        assert_eq!(named.matches("return Ok(None)").count(), 1, "no disk is known only where the line names none");
+        // It named none: the one disk that carries the slot, or none of them.
+        let slots = body("\nfn disk_of_the_slot(");
+        assert!(slots.contains("Err(disks) => return Err("), "two installations stop the boot");
+        // STATE and DATA are looked for on that disk, once it is known.
+        let boot = body("\nfn boot(");
+        let order = [
+            "let named = boot_disk(console, &cmdline, &rootfs_names)?;",
+            "resolve_partition(console, named.as_deref(), &rootfs_names, \"/dev/vda2\")?;",
+            "None if !by_legacy => disk_of_the_slot(console, &rootfs_names)?,",
+            "find_partition(disk.as_deref(), &[slot::STATE_PARTITION], \"/dev/vda4\")?;",
+            "find_partition(disk.as_deref(), &[slot::DATA_PARTITION], \"/dev/vda5\")?;",
+        ];
+        let at: Vec<usize> = order.iter().map(|o| boot.find(o).unwrap_or_else(|| panic!("{o}"))).collect();
+        assert!(at.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+        // The slot is mounted after the disk is known, never before.
+        assert!(at[2] < boot.find("Some(\"squashfs\"),").expect("the slot's mount"));
+    }
 }
 
 #[cfg(test)]
