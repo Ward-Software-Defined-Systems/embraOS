@@ -128,9 +128,14 @@ fn run(cmd: Command, op: &mut console::Operator) -> anyhow::Result<Outcome> {
                 snapshot::CreateOutcome::Created(r) => *r,
                 snapshot::CreateOutcome::Refused(msg) => return Ok(Outcome::Refused(msg)),
             };
-            let rotated = snapshot::rotate(&roots)?;
-            if !rotated.is_empty() {
-                op.line(&format!("rotation: removed {}", rotated.join(", ")));
+            // The snapshot is taken: what the rotation could not remove is
+            // said and does not fail the job, which a trial boot halts on.
+            let rotated = snapshot::rotate(&roots);
+            if !rotated.removed.is_empty() {
+                op.line(&format!("rotation: removed {}", rotated.removed.join(", ")));
+            }
+            if !rotated.left.is_empty() {
+                op.line(&format!("rotation: could not remove {}", rotated.left.join(", ")));
             }
             op.line(&format!(
                 "snapshot: {} files, {} MB → {}",

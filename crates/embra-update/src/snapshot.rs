@@ -76,6 +76,11 @@ pub struct Record {
     /// other snapshot, and absent from the file then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staging: Option<String>,
+    /// Its place among the snapshots taken here, one more than the last had:
+    /// the rotation's order, which no clock moves. None for one from before
+    /// they were counted, and for an upload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -105,6 +110,10 @@ pub struct Listed {
 impl Listed {
     pub fn label(&self) -> Option<&str> {
         self.record.as_ref().map(|r| r.label.as_str())
+    }
+
+    fn number(&self) -> Option<u64> {
+        self.record.as_ref().and_then(|r| r.number)
     }
 
     /// The archive came from outside (`import`): whatever its label says,
@@ -513,6 +522,7 @@ pub fn create(roots: &Roots, label: &str, taken_by: &str, release: Option<&Relea
         skipped: plan.skipped.clone(),
         created_by: "embra-update".to_string(),
         staging: staging.map(str::to_string),
+        number: Some(1 + list(roots).iter().filter_map(Listed::number).max().unwrap_or(0)),
     };
     let record_path = partial.join(RECORD);
     let mut rf = File::create(&record_path)?;
@@ -575,20 +585,37 @@ pub fn taken_here(entries: &[Listed], label: &str, staging: Option<&str>) -> boo
     })
 }
 
+/// What a rotation did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Rotated {
+    pub removed: Vec<String>,
+    /// Those that could not be removed, each with why: they stand until the
+    /// next rotation.
+    pub left: Vec<String>,
+}
+
 /// Remove the automatic snapshots beyond the newest `KEEP_AUTOMATIC`; a
 /// manual one is never removed, and neither is an uploaded one, whatever
-/// its label. The names removed.
-pub fn rotate(roots: &Roots) -> Result<Vec<String>> {
-    let automatic: Vec<Listed> = list(roots)
+/// its label. The newest is the one taken last, by the records' numbers;
+/// those from before they had one are older, by their names.
+pub fn rotate(roots: &Roots) -> Rotated {
+    rotate_with(roots, &|dir| fs::remove_dir_all(dir))
+}
+
+fn rotate_with(roots: &Roots, remove: &dyn Fn(&Path) -> io::Result<()>) -> Rotated {
+    let mut automatic: Vec<Listed> = list(roots)
         .into_iter()
         .filter(|e| e.complete && !e.uploaded() && e.label().is_some_and(|l| l.starts_with(AUTOMATIC_PREFIX)))
         .collect();
-    let mut removed = Vec::new();
-    for e in automatic.iter().skip(KEEP_AUTOMATIC) {
-        fs::remove_dir_all(roots.backups.join(&e.name)).with_context(|| format!("remove {}", e.name))?;
-        removed.push(e.name.clone());
+    automatic.sort_by(|a, b| (b.number(), &b.name).cmp(&(a.number(), &a.name)));
+    let mut rotated = Rotated::default();
+    for e in automatic.into_iter().skip(KEEP_AUTOMATIC) {
+        match remove(&roots.backups.join(&e.name)) {
+            Ok(()) => rotated.removed.push(e.name),
+            Err(why) => rotated.left.push(format!("{} ({why})", e.name)),
+        }
     }
-    Ok(removed)
+    rotated
 }
 
 /// Entries and the room they take, as a filesystem counts both: whole
@@ -1257,6 +1284,7 @@ mod tests {
             skipped: vec![],
             created_by: "test".into(),
             staging: None,
+            number: None,
         };
         if !partial {
             fs::write(dir.join(RECORD), serde_json::to_string(&record).unwrap()).unwrap();
@@ -1505,11 +1533,58 @@ mod tests {
         fake_entry(&roots, "2026-11-02_000000_pre-v0.23.0", "pre-v0.23.0", None, false);
         fake_entry(&roots, "2026-11-03_000000_pre-v0.24.0", "pre-v0.24.0", None, false);
         fake_entry(&roots, "2026-10-01_000000_nightly", "nightly", None, false);
-        let removed = rotate(&roots).unwrap();
-        assert_eq!(removed, vec!["2026-11-01_000000_pre-v0.22.0".to_string()]);
+        assert_eq!(rotate(&roots).removed, ["2026-11-01_000000_pre-v0.22.0"]);
         let names: Vec<String> = list(&roots).into_iter().map(|e| e.name).collect();
         assert_eq!(names, vec!["2026-11-03_000000_pre-v0.24.0", "2026-11-02_000000_pre-v0.23.0", "2026-10-01_000000_nightly"]);
-        assert!(rotate(&roots).unwrap().is_empty());
+        assert_eq!(rotate(&roots), Rotated::default());
+        fs::remove_dir_all(&roots.parent).unwrap();
+    }
+
+    /// The rotation goes by the order the snapshots were taken in. A clock
+    /// that ran ahead for a while, and was put right, leaves names that sort
+    /// after today's: the snapshot just taken is the newest all the same.
+    #[test]
+    fn rotation_keeps_the_snapshot_that_was_just_taken_whatever_the_clock_said_before() {
+        let roots = temp_roots("rotate-clock");
+        populate(&roots);
+        fake_entry(&roots, "2096-01-01_000000_pre-v0.22.0", "pre-v0.22.0", None, false);
+        fake_entry(&roots, "2096-01-02_000000_pre-v0.23.0", "pre-v0.23.0", None, false);
+        let taken = match create(&roots, "pre-v0.24.0", "pending-slot", None, None, &mut Vec::new()).unwrap() {
+            CreateOutcome::Created(record) => record.name,
+            CreateOutcome::Refused(why) => panic!("refused: {why}"),
+        };
+        assert_eq!(rotate(&roots), Rotated { removed: vec!["2096-01-01_000000_pre-v0.22.0".to_string()], left: vec![] });
+        let mut names: Vec<String> = list(&roots).into_iter().map(|e| e.name).collect();
+        names.sort();
+        assert_eq!(names, [taken, "2096-01-02_000000_pre-v0.23.0".to_string()], "the oldest of the three is gone");
+        fs::remove_dir_all(&roots.parent).unwrap();
+    }
+
+    /// A snapshot counts on from the largest number that is here, the
+    /// operator's own among them, and one that cannot be removed is named
+    /// while the others go.
+    #[test]
+    fn a_snapshot_that_cannot_be_rotated_away_is_named_and_the_others_go() {
+        let roots = temp_roots("rotate-left");
+        populate(&roots);
+        for name in ["2026-11-01_000000_pre-v0.20.0", "2026-11-02_000000_pre-v0.21.0", "2026-11-03_000000_pre-v0.22.0", "2026-11-04_000000_pre-v0.23.0"] {
+            fake_entry(&roots, name, &name[18..], None, false);
+        }
+        let numbers: Vec<Option<u64>> = ["manual", "pre-v0.24.0"]
+            .iter()
+            .map(|label| match create(&roots, label, "manual", None, None, &mut Vec::new()).unwrap() {
+                CreateOutcome::Created(record) => record.number,
+                CreateOutcome::Refused(why) => panic!("refused: {why}"),
+            })
+            .collect();
+        assert_eq!(numbers, [Some(1), Some(2)]);
+        let stuck = |dir: &Path| if dir.ends_with("2026-11-02_000000_pre-v0.21.0") { Err(io::Error::from(io::ErrorKind::PermissionDenied)) } else { fs::remove_dir_all(dir) };
+        let rotated = rotate_with(&roots, &stuck);
+        assert_eq!(rotated.removed, ["2026-11-03_000000_pre-v0.22.0", "2026-11-01_000000_pre-v0.20.0"]);
+        assert_eq!(rotated.left, ["2026-11-02_000000_pre-v0.21.0 (permission denied)"]);
+        assert_eq!(rotate(&roots).removed, ["2026-11-02_000000_pre-v0.21.0"], "the next rotation takes it");
+        let plain = fs::read_to_string(roots.backups.join("2026-11-04_000000_pre-v0.23.0").join(RECORD)).unwrap();
+        assert!(!plain.contains("number"), "a record without one is written as before: {plain}");
         fs::remove_dir_all(&roots.parent).unwrap();
     }
 
@@ -1556,10 +1631,10 @@ mod tests {
         assert!(!taken_here(&entries, "pre-v0.24.0", None), "the uploaded one is not this release's snapshot");
         assert!(taken_here(&entries, "pre-v0.23.0", None));
         assert!(!taken_here(&entries, "pre-v0.20.0", None));
-        assert!(rotate(&roots).unwrap().is_empty(), "two automatic ones taken here: nothing is over the count");
+        assert_eq!(rotate(&roots), Rotated::default(), "two automatic ones taken here: nothing is over the count");
         fake_entry(&roots, "2026-11-03_000000_pre-v0.24.0", "pre-v0.24.0", None, false);
         assert!(taken_here(&list(&roots), "pre-v0.24.0", None));
-        assert_eq!(rotate(&roots).unwrap(), vec!["2026-11-01_000000_pre-v0.22.0".to_string()]);
+        assert_eq!(rotate(&roots).removed, ["2026-11-01_000000_pre-v0.22.0"]);
         let names: Vec<String> = list(&roots).into_iter().map(|e| e.name).collect();
         assert!(names.contains(&"2026-10-01_000000_pre-v0.21.0".to_string()) && names.contains(&"2026-10-02_000000_pre-v0.24.0".to_string()), "{names:?}");
         fs::remove_dir_all(&roots.parent).unwrap();

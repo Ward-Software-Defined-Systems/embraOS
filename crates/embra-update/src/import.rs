@@ -428,6 +428,7 @@ fn receive(roots: &Roots, name: &str, partial: &Path, source: impl Read, out: &m
         skipped: Vec::new(),
         created_by: "embra-update import".to_string(),
         staging: None,
+        number: None,
     };
     let record_path = partial.join(RECORD);
     let mut rf = File::create(&record_path).with_context(|| format!("create {}", record_path.display()))?;
