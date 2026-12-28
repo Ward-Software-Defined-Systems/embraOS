@@ -1,13 +1,15 @@
-//! The A/B boot as embrad sees it: the status file every reader takes the
-//! state from (`/run/embra/boot-status`: the brain's `system_status`,
-//! embra-update), and the one write embrad makes to the EFI System
-//! Partition — confirming a trial boot once every service is healthy.
+//! The A/B boot as embrad sees it: the status file `system_status` and
+//! `/update status` take the state from (`/run/embra/boot-status`), and the
+//! one write embrad makes to the EFI System Partition, once every service is
+//! healthy: a trial boot confirmed, or a slot marked that was started
+//! without a trial and came up whole.
 //!
 //! GRUB boots a staged slot with `embra.trial=1` on the kernel line while
 //! the slot has tries left (`grub.cfg.in`). A boot that halts before the
 //! confirmation consumes a try, which is the point; a boot that reaches it
-//! makes the slot the default from then on. A normal boot reads the block
-//! for the status and writes nothing.
+//! makes the slot the default from then on, unless the operator rolled it
+//! back while it came up. An ordinary boot, of a slot that is marked, reads
+//! the block for the status and writes nothing.
 
 use embra_boot::{BootMode, BootState, Cmdline, Release, esp, partitions, slot};
 use std::fmt;
@@ -96,6 +98,9 @@ pub enum Confirmed {
     Yes,
     /// Not a trial boot (or a boot without a slot): nothing to confirm.
     NotNeeded,
+    /// A trial boot the operator rolled back before every service was
+    /// healthy: the slot before it is the default.
+    RolledBack,
     /// A trial boot whose confirmation could not be written; GRUB retries
     /// while tries last, then falls back.
     Failed(String),
@@ -107,6 +112,7 @@ impl fmt::Display for Confirmed {
             Confirmed::Pending => write!(f, "pending"),
             Confirmed::Yes => write!(f, "yes"),
             Confirmed::NotNeeded => write!(f, "not-needed"),
+            Confirmed::RolledBack => write!(f, "rolled-back"),
             Confirmed::Failed(reason) => write!(f, "failed: {reason}"),
         }
     }
@@ -378,9 +384,12 @@ pub fn menu_is_due(cmdline: &Cmdline, confirmed: &Confirmed) -> bool {
 }
 
 /// After every service is healthy. On a trial boot the block on the ESP is
-/// rewritten with the booted slot active and the trial cleared; on any
-/// other boot with a slot the block is read for the status; a boot without
-/// a slot has nothing to read. The outcome goes to the status file.
+/// rewritten with the booted slot active and the trial cleared, and left as
+/// it is where the operator rolled the trial back meanwhile; on any other
+/// boot with a slot the block is read for the status, and written only
+/// where it does not say yet that a boot of this slot came up whole
+/// ([`BootState::came_up`]); a boot without a slot has nothing to read. The
+/// outcome goes to the status file.
 pub fn after_services_healthy(cmdline: &Cmdline, mode: BootMode) -> Confirmed {
     // What the services wrote while they came up — the first boot's engine
     // marker, the sealed soul, the configuration — is on disk before the
@@ -412,13 +421,17 @@ pub fn after_services_healthy(cmdline: &Cmdline, mode: BootMode) -> Confirmed {
     if cmdline.trial() {
         let written = esp::with_env_mut(&dev, |env| {
             let mut st = BootState::from_env(env);
-            st.confirm(booted);
-            st.apply(env).map(|()| st)
+            let confirmed = st.confirm(booted);
+            st.apply(env).map(|()| (confirmed, st))
         });
         let (c, state) = match written {
-            Ok(Ok(st)) => {
+            Ok(Ok((true, st))) => {
                 info!("slot {booted} confirmed: the default from now on (grubenv on {})", dev.display());
                 (Confirmed::Yes, Some(st))
+            }
+            Ok(Ok((false, st))) => {
+                warn!("slot {booted} came up and is not confirmed: it was rolled back meanwhile, and slot {} is the default (grubenv on {})", st.slot_active, dev.display());
+                (Confirmed::RolledBack, Some(st))
             }
             Ok(Err(e)) => (Confirmed::Failed(e.to_string()), None),
             Err(e) => (Confirmed::Failed(e.to_string()), None),
@@ -429,13 +442,28 @@ pub fn after_services_healthy(cmdline: &Cmdline, mode: BootMode) -> Confirmed {
         write_status(cmdline, mode, &c, state.as_ref(), release.as_ref());
         c
     } else {
-        let state = match esp::with_env(&dev, BootState::from_env) {
+        let mut state = match esp::with_env(&dev, BootState::from_env) {
             Ok(st) => Some(st),
             Err(e) => {
                 warn!("grubenv on {} could not be read for the boot status: {e}", dev.display());
                 None
             }
         };
+        if state.as_ref().is_some_and(|st| st.clone().came_up(booted)) {
+            let written = esp::with_env_mut(&dev, |env| {
+                let mut st = BootState::from_env(env);
+                st.came_up(booted);
+                st.apply(env).map(|()| st)
+            });
+            match written {
+                Ok(Ok(st)) => {
+                    info!("slot {booted}, started without a trial, came up whole: marked so (grubenv on {})", dev.display());
+                    state = Some(st);
+                }
+                Ok(Err(e)) => warn!("slot {booted} came up whole and could not be marked so: {e}"),
+                Err(e) => warn!("slot {booted} came up whole and could not be marked so (grubenv on {}): {e}", dev.display()),
+            }
+        }
         let c = Confirmed::NotNeeded;
         write_status(cmdline, mode, &c, state.as_ref(), release.as_ref());
         c
@@ -575,6 +603,23 @@ mod tests {
     }
     use embra_boot::{Slot, SlotStatus};
 
+    /// A boot that was no trial marks its slot, where it is not marked: in
+    /// the block as it is read for the write, and only then. A rollback
+    /// returns to no slot without the mark, and an ordinary boot, whose slot
+    /// has it, writes nothing to the ESP.
+    #[test]
+    fn a_boot_that_was_no_trial_marks_its_slot_where_the_mark_is_missing() {
+        let src = include_str!("boot.rs");
+        let healthy = &src[src.find("pub fn after_services_healthy(").expect("the function")..];
+        let healthy = &healthy[..healthy.find("\n}\n").unwrap()];
+        let ordinary = healthy.split("    if cmdline.trial() {\n        let written").nth(1).expect("the trial's branch").split("\n    } else {\n").nth(1).expect("the other branch");
+        let asked = ordinary.find("if state.as_ref().is_some_and(|st| st.clone().came_up(booted)) {").expect("asked of the block that was read");
+        let written = ordinary.find("esp::with_env_mut(&dev, |env| {").expect("the write");
+        let marked = ordinary.find("st.came_up(booted);\n                st.apply(env)").expect("the mark, in the write");
+        assert!(asked < written && written < marked, "{ordinary}");
+        assert_eq!(ordinary.matches("with_env_mut(").count(), 1, "no other write");
+    }
+
     #[test]
     fn the_boot_status_file_names_the_slot_the_trial_and_the_mode() {
         let cmdline = Cmdline::parse("console=ttyS0 embra.slot=b embra.trial=1 embra.web=1");
@@ -592,6 +637,7 @@ mod tests {
         assert_eq!(text, "slot=-\ntrial=0\nmode=update\nconfirmed=failed: no esp\n");
         assert_eq!(Confirmed::Pending.to_string(), "pending");
         assert_eq!(Confirmed::NotNeeded.to_string(), "not-needed");
+        assert_eq!(Confirmed::RolledBack.to_string(), "rolled-back");
     }
 
     #[test]
@@ -689,6 +735,7 @@ mod tests {
         assert!(menu_is_due(&trial, &Confirmed::Yes));
         assert!(!menu_is_due(&trial, &Confirmed::Failed("grubenv".into())), "a trial that was not confirmed leaves the ESP");
         assert!(!menu_is_due(&trial, &Confirmed::Pending));
+        assert!(!menu_is_due(&trial, &Confirmed::RolledBack), "the ESP's menu is the default slot's");
         assert!(!menu_is_due(&direct, &Confirmed::NotNeeded), "a boot without a slot has no menu to follow");
     }
 

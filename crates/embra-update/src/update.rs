@@ -205,11 +205,11 @@ fn trial_unconfirmed(status: &BootStatus) -> bool {
     status.trial && status.confirmed != "yes"
 }
 
-/// Why a slot that is staged and not yet tried is neither written over by
-/// an apply nor made the default by a rollback, and the way that works: no
-/// command takes a staging back, and a reboot tries it.
-fn staged_untried(other: Slot, booted: Slot) -> String {
-    format!("slot {other} is staged and not yet tried: a reboot tries it, and GRUB comes back to slot {booted} if it does not come up")
+/// Why a staged slot GRUB still tries is neither written over by an apply
+/// nor made the default by a rollback, and the way that works: no command
+/// takes a staging back, and a reboot tries it.
+fn staged(other: Slot, booted: Slot) -> String {
+    format!("slot {other} is staged and not confirmed yet: a reboot tries it, and GRUB comes back to slot {booted} if it does not come up")
 }
 
 /// Where the inactive slot is and whether it may be written over.
@@ -223,15 +223,76 @@ struct Target {
 fn target(status: &BootStatus) -> Result<Target, String> {
     let booted = status.slot.ok_or("this boot has no slot on its kernel line (the direct-kernel path), so there is no inactive slot to write")?;
     let other = booted.other();
-    if status.pending == Some(other) || status.status_of(other) == Some(SlotStatus::Pending) {
-        return Err(format!("{}; once it has confirmed, an apply writes slot {booted}", staged_untried(other, booted)));
-    }
-    if trial_unconfirmed(status) || status.pending == Some(booted) {
-        return Err("this boot is a trial of a staged slot; let it confirm (every service healthy) before staging another release".into());
+    let trial = trial_unconfirmed(status);
+    // The boot status is a copy of GRUB's block: a staging it has on record
+    // needs no look at the disk, nor does a trial whose status has no word
+    // of the block yet (embrad has not confirmed it, or could not read the
+    // block). All else is asked of the block.
+    let on_record = status.pending.or((trial && status.active.is_none()).then_some(booted));
+    if on_record.is_some() {
+        may_write(booted, trial, Ok(&BootState { slot_try: on_record, ..BootState::default() }))?;
     }
     let dev = partitions::find_partition_beside_root(other.partition_name()).ok_or_else(|| format!("no partition named {}", other.partition_name()))?;
     let esp = partitions::find_partition_beside_root(slot::ESP_PARTITION).ok_or_else(|| format!("no partition named {}", slot::ESP_PARTITION))?;
+    may_write(booted, trial, state_on(&esp).as_ref().map_err(String::clone))?;
     Ok(Target { booted, other, dev, esp })
+}
+
+/// What GRUB's block on `esp` says now.
+fn state_on(esp: &std::path::Path) -> Result<BootState, String> {
+    esp::with_env(esp, BootState::from_env).map_err(|e| format!("grubenv on {} could not be read: {e}", esp.display()))
+}
+
+/// Whether the slot beside the booted one may be written over: not while it
+/// is staged, not in a trial (`trial`: this boot is one and has not
+/// confirmed), and not when GRUB's block could not be read, so that neither
+/// is known. A slot is staged while GRUB tries it: a mark without a try is
+/// what an earlier release's boot menu left of a staging taken back there.
+fn may_write(booted: Slot, trial: bool, block: Result<&BootState, String>) -> Result<(), String> {
+    let other = booted.other();
+    let state = block.map_err(|why| format!("{why}; whether slot {other} is staged is not known, and nothing is written over it"))?;
+    if state.slot_try == Some(other) {
+        return Err(format!("{}; once it has confirmed, an apply writes slot {booted}", staged(other, booted)));
+    }
+    if state.slot_try == Some(booted) {
+        return Err("this boot is a trial of a staged slot; let it confirm (every service healthy) before staging another release".into());
+    }
+    if trial {
+        return Err(format!("this boot was the trial of slot {booted} and was rolled back; reboot to slot {} first", state.slot_active));
+    }
+    Ok(())
+}
+
+/// What an operator can do at the machine with a slot no rollback returns
+/// to. It works whichever release the slot holds: one that does not mark a
+/// slot started by hand (embrad, `BootState::came_up`) leaves it without a
+/// mark however long it ran.
+const BY_HAND: &str = "An operator at the machine can start it from the boot menu: by its own entry, or as the default under Diagnostics";
+
+/// Whether the slot beside the booted one may be made the default: not
+/// while it is staged, and otherwise only when a boot of it is on record as
+/// one that came up whole ([`SlotStatus::Ok`]). GRUB starts the default by
+/// itself, with no snapshot, no try counted and no way back. The slot that
+/// is the default already is one a rollback may name: in a trial it is the
+/// slot before, and the rollback ends the trial.
+fn may_go_back(booted: Slot, block: Result<&BootState, String>) -> Result<(), String> {
+    let other = booted.other();
+    let state = block?;
+    if state.slot_try == Some(other) {
+        return Err(format!("{}; once it has confirmed, a rollback brings slot {booted} back", staged(other, booted)));
+    }
+    if state.slot_active == other {
+        return Ok(());
+    }
+    match state.status_of(other) {
+        SlotStatus::Ok => Ok(()),
+        SlotStatus::Failed => Err(format!(
+            "slot {other} did not come up when it was tried, and as the default it would be started at every boot. {BY_HAND}"
+        )),
+        SlotStatus::Unknown | SlotStatus::Pending => Err(format!(
+            "no boot of slot {other} is on record as one that came up whole, and as the default it would be started at every boot, without the snapshot and the way back a trial has. /update apply writes a release into it and stages it as a trial. {BY_HAND}"
+        )),
+    }
 }
 
 /// `apply`: check, the preconditions, the write, the staging.
@@ -297,15 +358,36 @@ pub fn apply_command(
     };
     let url = checked.source.rootfs_url(&checked.manifest.rootfs.file);
     let _ = writeln!(out, "download: {} ({} MB) → slot {} ({})", checked.manifest.rootfs.file, mb(checked.manifest.rootfs.size), target.other, target.dev.display());
-    let mut body = match fetch::open(&client, &url) {
-        Ok(r) => r,
+    // The image's first block comes before anything is changed: a server
+    // that answers and then sends nothing costs the slot nothing.
+    let size = checked.manifest.rootfs.size;
+    let image = match fetch::open(&client, &url).and_then(|body| slot_io::begin(body, size)) {
+        Ok(image) => image,
         Err(e) => return Outcome::Refused(format!("download failed before anything was written: {e}")),
     };
-    let size = checked.manifest.rootfs.size;
+    let slot = match slot_io::open_alone(&target.dev) {
+        Ok(slot) => slot,
+        Err(e) => return Outcome::Refused(format!("refused: {e}; nothing was changed")),
+    };
+    // From the first byte on the slot holds nothing that boots: what GRUB's
+    // block says of it goes first, and the slot that runs is the default
+    // (the boot menu starts either by hand).
+    let other = target.other;
+    let mut default = target.booted;
+    let cleared = change_state(out, &target.esp, |st| {
+        default = st.slot_active;
+        st.before_writing(other);
+    });
+    if let Err(e) = cleared {
+        return Outcome::Refused(format!("refused: {e}; slot {other} is as it was"));
+    }
+    if default == other {
+        let _ = writeln!(out, "slot {}, which runs, is the default now: slot {other} was, and is written over", target.booted);
+    }
     let step = (size / 10).max(1);
     let mut next_mark = step;
     let total_mb = mb(size);
-    let written = slot_io::write_image(&mut body, &target.dev, size, &checked.manifest.rootfs.sha256, |done| {
+    let written = slot_io::write_image(image, slot, &checked.manifest.rootfs.sha256, |done| {
         if done >= next_mark {
             let _ = writeln!(out, "download: {}/{} MB", mb(done), total_mb);
             let _ = out.flush();
@@ -313,41 +395,33 @@ pub fn apply_command(
         }
     });
     if let Err(e) = written {
-        return Outcome::Failed(format!("{e}; GRUB will not boot slot {} (it is not staged)", target.other));
+        return Outcome::Failed(format!("{e}; slot {other} is not staged, and slot {} stays the default", target.booted));
     }
     let _ = writeln!(out, "verify: sha256 matches the signed manifest (streamed and read back)");
-    let other = target.other;
     if let Some(refusal) = unlock_refusal(
         crate::encrypt::this_machine_is_encrypted(),
         || slot_io::missing_files(other, &target.dev, &[crate::encrypt::UNLOCKS.to_string()]),
         other,
         &format!("{} {}", checked.manifest.version, checked.manifest.build_id),
     ) {
-        return Outcome::Refused(format!("{refusal}; it is written but not staged, and GRUB will not boot it"));
+        return Outcome::Failed(format!("{refusal}; it is written but not staged, and GRUB does not start it by itself"));
     }
     // A fresh staging for this one: its trial's snapshot is taken once for
     // it, whatever an earlier staging of the same release took.
     let staging = match embra_boot::state::new_staging() {
         Ok(staging) => staging,
-        Err(e) => return Outcome::Failed(format!("the image is in slot {other} and verified, but no staging could be drawn ({e}); GRUB will not boot it (it is not staged)")),
+        Err(e) => return Outcome::Failed(format!("the image is in slot {other} and verified, but no staging could be drawn ({e}); it is not staged, and GRUB does not start it by itself")),
     };
-    let staged = esp::with_env_mut(&target.esp, |env| {
-        let mut st = BootState::from_env(env);
-        st.stage(other, staging);
-        st.apply(env).map(|()| st)
-    });
-    match staged {
-        Ok(Ok(st)) => {
+    match change_state(out, &target.esp, |st| st.stage(other, staging)) {
+        Ok(st) => {
             let _ = writeln!(
                 out,
                 "staged: slot {other} holds {} ({}), pending with {} tries; slot {} stays the default until it confirms. Reboot to apply; GRUB falls back to slot {} if the new release does not come up",
                 checked.manifest.version, checked.manifest.build_id, st.tries_left, target.booted, target.booted
             );
-            put_state_on_record(out, &st);
             Outcome::Done
         }
-        Ok(Err(e)) => Outcome::Failed(format!("the image is in slot {other} and verified, but grubenv could not be written: {e}")),
-        Err(e) => Outcome::Failed(format!("the image is in slot {other} and verified, but the ESP could not be written: {e}")),
+        Err(e) => Outcome::Failed(format!("the image is in slot {other} and verified, but {e}")),
     }
 }
 
@@ -399,8 +473,11 @@ pub fn rollback_command(out: &mut impl Write) -> Outcome {
         Ok(None) => return Outcome::Refused(format!("refused: slot {other} holds no release to roll back to")),
         Err(e) => return Outcome::Refused(format!("refused: slot {other} could not be read: {e}")),
     };
-    if status.status_of(other) == Some(SlotStatus::Pending) || status.pending == Some(other) {
-        return Outcome::Refused(format!("refused: {}; once it has confirmed, a rollback brings slot {booted} back", staged_untried(other, booted)));
+    let Some(esp_dev) = partitions::find_partition_beside_root(slot::ESP_PARTITION) else {
+        return Outcome::Refused(format!("refused: no partition named {}", slot::ESP_PARTITION));
+    };
+    if let Err(e) = may_go_back(booted, state_on(&esp_dev).as_ref().map_err(String::clone)) {
+        return Outcome::Refused(format!("refused: {e}"));
     }
     if let Some(refusal) = unlock_refusal(
         crate::encrypt::this_machine_is_encrypted(),
@@ -410,32 +487,33 @@ pub fn rollback_command(out: &mut impl Write) -> Outcome {
     ) {
         return Outcome::Refused(refusal);
     }
-    let Some(esp_dev) = partitions::find_partition_beside_root(slot::ESP_PARTITION) else {
-        return Outcome::Refused(format!("refused: no partition named {}", slot::ESP_PARTITION));
-    };
-    match esp::with_env_mut(&esp_dev, |env| {
-        let mut st = BootState::from_env(env);
-        st.activate(other);
-        st.apply(env).map(|()| st)
-    }) {
-        Ok(Ok(st)) => {
+    match change_state(out, &esp_dev, |st| st.activate(other)) {
+        Ok(_) => {
             let _ = writeln!(out, "slot {other} ({} {}) is the default again; reboot to boot it", release.version, release.build_id);
-            put_state_on_record(out, &st);
             Outcome::Done
         }
-        Ok(Err(e)) => Outcome::Failed(format!("grubenv could not be written: {e}")),
-        Err(e) => Outcome::Failed(format!("the ESP could not be written: {e}")),
+        Err(e) => Outcome::Failed(e),
     }
 }
 
-/// The state just written to GRUB's block, in the running boot's status
-/// file: `/update status` says it, and an apply or a rollback later in the
-/// same boot checks against it (a rollback refuses a slot staged and not
-/// yet tried). A failure is said; what was written stays written.
-fn put_state_on_record(out: &mut impl Write, st: &BootState) {
-    if let Err(e) = embra_boot::status::record_state(st) {
+/// GRUB's block on `esp` changed by `change`, and the new state put into the
+/// running boot's status file: `/update status` says it. A status file that
+/// could not be brought up to date is said; what was written stays written.
+fn change_state(out: &mut impl Write, esp: &std::path::Path, change: impl FnOnce(&mut BootState)) -> Result<BootState, String> {
+    let written = esp::with_env_mut(esp, |env| {
+        let mut st = BootState::from_env(env);
+        change(&mut st);
+        st.apply(env).map(|()| st)
+    });
+    let st = match written {
+        Ok(Ok(st)) => st,
+        Ok(Err(e)) => return Err(format!("grubenv could not be written: {e}")),
+        Err(e) => return Err(format!("the ESP could not be written: {e}")),
+    };
+    if let Err(e) = embra_boot::status::record_state(&st) {
         let _ = writeln!(out, "note: the boot status could not be brought up to date ({e}): until the next boot, /update status shows the slots as this boot found them");
     }
+    Ok(st)
 }
 
 /// On a machine whose STATE and DATA are encrypted, a slot whose release
@@ -470,45 +548,164 @@ mod tests {
         // Both commands ask before the ESP is written: the rollback before it
         // activates the slot, the update before it stages the slot it wrote.
         let src = include_str!("update.rs");
-        for (start, write) in [("pub fn rollback_command(", "st.activate(other);"), ("pub fn apply_command(", "st.stage(other, staging);")] {
+        for (start, write) in [("pub fn rollback_command(", "st.activate(other)"), ("pub fn apply_command(", "st.stage(other, staging)")] {
             let body = &src[src.find(start).expect(start)..];
             let asked = body.find("unlock_refusal(").expect("asked");
             assert!(asked < body.find(write).expect(write), "{start}: asked before {write}");
         }
     }
 
-    /// A slot staged and not yet tried (in the boot that staged it, now that
-    /// the boot status says so, or in any later one) is written over by no
+    /// A slot GRUB still tries (in the boot that staged it, now that the
+    /// boot status says so, or in any later one) is written over by no
     /// apply and made the default by no rollback; each refusal names the
     /// way that works, and neither sends the operator to the other command.
     #[test]
     fn a_staged_slot_is_refused_with_the_way_that_works() {
         let status = BootStatus::parse("slot=a\ntrial=0\nconfirmed=not-needed\nactive=a\ntry=b\ntries_left=3\nslot_a_status=ok\nslot_b_status=pending\n");
         let refused = target(&status).err().expect("refused");
-        assert!(refused.starts_with("slot b is staged and not yet tried: a reboot tries it, and GRUB comes back to slot a if it does not come up"), "{refused}");
+        assert!(refused.starts_with("slot b is staged and not confirmed yet: a reboot tries it, and GRUB comes back to slot a if it does not come up"), "{refused}");
         assert!(!refused.contains("rollback") && !refused.contains("confirm this boot"), "{refused}");
         let src = include_str!("update.rs");
         let rollback = &src[src.find("pub fn rollback_command(").unwrap()..];
-        assert!(rollback[..rollback.find("\n}\n").unwrap()].contains("staged_untried(other, booted)"), "the rollback says the same");
+        assert!(rollback[..rollback.find("\n}\n").unwrap()].contains("may_go_back(booted, "), "the rollback says the same");
         assert!(!src.contains(&["or apply", " again"].concat()), "no refusal sends the operator to the other command");
     }
 
-    /// Both writes of GRUB's block in a running boot put the new state on
-    /// record after the write (`embra_boot::status::record_state`):
-    /// `/update status` says it, and a rollback in the boot that staged a
-    /// slot finds that slot staged and refuses it.
+    /// GRUB's own block says whether a slot is staged, and nothing is
+    /// written over a slot while the block cannot be read: the boot status
+    /// is a copy, and has no A/B line at all in a boot that could not read
+    /// it. A mark without a try is what a staging left that was taken back
+    /// at the boot menu: an update may be written over that slot.
     #[test]
-    fn both_writes_of_the_block_put_the_new_state_on_record() {
-        let src = include_str!("update.rs");
-        for (start, write) in [("pub fn rollback_command(", "st.activate(other);"), ("pub fn apply_command(", "st.stage(other, staging);")] {
-            let body = &src[src.find(start).expect(start)..];
-            let body = &body[..body.find("\n}\n").expect("the function's end")];
-            let wrote = body.find(write).expect(write);
-            let recorded = body.find("put_state_on_record(out, &st);").unwrap_or_else(|| panic!("{start}: puts the state on record"));
-            assert!(wrote < recorded, "{start}: on record after {write}");
+    fn grubs_own_block_says_whether_a_slot_is_staged_and_an_unread_one_refuses() {
+        let mut state = BootState::default();
+        assert_eq!(may_write(Slot::A, false, Ok(&state)), Ok(()));
+        let unread = "grubenv on /dev/vda1 could not be read: Input/output error".to_string();
+        let refused = may_write(Slot::A, false, Err(unread.clone())).expect_err("the block was not read");
+        assert!(refused.contains(&unread) && refused.contains("slot b"), "{refused}");
+        assert!(may_go_back(Slot::A, Err(unread.clone())).is_err_and(|r| r.contains(&unread)), "a rollback writes that block");
+
+        state.stage(Slot::B, "0123456789abcdef".into());
+        let staged = "slot b is staged and not confirmed yet: a reboot tries it, and GRUB comes back to slot a if it does not come up";
+        assert!(may_write(Slot::A, false, Ok(&state)).is_err_and(|r| r.starts_with(staged)));
+        assert!(may_go_back(Slot::A, Ok(&state)).is_err_and(|r| r.starts_with(staged)));
+        // The staged slot started by hand, without its trial.
+        assert!(may_write(Slot::B, false, Ok(&state)).is_err_and(|r| r.contains("is a trial of a staged slot")));
+
+        // Taken back at the menu of a release that left the mark.
+        state.slot_try = None;
+        assert_eq!(state.status_of(Slot::B), SlotStatus::Pending);
+        assert_eq!(may_write(Slot::A, false, Ok(&state)), Ok(()));
+    }
+
+    /// A rollback returns to a release that came up whole once, and to no
+    /// other: as the default a slot is started at every boot, without a
+    /// snapshot, a try that is counted or a way back. Each of these leaves a
+    /// release in the slot that no boot was confirmed of: its staging taken
+    /// back at the boot menu (which clears the mark, or left it, in a menu
+    /// from before), its trial rolled back before every service was healthy,
+    /// the failed mark cleared at the menu, a power cut between the image and
+    /// its staging.
+    #[test]
+    fn a_rollback_returns_to_a_release_that_came_up_whole_once_and_to_no_other() {
+        let staged = {
+            let mut state = BootState::default();
+            state.set_status(Slot::A, SlotStatus::Ok);
+            state.stage(Slot::B, "0123456789abcdef".into());
+            state
+        };
+        let taken_back = |mark| BootState { slot_try: None, tries_left: 0, slot_b_status: mark, ..staged.clone() };
+        let mut rolled_back = staged.clone();
+        rolled_back.activate(Slot::A);
+        let mut never_staged = staged.clone();
+        never_staged.before_writing(Slot::B);
+        for (what, state) in [
+            ("taken back at the menu", taken_back(SlotStatus::Unknown)),
+            ("taken back at a menu that left the mark", taken_back(SlotStatus::Pending)),
+            ("its trial rolled back", rolled_back),
+            ("written and never staged", never_staged),
+        ] {
+            let refused = may_go_back(Slot::A, Ok(&state)).expect_err(what);
+            assert!(refused.starts_with("no boot of slot b is on record as one that came up whole") && refused.contains("/update apply") && refused.ends_with(BY_HAND), "{what}: {refused}");
         }
-        let helper = &src[src.find("fn put_state_on_record(").expect("the helper")..];
-        assert!(helper[..helper.find("\n}\n").unwrap()].contains("embra_boot::status::record_state(st)"));
+        // It came up whole once, as a trial or started by hand.
+        let mut confirmed = staged.clone();
+        assert!(confirmed.confirm(Slot::B));
+        assert_eq!(may_go_back(Slot::B, Ok(&confirmed)), Ok(()));
+        confirmed.activate(Slot::A);
+        assert_eq!(may_go_back(Slot::A, Ok(&confirmed)), Ok(()), "and forward again");
+        // The slot that is the default already: a trial is taken back
+        // whatever the mark of the slot before it says.
+        let trial = BootState { slot_a_status: SlotStatus::Unknown, ..staged };
+        assert_eq!(may_go_back(Slot::B, Ok(&trial)), Ok(()));
+    }
+
+    /// A trial that an operator rolled back does not confirm any more: what
+    /// is asked for is the reboot, and no wait.
+    #[test]
+    fn a_trial_that_was_rolled_back_is_told_to_reboot() {
+        let mut state = BootState::default();
+        state.stage(Slot::B, "0123456789abcdef".into());
+        assert!(may_write(Slot::B, true, Ok(&state)).is_err_and(|r| r.contains("let it confirm")));
+        state.activate(Slot::A);
+        let refused = may_write(Slot::B, true, Ok(&state)).expect_err("the trial is over");
+        assert!(refused.contains("rolled back") && refused.contains("reboot") && !refused.contains("let it confirm"), "{refused}");
+        // The boot status refuses for the staging it has on record alone; whether the trial goes on, the block says.
+        let on_record = |ends: &str| BootStatus::parse(&format!("slot=b\ntrial=1\nactive=a\n{ends}"));
+        assert!(target(&on_record("confirmed=pending\ntry=b\ntries_left=2\n")).is_err_and(|r| r.contains("let it confirm")));
+        assert!(target(&on_record("confirmed=rolled-back\ntry=-\ntries_left=0\n")).is_err_and(|r| !r.contains("let it confirm")));
+    }
+
+    /// The slot a trial failed in is not made the default by a rollback:
+    /// GRUB would start it by itself, without a try and without a way back.
+    /// The refusal names the two entries of the boot menu that start it.
+    #[test]
+    fn a_rollback_to_a_slot_whose_trial_failed_is_refused() {
+        let mut state = BootState::default();
+        state.set_status(Slot::B, SlotStatus::Failed);
+        let refused = may_go_back(Slot::A, Ok(&state)).expect_err("refused");
+        assert!(refused.contains("slot b") && refused.contains("did not come up") && refused.ends_with(BY_HAND), "{refused}");
+        assert_eq!(may_write(Slot::A, false, Ok(&state)), Ok(()), "an update may be written over it");
+    }
+
+    /// What GRUB's block says of a slot goes before the slot's first byte
+    /// does, and only once there is an image to write and the partition is
+    /// held: one that something else has open (a look at the slots mounts
+    /// it) keeps its release, and the mark that says it came up. From the
+    /// first byte on no failure is told as a refusal, which says that nothing
+    /// changed.
+    #[test]
+    fn the_marks_go_before_the_first_byte_and_a_failure_after_it_is_no_refusal() {
+        let src = include_str!("update.rs");
+        let apply = &src[src.find("pub fn apply_command(").unwrap()..];
+        let apply = &apply[..apply.find("\n}\n").unwrap()];
+        let at = |what: &str| apply.find(what).unwrap_or_else(|| panic!("{what} in the apply"));
+        let steps = ["fetch::open(", "slot_io::begin(", "slot_io::open_alone(&target.dev)", "st.before_writing(other)", "slot_io::write_image("].map(at);
+        assert!(steps.is_sorted(), "{steps:?}");
+        assert!(!apply[at("slot_io::write_image(")..].contains("Outcome::Refused"), "refused after the slot was written over");
+        // Alone: the kernel refuses a second writer, and a mounted slot. (A
+        // test's partition is a file, for which the flag means nothing.)
+        let slot = include_str!("slot.rs");
+        let open = &slot[slot.find("pub fn open_alone(").unwrap()..];
+        assert!(open[..open.find("\n}\n").unwrap()].contains(".custom_flags(libc::O_EXCL)"));
+    }
+
+    /// Every write the updater makes to GRUB's block in a running boot goes
+    /// through one function, which puts the new state on record after it
+    /// (`embra_boot::status::record_state`): `/update status` says it, and a
+    /// check in the boot that staged a slot finds that slot staged.
+    #[test]
+    fn every_write_of_the_block_puts_the_new_state_on_record() {
+        let src = include_str!("update.rs");
+        let src = &src[..src.find("#[cfg(test)]").unwrap()];
+        let writer = &src[src.find("fn change_state(").expect("the writer")..];
+        let writer = &writer[..writer.find("\n}\n").unwrap()];
+        assert_eq!((src.matches("esp::with_env_mut(").count(), writer.matches("esp::with_env_mut(").count()), (1, 1));
+        assert!(writer.find("esp::with_env_mut(") < writer.find("embra_boot::status::record_state(&st)"), "{writer}");
+        for (start, writes) in [("pub fn rollback_command(", 1), ("pub fn apply_command(", 2)] {
+            let body = &src[src.find(start).expect(start)..];
+            assert_eq!(body[..body.find("\n}\n").unwrap()].matches("change_state(out, ").count(), writes, "{start}");
+        }
     }
 
     fn checked(running: (&str, &str), published: (&str, &str), base: &str) -> Checked {

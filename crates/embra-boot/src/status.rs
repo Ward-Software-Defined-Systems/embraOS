@@ -1,13 +1,14 @@
-//! The boot status embrad publishes at `/run/embra/boot-status` and every
-//! other reader takes the A/B state from (embra-update, the brain's
-//! `system_status`): the brain and the updater never mount the ESP to read.
-//! Its A/B lines say what GRUB's block holds now: embrad writes them from
-//! the block at boot and when it confirms a trial, and the updater rewrites
-//! them ([`record_state`]) when it changes the block in a running boot (a
-//! slot staged, or the other slot made the default); the boot's own lines
-//! (the slot booted, the trial, the mode, the confirmation, the release)
-//! stay as embrad wrote them. Read stale, the file would let a rollback
-//! make the slot an apply staged in the same boot the default, untried.
+//! The boot status embrad publishes at `/run/embra/boot-status`, where the
+//! status surfaces take the A/B state from (`embra-update status`, the
+//! brain's `system_status`): the brain never mounts the ESP, and the updater
+//! reads GRUB's block itself before it writes over a slot or makes one the
+//! default. Its A/B lines say what the block holds now: embrad writes them
+//! from the block once every service is healthy, with what it wrote into
+//! the block then (a trial confirmed, a slot marked), and the updater
+//! rewrites them ([`record_state`]) when it changes the block in a running
+//! boot (a slot about to be written over, a slot staged, the other slot made
+//! the default); the boot's own lines (the slot booted, the trial, the mode,
+//! the confirmation, the release) stay as embrad wrote them.
 //!
 //! Beside it, what became of a snapshot a session scheduled for this boot
 //! when it did not complete ([`FailedSnapshot`]). `/backup create` leaves a
@@ -80,9 +81,8 @@ pub fn write_whole(path: &Path, text: &str) -> io::Result<()> {
 
 /// The A/B state the updater has just written to GRUB's block, put into the
 /// status file of the running boot (`path`): what `/update status`,
-/// `/status` and `system_status` read, and what an apply and a rollback
-/// check before they write. `Ok(false)` when there is no status file (a
-/// host that is not embraOS): nothing is written.
+/// `/status` and `system_status` read. `Ok(false)` when there is no status
+/// file (a host that is not embraOS): nothing is written.
 pub fn record_state_in(path: &Path, st: &BootState) -> io::Result<bool> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,

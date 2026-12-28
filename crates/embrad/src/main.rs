@@ -21,7 +21,8 @@
 //!    GPU modules' loads are waited for, 30 seconds at most, and NVIDIA's
 //!    device nodes made, before the display console looks for a card
 //! 6. Verify soul (HALT on failure)
-//! 7. Confirm a trial boot on the ESP, publish the boot status
+//! 7. Confirm a trial boot, or mark a slot that was started by hand, on the
+//!    ESP; publish the boot status
 //! 8. Enter reconciliation loop
 //!
 //! PID 1 never exits. A fatal boot error and a panic both end in
@@ -361,7 +362,8 @@ async fn run(cmdline: &Cmdline, mode: BootMode, built: Option<i64>) -> Result<St
     })?;
 
     // Step 7: every service is healthy. A trial boot is confirmed on the
-    // ESP now; every boot publishes its status.
+    // ESP now, and a slot without the mark of one that came up whole gets
+    // it; every boot publishes its status.
     let confirmed = boot::after_services_healthy(cmdline, mode);
     // The ESP's boot menu follows the default slot: the updater puts this
     // slot's own there when this boot is of the default slot (an update's

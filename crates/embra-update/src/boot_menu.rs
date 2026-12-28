@@ -33,7 +33,7 @@ use crate::console::Operator;
 /// Whether this boot's slot is the one whose menu the ESP is to carry: the
 /// slot GRUB starts by default, in a boot that needed no confirmation or got
 /// it. A slot started once from the menu's Diagnostics, and a trial that was
-/// not confirmed, leave the ESP as it is.
+/// not confirmed, leave the menu on the ESP as it is.
 pub fn due(status: &BootStatus) -> Option<Slot> {
     let booted = status.slot?;
     let settled = matches!(status.confirmed.as_str(), "yes" | "not-needed");
@@ -147,11 +147,12 @@ pub fn replace_menu(root: &Path, menu: &[u8]) -> Result<(), String> {
     }
 }
 
-/// The command. Silent, and `Nothing`, on every boot that leaves the ESP as
-/// it is: the menu there is this release's, the boot is not of the default
-/// slot, the release carries no menu, there is no ESP. A line and `Done`
-/// when the menu was replaced; `Refused` with the reason when a slot lacks a
-/// file the menu reads; `Failed` when a read or the write failed.
+/// The command. Silent, and `Nothing`, where the ESP's menu is to stay: it
+/// is this release's, the boot is not of the default slot, the release
+/// carries no menu, there is no ESP. Without a boot status the `Nothing`
+/// says so. A line and `Done` when the menu was replaced; `Refused` with
+/// the reason when a slot lacks a file the menu reads; `Failed` when a read
+/// or the write failed.
 pub fn boot_menu_command(op: &mut Operator) -> Outcome {
     let Some(status) = BootStatus::read() else {
         return Outcome::Nothing("no boot status (/run/embra/boot-status); is this embraOS, booted through GRUB?".into());

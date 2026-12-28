@@ -12,9 +12,13 @@
 #   tries_left     0..3    boots left for slot_try before it is marked failed
 #   slot_a_status, slot_b_status   ""|ok|pending|failed
 #   menu_timeout   seconds
-# GRUB has no arithmetic: tries_left is a 3-2-1-0 ladder. embrad confirms a
-# trial boot (embra.trial=1 on the kernel line) once every service is
-# healthy: slot_active=<slot>, slot_try="", tries_left=0, status ok.
+# GRUB has no arithmetic: tries_left is a 3-2-1-0 ladder. A try is spent by
+# the entry that starts the staged slot, and by nothing else: this file is
+# read each time the menu opens, whichever entry is started then, and again
+# after an entry under Diagnostics changed the state. embrad confirms a trial
+# boot (embra.trial=1 on the kernel line) once every service is healthy:
+# slot_active=<slot>, slot_try="", tries_left=0, status ok. It sets status ok
+# as well for a slot that was started by hand and came up whole.
 
 set timeout_style=menu
 set slot_active=a
@@ -71,30 +75,6 @@ for word in $oem_string; do
     fi
 done
 
-# A/B: a staged slot is booted while it has tries left; at zero it is marked
-# failed and the active slot boots.
-set boot_slot="$slot_active"
-if [ -n "$slot_try" ]; then
-    if [ "$tries_left" = "0" ]; then
-        if [ "$slot_try" = "a" ]; then set slot_a_status=failed; fi
-        if [ "$slot_try" = "b" ]; then set slot_b_status=failed; fi
-        set slot_try=
-        save_env slot_try slot_a_status slot_b_status
-    else
-        if [ "$tries_left" = "3" ]; then
-            set tries_left=2
-        elif [ "$tries_left" = "2" ]; then
-            set tries_left=1
-        else
-            set tries_left=0
-        fi
-        save_env tries_left
-        set boot_slot="$slot_try"
-        if [ "$boot_slot" = "a" ]; then set trial_a="embra.trial=1"; fi
-        if [ "$boot_slot" = "b" ]; then set trial_b="embra.trial=1"; fi
-    fi
-fi
-
 # Each slot's version from the file its build wrote
 # (/boot/embraos-slot.cfg: `set slot_version="..."`). A slot without it is
 # empty: slot_<x>_present stays 0 and the slot gets no entry, whatever its
@@ -113,6 +93,27 @@ if [ -f "${slot_b_dev}/boot/embraos-slot.cfg" ]; then
     source "${slot_b_dev}/boot/embraos-slot.cfg"
     if [ -n "$slot_version" ]; then set slot_b_title="$slot_version"; set slot_b_present=1; fi
 fi
+
+# A/B: a staged slot is booted while it has tries left; at zero, or when it
+# holds no release, it is marked failed and the active slot boots.
+set boot_slot="$slot_active"
+if [ -n "$slot_try" ]; then
+    set try_over=0
+    if [ "$tries_left" = "0" ]; then set try_over=1; fi
+    if [ "$slot_try" = "a" -a "$slot_a_present" = "0" ]; then set try_over=1; fi
+    if [ "$slot_try" = "b" -a "$slot_b_present" = "0" ]; then set try_over=1; fi
+    if [ "$try_over" = "1" ]; then
+        if [ "$slot_try" = "a" ]; then set slot_a_status=failed; fi
+        if [ "$slot_try" = "b" ]; then set slot_b_status=failed; fi
+        set slot_try=
+        save_env slot_try slot_a_status slot_b_status
+    else
+        set boot_slot="$slot_try"
+        if [ "$boot_slot" = "a" ]; then set trial_a="embra.trial=1"; fi
+        if [ "$boot_slot" = "b" ]; then set trial_b="embra.trial=1"; fi
+    fi
+fi
+
 if [ "$slot_a_status" = "failed" ]; then set slot_a_title="${slot_a_title} [failed]"; fi
 if [ "$slot_b_status" = "failed" ]; then set slot_b_title="${slot_b_title} [failed]"; fi
 if [ "$slot_a_status" = "pending" ]; then set slot_a_title="${slot_a_title} [pending]"; fi
@@ -149,6 +150,32 @@ function boot_slot {
     initrd "$2/boot/ucode.cpio" "$2/boot/firmware.cpio.gz" "$2/boot/initramfs.cpio.gz"
 }
 
+# One try of the staged slot, spent before the slot is started: a start that
+# hangs is counted.
+function spend_try {
+    if [ "$tries_left" = "3" ]; then
+        set tries_left=2
+    elif [ "$tries_left" = "2" ]; then
+        set tries_left=1
+    else
+        set tries_left=0
+    fi
+    save_env tries_left
+}
+
+# $1 is the default from now on, and nothing is staged: a slot whose staging
+# is taken back this way keeps no mark of it. The entry that calls it has this
+# file read again, and not the function: the file defines the function, which
+# GRUB refuses while it runs.
+function make_default {
+    set slot_active="$1"
+    set slot_try=
+    set tries_left=0
+    if [ "$slot_a_status" = "pending" ]; then set slot_a_status=; fi
+    if [ "$slot_b_status" = "pending" ]; then set slot_b_status=; fi
+    save_env slot_active slot_try tries_left slot_a_status slot_b_status
+}
+
 # A submenu opens a new environment context that holds the exported
 # variables alone (GRUB's grub_env_context_open copies nothing else), so an
 # entry inside one reads an unexported variable as empty: boot_slot would
@@ -171,12 +198,14 @@ set timeout="$menu_timeout"
 if [ "$slot_a_present" = "1" ]; then
     menuentry "embraOS ${slot_a_title} - slot A" --id slot_a {
         shift
+        if [ -n "$trial_a" ]; then spend_try; fi
         boot_slot a "$slot_a_dev" "$trial_a $*"
     }
 fi
 if [ "$slot_b_present" = "1" ]; then
     menuentry "embraOS ${slot_b_title} - slot B" --id slot_b {
         shift
+        if [ -n "$trial_b" ]; then spend_try; fi
         boot_slot b "$slot_b_dev" "$trial_b $*"
     }
 fi
@@ -202,12 +231,12 @@ submenu "Diagnostics" --id diagnostics {
         shift
         boot_slot "$slot_active" "$active_dev" "embra.loginreset=1 $*"
     }
-    if [ "$slot_a_present" = "1" ]; then
+    # A staged slot is started by its own entry in the menu above, as a trial:
+    # started from here it would run without its snapshot, on data that no
+    # copy was taken of.
+    if [ "$slot_a_present" = "1" -a "$slot_try" != "a" ]; then
         menuentry "Make slot A the default" {
-            set slot_active=a
-            set slot_try=
-            set tries_left=0
-            save_env slot_active slot_try tries_left
+            make_default a
             configfile "$prefix/grub.cfg"
         }
         menuentry "Boot slot A once (the default stays)" {
@@ -215,12 +244,9 @@ submenu "Diagnostics" --id diagnostics {
             boot_slot a "$slot_a_dev" "$*"
         }
     fi
-    if [ "$slot_b_present" = "1" ]; then
+    if [ "$slot_b_present" = "1" -a "$slot_try" != "b" ]; then
         menuentry "Make slot B the default" {
-            set slot_active=b
-            set slot_try=
-            set tries_left=0
-            save_env slot_active slot_try tries_left
+            make_default b
             configfile "$prefix/grub.cfg"
         }
         menuentry "Boot slot B once (the default stays)" {

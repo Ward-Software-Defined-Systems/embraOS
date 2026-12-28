@@ -60,6 +60,10 @@ pub trait Steps {
     fn zap(&mut self, disk: &str) -> Result<(), String>;
     fn partition(&mut self, disk: &str) -> Result<(), String>;
     fn format_esp(&mut self, part: &str) -> Result<(), String>;
+    /// An upgrade: the medium's rootfs, its first block read, and `part`
+    /// opened for the `write_rootfs` that follows, `part` by the installer
+    /// alone, before anything on the disk changes.
+    fn hold_rootfs(&mut self, part: &str) -> Result<(), String>;
     /// The medium's rootfs into `part`, verified; `name` is the partition's
     /// GPT name, for the lines that say how far it is.
     fn write_rootfs(&mut self, part: &str, name: &str, op: &mut Operator) -> Result<(), String>;
@@ -75,6 +79,9 @@ pub trait Steps {
     /// An upgrade: the ESP's loader and `grub.cfg` replaced with the
     /// medium's; `grubenv` stays.
     fn refresh_boot_files(&mut self, part: &str) -> Result<(), String>;
+    /// An upgrade: what the ESP's `grubenv` says of `slot` cleared, and the
+    /// other slot the default, before `slot` is written over.
+    fn clear_marks(&mut self, esp_part: &str, slot: Slot) -> Result<(), String>;
     /// An upgrade: `slot` staged in the ESP's `grubenv`; the line that says so.
     fn stage(&mut self, esp_part: &str, slot: Slot) -> Result<String, String>;
     /// An upgrade: the slot, the boot state and the boot files, read back.
@@ -141,10 +148,11 @@ fn slot_partition_number(slot: Slot) -> u32 {
     index(slot) as u32 + 2
 }
 
-/// The upgrade's phases on `disk`: the medium's rootfs into `target`'s
-/// partition, the boot files, the staging, the read-back. Nothing touches
-/// the partition table, STATE or DATA. `Err` names the phase, its reason and
-/// what the disk boots now.
+/// The upgrade's phases on `disk`: `target`'s partition and the medium's
+/// image taken hold of, what GRUB's block says of the slot cleared, the
+/// image into the partition, the boot files, the staging, the read-back.
+/// Nothing touches the partition table, STATE or DATA. `Err` names the
+/// phase and its reason and, up to the staging, what the slot is left as.
 pub fn run_upgrade_phases(steps: &mut dyn Steps, disk: &str, target: Slot, op: &mut Operator) -> Result<String, String> {
     let active = target.other();
     let dev = |n: u32| format!("/dev/{}", layout::partition_dev(disk, n));
@@ -152,6 +160,8 @@ pub fn run_upgrade_phases(steps: &mut dyn Steps, disk: &str, target: Slot, op: &
     let rootfs = dev(slot_partition_number(target));
     let name = target.partition_name();
     let (t, a) = (up(target), up(active));
+    steps.hold_rootfs(&rootfs).map_err(|e| format!("{name}: {e}; nothing was changed"))?;
+    steps.clear_marks(&esp, target).map_err(|e| format!("grubenv: {e}; slot {t} is as it was"))?;
     op.line(&format!("{name}: the medium's rootfs → {rootfs}"));
     steps
         .write_rootfs(&rootfs, name, op)
@@ -475,7 +485,7 @@ pub fn offer(inst: &Installed, m: &InstallManifest, allow_downgrade: bool) -> Re
         && staged.build_id == m.build_id
     {
         return Err(format!(
-            "slot {} already holds this build ({}, {}), staged and not booted yet",
+            "slot {} already holds this build ({}, {}), staged and not confirmed yet",
             up(target),
             staged.version,
             staged.build_id
@@ -826,7 +836,7 @@ pub fn install_command(media: &Path, wanted: Wanted<'_>, force: bool, op: &mut O
         Ok(p) => p,
         Err(o) => return o,
     };
-    let mut real = Real { media: media.to_path_buf(), manifest: manifest.clone(), disk_bytes: disk.bytes };
+    let mut real = Real { media: media.to_path_buf(), manifest: manifest.clone(), disk_bytes: disk.bytes, held: None };
     match plan {
         Plan::Clean => {
             let secret = match encryption_choice(wanted, op) {
@@ -865,6 +875,19 @@ struct Real {
     media: PathBuf,
     manifest: InstallManifest,
     disk_bytes: u64,
+    /// What `hold_rootfs` opened and `write_rootfs` takes.
+    held: Option<(crate::slot::Begun<std::fs::File>, crate::slot::Alone)>,
+}
+
+impl Real {
+    /// The medium's rootfs with its first block read, and `part` opened for
+    /// writing by this process alone.
+    fn open_rootfs(&self, part: &str) -> Result<(crate::slot::Begun<std::fs::File>, crate::slot::Alone), String> {
+        let path = self.media.join(&self.manifest.rootfs);
+        let body = std::fs::File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let image = crate::slot::begin(body, self.manifest.rootfs_size).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok((image, crate::slot::open_alone(Path::new(part))?))
+    }
 }
 
 fn tool(candidates: &[&str]) -> Result<PathBuf, String> {
@@ -971,12 +994,19 @@ impl Steps for Real {
         run(&mkfs, &["-F".into(), "16".into(), "-n".into(), "ESP".into(), part.to_string()])
     }
 
+    fn hold_rootfs(&mut self, part: &str) -> Result<(), String> {
+        self.held = Some(self.open_rootfs(part)?);
+        Ok(())
+    }
+
     fn write_rootfs(&mut self, part: &str, name: &str, op: &mut Operator) -> Result<(), String> {
-        let path = self.media.join(&self.manifest.rootfs);
-        let mut body = std::fs::File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let (image, slot) = match self.held.take() {
+            Some(held) => held,
+            None => self.open_rootfs(part)?,
+        };
         let total = self.manifest.rootfs_size;
         let mut last_tenth = 0u64;
-        crate::slot::write_image(&mut body, Path::new(part), total, &self.manifest.rootfs_sha256, |done| {
+        crate::slot::write_image(image, slot, &self.manifest.rootfs_sha256, |done| {
             let tenth = (done * 10).checked_div(total).unwrap_or(10);
             if tenth > last_tenth {
                 last_tenth = tenth;
@@ -1120,6 +1150,19 @@ impl Steps for Real {
         result
     }
 
+    fn clear_marks(&mut self, esp_part: &str, slot: Slot) -> Result<(), String> {
+        let cleared = esp::with_env_mut(Path::new(esp_part), |env| {
+            let mut state = BootState::from_env(env);
+            state.before_writing(slot);
+            state.apply(env)
+        });
+        match cleared {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(e) => Err(format!("{esp_part}: {e}")),
+        }
+    }
+
     /// The slot staged as an OS update stages one (`BootState::stage`, the
     /// block rewritten in place, a fresh staging for its trial's snapshot):
     /// GRUB tries it at the next boots and keeps the default until embrad
@@ -1227,6 +1270,7 @@ mod tests {
         fn zap(&mut self, _d: &str) -> Result<(), String> { self.step("zap") }
         fn partition(&mut self, _d: &str) -> Result<(), String> { self.step("partition") }
         fn format_esp(&mut self, _p: &str) -> Result<(), String> { self.step("esp") }
+        fn hold_rootfs(&mut self, _p: &str) -> Result<(), String> { self.step("hold") }
         fn write_rootfs(&mut self, _p: &str, _name: &str, _op: &mut Operator) -> Result<(), String> { self.step("rootfs") }
         fn format_ext4(&mut self, p: &str, label: &str) -> Result<(), String> {
             let on = if p.starts_with("/dev/mapper/") { " on the mapping" } else { "" };
@@ -1240,6 +1284,7 @@ mod tests {
             self.step(if encrypted { "verify with the headers" } else { "verify" }).map(|_| format!("{d} verified"))
         }
         fn refresh_boot_files(&mut self, _p: &str) -> Result<(), String> { self.step("refresh") }
+        fn clear_marks(&mut self, _e: &str, _slot: Slot) -> Result<(), String> { self.step("clear-marks") }
         fn stage(&mut self, _e: &str, slot: Slot) -> Result<String, String> { self.step("stage").map(|_| format!("slot {} is pending", up(slot))) }
         fn verify_upgrade(&mut self, slot: Slot, _r: &str, _e: &str) -> Result<String, String> { self.step("verify-upgrade").map(|_| format!("slot {} verified", up(slot))) }
     }
@@ -1606,7 +1651,7 @@ mod tests {
         let mut rec = Recording { phases: vec![], fail_at: None };
         let mut op = Operator::scripted(&[]);
         assert_eq!(run_upgrade_phases(&mut rec, "vda", Slot::B, &mut op).unwrap(), "slot B verified");
-        assert_eq!(rec.phases, ["rootfs", "refresh", "stage", "verify-upgrade"], "no table, no format: the partitions, STATE and DATA stay");
+        assert_eq!(rec.phases, ["hold", "clear-marks", "rootfs", "refresh", "stage", "verify-upgrade"], "no table, no format: the partitions, STATE and DATA stay");
         let text = op.transcript();
         assert!(text.contains("rootfs_b: the medium's rootfs → /dev/vda3"), "{text}");
         assert!(text.contains("→ /dev/vda1; grubenv stays") && text.contains("staged: slot B is pending"), "{text}");
@@ -1618,9 +1663,11 @@ mod tests {
 
         // Each failure stops the run and says what the disk boots now.
         for (fail_at, ran, says) in [
-            ("rootfs", &["rootfs"][..], "slot B is not staged and the disk boots slot A as before"),
-            ("refresh", &["rootfs", "refresh"], "slot B is written and verified but not staged"),
-            ("stage", &["rootfs", "refresh", "stage"], "the disk boots slot A as before"),
+            ("hold", &["hold"][..], "nothing was changed"),
+            ("clear-marks", &["hold", "clear-marks"], "slot B is as it was"),
+            ("rootfs", &["hold", "clear-marks", "rootfs"], "slot B is not staged and the disk boots slot A as before"),
+            ("refresh", &["hold", "clear-marks", "rootfs", "refresh"], "slot B is written and verified but not staged"),
+            ("stage", &["hold", "clear-marks", "rootfs", "refresh", "stage"], "the disk boots slot A as before"),
         ] {
             let mut rec = Recording { phases: vec![], fail_at: Some(fail_at) };
             let err = run_upgrade_phases(&mut rec, "vda", Slot::B, &mut Operator::scripted(&[])).unwrap_err();
@@ -1721,7 +1768,8 @@ mod tests {
         // release from before it: the upgrade writes slot A.
         let mut inst = installed(release("0.22.0", "older00000"));
         inst.releases[1] = Some(release("0.23.0", "old0000000"));
-        inst.state.confirm(Slot::B);
+        inst.state.stage(Slot::B, "0123456789abcdef".into());
+        assert!(inst.state.confirm(Slot::B));
         let (out, text) = planned(&found(inst.clone()), interactive(), &["u", "y"]);
         assert_eq!(out, Ok(Plan::Upgrade { target: Slot::A }));
         assert!(text.contains("slot A holds 0.22.0 (build older00000, fjall); slot B holds 0.23.0 (build old0000000, fjall), the default."), "{text}");
@@ -1792,7 +1840,7 @@ mod tests {
         again.releases[1] = Some(release("0.23.1", "new0000000"));
         again.state.stage(Slot::B, "0123456789abcdef".into());
         let why = refused(again.clone(), &medium(), false);
-        assert!(why.contains("slot B already holds this build (0.23.1, new0000000), staged and not booted yet"), "{why}");
+        assert!(why.contains("slot B already holds this build (0.23.1, new0000000), staged and not confirmed yet"), "{why}");
         // Once that trial has failed, or after a rollback, the slot is no longer staged and the upgrade is offered again.
         again.state.slot_try = None;
         again.state.set_status(Slot::B, SlotStatus::Failed);

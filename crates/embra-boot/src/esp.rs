@@ -1,6 +1,7 @@
 //! The EFI System Partition, mounted only while its environment block is
-//! read or written, or its boot menu is: embrad confirms a trial boot
-//! there, embra-update stages a slot and rolls back there, and puts the
+//! read or written, or its boot menu is: embrad confirms a trial boot there
+//! and marks a slot that was started by hand and came up whole, embra-update
+//! clears a slot's marks, stages a slot and rolls back there, and puts the
 //! default slot's menu there. One helper, one lock (`flock` on a file under
 //! `/run`), so the writers never interleave, and the partition is unmounted
 //! the rest of the time.

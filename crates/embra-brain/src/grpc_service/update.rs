@@ -32,15 +32,16 @@ pub(super) fn pid_one_is_embrad(comm: Option<&str>) -> bool {
     comm.map(str::trim) == Some("embrad")
 }
 
-/// Pure: the argument, the text of `/proc/1/comm`, and what a session
-/// scheduled for the next boot (named, since the reboot runs it).
-pub(super) fn reboot_decision(args: &str, pid_one_comm: Option<&str>, scheduled: Option<&str>) -> RebootDecision {
+/// Pure: the argument, the text of `/proc/1/comm`, what a session scheduled
+/// for the next boot (named, since the reboot runs it), and whether an
+/// update is being staged.
+pub(super) fn reboot_decision(args: &str, pid_one_comm: Option<&str>, scheduled: Option<&str>, staging: bool) -> RebootDecision {
     if !pid_one_is_embrad(pid_one_comm) {
         return RebootDecision::Refused(
             "Not running on embraOS: PID 1 is not embrad, so there is nothing to reboot from here.".to_string(),
         );
     }
-    if update_running() {
+    if staging {
         return RebootDecision::Refused("An update is being staged; /update status shows it. Reboot once it says staged.".to_string());
     }
     let job = scheduled.map(|j| format!(" The next boot first runs {j}.")).unwrap_or_default();
@@ -74,7 +75,7 @@ pub(super) async fn handle_reboot_command(args: &str, tx: &mpsc::Sender<Result<C
     };
     let comm = std::fs::read_to_string(PID_ONE_COMM).ok();
     let scheduled = scheduled_job().map(|j| j.describe());
-    match reboot_decision(args, comm.as_deref(), scheduled.as_deref()) {
+    match reboot_decision(args, comm.as_deref(), scheduled.as_deref(), update_running()) {
         RebootDecision::Refused(msg) => send(msg, SystemMessageType::Error).await,
         RebootDecision::Explain(msg) => send(msg, SystemMessageType::Info).await,
         RebootDecision::Reboot => {
@@ -122,18 +123,29 @@ mod tests {
 
     #[test]
     fn reboot_is_refused_when_pid_one_is_not_embrad() {
-        assert!(matches!(reboot_decision("now", Some("systemd\n"), None), RebootDecision::Refused(_)));
-        assert!(matches!(reboot_decision("now", None, None), RebootDecision::Refused(_)));
-        assert!(matches!(reboot_decision("", Some("init"), None), RebootDecision::Refused(_)));
+        assert!(matches!(reboot_decision("now", Some("systemd\n"), None, false), RebootDecision::Refused(_)));
+        assert!(matches!(reboot_decision("now", None, None, false), RebootDecision::Refused(_)));
+        assert!(matches!(reboot_decision("", Some("init"), None, false), RebootDecision::Refused(_)));
     }
 
     #[test]
     fn reboot_explains_first_and_acts_on_now() {
-        assert!(matches!(reboot_decision("", Some("embrad\n"), None), RebootDecision::Explain(m) if m.contains("/reboot now")));
-        assert!(matches!(reboot_decision("", Some("embrad\n"), Some("a snapshot \"nightly\" of STATE and DATA")), RebootDecision::Explain(m) if m.contains("first runs a snapshot \"nightly\"")));
-        assert_eq!(reboot_decision("now", Some("embrad\n"), None), RebootDecision::Reboot);
-        assert_eq!(reboot_decision("  now ", Some("embrad"), None), RebootDecision::Reboot);
-        assert!(matches!(reboot_decision("please", Some("embrad"), None), RebootDecision::Explain(m) if m.contains("please")));
+        assert!(matches!(reboot_decision("", Some("embrad\n"), None, false), RebootDecision::Explain(m) if m.contains("/reboot now")));
+        assert!(matches!(reboot_decision("", Some("embrad\n"), Some("a snapshot \"nightly\" of STATE and DATA"), false), RebootDecision::Explain(m) if m.contains("first runs a snapshot \"nightly\"")));
+        assert_eq!(reboot_decision("now", Some("embrad\n"), None, false), RebootDecision::Reboot);
+        assert_eq!(reboot_decision("  now ", Some("embrad"), None, false), RebootDecision::Reboot);
+        assert!(matches!(reboot_decision("please", Some("embrad"), None, false), RebootDecision::Explain(m) if m.contains("please")));
+    }
+
+    /// Neither a reboot nor a power-off cuts an update that is being staged.
+    #[test]
+    fn a_reboot_waits_for_an_update_that_is_being_staged() {
+        for args in ["now", "halt", ""] {
+            assert!(matches!(reboot_decision(args, Some("embrad"), None, true), RebootDecision::Refused(m) if m.contains("/update status shows it")), "{args}");
+        }
+        // And the command asks whether one is.
+        let asked = ["reboot_decision(args, comm.as_deref(), ", "scheduled.as_deref(), update_running())"].concat();
+        assert_eq!(include_str!("update.rs").matches(&asked).count(), 1, "{asked}");
     }
 
     /// `/reboot halt` powers the machine off without a second question, as
@@ -142,16 +154,16 @@ mod tests {
     /// boot is named: it waits until the machine is switched on again.
     #[test]
     fn reboot_halt_powers_off_and_the_explanation_names_it() {
-        assert!(matches!(reboot_decision("halt", Some("embrad\n"), None), RebootDecision::PowerOff(m) if m.contains("powering the machine off")));
-        assert!(matches!(reboot_decision(" halt ", Some("embrad"), None), RebootDecision::PowerOff(_)));
+        assert!(matches!(reboot_decision("halt", Some("embrad\n"), None, false), RebootDecision::PowerOff(m) if m.contains("powering the machine off")));
+        assert!(matches!(reboot_decision(" halt ", Some("embrad"), None, false), RebootDecision::PowerOff(_)));
         assert!(matches!(
-            reboot_decision("halt", Some("embrad"), Some("a restore of \"nightly\"")),
+            reboot_decision("halt", Some("embrad"), Some("a restore of \"nightly\""), false),
             RebootDecision::PowerOff(m) if m.contains("The next boot first runs a restore of \"nightly\"")
         ));
-        assert!(matches!(reboot_decision("", Some("embrad"), None), RebootDecision::Explain(m) if m.contains("/reboot now") && m.contains("/reboot halt")));
-        assert!(matches!(reboot_decision("off", Some("embrad"), None), RebootDecision::Explain(m) if m.contains("'off'") && m.contains("/reboot halt")));
+        assert!(matches!(reboot_decision("", Some("embrad"), None, false), RebootDecision::Explain(m) if m.contains("/reboot now") && m.contains("/reboot halt")));
+        assert!(matches!(reboot_decision("off", Some("embrad"), None, false), RebootDecision::Explain(m) if m.contains("'off'") && m.contains("/reboot halt")));
         // Not embraOS: nothing here is powered off either.
-        assert!(matches!(reboot_decision("halt", Some("systemd"), None), RebootDecision::Refused(_)));
+        assert!(matches!(reboot_decision("halt", Some("systemd"), None, false), RebootDecision::Refused(_)));
     }
 }
 
@@ -1473,6 +1485,9 @@ pub(super) async fn handle_update_command(args: &str, tx: &mpsc::Sender<Result<C
             Ok(run) => send(run.reason(), SystemMessageType::Error).await,
             Err(e) => send(format!("The status could not be read: {e}"), SystemMessageType::Error).await,
         },
+        "rollback" if update_running() => {
+            send("Not run: /update rollback. An apply is running, and it writes over the slot a rollback would return to. /update status shows both slots once it has ended.".to_string(), SystemMessageType::Error).await
+        }
         "rollback" => match run_updater(&["rollback"]).await {
             Ok(run) if run.code == Some(0) => send(format!("{}\n/reboot now when ready.", run.stdout.trim()), SystemMessageType::Info).await,
             Ok(run) => send(run.reason(), SystemMessageType::Error).await,
@@ -1639,15 +1654,29 @@ mod update_tests {
         assert!(UPDATE_USAGE.contains("| auto [on|off]") && UPDATE_USAGE.contains("on unless turned off"));
     }
 
-    #[test]
-    fn a_second_apply_is_refused_while_one_is_staging() {
+    /// One update at a time, and no rollback beside it: the slot a rollback
+    /// returns to is the one the update writes over.
+    #[tokio::test]
+    async fn a_second_apply_and_a_rollback_are_refused_while_one_is_staging() {
         assert!(!update_running());
         assert!(UPDATE_RUNNING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok());
+        let guard = ApplyGuard;
         assert!(update_running());
-        assert!(UPDATE_RUNNING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err(), "the second apply is refused");
-        {
-            let _guard = ApplyGuard;
+        for (typed, kind, begins) in [
+            ("apply", SystemMessageType::Info, "An update is being staged already"),
+            ("rollback", SystemMessageType::Error, "Not run: /update rollback. An apply is running, and it writes over the slot a rollback would return to."),
+        ] {
+            let (tx, mut rx) = mpsc::channel(4);
+            handle_update_command(typed, &tx).await;
+            match rx.recv().await.unwrap().unwrap().response_type.unwrap() {
+                conversation_response::ResponseType::System(m) => {
+                    assert_eq!(m.msg_type, kind as i32, "{typed}: {}", m.content);
+                    assert!(m.content.starts_with(begins), "{typed}: {}", m.content);
+                }
+                other => panic!("{typed}: {other:?}"),
+            }
         }
+        drop(guard);
         assert!(!update_running(), "the guard releases the flag");
     }
 }
