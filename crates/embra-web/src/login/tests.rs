@@ -342,6 +342,104 @@ async fn a_wrong_passphrase_opens_nothing_and_the_next_attempt_waits_longer() {
     assert_eq!(Instant::now().duration_since(start).as_secs(), 1, "its fourth wrong answer in a row");
 }
 
+/// A cost at which a check takes a good part of a second in a test build:
+/// long enough to look at while it runs.
+const SLOW: Cost = Cost { kib: 4_096, passes: 40, lanes: 1 };
+
+/// Lets the other tasks and the blocking threads of this runtime go on.
+async fn others_go_on() {
+    tokio::time::sleep(Duration::from_millis(1)).await;
+}
+
+/// A client that goes away while its answer is checked takes neither the
+/// one check at a time nor the count with it: the check goes on, on a
+/// thread nothing stops, and holds both until it ends. Before, each such
+/// request was one more check beside the others, at 19 MiB each, and none
+/// was a wrong answer.
+#[tokio::test]
+async fn a_check_whose_client_goes_away_keeps_its_lock_and_is_counted() {
+    let (state, _) = state_with(None);
+    let hash = hash_with(PASSPHRASE, b"sixteen salt b's", SLOW).unwrap();
+    console_login::write(state.login.dir(), &Standing::Set { hash, idle: Idle::After(30), at: 1 }).unwrap();
+    let gate = &state.login;
+    // On a machine under load a check may be over before it is looked at:
+    // the next client's says it.
+    for client in 1..=10 {
+        let from = IpAddr::from([192, 0, 2, client]);
+        {
+            let mut asked = std::pin::pin!(gate.log_in(from, "a wrong one".to_string()));
+            // Until the check has begun and its lock is taken.
+            while futures_util::poll!(asked.as_mut()).is_pending() && !gate.checks_now() {
+                others_go_on().await;
+            }
+        }
+        // The client is gone, the check is not.
+        let counted = gate.wrong_in_a_row(from);
+        if !gate.checks_now() {
+            continue;
+        }
+        assert_eq!(counted, 0, "nothing is counted before the check has ended");
+        while gate.checks_now() {
+            others_go_on().await;
+        }
+        assert_eq!(gate.wrong_in_a_row(from), 1, "a wrong answer nobody waited for is one");
+        return;
+    }
+    panic!("the lock went with each client, and not with its check");
+}
+
+/// The answers of one caller that wait for their turn are few: one more is
+/// told so at once, and nobody else is. When one of them has been checked
+/// there is room again.
+#[tokio::test(start_paused = true)]
+async fn a_few_answers_of_one_caller_wait_and_one_more_is_told_so() {
+    let (state, _) = state_with(Some(Idle::After(30)));
+    let gate = &state.login;
+    let from: IpAddr = "192.0.2.7".parse().unwrap();
+    // Wrong answers enough for a wait before the next.
+    for _ in 0..embra_tools_core::login::FREE_TRIES {
+        assert_eq!(gate.log_in(from, "a wrong one".to_string()).await.status(), StatusCode::FORBIDDEN);
+    }
+    let mut waiting: Vec<_> = (0..MAX_WAITING).map(|_| Box::pin(gate.log_in(from, "a wrong one".to_string()))).collect();
+    for asked in &mut waiting {
+        assert!(futures_util::poll!(asked.as_mut()).is_pending(), "it waits");
+    }
+    let more = tokio::time::timeout(Duration::from_secs(3_600), gate.log_in(from, PASSPHRASE.to_string())).await;
+    assert_eq!(more.expect("it is answered and does not wait behind them").status(), StatusCode::TOO_MANY_REQUESTS);
+    // Another caller is asked nothing of this one's queue.
+    assert_eq!(gate.log_in("192.0.2.8".parse().unwrap(), PASSPHRASE.to_string()).await.status(), StatusCode::OK);
+    // A client that goes away gives its place back, and so does an answer that was checked.
+    drop(waiting.pop());
+    let mut next = Box::pin(gate.log_in(from, PASSPHRASE.to_string()));
+    assert!(futures_util::poll!(next.as_mut()).is_pending(), "there is room again");
+    for asked in waiting {
+        assert_eq!(asked.await.status(), StatusCode::FORBIDDEN);
+    }
+    assert_eq!(next.await.status(), StatusCode::OK, "the right answer waits its turn and is right");
+}
+
+/// A host has as many IPv6 addresses as it likes, within its network: its
+/// wrong answers are counted for the network (the first 64 bits), so that
+/// another address is no fresh start. An IPv4 caller is its address,
+/// written either way.
+#[tokio::test(start_paused = true)]
+async fn an_ipv6_caller_is_counted_by_its_network() {
+    let (state, _) = state_with(Some(Idle::After(30)));
+    let gate = &state.login;
+    let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+    for (n, from) in ["fe80::1", "fe80::2", "fe80::abcd:1"].into_iter().enumerate() {
+        assert_eq!(gate.log_in(ip(from), "a wrong one".to_string()).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(gate.wrong_in_a_row(ip("fe80::9")), n as u32 + 1);
+    }
+    assert_eq!(gate.wrong_in_a_row(ip("2001:db8:0:1::1")), 0);
+    assert_eq!(gate.log_in(ip("2001:db8:0:1::1"), "a wrong one".to_string()).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(gate.wrong_in_a_row(ip("2001:db8:0:1:ffff::2")), 1, "one network");
+    assert_eq!(gate.wrong_in_a_row(ip("2001:db8:0:2::1")), 0, "another");
+    assert_eq!(gate.log_in(ip("::ffff:192.0.2.7"), "a wrong one".to_string()).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(gate.wrong_in_a_row(ip("192.0.2.7")), 1);
+    assert_eq!(gate.wrong_in_a_row(ip("192.0.2.8")), 0);
+}
+
 #[tokio::test]
 async fn the_live_session_is_taken_when_several_session_cookies_are_sent() {
     let (state, hash) = state_with(Some(Idle::After(30)));

@@ -26,11 +26,17 @@
 //! itself open.
 //!
 //! A wrong passphrase is answered at once three times in a row from one
-//! address; after that each answer from that address waits
-//! (`embra_tools_core::login::wait_after`), the answers of one address are
-//! checked one after the other, one check runs at a time, and nothing locks
-//! anyone out. With no record, or the login turned off, every request passes
-//! as it did before the login existed.
+//! caller; after that each answer of that caller waits
+//! (`embra_tools_core::login::wait_after`). A caller is an IPv4 address or an
+//! IPv6 network (`embra_common::open_port::network_of`), so another address
+//! of the network is no fresh start. The answers of one caller are checked
+//! one after the other, a few of them wait at most ([`MAX_WAITING`]), and one
+//! check runs at a time, also when nobody waits for it any more. No number
+//! of wrong answers closes the login; a caller who has the console's URL and
+//! the operator's address, or over IPv6 is on the operator's link, can keep
+//! the few places taken for as long as it goes on. With no record, or the
+//! login turned off, every request passes as it did before the login
+//! existed.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -71,6 +77,9 @@ pub const MAX_SESSIONS: usize = 32;
 /// Addresses whose wrong answers are counted, at most (a proposal, William's
 /// to change): past it the address heard from least recently is forgotten.
 pub const MAX_ADDRESSES: usize = 256;
+/// Answers of one caller that wait to be checked, at most (an estimate,
+/// William's to change): one more is told so at once.
+pub const MAX_WAITING: usize = 4;
 /// The largest body `POST /api/login` reads: a passphrase of
 /// `embra_tools_core::login::MAX_BYTES` written as JSON, escapes and all.
 pub const LOGIN_BODY_LIMIT: usize = 8 * 1024;
@@ -94,8 +103,9 @@ struct Inner {
     /// Moved on when a passphrase is set: the sockets opened while none was
     /// hold a receiver, and end.
     open: watch::Sender<u64>,
-    /// One check of a passphrase at a time, whoever asks.
-    checking: tokio::sync::Mutex<()>,
+    /// One check of a passphrase at a time, whoever asks. The check holds
+    /// it, not the request: a client that goes away does not end its check.
+    checking: Arc<tokio::sync::Mutex<()>>,
 }
 
 struct Table {
@@ -120,10 +130,12 @@ struct Session {
 
 struct Tried {
     tries: passphrase::Tries,
-    /// The last answer from this address.
+    /// The last answer from this caller.
     last: Instant,
-    /// The address's answers are checked one after the other.
+    /// The caller's answers are checked one after the other.
     turn: Arc<tokio::sync::Mutex<()>>,
+    /// The places of the answers that wait or are checked ([`MAX_WAITING`]).
+    places: Arc<tokio::sync::Semaphore>,
 }
 
 /// What a request gets of the login.
@@ -214,7 +226,7 @@ impl Gate {
                 last: Mutex::new((standing, stamp)),
                 table: Mutex::new(Table { sessions: Vec::new(), tried: HashMap::new(), seen }),
                 open: watch::channel(0).0,
-                checking: tokio::sync::Mutex::new(()),
+                checking: Arc::new(tokio::sync::Mutex::new(())),
             }),
         }
     }
@@ -332,9 +344,10 @@ impl Gate {
         table.seen = seen;
     }
 
-    /// The address's turn, made on its first answer. Past [`MAX_ADDRESSES`]
-    /// the address heard from least recently is forgotten.
-    fn turn_of(&self, from: IpAddr) -> Arc<tokio::sync::Mutex<()>> {
+    /// The caller's turn, made on its first answer, and a place to wait for
+    /// it in: none when [`MAX_WAITING`] of its answers wait already. Past
+    /// [`MAX_ADDRESSES`] the caller heard from least recently is forgotten.
+    fn turn_of(&self, from: IpAddr) -> Option<(Arc<tokio::sync::Mutex<()>>, tokio::sync::OwnedSemaphorePermit)> {
         let mut table = self.table();
         if !table.tried.contains_key(&from) && table.tried.len() >= MAX_ADDRESSES
             && let Some(oldest) = table.tried.iter().min_by_key(|(_, t)| t.last).map(|(ip, _)| *ip)
@@ -345,11 +358,13 @@ impl Gate {
             tries: passphrase::Tries::default(),
             last: Instant::now(),
             turn: Arc::new(tokio::sync::Mutex::new(())),
+            places: Arc::new(tokio::sync::Semaphore::new(MAX_WAITING)),
         });
-        tried.turn.clone()
+        let place = tried.places.clone().try_acquire_owned().ok()?;
+        Some((tried.turn.clone(), place))
     }
 
-    /// When the address's next answer may be checked: its last answer and
+    /// When the caller's next answer may be checked: its last answer and
     /// the wait its wrong answers in a row earned.
     fn not_before(&self, from: IpAddr) -> Instant {
         match self.table().tried.get(&from) {
@@ -378,16 +393,26 @@ impl Gate {
             }
             Standing::Unreadable(_) => return crate::access::refusal(StatusCode::LOCKED, UNREADABLE),
         };
-        let from = from.to_canonical();
-        let turn = self.turn_of(from);
-        let _turn = turn.lock().await;
-        tokio::time::sleep_until(self.not_before(from)).await;
-        let right = {
-            let _check = self.inner.checking.lock().await;
-            let checked = hash.clone();
-            tokio::task::spawn_blocking(move || passphrase::verify(&typed, &checked)).await.unwrap_or(false)
+        let from = embra_common::open_port::network_of(from);
+        let Some((turn, place)) = self.turn_of(from) else {
+            return answer(StatusCode::TOO_MANY_REQUESTS, "Too many answers from this address wait to be checked. Try again in a moment.");
         };
-        self.answered(from, right);
+        let turn = turn.lock_owned().await;
+        tokio::time::sleep_until(self.not_before(from)).await;
+        let checking = self.inner.checking.clone().lock_owned().await;
+        // From here on nothing ends the check but its end: a client that goes
+        // away drops this future, and the thread goes on. So the thread holds
+        // the locks and counts the answer, and a caller that asks and leaves
+        // has one check running and its wrong answers counted like any other.
+        let (gate, checked) = (self.clone(), hash.clone());
+        let right = tokio::task::spawn_blocking(move || {
+            let right = passphrase::verify(&typed, &checked);
+            gate.answered(from, right);
+            drop((checking, turn, place));
+            right
+        })
+        .await
+        .unwrap_or(false);
         if !right {
             return answer(StatusCode::FORBIDDEN, "That is not the console passphrase.");
         }
@@ -532,6 +557,16 @@ impl Gate {
 
     pub(crate) fn session_count(&self) -> usize {
         self.table().sessions.len()
+    }
+
+    /// Whether a passphrase is checked at this moment.
+    pub(crate) fn checks_now(&self) -> bool {
+        self.inner.checking.try_lock().is_err()
+    }
+
+    /// The wrong answers in a row counted for the caller at this address.
+    pub(crate) fn wrong_in_a_row(&self, from: IpAddr) -> u32 {
+        self.table().tried.get(&embra_common::open_port::network_of(from)).map_or(0, |t| t.tries.wrong_in_a_row)
     }
 }
 
