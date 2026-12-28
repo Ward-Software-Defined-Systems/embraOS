@@ -273,15 +273,14 @@ fn capped_list(items: &[String]) -> String {
     }
 }
 
-/// Single-file report (spec §7). `dst_sha` is `None` on a dry run.
+/// Single-file report (spec §7).
 #[allow(clippy::too_many_arguments)]
 fn render_file_report(
     src: &Path,
     dst: &Path,
     bytes: u64,
     mode: u32,
-    src_sha: &str,
-    dst_sha: Option<&str>,
+    sha: &str,
     replaced: Option<u64>,
     dry_run: bool,
 ) -> String {
@@ -294,7 +293,7 @@ fn render_file_report(
             dst.display(),
             bytes,
             mode,
-            src_sha
+            sha
         ));
         if let Some(old) = replaced {
             out.push_str(&format!(" — would replace existing {old} bytes (mode kept)"));
@@ -303,22 +302,14 @@ fn render_file_report(
     }
     let kept = if replaced.is_some() { " (kept)" } else { "" };
     out.push_str(&format!(
-        "Copied {} → {}: {} bytes, mode {:04o}{}, sha256 {}",
+        "Copied {} → {}: {} bytes, mode {:04o}{}, sha256 {} (source and destination match)",
         src.display(),
         dst.display(),
         bytes,
         mode,
         kept,
-        src_sha
+        sha
     ));
-    match dst_sha {
-        Some(d) if d == src_sha => out.push_str(" (source and destination match)"),
-        Some(d) => out.push_str(&format!(
-            " — VERIFY FAILED: destination sha256 {} differs from the bytes read",
-            d
-        )),
-        None => {}
-    }
     if let Some(old) = replaced {
         out.push_str(&format!(" — replaced existing {old} bytes"));
     }
@@ -489,52 +480,57 @@ fn copy_bounded_blocking(src: &Path, writer: &mut std::fs::File, limit: u64) -> 
     Ok(out)
 }
 
-/// What [`copy_file_atomic`] copied.
-struct Copied {
-    bytes: u64,
-    /// Of the source, as it was read.
-    sha: String,
-    /// Of the copy, when it was read back.
-    read_back: Option<String>,
+/// A look at a copy before it takes its place: the copy, by the handle it
+/// was written by, and the hash of what was read from the source.
+type LastLook = fn(&mut std::fs::File, &str) -> Result<(), String>;
+
+/// The copy gives back what was read from the source: from the disk, and
+/// not from the memory it was written through, which would say so of any
+/// disk. The advice cannot fail in a way that matters: what it leaves in
+/// memory is read from there.
+fn reads_back(copy: &mut std::fs::File, sha: &str) -> Result<(), String> {
+    use std::io::Seek;
+    use std::os::fd::AsRawFd;
+    // SAFETY: a descriptor that is open; the call touches no memory of ours.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::posix_fadvise(copy.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+    }
+    copy.rewind().map_err(|e| format!("failed to read the copy back: {e}"))?;
+    let (_, back) = stream_hash(copy, None, None, "failed to read the copy back")?;
+    if back != sha {
+        return Err(format!("the copy reads back as sha256 {back}, but {sha} was read from the source"));
+    }
+    Ok(())
 }
 
 /// One file, atomically: staged beside its place ← bounded stream (source
-/// mode applied) → `Staged::commit` (prior destination's mode/ownership
-/// restored when overwriting; rename; dir fsync). A future dropped in
-/// between (the dispatcher's timeout) leaves no file. With `read_back` the
-/// copy is read once more, by the handle it was written by and before it
-/// takes its place.
+/// mode applied) → `look` → `Staged::commit` (prior destination's
+/// mode/ownership restored when overwriting; rename; dir fsync). A future
+/// dropped before the commit (the dispatcher's timeout) leaves no file: the
+/// staged one is given back to nobody, and goes. `(bytes, sha256 hex)` of
+/// the source as it was read.
 async fn copy_file_atomic(
     src: &Path,
-    dst: Held,
+    dst: impl FnOnce() -> Result<Held, String> + Send + 'static,
     prior: Option<&std::fs::Metadata>,
     src_mode: u32,
     limit: u64,
-    read_back: bool,
-) -> Result<Copied, String> {
-    use std::io::Seek;
+    look: LastLook,
+) -> Result<(u64, String), String> {
     use std::os::unix::fs::PermissionsExt;
 
-    let staged = Staged::beside(dst, TMP_TAG)?;
-    let from = src.to_path_buf();
-    let mut into = staged.file.try_clone().map_err(|e| format!("failed to open temp file: {e}"))?;
-    let copied = tokio::task::spawn_blocking(move || {
-        let (bytes, sha) = copy_bounded_blocking(&from, &mut into, limit)?;
-        let read_back = match read_back {
-            true => {
-                into.rewind().map_err(|e| format!("failed to read the copy back: {e}"))?;
-                Some(stream_hash(&mut into, None, None, "failed to read the copy back")?.1)
-            }
-            false => None,
-        };
-        Ok::<_, String>(Copied { bytes, sha, read_back })
-    });
-    let copied = copied.await.map_err(|e| format!("copy task failed: {e}"))??;
-    staged
-        .file
-        .set_permissions(std::fs::Permissions::from_mode(src_mode))
-        .map_err(|e| format!("failed to set permissions on temp file: {e}"))?;
-    staged.commit(prior)?;
+    let (src, prior) = (src.to_path_buf(), prior.cloned());
+    let (staged, copied) = change(move || {
+        let mut staged = Staged::beside(dst()?, TMP_TAG)?;
+        let copied = copy_bounded_blocking(&src, &mut staged.file, limit)?;
+        look(&mut staged.file, &copied.1)?;
+        let mode = std::fs::Permissions::from_mode(src_mode);
+        staged.file.set_permissions(mode).map_err(|e| format!("failed to set permissions on temp file: {e}"))?;
+        Ok((staged, copied))
+    })
+    .await?;
+    change(move || staged.commit(prior.as_ref())).await?;
     Ok(copied)
 }
 
@@ -761,11 +757,12 @@ async fn execute_tree(
         if !meta.file_type().is_file() {
             return Err(format!("{} changed type during the copy", rel.display()));
         }
-        let failed = |e: String| format!("{}: {e}", rel.display());
-        let place = held_below(root, dst_root, rel).map_err(failed)?;
-        let one = copy_file_atomic(&src, place, None, mode_of(&meta), remaining, false).await.map_err(failed)?;
-        remaining = remaining.saturating_sub(one.bytes);
-        copied += one.bytes;
+        let (within, seen, below) = (root.clone(), dst_root.to_path_buf(), rel.clone());
+        let place = move || held_below(&within, &seen, &below);
+        let one = copy_file_atomic(&src, place, None, mode_of(&meta), remaining, |_, _| Ok(()));
+        let (bytes, _) = one.await.map_err(|e| format!("{}: {e}", rel.display()))?;
+        remaining = remaining.saturating_sub(bytes);
+        copied += bytes;
     }
 
     for (rel, raw) in &plan.symlinks {
@@ -974,17 +971,15 @@ pub(crate) async fn copy_at(src: &Path, dst: &Path, opts: &CopyOptions) -> Strin
             };
             return match probe {
                 Ok((bytes, sha)) => render_file_report(
-                    src, &dst_final, bytes, src_mode, &sha, None, replaced, true,
+                    src, &dst_final, bytes, src_mode, &sha, replaced, true,
                 ),
                 Err(e) => nothing(e),
             };
         }
 
-        let copied = match held_for(&dst_final, dst_exists) {
-            Ok(place) => copy_file_atomic(src, place, prior.as_ref(), src_mode, opts.caps.max_bytes, true).await,
-            Err(e) => Err(e),
-        };
-        let copied = match copied {
+        let at = dst_final.clone();
+        let place = move || held_for(&at, dst_exists);
+        let (bytes, sha) = match copy_file_atomic(src, place, prior.as_ref(), src_mode, opts.caps.max_bytes, reads_back).await {
             Ok(copied) => copied,
             Err(e) if dst_exists => return unchanged(e),
             Err(e) => return nothing(e),
@@ -994,9 +989,7 @@ pub(crate) async fn copy_at(src: &Path, dst: &Path, opts: &CopyOptions) -> Strin
         } else {
             src_mode
         };
-        return render_file_report(
-            src, &dst_final, copied.bytes, mode, &copied.sha, copied.read_back.as_deref(), replaced, false,
-        );
+        return render_file_report(src, &dst_final, bytes, mode, &sha, replaced, false);
     }
 
     // ======================================================================
@@ -1037,7 +1030,7 @@ pub(crate) async fn copy_at(src: &Path, dst: &Path, opts: &CopyOptions) -> Strin
             report
         }
         Err(e) => {
-            match guard.rollback_now() {
+            match change(move || Ok(guard.rollback_now())).await.unwrap_or_else(|_| Some(dst_final.clone())) {
                 None => format!("Error: {e}\nRolled back: {} removed, nothing of the tree remains.", dst_final.display()),
                 Some(left) => format!("Error: {e}\nRolled back, but {} could not be removed whole: remove it with dir_delete force=true.", left.display()),
             }
@@ -1923,18 +1916,15 @@ mod file_copy_tests {
     #[test]
     fn u09_render_report_shape_single_and_tree() {
         let s = render_file_report(
-            Path::new("/s/a"), Path::new("/d/a"), 11, 0o644, "abcdef0123456789ffff", Some("abcdef0123456789ffff"), None, false,
+            Path::new("/s/a"), Path::new("/d/a"), 11, 0o644, "abcdef0123456789ffff", None, false,
         );
         assert_eq!(
             s,
             "Copied /s/a → /d/a: 11 bytes, mode 0644, sha256 abcdef0123456789ffff (source and destination match)",
             "the whole hash, as the swarm compares it with another machine's"
         );
-        let m = render_file_report(
-            Path::new("/s/a"), Path::new("/d/a"), 11, 0o644, "aaaa", Some("bbbb"), Some(3), false,
-        );
-        assert!(m.contains("VERIFY FAILED: destination sha256 bbbb differs"), "{m}");
-        assert!(m.ends_with("— replaced existing 3 bytes"), "{m}");
+        let m = render_file_report(Path::new("/s/a"), Path::new("/d/a"), 11, 0o644, "aaaa", Some(3), false);
+        assert!(m.ends_with("mode 0644 (kept), sha256 aaaa (source and destination match) — replaced existing 3 bytes"), "{m}");
 
         let mut plan = CopyPlan::default();
         plan.dirs.push((PathBuf::new(), 0o755));
@@ -1988,16 +1978,39 @@ mod file_copy_tests {
         }
         let source = TempDir::new("planted-source");
         write(&source.0.join("s"), b"words");
-        let place = || held(&dir.0.join("f.md")).unwrap();
-        let copied = copy_file_atomic(&source.0.join("s"), place(), None, 0o644, 100, true).await.unwrap();
-        assert_eq!((copied.bytes, std::fs::read(dir.0.join("f.md")).unwrap()), (5, b"words".to_vec()));
-        assert_eq!(copied.read_back, Some(copied.sha));
-        assert!(copy_file_atomic(&source.0.join("s"), place(), None, 0o644, 2, true).await.is_err());
+        let at = dir.0.join("f.md");
+        let place = move || held(&at);
+        let (bytes, _) = copy_file_atomic(&source.0.join("s"), place.clone(), None, 0o644, 100, reads_back).await.unwrap();
+        assert_eq!((bytes, std::fs::read(dir.0.join("f.md")).unwrap()), (5, b"words".to_vec()));
+        assert!(copy_file_atomic(&source.0.join("s"), place, None, 0o644, 2, reads_back).await.is_err());
         assert_eq!(std::fs::read_dir(&outside.0).unwrap().count(), 0, "nothing is written through a link");
         assert!(planted.iter().enumerate().all(|(i, name)| match i % 2 {
             0 => std::fs::symlink_metadata(name).is_ok_and(|there| there.is_symlink()),
             _ => std::fs::read(name).is_ok_and(|there| there == b"another's"),
         }));
+    }
+
+    /// A copy is read back before it takes its place. One that gives back
+    /// another byte than was read from the source replaces nothing.
+    #[tokio::test]
+    async fn a_copy_that_reads_back_as_something_else_replaces_nothing() {
+        let dir = TempDir::new("reads-back");
+        let (from, to) = (dir.0.join("new"), dir.0.join("good"));
+        write(&from, b"new words");
+        write(&to, b"the good file");
+        let prior = std::fs::metadata(&to).unwrap();
+        let at = to.clone();
+        let place = move || held_there(&at);
+        let failing: LastLook = |copy, sha| {
+            std::os::unix::fs::FileExt::write_all_at(copy, b"X", 4).unwrap();
+            reads_back(copy, sha)
+        };
+        let refused = copy_file_atomic(&from, place.clone(), Some(&prior), 0o644, 100, failing).await.unwrap_err();
+        assert!(refused.starts_with("the copy reads back as sha256 ") && refused.ends_with(" was read from the source"), "{refused}");
+        assert_eq!(std::fs::read(&to).unwrap(), b"the good file");
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 2, "nothing is left of the copy");
+        copy_file_atomic(&from, place, Some(&prior), 0o644, 100, reads_back).await.unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"new words");
     }
 
     #[test]

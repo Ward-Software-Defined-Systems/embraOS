@@ -874,7 +874,9 @@ mod tests {
 
     /// The file tools, and what else writes into the workspace for an
     /// intelligence or its operator, change it by [`Held`]'s methods alone.
-    /// git's own commands are the exception: they go by their paths.
+    /// git's own commands are the exception: they go by their paths. So do
+    /// /ssh-keygen and the Guardian's build, in directories that are closed
+    /// to the file tools.
     #[test]
     fn a_file_tool_changes_the_workspace_through_a_held_directory_alone() {
         const CHANGES: [&str; 15] = [

@@ -32,6 +32,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use super::engineering::{resolve_in, WORKSPACE_ROOT};
+use super::jail::{change, held_for, Held};
 use super::sessions::truncate_str;
 use crate::tools::registry::DispatchContext;
 
@@ -510,13 +511,13 @@ pub(super) static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 /// written through nor removed, and the next number is taken. Dropped before
 /// its commit, it removes its file, and the target is as it was.
 pub(crate) struct Staged {
-    target: super::jail::Held,
-    tmp: super::jail::Held,
+    target: Held,
+    tmp: Held,
     pub(crate) file: std::fs::File,
 }
 
 impl Staged {
-    pub(crate) fn beside(target: super::jail::Held, tag: &str) -> Result<Self, String> {
+    pub(crate) fn beside(target: Held, tag: &str) -> Result<Self, String> {
         loop {
             let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let tmp = target.beside(|name| format!(".{name}.{tag}.{}.{seq}.tmp", std::process::id()));
@@ -554,14 +555,23 @@ impl Drop for Staged {
     }
 }
 
+/// Writes every byte and syncs. tokio's file writes behind the call, and its
+/// `sync_all` waits for a write that failed, for want of room on the disk for
+/// one, without a word of it: `flush` is what returns the error.
+async fn write_whole(file: std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut file = tokio::fs::File::from_std(file);
+    file.write_all(bytes).await?;
+    file.flush().await?;
+    file.sync_all().await
+}
+
 async fn apply_atomic_inner(
     target: &Path,
     bytes: &[u8],
     fail_before_rename: bool,
     require_existing: bool,
 ) -> Result<(), String> {
-    use tokio::io::AsyncWriteExt;
-
     // `None` = target legitimately absent on the create-capable path;
     // there is no metadata to restore and the rename creates the file.
     let prior = match tokio::fs::metadata(target).await {
@@ -569,17 +579,14 @@ async fn apply_atomic_inner(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && !require_existing => None,
         Err(e) => return Err(format!("failed to stat target: {e}")),
     };
-    let staged = Staged::beside(super::jail::held_for(target, prior.is_some())?, TMP_TAG)?;
-    let written = async {
-        let mut f = tokio::fs::File::from_std(staged.file.try_clone()?);
-        f.write_all(bytes).await?;
-        f.sync_all().await
-    };
-    written.await.map_err(|e| format!("failed to write temp file: {e}"))?;
+    let (at, is_there) = (target.to_path_buf(), prior.is_some());
+    let staged = change(move || Staged::beside(held_for(&at, is_there)?, TMP_TAG)).await?;
+    let file = staged.file.try_clone().map_err(|e| format!("failed to open temp file: {e}"))?;
+    write_whole(file, bytes).await.map_err(|e| format!("failed to write temp file: {e}"))?;
     if fail_before_rename {
         return Err("injected failure (test)".to_string());
     }
-    staged.commit(prior.as_ref())
+    change(move || staged.commit(prior.as_ref())).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1495,6 +1502,14 @@ mod file_patch_tests {
             .filter(|e| e.file_name().to_string_lossy().contains(TMP_TAG))
             .collect();
         assert!(leftovers.is_empty(), "temp file leaked: {leftovers:?}");
+    }
+
+    /// A disk without room: the file would take its place with nothing in it.
+    #[tokio::test]
+    async fn a_write_that_finds_no_room_is_an_error() {
+        let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+        let failed = write_whole(full, b"kept by nothing").await.unwrap_err();
+        assert_eq!(failed.kind(), std::io::ErrorKind::StorageFull, "{failed}");
     }
 
     /// A temporary file's name can be known beforehand, and a cloned

@@ -368,6 +368,8 @@ impl PartWriter {
         let index = self.parts.len() + 1;
         let name = if self.part_bytes == 0 { self.stem.clone() } else { format!("{}-part{index:04}", self.stem) };
         let path = Path::new(&self.dir).join(format!("{name}.jsonl{UNFINISHED}"));
+        // Not through `change`: a call that ends while that runs drops the
+        // writer, and the file made after it would be nobody's to remove.
         let made = self.place(&path).and_then(|place| place.new_file().map_err(|e| e.to_string()));
         let file = made.map_err(|e| format!("Failed to create {}: {}", path.display(), e))?;
         self.parts.push(Part { path, records: 0, bytes: 0 });
