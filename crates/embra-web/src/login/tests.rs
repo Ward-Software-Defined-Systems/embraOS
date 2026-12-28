@@ -234,6 +234,48 @@ async fn a_record_that_cannot_be_read_keeps_the_console_locked() {
     assert!(headers.get(header::SET_COOKIE).is_none());
 }
 
+/// A process that has no descriptor left opens no file, and that says
+/// nothing of the login's record: the login stands as it last read. Before,
+/// the record counted as damaged, so every session ended and the page told
+/// the operator to restart the machine and forget the passphrase. The limit
+/// is a process's own, so the test runs itself in one of its own.
+#[test]
+fn a_console_that_has_no_descriptor_left_stands_as_it_did() {
+    const ALONE: &str = "EMBRA_WEB_TEST_NO_DESCRIPTOR";
+    if std::env::var_os(ALONE).is_none() {
+        let itself = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["login::tests::a_console_that_has_no_descriptor_left_stands_as_it_did", "--exact", "--nocapture"])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let said = format!("{}{}", String::from_utf8_lossy(&itself.stdout), String::from_utf8_lossy(&itself.stderr));
+        assert!(itself.status.success() && said.contains("1 passed"), "{said}");
+        return;
+    }
+    let (state, hash) = state_with(Some(Idle::After(30)));
+    let gate = state.login.clone();
+    let id = gate.open_session(&hash.unwrap(), None).unwrap();
+    // The keeper reads the record every second.
+    gate.tick(Instant::now());
+    // SAFETY: the call reads one struct of ours; no other test runs in this process.
+    let few = libc::rlimit { rlim_cur: 64, rlim_max: 64 };
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &few) }, 0);
+    let mut every = Vec::new();
+    while let Ok(file) = std::fs::File::open("/dev/null") {
+        every.push(file);
+    }
+    gate.tick(Instant::now());
+    assert!(matches!(gate.admit(&cookies(Some(&id))), Admit::Pass(_)), "the session goes on");
+    assert!(matches!(gate.admit(&cookies(None)), Admit::Locked), "a browser without one is locked out as before, with the login to show");
+    assert!(matches!(gate.standing(), Standing::Set { .. }));
+    // A file opens again: what was written meanwhile is read.
+    every.clear();
+    console_login::lock_now(gate.lock_path()).unwrap();
+    assert!(matches!(gate.admit(&cookies(Some(&id))), Admit::Locked), "a lock");
+    std::fs::write(gate.dir().join(console_login::RECORD_NAME), "damaged").unwrap();
+    assert!(matches!(gate.admit(&cookies(None)), Admit::Unreadable), "and a record that is damaged is one");
+}
+
 #[tokio::test]
 async fn the_right_passphrase_opens_a_session_and_sets_the_cookie_http_only_secure_and_strict() {
     let (state, _) = state_with(Some(Idle::After(30)));

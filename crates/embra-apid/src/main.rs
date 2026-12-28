@@ -90,9 +90,7 @@ async fn main() -> anyhow::Result<()> {
     let rest_handle = tokio::spawn(async move {
         info!("REST server listening on {}", rest_addr);
         let listener = tokio::net::TcpListener::bind(rest_addr).await.expect("REST bind failed");
-        axum::serve(listener, rest_router)
-            .await
-            .expect("REST server failed");
+        embra_common::open_port::answer(listener, embra_common::open_port::Places::new(rest::KEEPS), rest_router).await;
     });
 
     // Wait for either server to exit (shouldn't happen)

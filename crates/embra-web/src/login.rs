@@ -87,6 +87,9 @@ pub struct Gate {
 struct Inner {
     dir: PathBuf,
     lock_path: PathBuf,
+    /// The record and the lock stamp as they last read: how the login stands
+    /// while this process has no descriptor left to read them with.
+    last: Mutex<(Standing, Option<String>)>,
     table: Mutex<Table>,
     /// Moved on when a passphrase is set: the sockets opened while none was
     /// hold a receiver, and end.
@@ -202,11 +205,13 @@ impl Gate {
     /// and whose lock stamp is at `lock_path`.
     pub fn new(dir: impl Into<PathBuf>, lock_path: impl Into<PathBuf>) -> Gate {
         let (dir, lock_path) = (dir.into(), lock_path.into());
-        let seen = Seen { kind: Kind::of(&console_login::read(&dir)), stamp: console_login::lock_stamp(&lock_path) };
+        let (standing, stamp) = (console_login::read(&dir), console_login::lock_stamp(&lock_path));
+        let seen = Seen { kind: Kind::of(&standing), stamp: stamp.clone() };
         Gate {
             inner: Arc::new(Inner {
                 dir,
                 lock_path,
+                last: Mutex::new((standing, stamp)),
                 table: Mutex::new(Table { sessions: Vec::new(), tried: HashMap::new(), seen }),
                 open: watch::channel(0).0,
                 checking: tokio::sync::Mutex::new(()),
@@ -214,13 +219,23 @@ impl Gate {
         }
     }
 
-    /// How the login stands now.
+    /// How the login stands now, or as it last read (`Inner::last`).
     pub fn standing(&self) -> Standing {
-        console_login::read(&self.inner.dir)
+        let asked = console_login::ask(&self.inner.dir);
+        let mut last = self.inner.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Ok(standing) = asked {
+            last.0 = standing;
+        }
+        last.0.clone()
     }
 
     fn stamp(&self) -> Option<String> {
-        console_login::lock_stamp(&self.inner.lock_path)
+        let asked = console_login::ask_lock_stamp(&self.inner.lock_path);
+        let mut last = self.inner.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Ok(stamp) = asked {
+            last.1 = stamp;
+        }
+        last.1.clone()
     }
 
     fn table(&self) -> MutexGuard<'_, Table> {

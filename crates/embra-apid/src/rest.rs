@@ -7,7 +7,14 @@
 //! `GetSystemStatus`), which answers the web console and the console alone.
 
 use axum::{routing::get, Json, Router};
+use embra_common::open_port::Keeps;
 use serde_json::{json, Value};
+use std::time::Duration;
+
+/// What the port keeps of its callers. A look at the health is one short
+/// connection, and the descriptors are the gateway's as well: the web
+/// console opens one to it for each console, stop and status call.
+pub const KEEPS: Keeps = Keeps { in_all: 32, of_one: 16, patience: Duration::from_secs(10) };
 
 /// The one route.
 pub fn build_router() -> Router {

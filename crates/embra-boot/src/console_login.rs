@@ -171,11 +171,29 @@ pub fn render(standing: &Standing) -> Option<String> {
 /// a record that cannot be read, for any reason but its absence, is
 /// [`Standing::Unreadable`].
 pub fn read(dir: &Path) -> Standing {
+    ask(dir).unwrap_or_else(cannot_be_read)
+}
+
+/// [`read`], for a program that asks over and over and knows how the login
+/// stood: an error is one that says nothing of the record, since this
+/// process or the machine had no descriptor or no memory left to open it.
+pub fn ask(dir: &Path) -> io::Result<Standing> {
     match std::fs::read_to_string(dir.join(RECORD_NAME)) {
-        Ok(text) => parse(&text),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Standing::Unset,
-        Err(e) => Standing::Unreadable(format!("the record cannot be read: {e}")),
+        Ok(text) => Ok(parse(&text)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Standing::Unset),
+        Err(e) if says_nothing(&e) => Err(e),
+        Err(e) => Ok(cannot_be_read(e)),
     }
+}
+
+fn cannot_be_read(e: io::Error) -> Standing {
+    Standing::Unreadable(format!("the record cannot be read: {e}"))
+}
+
+/// Whether an error is the want of a descriptor or of memory, and so no word
+/// on the file that was to be opened.
+fn says_nothing(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM))
 }
 
 /// Writes the record whole and private. Only set and off are written.
@@ -212,9 +230,18 @@ pub fn lock_now(path: &Path) -> io::Result<String> {
 
 /// The lock stamp, or none when no lock was asked for in this boot.
 pub fn lock_stamp(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
+    ask_lock_stamp(path).unwrap_or(None)
+}
+
+/// [`lock_stamp`], with an error as [`ask`] has it.
+pub fn ask_lock_stamp(path: &Path) -> io::Result<Option<String>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if says_nothing(&e) => return Err(e),
+        Err(_) => return Ok(None),
+    };
     let stamp = text.trim();
-    (stamp.len() == 16 && stamp.bytes().all(|b| b.is_ascii_hexdigit())).then(|| stamp.to_string())
+    Ok((stamp.len() == 16 && stamp.bytes().all(|b| b.is_ascii_hexdigit())).then(|| stamp.to_string()))
 }
 
 #[cfg(test)]

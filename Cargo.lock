@@ -1545,7 +1545,9 @@ dependencies = [
 name = "embra-common"
 version = "0.38.0-phase2"
 dependencies = [
+ "hyper",
  "hyper-util",
+ "libc",
  "prost",
  "prost-types",
  "rcgen",
@@ -1554,6 +1556,7 @@ dependencies = [
  "rustls-webpki",
  "serde",
  "serde_json",
+ "socket2",
  "tokio",
  "tokio-rustls",
  "tokio-stream",
