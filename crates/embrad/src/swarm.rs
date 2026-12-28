@@ -763,7 +763,7 @@ impl Keeper {
         if let Err(e) = own_directory(&ledger.data_dir, self.paths.id) {
             return Err(format!("the ledger's directory could not be made ready ({}: {e})", ledger.data_dir.display()));
         }
-        let made = tokio::time::timeout(LEDGER_FILES_WITHIN, crate::credentials::prepare_ledger(&ledger.trust_dir, ledger.trust, &ledger.files, self.paths.id)).await;
+        let made = tokio::time::timeout(LEDGER_FILES_WITHIN, crate::credentials::prepare_ledger(&ledger.trust_dir, ledger.trust, &ledger.files, self.paths.id.is_some())).await;
         let cannot = match made {
             Ok(Ok(())) => None,
             Ok(Err(e)) => Some(format!("what it is started with could not be made: {e:#}")),
@@ -1273,7 +1273,7 @@ mod tests {
         assert_eq!(args, ledger_args(&rig.paths.ledger, replication_bind()));
         let files = &rig.paths.ledger.files;
         for file in [&files.api_key, &files.cert, &files.cert_key, &files.client_cert, &files.client_cert_key] {
-            assert_eq!(std::fs::metadata(file).unwrap().mode() & 0o7777, 0o400, "{}", file.display());
+            assert_eq!(std::fs::metadata(file).unwrap().mode() & 0o7777, 0o440, "{}", file.display());
         }
         assert_eq!(std::fs::metadata(&rig.paths.ledger.data_dir).unwrap().mode() & 0o7777, 0o700, "its directory is its own");
         assert_eq!(trust.asked().len(), 2, "a server's certificate and a client's");

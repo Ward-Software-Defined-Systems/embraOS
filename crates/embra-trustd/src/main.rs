@@ -381,10 +381,16 @@ fn reach_asked(req: &GenerateCertRequest) -> Result<Reach, String> {
 /// missing, empty or cut admits nobody, and two tokens are compared in a
 /// time that does not depend on where they differ.
 fn admitted<T>(dir: &Path, service: &str, request: &Request<T>) -> Result<(), Status> {
-    match (tls::read_token(&tls::token_path(dir, service)), tls::token_of(request)) {
-        (Some(held), Some(shown)) if tls::same_token(&held, shown) => Ok(()),
-        _ => Err(Status::unauthenticated(format!("a certificate for {service} is minted for the holder of its token alone"))),
+    if holds(tls::token_of(request), || tls::read_token(&tls::token_path(dir, service))) {
+        return Ok(());
     }
+    Err(Status::unauthenticated(format!("a certificate for {service} is minted for the holder of its token alone")))
+}
+
+/// Whether what a caller shows is the token that is held, which is read
+/// only for a caller that shows one.
+fn holds(shown: Option<&str>, held: impl FnOnce() -> Option<String>) -> bool {
+    shown.is_some_and(|shown| held().is_some_and(|held| tls::same_token(&held, shown)))
 }
 
 /// What a certificate between the services names: the service's own name
@@ -703,6 +709,22 @@ mod minting_gate_tests {
             assert_eq!(verify(leaf.as_ref(), &[], std::slice::from_ref(&pin), now).is_ok(), *role == CertRole::Peer, "{name} {role:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Who shows no token has no file read for it: any program on the
+    /// machine may ask, as often as it likes.
+    #[test]
+    fn a_request_without_a_token_reads_no_file() {
+        let held = || Some("0123456789abcdef0123456789abcdef".to_string());
+        assert!(!holds(None, || panic!("read for a caller that showed nothing")));
+        assert!(!holds(Some("0123456789abcdef0123456789abcde0"), held));
+        assert!(!holds(Some("0123456789abcdef0123456789abcdef"), || None));
+        assert!(holds(Some("0123456789abcdef0123456789abcdef"), held));
+        // The gate hands it the reading and not what was read.
+        let code = include_str!("main.rs");
+        let gate = code.split("fn admitted<T>(").nth(1).and_then(|rest| rest.split("\n}\n").next()).unwrap();
+        assert_eq!(gate.matches("read_token(").count(), 1);
+        assert!(gate.contains("holds(tls::token_of(request), || tls::read_token("), "{gate}");
     }
 
     /// A token file that is missing, empty or cut admits nobody, whatever

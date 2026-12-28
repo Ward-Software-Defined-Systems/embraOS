@@ -3,9 +3,9 @@
 //!
 //! At every boot, before the first service, embrad makes one token a
 //! service (`tls::token_holders`) and writes each to
-//! `/run/embra/trust/<service>.token`, readable by the user that service
-//! runs as and by nobody else (0400, owned by it: root for every service but
-//! the swarm service, whose own user holds its token). The trust service
+//! `/run/embra/trust/<service>.token`, root's and readable by the user that
+//! service runs as and by nobody else (0400; the swarm service's 0440, its
+//! group's to read). The trust service
 //! mints a certificate for the holder of its service's token alone. Once the
 //! trust service answers, embrad copies its CA certificate beside the tokens
 //! (`tls::CA_PATH`), before any of its clients starts, and makes what the
@@ -13,7 +13,8 @@
 //! certificate's key, which the trust service mints for the database's
 //! token. The model server's key is made here too, before each of its
 //! starts, and so is what the ledger's database is started with
-//! ([`prepare_ledger`]), whose files are the swarm service's user's.
+//! ([`prepare_ledger`]), whose files are root's as well and the swarm service's
+//! group's to read.
 
 use std::io::{self, Write as _};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -23,9 +24,9 @@ use embra_common::proto::trust::CertRole;
 use embra_common::proto::trust::trust_service_client::TrustServiceClient;
 use embra_common::tls;
 
-/// The user and group a service runs as where embrad is root: the swarm
-/// service's own, root for every other.
-pub(crate) fn owner_of(service: &str) -> u32 {
+/// The group that reads a service's files where embrad is root: the swarm
+/// service's own, which no other program has, root's for every other.
+pub(crate) fn group_of(service: &str) -> u32 {
     if service == embra_boot::swarm::SERVICE_NAME { embra_boot::swarm::SERVICE_ID } else { 0 }
 }
 
@@ -47,17 +48,24 @@ fn make_dir(dir: &Path, as_root: bool) -> io::Result<()> {
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
 }
 
+/// One file for a service's program to read, whose group is `group`: root's
+/// (where embrad is), so that no user but root writes it, and readable by
+/// that group where it is not root's own.
+fn write_for(path: &Path, bytes: &[u8], group: u32, as_root: bool) -> io::Result<()> {
+    write_whole(path, bytes, if group == 0 { 0o400 } else { 0o440 }, as_root.then_some(group))
+}
+
 /// One file written whole: `<path>.new` made with `mode` and given to
-/// `owner` (where embrad is root) before a byte of it can be read, then
-/// renamed over `path`, so that a reader finds the old file or the new one,
-/// never a part of either.
-fn write_whole(path: &Path, bytes: &[u8], mode: u32, owner: Option<u32>) -> io::Result<()> {
+/// `group` (where embrad is root, whose file it stays) before a byte of it
+/// can be read, then renamed over `path`, so that a reader finds the old
+/// file or the new one, never a part of either.
+fn write_whole(path: &Path, bytes: &[u8], mode: u32, group: Option<u32>) -> io::Result<()> {
     let name = path.file_name().ok_or_else(|| io::Error::other("a file's path has no name"))?;
     let new = path.with_file_name(format!("{}.new", name.to_string_lossy()));
     let _ = std::fs::remove_file(&new);
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&new)?;
-    if let Some(id) = owner {
-        std::os::unix::fs::fchown(&file, Some(id), Some(id))?;
+    if let Some(id) = group {
+        std::os::unix::fs::fchown(&file, Some(0), Some(id))?;
     }
     file.write_all(bytes)?;
     drop(file);
@@ -170,14 +178,15 @@ impl LedgerFiles {
 /// starts: a new API key, and the two certificates the trust service at
 /// `trust` mints for its name under `localhost` with its token, a server's
 /// for its ports and a client's for its pullers, each with its key. The
-/// directory is root's and every user may enter it; each file is `owner`'s
-/// to read (the swarm service's user, where embrad is root) and nobody
-/// else's. The database reads each by its path: no secret is an argument.
-pub(crate) async fn prepare_ledger(trust_dir: &Path, trust: std::net::SocketAddr, files: &LedgerFiles, owner: Option<u32>) -> anyhow::Result<()> {
+/// directory is root's and every user may enter it; each file is root's
+/// (`as_root`), for the swarm service's group to read and nobody else. The
+/// database reads each by its path: no secret is an argument.
+pub(crate) async fn prepare_ledger(trust_dir: &Path, trust: std::net::SocketAddr, files: &LedgerFiles, as_root: bool) -> anyhow::Result<()> {
     use anyhow::Context as _;
-    make_dir(&files.dir, owner.is_some()).with_context(|| format!("its files' directory could not be made at {}", files.dir.display()))?;
+    let group = group_of(embra_boot::swarm::SERVICE_NAME);
+    make_dir(&files.dir, as_root).with_context(|| format!("its files' directory could not be made at {}", files.dir.display()))?;
     let key = embra_boot::web_token::mint().context("its key could not be made")?;
-    write_whole(&files.api_key, key.as_bytes(), 0o400, owner).with_context(|| format!("its key could not be written at {}", files.api_key.display()))?;
+    write_for(&files.api_key, key.as_bytes(), group, as_root).with_context(|| format!("its key could not be written at {}", files.api_key.display()))?;
     let token = tls::read_token(&tls::token_path(trust_dir, tls::LEDGER_SERVICE)).context("its token for embra-trustd could not be read")?;
     let channel = tls::trust_channel(&trust_dir.join(tls::CA_FILE), trust, Some(std::time::Duration::from_secs(10)))?;
     let mut client = TrustServiceClient::new(channel);
@@ -187,20 +196,20 @@ pub(crate) async fn prepare_ledger(trust_dir: &Path, trust: std::net::SocketAddr
             .await
             .context("embra-trustd minted no certificate for it")?
             .into_inner();
-        write_whole(cert, &minted.cert_pem, 0o400, owner)?;
-        write_whole(cert_key, &minted.key_pem, 0o400, owner)?;
+        write_for(cert, &minted.cert_pem, group, as_root)?;
+        write_for(cert_key, &minted.key_pem, group, as_root)?;
     }
     Ok(())
 }
 
 /// Every service's token for this boot, made new and written where that
-/// service's user alone reads it. `as_root` gives each file to its user
-/// ([`owner_of`]); an embrad that is not root (a test's) keeps them.
+/// service's user alone reads it. `as_root` gives each file to its group
+/// ([`group_of`]); an embrad that is not root (a test's) keeps them.
 pub(crate) fn make_tokens(dir: &Path, as_root: bool) -> io::Result<()> {
     make_dir(dir, as_root)?;
     for service in tls::token_holders() {
         let token = embra_boot::web_token::mint()?;
-        write_whole(&tls::token_path(dir, service), format!("{token}\n").as_bytes(), 0o400, as_root.then(|| owner_of(service)))?;
+        write_for(&tls::token_path(dir, service), format!("{token}\n").as_bytes(), group_of(service), as_root)?;
     }
     Ok(())
 }
@@ -228,9 +237,10 @@ mod tests {
     }
 
     /// Every service but the trust service gets a token of its own, new at
-    /// every boot, in a file its user alone reads: 0400 in a directory every
-    /// user may enter and only root writes. The swarm service's file is its
-    /// own user's where embrad is root, every other root's.
+    /// every boot, in a file its user alone reads, in a directory every user
+    /// may enter and only root writes. Every file is root's: root reads them
+    /// whole, so no other user may write one. The swarm service's is
+    /// readable by its group, which no other program has.
     #[test]
     fn every_service_gets_a_token_of_its_own_that_its_user_alone_reads() {
         let root = scratch("tokens");
@@ -240,7 +250,8 @@ mod tests {
         let mut seen = Vec::new();
         for service in tls::token_holders() {
             let path = tls::token_path(&dir, service);
-            assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o7777, 0o400, "{service}");
+            let mode = if service == "embra-swarmd" { 0o440 } else { 0o400 };
+            assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o7777, mode, "{service}");
             let token = tls::read_token(&path).unwrap_or_else(|| panic!("{service}'s token reads back"));
             assert!(!seen.contains(&token), "{service}'s token is its own");
             seen.push(token);
@@ -252,14 +263,16 @@ mod tests {
         let first = tls::read_token(&tls::token_path(&dir, "embra-web")).unwrap();
         make_tokens(&dir, false).unwrap();
         assert_ne!(tls::read_token(&tls::token_path(&dir, "embra-web")).unwrap(), first);
-        assert_eq!((owner_of("embra-swarmd"), owner_of("embra-web"), owner_of("wardsondb")), (embra_boot::swarm::SERVICE_ID, 0, 0));
+        assert_eq!((group_of("embra-swarmd"), group_of("embra-web"), group_of("wardsondb")), (embra_boot::swarm::SERVICE_ID, 0, 0));
         // The ledger's database's token is embrad's to ask with, as the
         // database's is: its program never sees it.
-        assert_eq!(owner_of(tls::LEDGER_SERVICE), 0);
+        assert_eq!(group_of(tls::LEDGER_SERVICE), 0);
         assert_eq!(embra_boot::swarm::SERVICE_NAME, "embra-swarmd", "the table's name for the swarm service");
         // The code before its tests, which name the same words.
         let code = include_str!("credentials.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
-        assert!(code.contains("write_whole(&tls::token_path(dir, service), format!(\"{token}\\n\").as_bytes(), 0o400, as_root.then(|| owner_of(service)))?;"), "root's embrad gives each file to its user");
+        assert!(code.contains("write_for(&tls::token_path(dir, service), format!(\"{token}\\n\").as_bytes(), group_of(service), as_root)?;"), "a file is for its service's group");
+        assert_eq!(code.matches("fchown(").count(), 1, "one place gives a file away");
+        assert!(code.contains("std::os::unix::fs::fchown(&file, Some(0), Some(id))?;"), "to a group, and never to a user");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -327,7 +340,7 @@ mod tests {
     /// key, and a server's and a client's certificate the trust service
     /// mints for its name under `localhost` with its token, each with its
     /// key, in a directory that is root's and that every user may enter,
-    /// each file its user's alone to read. Without its token nothing is
+    /// each file root's, for its group to read. Without its token nothing is
     /// asked. The places are the boot contract's and the TLS contract's.
     #[tokio::test]
     async fn the_ledgers_databases_files_are_made_from_the_trust_service_with_its_token() {
@@ -339,12 +352,12 @@ mod tests {
         let trust = StandInTrust::start(TestCa::new(), &trust_dir, &[("wardsondb-ledger", token)]).await;
         std::fs::write(tls::token_path(&trust_dir, "wardsondb-ledger"), format!("{token}\n")).unwrap();
         let files = LedgerFiles::named(&root.join("ledger"));
-        prepare_ledger(&trust_dir, trust.address, &files, None).await.expect("made");
+        prepare_ledger(&trust_dir, trust.address, &files, false).await.expect("made");
         let asked = |role| TrustAsked { service: "wardsondb-ledger".into(), role, dns: vec!["wardsondb-ledger.localhost".into()], ips: vec![], token: Some(token.into()) };
         assert_eq!(trust.asked(), [asked(CertRole::Server), asked(CertRole::Client)]);
         assert_eq!(std::fs::metadata(&files.dir).unwrap().mode() & 0o7777, 0o755);
         for file in [&files.api_key, &files.cert, &files.cert_key, &files.client_cert, &files.client_cert_key] {
-            assert_eq!(std::fs::metadata(file).unwrap().mode() & 0o7777, 0o400, "{}", file.display());
+            assert_eq!(std::fs::metadata(file).unwrap().mode() & 0o7777, 0o440, "{}", file.display());
         }
         assert!(tls::read_token(&files.api_key).is_some(), "a key the database and its client read");
         for (cert, key) in [(&files.cert, &files.cert_key), (&files.client_cert, &files.client_cert_key)] {
@@ -353,19 +366,19 @@ mod tests {
         assert_ne!(std::fs::read(&files.cert).unwrap(), std::fs::read(&files.client_cert).unwrap());
         // The next start's are new.
         let first = std::fs::read(&files.api_key).unwrap();
-        prepare_ledger(&trust_dir, trust.address, &files, None).await.expect("made again");
+        prepare_ledger(&trust_dir, trust.address, &files, false).await.expect("made again");
         assert_ne!(std::fs::read(&files.api_key).unwrap(), first);
         // A link in the directory's place is refused, and nothing is written through it.
         let elsewhere = root.join("elsewhere");
         std::fs::create_dir(&elsewhere).unwrap();
         std::os::unix::fs::symlink(&elsewhere, root.join("linked")).unwrap();
-        let refused = prepare_ledger(&trust_dir, trust.address, &LedgerFiles::named(&root.join("linked")), None).await.expect_err("a link in its place");
+        let refused = prepare_ledger(&trust_dir, trust.address, &LedgerFiles::named(&root.join("linked")), false).await.expect_err("a link in its place");
         assert!(format!("{refused:#}").contains("a link in its place is refused"), "{refused:#}");
         assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
         // Without its token: nothing asked.
         std::fs::remove_file(tls::token_path(&trust_dir, "wardsondb-ledger")).unwrap();
         let asked_before = trust.asked().len();
-        let refused = prepare_ledger(&trust_dir, trust.address, &LedgerFiles::named(&root.join("other")), None).await.expect_err("no token");
+        let refused = prepare_ledger(&trust_dir, trust.address, &LedgerFiles::named(&root.join("other")), false).await.expect_err("no token");
         assert!(format!("{refused:#}").contains("its token for embra-trustd could not be read"), "{refused:#}");
         assert_eq!(trust.asked().len(), asked_before);
         assert!(!root.join("other").join("server.crt").exists());

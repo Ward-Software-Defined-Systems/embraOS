@@ -807,10 +807,19 @@ pub fn token_path(dir: &Path, service: &str) -> PathBuf {
     dir.join(format!("{service}.token"))
 }
 
+/// The longest file that can hold a token and nothing else.
+const TOKEN_FILE_MAX: u64 = 64;
+
 /// The token in a token file: its one line of lower-case hexadecimal;
-/// `None` without a file, with an empty or a cut one.
+/// `None` without a file, with an empty or a cut one, and with a longer one,
+/// of which no more than its start is read.
 pub fn read_token(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(path).ok()?.take(TOKEN_FILE_MAX + 1).read_to_string(&mut text).ok()?;
+    if text.len() as u64 > TOKEN_FILE_MAX {
+        return None;
+    }
     let token = text.trim();
     (token.len() == 32 && token.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).then(|| token.to_string())
 }
@@ -1651,10 +1660,15 @@ mod tests {
         assert_eq!(path, dir.join("embra-apid.token"));
         assert_eq!(read_token(&path), None, "no file");
         let token = "0123456789abcdef0123456789abcdef";
-        for (text, read) in [(format!("{token}\n"), Some(token)), (String::new(), None), (token[..20].to_string(), None), (token.to_uppercase(), None)] {
+        // Of a file that is longer than any token no more than its start is
+        // read, and that start is no token: a caller holds what it reads.
+        let long = format!("{token}\n{}", " ".repeat(1 << 20));
+        for (text, read) in [(format!("{token}\n"), Some(token)), (String::new(), None), (token[..20].to_string(), None), (token.to_uppercase(), None), (long, None)] {
             std::fs::write(&path, text).unwrap();
             assert_eq!(read_token(&path).as_deref(), read);
         }
+        let code = include_str!("tls.rs").split("\npub fn read_token(").nth(1).and_then(|rest| rest.split("\n}\n").next()).expect("its body");
+        assert!(code.contains(".take(TOKEN_FILE_MAX + 1)"), "read with a bound: {code}");
         let request = with_token(loopback_request("embra-apid", CertRole::Client), token);
         assert_eq!(token_of(&request), Some(token));
         assert!(request.metadata().get("authorization").unwrap().is_sensitive());

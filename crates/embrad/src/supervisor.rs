@@ -1378,6 +1378,13 @@ impl Supervisor {
         self.services.len()
     }
 
+    /// Every service's log and embrad's own, cut back where they have grown
+    /// past their limit: they share one tmpfs with what the machine runs on,
+    /// and a service writes a line for a caller it refuses.
+    pub fn trim_logs(&self) {
+        trim_logs_in(Path::new("/embra/ephemeral"), self.services.iter().map(|s| s.def.name.as_str()));
+    }
+
     pub fn service_name(&self, index: usize) -> &str {
         &self.services[index].def.name
     }
@@ -2070,6 +2077,14 @@ const KIOSK_LOG: &str = embra_boot::web_token::KIOSK_LOG;
 /// A service's log on the ephemeral tmpfs: its stdout and stderr.
 fn service_log_path(name: &str) -> String {
     format!("/embra/ephemeral/{name}.log")
+}
+
+/// The logs of `services` in `dir`, and embrad's own, cut back to their end
+/// where they passed their limit (`native_model::trim_log`).
+fn trim_logs_in<'a>(dir: &Path, services: impl Iterator<Item = &'a str>) {
+    for name in services.chain(["embrad"]) {
+        crate::native_model::trim_log(&dir.join(format!("{name}.log")));
+    }
 }
 
 /// How much of a log's head is read for a line a program writes as it
@@ -2796,6 +2811,34 @@ mod web_token_tests {
     use super::*;
 
     /// A supervisor in web mode over a token directory of the test's own.
+    /// The logs are on the tmpfs the machine runs on, and a service writes a
+    /// line for whoever asks it, refused callers included: each log is cut
+    /// back to its end once it has passed its limit, embrad's own too, at
+    /// every look at the services.
+    #[test]
+    fn the_services_logs_are_cut_back_while_they_run() {
+        use std::os::unix::fs::FileExt;
+        let dir = std::env::temp_dir().join(format!("embrad-logs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["embra-trustd", "embrad", "stranger"] {
+            let log = std::fs::File::create(dir.join(format!("{name}.log"))).unwrap();
+            log.write_all_at(b"the last line\n", 9 << 20).unwrap();
+        }
+        std::fs::write(dir.join("embra-web.log"), "short\n").unwrap();
+        trim_logs_in(&dir, ["embra-trustd", "embra-web", "not-started"].into_iter());
+        let size = |name: &str| std::fs::metadata(dir.join(format!("{name}.log"))).unwrap().len();
+        for name in ["embra-trustd", "embrad"] {
+            assert!(size(name) < 2 << 20, "{name}: {} bytes", size(name));
+            assert!(std::fs::read(dir.join(format!("{name}.log"))).unwrap().ends_with(b"the last line\n"), "{name}");
+        }
+        assert_eq!((size("embra-web"), size("stranger")), (6, (9 << 20) + 14), "what is short, and what is no service's, is left");
+        assert!(!dir.join("not-started.log").exists());
+        let look = include_str!("reconcile.rs").split("\nasync fn tick(").nth(1).and_then(|rest| rest.split("\n}\n").next()).expect("a look");
+        assert!(look.contains("supervisor.trim_logs();"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Every port a service is started on or a health check dials is one
     /// the kernel gives no client (`boot::LISTENED_PORTS`), the native
     /// model's server's too, those the swarm service is started with (its

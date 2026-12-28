@@ -89,6 +89,7 @@ async fn tick(supervisor: &mut Supervisor) {
         supervisor.rotate_web_token().await;
     }
     reconcile_once(supervisor).await;
+    supervisor.trim_logs();
     supervisor.keep_model_server().await;
     supervisor.keep_swarm().await;
 }
