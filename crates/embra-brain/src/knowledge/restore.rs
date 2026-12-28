@@ -26,11 +26,14 @@
 //! taken: the index is filled from what is stored, and a vector says
 //! where a node ranks. A node record's other fields are written as the
 //! file gives them.
+//!
+//! The set is read twice, a line at a time (`tools.rs::SetLines`): once
+//! for its nodes and once for its edges. What a run holds of it is the
+//! ids it placed, never the documents.
 
 use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
-use tokio::io::AsyncBufReadExt;
 
 use crate::config::SystemConfig;
 use crate::db::client::{segment_ok, Segment};
@@ -39,7 +42,7 @@ use crate::embedding::write::embed_node;
 use crate::tools::jail;
 
 use super::seed::ORIGIN_SEED;
-use super::tools::{node_homes, resolve_dump_collections, resolve_dump_set, DUMP_COLLECTIONS, SUPERSESSION_COLLECTIONS};
+use super::tools::{node_homes, resolve_dump_collections, resolve_dump_set, SetLines, DUMP_COLLECTIONS, RECORD_LINE_MAX, SUPERSESSION_COLLECTIONS};
 use super::types::{EdgeType, SUPERSESSION_KEY};
 
 /// The fields the server sets on an insert, stripped from a record before
@@ -105,6 +108,10 @@ struct Report {
 }
 
 impl Report {
+    fn inserted(&self) -> usize {
+        self.tallies.iter().map(|(_, t)| t.inserted).sum()
+    }
+
     fn tally(&mut self, collection: &'static str) -> &mut Tally {
         if let Some(i) = self.tallies.iter().position(|(c, _)| *c == collection) {
             return &mut self.tallies[i].1;
@@ -208,8 +215,9 @@ fn declares(record: &Value) -> bool {
 trait Instance {
     /// Whether the instance has an embedding model.
     async fn embeds(&self) -> bool;
-    /// Embeds one node that was just written; whether its vector is stored.
-    async fn embed(&self, collection: &str, id: &str, doc: &Value) -> bool;
+    /// Embeds one node that was just written, by what the database holds of
+    /// it; whether its vector is stored.
+    async fn embed(&self, collection: &str, id: &str) -> bool;
     /// The names of the seed packs the instance loads.
     fn seed_packs(&self) -> HashSet<String>;
 }
@@ -227,8 +235,14 @@ impl Instance for This<'_> {
         crate::embedding::provider(self.config).await.is_some()
     }
 
-    async fn embed(&self, collection: &str, id: &str, doc: &Value) -> bool {
-        embed_node(self.db, self.config, collection, id, doc, true).await
+    async fn embed(&self, collection: &str, id: &str) -> bool {
+        match self.db.read(collection, id).await {
+            Ok(doc) => embed_node(self.db, self.config, collection, id, &doc, true).await,
+            Err(e) => {
+                tracing::warn!(target: "kg::restore", "{collection}:{id} was not read back for its vector (the backfill computes it): {e}");
+                false
+            }
+        }
     }
 
     fn seed_packs(&self) -> HashSet<String> {
@@ -293,9 +307,8 @@ struct Placed {
 impl<I: Instance> Pass<'_, I> {
     /// `known`: the nodes of the file that are in the graph after this
     /// pass (inserted, or present), each with its collection. `to_embed`:
-    /// the nodes it inserted that take a vector, each with the document
-    /// it was written as.
-    async fn node(&self, record: &Value, known: &mut HashMap<String, &'static str>, to_embed: &mut Vec<(&'static str, String, Value)>, report: &mut Report, line: &str) {
+    /// the nodes it inserted that take a vector.
+    async fn node(&self, record: &Value, known: &mut HashMap<String, &'static str>, to_embed: &mut Vec<(&'static str, String)>, report: &mut Report, line: &str) {
         let collection = record.get("collection").and_then(|v| v.as_str());
         let id = record.get("_id").and_then(|v| v.as_str());
         let (Some(collection), Some(id)) = (collection, id) else {
@@ -336,9 +349,57 @@ impl<I: Instance> Pass<'_, I> {
             known.insert(id.to_string(), collection);
         }
         if !self.dry_run && outcome == Outcome::Inserted && crate::embedding::cache::EMBEDDED_COLLECTIONS.contains(&collection) {
-            to_embed.push((collection, id.to_string(), doc));
+            to_embed.push((collection, id.to_string()));
         }
         report.count(Some(collection), line, outcome);
+    }
+
+    /// Both reads of the set: its nodes, then its edges, each end a node of
+    /// the graph (`ends`) or of the first read. A record is placed as it is
+    /// read, so an error leaves what was placed before it.
+    async fn set(&self, paths: &[std::path::PathBuf], mut ends: Homes, to_embed: &mut Vec<(&'static str, String)>, report: &mut Report) -> Result<(), String> {
+        let mut known: HashMap<String, &'static str> = HashMap::new();
+        let mut lines = SetLines::over(paths, RECORD_LINE_MAX);
+        while let Some(read) = lines.next().await? {
+            let line = read.place.as_str();
+            let record = match read.record() {
+                Ok(r) => r,
+                Err(why) => {
+                    report.count(None, line, Outcome::Malformed(why));
+                    continue;
+                }
+            };
+            match record.get("type").and_then(|v| v.as_str()) {
+                // One source line, from the first meta: a set's parts share it.
+                Some("meta") => {
+                    if report.source.is_none() {
+                        report.source = Some(source_line(&record));
+                    }
+                }
+                Some("node") => self.node(&record, &mut known, to_embed, report, line).await,
+                Some("edge") => {}
+                Some(other) => report.count(None, line, Outcome::Malformed(format!("unknown record type '{other}'"))),
+                None => report.count(None, line, Outcome::Malformed("a record without a type".into())),
+            }
+        }
+        let first = lines.seen();
+        for (id, home) in known {
+            let homes = ends.entry(id).or_default();
+            if !homes.contains(&home) {
+                homes.push(home);
+            }
+        }
+        let mut placed = Placed::default();
+        let mut lines = SetLines::over(paths, RECORD_LINE_MAX);
+        while let Some(read) = lines.next().await? {
+            if let Ok(record) = read.record()
+                && record.get("type").and_then(|v| v.as_str()) == Some("edge")
+            {
+                self.edge(&record, &ends, &mut placed, report, &read.place).await;
+            }
+        }
+        // A tool of another call may have written a file of the set meanwhile.
+        if lines.seen() == first { Ok(()) } else { Err("the set was changed while it was read".to_string()) }
     }
 
     /// Whether `pack` is a seed pack this instance loads: one that writes
@@ -447,24 +508,18 @@ impl<I: Instance> Pass<'_, I> {
     }
 }
 
-/// Every line of the set's files, in order, parsed, with where it is
-/// (`<file>:<line>`); a line that is not JSON is `Err`.
-async fn records(paths: &[std::path::PathBuf]) -> Result<Vec<(String, Result<Value, String>)>, String> {
-    let mut out = Vec::new();
-    for path in paths {
-        let file = tokio::fs::File::open(path).await.map_err(|e| format!("{} could not be opened: {e}", path.display()))?;
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_string();
-        let mut lines = tokio::io::BufReader::new(file).lines();
-        let mut n = 0usize;
-        while let Some(line) = lines.next_line().await.map_err(|e| format!("{} could not be read: {e}", path.display()))? {
-            n += 1;
-            if line.trim().is_empty() {
-                continue;
-            }
-            out.push((format!("{name}:{n}"), serde_json::from_str::<Value>(&line).map_err(|e| e.to_string())));
-        }
+/// Why a restore ended before the end of its set, with what it had placed:
+/// a record is placed as it is read.
+fn cut_short(report: &Report, dry_run: bool, why: String) -> String {
+    let left = match report.unembedded {
+        0 => String::new(),
+        n => format!("; {n} node(s) are left without a vector (/embeddings backfill computes them)"),
+    };
+    match report.inserted() {
+        _ if dry_run => format!("{why}; nothing was written (dry_run)"),
+        0 => format!("{why}; nothing was restored"),
+        n => format!("{why}; {n} records were placed before that, and a restore of the set again skips them{left}"),
     }
-    Ok(out)
 }
 
 /// The tool: see the module comment. `root` is the workspace root (a
@@ -498,64 +553,28 @@ async fn restore_with(
         .filter(|c| *c != IDENTITY_COLLECTION)
         .collect();
     let set = resolve_dump_set(root, file).await?;
-    let lines = records(&set.paths).await?;
     // Where the graph's nodes are first, when edges are to be placed: an
     // end check that cannot be made places no edge, and that is known
     // before a node is written.
-    let mut ends: Homes = if selected.contains("memory.edges") {
+    let ends: Homes = if selected.contains("memory.edges") {
         node_homes(db).await.map_err(|e| format!("the graph's node ids could not be listed ({e}); nothing was restored"))?
     } else {
         Homes::new()
     };
     let pass = Pass { db, instance, dry_run, selected, packs: std::sync::OnceLock::new() };
     let mut report = Report::default();
-    let mut known: HashMap<String, &'static str> = HashMap::new();
-    let mut to_embed: Vec<(&'static str, String, Value)> = Vec::new();
-    // Pass one: the meta line and every node, in file order.
-    for (line, record) in &lines {
-        let record = match record {
-            Ok(r) => r,
-            Err(e) => {
-                report.count(None, line, Outcome::Malformed(format!("not JSON: {e}")));
-                continue;
-            }
-        };
-        match record.get("type").and_then(|v| v.as_str()) {
-            // One source line, from the first meta: a set's parts share it.
-            Some("meta") => {
-                if report.source.is_none() {
-                    report.source = Some(source_line(record));
-                }
-            }
-            Some("node") => pass.node(record, &mut known, &mut to_embed, &mut report, line).await,
-            Some("edge") => {}
-            Some(other) => report.count(None, line, Outcome::Malformed(format!("unknown record type '{other}'"))),
-            None => report.count(None, line, Outcome::Malformed("a record without a type".into())),
-        }
-    }
-    for (id, home) in known {
-        let homes = ends.entry(id).or_default();
-        if !homes.contains(&home) {
-            homes.push(home);
-        }
-    }
-    // Pass two: the edges, each end a node of the graph or of pass one.
-    let mut placed = Placed::default();
-    for (line, record) in &lines {
-        if let Ok(record) = record
-            && record.get("type").and_then(|v| v.as_str()) == Some("edge")
-        {
-            pass.edge(record, &ends, &mut placed, &mut report, line).await;
-        }
-    }
-    // Last, the vectors of the nodes that were inserted: inference takes
-    // its time (about 55 ms a node), and a call that is cut during it has
-    // placed every record already. A node left without a vector is said,
-    // and the backfill computes it.
+    let mut to_embed: Vec<(&'static str, String)> = Vec::new();
+    let read = pass.set(&set.paths, ends, &mut to_embed, &mut report).await;
+    // Last, the vectors of the nodes that were inserted, of a set that
+    // could not be read to its end too: a restore again finds the nodes
+    // there and computes none. Inference takes its time (about 55 ms a
+    // node), and a call the dispatcher ends during it has placed every
+    // record already. A node left without a vector is said by a call that
+    // answers, and `/embeddings backfill` computes it.
     if !to_embed.is_empty() {
         if instance.embeds().await {
-            for (collection, id, doc) in &to_embed {
-                if instance.embed(collection, id, doc).await {
+            for (collection, id) in &to_embed {
+                if instance.embed(collection, id).await {
                     report.embedded += 1;
                 } else {
                     report.unembedded += 1;
@@ -565,7 +584,10 @@ async fn restore_with(
             report.unembedded = to_embed.len();
         }
     }
-    let inserted: usize = report.tallies.iter().map(|(_, t)| t.inserted).sum();
+    if let Err(why) = read {
+        return Err(cut_short(&report, dry_run, why));
+    }
+    let inserted = report.inserted();
     tracing::info!(
         target: "kg::restore",
         file = %set.describe(),
@@ -631,7 +653,7 @@ fn render(report: &Report, label: &str, dry_run: bool, seconds: f64) -> String {
     if report.failed > 0 {
         out.push_str(&format!("  failed: {} (first: {})\n", report.failed, report.failed_first.as_deref().unwrap_or("?")));
     }
-    let inserted: usize = report.tallies.iter().map(|(_, t)| t.inserted).sum();
+    let inserted = report.inserted();
     out.push_str(&format!(
         "  total: {inserted} {} of {} records, {seconds:.2}s",
         if dry_run { "to insert" } else { "inserted" },
@@ -920,7 +942,7 @@ mod tests {
             self.has_model
         }
 
-        async fn embed(&self, collection: &str, id: &str, _doc: &Value) -> bool {
+        async fn embed(&self, collection: &str, id: &str) -> bool {
             let written = writes_seen(self.server).await.len();
             self.embedded.lock().unwrap().push((format!("{collection}:{id}"), written));
             !self.fails_on.contains(&id)
@@ -929,6 +951,58 @@ mod tests {
         fn seed_packs(&self) -> HashSet<String> {
             self.packs.iter().map(|name| name.to_string()).collect()
         }
+    }
+
+    /// A set that cannot be read to its end says what was placed before:
+    /// the records are placed as they are read, and a restore again skips
+    /// what is there. So the nodes it placed get their vectors in this call.
+    /// A dry run placed nothing.
+    #[tokio::test]
+    async fn a_set_that_cannot_be_read_to_its_end_says_what_was_placed() {
+        let root = workspace_with("s-part0001.jsonl", &[node("memory.semantic", "n1", "one"), node("memory.semantic", "n2", "two")]);
+        // A second part that is no file: it opens, and a read of it fails.
+        let whole = resolve_dump_set(root.path(), "s").await.unwrap();
+        std::fs::create_dir(root.0.join("KG_DUMPS/s-part0002.jsonl")).unwrap();
+        let server = server_accepting_writes(&[]).await;
+        let db = WardsonDbClient::from_url(&server.uri());
+        let instance = Stand::new(&server);
+        let refused = restore_with(&db, &instance, "s", None, false, root.path()).await.unwrap_err();
+        assert!(refused.contains("s-part0002.jsonl"), "{refused}");
+        assert!(refused.ends_with("2 records were placed before that, and a restore of the set again skips them"), "{refused}");
+        let embedded: Vec<String> = instance.embedded.lock().unwrap().iter().map(|(node, _)| node.clone()).collect();
+        assert_eq!(embedded, ["memory.semantic:n1", "memory.semantic:n2"]);
+        let without = Stand { fails_on: &["n2"], ..Stand::new(&server) };
+        let refused = restore_with(&db, &without, "s", None, false, root.path()).await.unwrap_err();
+        assert!(refused.ends_with("skips them; 1 node(s) are left without a vector (/embeddings backfill computes them)"), "{refused}");
+        let refused = restore_with(&db, &instance, "s", None, true, root.path()).await.unwrap_err();
+        assert!(refused.contains("s-part0002.jsonl") && refused.ends_with("; nothing was written (dry_run)"), "{refused}");
+        assert_eq!(whole.paths.len(), 1);
+    }
+
+    /// The nodes are read first and the edges in a second read, and a set
+    /// that another call writes in between is not said to be restored.
+    #[tokio::test]
+    async fn a_set_that_changes_between_its_two_reads_is_said_to_have_changed() {
+        let written = |edge: &str| [node("memory.semantic", "n1", "one"), edge_record(edge, "related_to", "n1", "n2")];
+        let root = workspace_with("r.jsonl", &written("e1"));
+        let server = server_accepting_writes(&["n2"]).await;
+        let file = root.0.join("KG_DUMPS/r.jsonl");
+        // As many records, of the same length, by the time the node is placed.
+        let other: String = written("e2").iter().map(|line| line.to_string() + "\n").collect();
+        assert_eq!(other.len() as u64, std::fs::metadata(&file).unwrap().len());
+        Mock::given(method("POST"))
+            .and(path("/memory.semantic/docs"))
+            .respond_with(move |_: &Request| {
+                std::fs::write(&file, &other).unwrap();
+                data(json!({"_id": "x"}))
+            })
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let db = WardsonDbClient::from_url(&server.uri());
+        let changed = run_knowledge_restore(&db, &test_config(), "r.jsonl", None, false, root.path()).await.unwrap_err();
+        assert!(changed.starts_with("the set was changed while it was read; 2 records were placed before that, and a restore of the set again skips them"), "{changed}");
+        run_knowledge_restore(&db, &test_config(), "r.jsonl", None, false, root.path()).await.expect("the same from its first read to its second");
     }
 
     /// An edge record is held to what the graph's own writers write,

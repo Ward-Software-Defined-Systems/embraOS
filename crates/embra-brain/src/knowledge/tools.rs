@@ -971,6 +971,70 @@ mod dump_file_tests {
         assert_eq!(ids, ["n1", "n2", "c1"], "the parts in order");
     }
 
+    /// A set that is reshaped is read twice: for its first line, which says
+    /// whether the payloads are there, and for its records. One that
+    /// another call writes over in between ends the dump, which leaves no
+    /// set.
+    #[tokio::test]
+    async fn a_set_that_changes_while_it_is_reshaped_ends_the_dump() {
+        let root = TempDir::new("dump-changed");
+        let source = root.0.join("s.jsonl");
+        let written = |id: &str| format!("{}\n", node("memory.semantic", id));
+        std::fs::write(&source, written("n1")).unwrap();
+        let paths = [source.clone()];
+        let dumps = root.0.join("KG_DUMPS");
+        for (then, changed) in [("n1", false), ("n2", true)] {
+            let info = scan_sources(&paths).await.unwrap();
+            std::fs::write(&source, written(then)).unwrap();
+            let mut writer = PartWriter::open(dumps.to_str().unwrap(), "kg-dump-x", json!({"type": "meta"}), 0).await.unwrap();
+            let reshaped = write_reshaped_records(&paths, &info, &mut writer, &["memory.semantic"], None, true).await;
+            assert_eq!(reshaped.is_err(), changed, "{then}");
+            if let Err(why) = reshaped {
+                assert_eq!(why, "the set was changed while it was read");
+            }
+        }
+    }
+
+    /// A set is read a line at a time, its files in order, each line with
+    /// where it stands. What cannot be a record is said and not held: a line
+    /// longer than one can be, or one that is no text. The line behind it is
+    /// read as usual.
+    #[tokio::test]
+    async fn a_set_is_read_a_line_at_a_time_and_one_too_long_is_not_held() {
+        let root = TempDir::new("set-lines");
+        // Longer than the reader's buffer: put together from several pieces.
+        let long = "x".repeat(600_000);
+        let mut paths = Vec::new();
+        for (name, bytes) in [
+            ("s-part0001.jsonl", format!("one\n\n  \ntwo\r\n{long}\nthree").into_bytes()),
+            ("s-part0002.jsonl", Vec::new()),
+            ("s-part0003.jsonl", b"\xff\xfe\nfour\n".to_vec()),
+        ] {
+            paths.push(root.0.join(name));
+            std::fs::write(paths.last().unwrap(), bytes).unwrap();
+        }
+        for (max, fits) in [(600_000, true), (599_999, false)] {
+            let mut lines = SetLines::over(&paths, max);
+            let mut read = Vec::new();
+            while let Some(line) = lines.next().await.expect("the files are read") {
+                read.push((line.place, line.text));
+            }
+            let long = if fits { Ok(long.clone()) } else { Err("longer than 599999 bytes, which no record is".to_string()) };
+            let expected = [
+                ("s-part0001.jsonl:1", Ok("one".to_string())),
+                ("s-part0001.jsonl:4", Ok("two".to_string())),
+                ("s-part0001.jsonl:5", long),
+                ("s-part0001.jsonl:6", Ok("three".to_string())),
+                ("s-part0003.jsonl:1", Err("not UTF-8".to_string())),
+                ("s-part0003.jsonl:2", Ok("four".to_string())),
+            ];
+            let expected: Vec<(String, Result<String, String>)> = expected.into_iter().map(|(place, text)| (place.to_string(), text)).collect();
+            assert!(read == expected, "with {max} bytes: {:?}", read.iter().map(|(place, text)| (place, text.as_ref().map(String::len))).collect::<Vec<_>>());
+        }
+        // A record of the largest document fits, with what a dump writes around it.
+        assert_eq!(RECORD_LINE_MAX, 17 << 20);
+    }
+
     /// The live path: `collections` without `edges` is said, and two dumps
     /// in one second are two files.
     #[tokio::test]
@@ -3071,6 +3135,96 @@ pub(crate) async fn resolve_dump_set(root: &str, file: &str) -> Result<DumpSet, 
     Ok(DumpSet { label, paths })
 }
 
+/// The longest line of a set that is held: a record is one document of the
+/// database, which takes 16 MiB for one, with what a dump writes around it.
+pub(crate) const RECORD_LINE_MAX: usize = 17 << 20;
+
+/// One line of a set's files.
+pub(crate) struct SetLine {
+    /// `<file>:<line>`, the first line 1.
+    pub place: String,
+    /// The line, or why it is none that is read.
+    pub text: Result<String, String>,
+}
+
+impl SetLine {
+    /// The record on the line, or why there is none.
+    pub(crate) fn record(&self) -> Result<serde_json::Value, String> {
+        let text = self.text.as_ref().map_err(String::clone)?;
+        serde_json::from_str(text).map_err(|e| format!("not JSON: {e}"))
+    }
+}
+
+/// The lines of a set's files, in order, the empty ones passed over. One is
+/// held at a time, and none longer than `max` bytes: the set is any file of
+/// the workspace, and the brain's memory is not measured by it. A set that
+/// is read twice is opened twice, and `seen` tells whether both reads were of
+/// one text.
+pub(crate) struct SetLines<'a> {
+    left: std::slice::Iter<'a, std::path::PathBuf>,
+    /// The file that is read now: its name, its reader, its lines so far.
+    open: Option<(String, tokio::io::BufReader<tokio::fs::File>, usize)>,
+    max: usize,
+    seen: std::hash::DefaultHasher,
+}
+
+impl<'a> SetLines<'a> {
+    pub(crate) fn over(paths: &'a [std::path::PathBuf], max: usize) -> Self {
+        SetLines { left: paths.iter(), open: None, max, seen: Default::default() }
+    }
+
+    /// A number for every byte read so far.
+    pub(crate) fn seen(&self) -> u64 {
+        std::hash::Hasher::finish(&self.seen)
+    }
+
+    pub(crate) async fn next(&mut self) -> Result<Option<SetLine>, String> {
+        use tokio::io::AsyncBufReadExt;
+        loop {
+            if self.open.is_none() {
+                let Some(path) = self.left.next() else { return Ok(None) };
+                let file = tokio::fs::File::open(path).await.map_err(|e| format!("{} could not be opened: {e}", path.display()))?;
+                crate::tools::jail::opened(&file)?;
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_string();
+                self.open = Some((name, tokio::io::BufReader::with_capacity(256 << 10, file), 0));
+            }
+            let (name, reader, lines) = self.open.as_mut().expect("opened above");
+            let (mut line, mut bytes, mut ended) = (Vec::new(), 0usize, false);
+            while !ended {
+                let piece = reader.fill_buf().await.map_err(|e| format!("{name} could not be read: {e}"))?;
+                if piece.is_empty() {
+                    break;
+                }
+                let end = piece.iter().position(|b| *b == b'\n');
+                let upto = end.unwrap_or(piece.len());
+                std::hash::Hasher::write(&mut self.seen, &piece[..upto + usize::from(end.is_some())]);
+                bytes += upto;
+                if bytes > self.max {
+                    line = Vec::new();
+                } else {
+                    line.extend_from_slice(&piece[..upto]);
+                }
+                ended = end.is_some();
+                reader.consume(upto + usize::from(ended));
+            }
+            if !ended && bytes == 0 {
+                self.open = None;
+                continue;
+            }
+            *lines += 1;
+            let text = if bytes > self.max {
+                Err(format!("longer than {} bytes, which no record is", self.max))
+            } else {
+                String::from_utf8(line).map(|text| text.trim().to_string()).map_err(|_| "not UTF-8".to_string())
+            };
+            if text.as_ref().is_ok_and(String::is_empty) {
+                continue;
+            }
+            return Ok(Some(SetLine { place: format!("{name}:{lines}"), text }));
+        }
+    }
+}
+
 /// Edge-type restriction for the edges pass.
 fn dump_edge_type_filter(edge_types: &[String]) -> serde_json::Value {
     json!({ "edge_type": { "$in": edge_types } })
@@ -3285,30 +3439,18 @@ struct SourceInfo {
     /// The source holds a node record without `data`: its payloads are
     /// gone, and a dump reshaped from it stays slim whatever was asked.
     slim: bool,
-}
-
-/// The lines of the source files, in order, with the file each comes from.
-async fn source_lines(sources: &[std::path::PathBuf]) -> Result<Vec<(usize, String)>, String> {
-    use tokio::io::AsyncBufReadExt;
-    let mut out = Vec::new();
-    for (i, source) in sources.iter().enumerate() {
-        let file = tokio::fs::File::open(source).await.map_err(|e| format!("{} could not be opened: {}", source.display(), e))?;
-        let mut lines = tokio::io::BufReader::new(file).lines();
-        while let Some(line) = lines.next_line().await.map_err(|e| format!("{} could not be read: {}", source.display(), e))? {
-            if !line.trim().is_empty() {
-                out.push((i, line));
-            }
-        }
-    }
-    Ok(out)
+    /// What was read (`SetLines::seen`).
+    seen: u64,
 }
 
 /// What the sources are: their first meta's `generated_at`, and whether
-/// any node record lacks its payload.
-fn scan_sources(lines: &[(usize, String)]) -> SourceInfo {
+/// any node record lacks its payload. The first of the two reads of a set
+/// that is reshaped: the new set's first line says both.
+async fn scan_sources(sources: &[std::path::PathBuf]) -> Result<SourceInfo, String> {
     let mut info = SourceInfo::default();
-    for (_, line) in lines {
-        let Ok(record) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+    let mut lines = SetLines::over(sources, RECORD_LINE_MAX);
+    while let Some(line) = lines.next().await? {
+        let Ok(record) = line.record() else { continue };
         match record.get("type").and_then(|v| v.as_str()) {
             Some("meta") => {
                 if info.generated_at.is_none() {
@@ -3322,7 +3464,8 @@ fn scan_sources(lines: &[(usize, String)]) -> SourceInfo {
             _ => {}
         }
     }
-    info
+    info.seen = lines.seen();
+    Ok(info)
 }
 
 /// The records of a dump or removal set, reshaped by the same filters the
@@ -3331,10 +3474,11 @@ fn scan_sources(lines: &[(usize, String)]) -> SourceInfo {
 /// `edges` is selected and its type passes, every meta line replaced by
 /// this dump's (`PartWriter` heads each part with it), any other record
 /// carried through verbatim. Returns the stats and the count of records
-/// carried through.
+/// carried through. An error when the set is another one than the first read
+/// (`info`) found.
 async fn write_reshaped_records(
-    lines: &[(usize, String)],
     sources: &[std::path::PathBuf],
+    info: &SourceInfo,
     writer: &mut PartWriter,
     selected: &[&'static str],
     edge_types: Option<&[String]>,
@@ -3343,10 +3487,9 @@ async fn write_reshaped_records(
     let mut written: Vec<usize> = vec![0; selected.len()];
     let mut source_counts: Vec<usize> = vec![0; selected.len()];
     let mut other = 0usize;
-    for (i, line) in lines {
-        let Ok(mut record) = serde_json::from_str::<serde_json::Value>(line) else {
-            return Err(format!("{} holds a line that is not JSON", sources[*i].display()));
-        };
+    let mut lines = SetLines::over(sources, RECORD_LINE_MAX);
+    while let Some(line) = lines.next().await? {
+        let mut record = line.record().map_err(|why| format!("{} is no record: {why}", line.place))?;
         match record.get("type").and_then(|v| v.as_str()) {
             Some("meta") => continue,
             Some("node") => {
@@ -3370,6 +3513,9 @@ async fn write_reshaped_records(
             _ => other += 1,
         }
         writer.record(&record).await?;
+    }
+    if lines.seen() != info.seen {
+        return Err("the set was changed while it was read".into());
     }
     let stats = selected
         .iter()
@@ -3451,21 +3597,20 @@ pub(crate) async fn run_knowledge_dump_at(
     };
     let stem = format!("kg-dump-{}", chrono::Utc::now().format("%Y%m%dT%H%M%SZ"));
 
-    let (meta, lines, info) = match &source {
+    let (meta, info) = match &source {
         Some(set) => {
-            let lines = source_lines(&set.paths).await?;
-            let info = scan_sources(&lines);
+            let info = scan_sources(&set.paths).await?;
             let effective = include_payload && !info.slim;
             let meta_source = json!({ "file": set.label, "parts": set.paths.len(), "generated_at": info.generated_at });
-            (dump_meta_record(&selected, edge_types.as_deref(), effective, Some(&meta_source)), lines, Some(info))
+            (dump_meta_record(&selected, edge_types.as_deref(), effective, Some(&meta_source)), Some(info))
         }
-        None => (dump_meta_record(&selected, edge_types.as_deref(), include_payload, None), Vec::new(), None),
+        None => (dump_meta_record(&selected, edge_types.as_deref(), include_payload, None), None),
     };
     let mut writer = PartWriter::open(dumps_dir, &stem, meta, part_bytes).await?;
     let result = match (&source, &info) {
         (Some(set), Some(info)) => {
             let effective = include_payload && !info.slim;
-            write_reshaped_records(&lines, &set.paths, &mut writer, &selected, edge_types.as_deref(), effective)
+            write_reshaped_records(&set.paths, info, &mut writer, &selected, edge_types.as_deref(), effective)
                 .await
                 .map(|(stats, other)| {
                     let mode = if !effective && include_payload {

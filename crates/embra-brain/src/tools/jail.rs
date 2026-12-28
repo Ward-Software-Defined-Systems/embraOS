@@ -1218,6 +1218,7 @@ mod read_tests {
             ("media/offer.rs", include_str!("../media/offer.rs"), 1),
             ("ca/fetch.rs", include_str!("../ca/fetch.rs"), 0),
             ("grpc_service/mod.rs", include_str!("../grpc_service/mod.rs"), 0),
+            ("knowledge/tools.rs", include_str!("../knowledge/tools.rs"), 1),
             ("guardian.rs", include_str!("guardian.rs"), 0),
             ("file_patch.rs", include_str!("file_patch.rs"), 0),
         ] {
