@@ -681,7 +681,9 @@ impl Supervisor {
             // stdio of the boot is kept first, for the serial console's
             // restarts (#29).
             if (name == "embra-console" || name == "embra-web") && std::process::id() == 1 {
-                self.boot_stdio = keep_boot_stdio();
+                if name == "embra-console" {
+                    self.boot_stdio = keep_boot_stdio();
+                }
                 if name == "embra-web" {
                     // embra-web is healthy now (a connection to :3345
                     // taken up ⇒ cert acquired + HTTPS serving). Print a
@@ -828,9 +830,12 @@ impl Supervisor {
                 },
                 Err(_) => (Stdio::null(), Stdio::null()),
             };
+            // The machine's console is the serial console's to read.
+            cmd.stdin(Stdio::null());
             cmd.stdout(out);
             cmd.stderr(err);
         }
+        embra_boot::exec::stdio_alone(cmd.as_std_mut());
         // The web console alone is handed its two doors; every other
         // program is started with them closed.
         if svc.def.name == "embra-web"
@@ -2162,21 +2167,15 @@ async fn seed_udev() {
     info!("udev seeded with the input devices");
 }
 
+/// The stdio of the boot, for the serial console's restarts. The copies are
+/// closed at an exec, as the standard library makes them: `dup` alone made
+/// two that every program started afterwards held, and each was the
+/// machine's console, to read and to write.
 fn keep_boot_stdio() -> Option<(std::fs::File, std::fs::File)> {
-    use std::os::unix::io::FromRawFd;
-    // SAFETY: dup(2) of the process's own fds 0 and 1 gives descriptors this
-    // process owns alone, each wrapped once; a failed dup is -1 and is not
-    // wrapped.
-    let stdin = unsafe { libc::dup(0) };
-    if stdin < 0 {
-        return None;
-    }
-    let stdout = unsafe { libc::dup(1) };
-    if stdout < 0 {
-        unsafe { libc::close(stdin) };
-        return None;
-    }
-    Some(unsafe { (std::fs::File::from_raw_fd(stdin), std::fs::File::from_raw_fd(stdout)) })
+    use std::os::unix::io::AsFd;
+    let stdin = std::io::stdin().as_fd().try_clone_to_owned().ok()?;
+    let stdout = std::io::stdout().as_fd().try_clone_to_owned().ok()?;
+    Some((stdin.into(), stdout.into()))
 }
 
 /// The environment every service inherits, set before the tokio runtime is
@@ -2657,6 +2656,38 @@ pub(crate) mod test_support {
     /// answers `None`), and a zombie of another test counts in the reaper
     /// guard's sweep. Seen as CI job 1794 under the runner's load.
     pub(crate) static CHILDREN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Whether a descriptor is closed at an exec.
+    pub(crate) fn closed_at_exec(fd: i32) -> bool {
+        // SAFETY: a flag of this process's own descriptor is read.
+        unsafe { libc::fcntl(fd, libc::F_GETFD) & libc::FD_CLOEXEC != 0 }
+    }
+
+    /// Whether the shell that `command` starts holds this process's
+    /// descriptor `fd`.
+    pub(crate) async fn passes_on(mut command: tokio::process::Command, fd: i32) -> bool {
+        command.arg("-c").arg(format!("[ -e /proc/self/fd/{fd} ]")).status().await.unwrap().success()
+    }
+
+    /// A descriptor that goes through an exec, as one made with `dup` does.
+    pub(crate) struct Passing(pub(crate) i32);
+
+    impl Passing {
+        pub(crate) fn new() -> Self {
+            // SAFETY: a copy of this process's own standard input, which
+            // the drop closes.
+            let fd = unsafe { libc::dup(0) };
+            assert!(fd > 2 && !closed_at_exec(fd), "{fd}");
+            Passing(fd)
+        }
+    }
+
+    impl Drop for Passing {
+        fn drop(&mut self) {
+            // SAFETY: the descriptor `new` made.
+            unsafe { libc::close(self.0) };
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3401,8 +3432,54 @@ mod stop_and_health_tests {
         });
         let _ = sup.start_service(0).await;
         assert_eq!(std::fs::read_to_string(&screen).unwrap(), "drawn\n");
-        assert!(keep_boot_stdio().is_some(), "the boot's stdio can be kept");
+        // The kept copies stay embrad's: no program it starts is handed them.
+        use std::os::unix::io::AsRawFd;
+        let (kept_in, kept_out) = keep_boot_stdio().expect("the boot's stdio can be kept");
+        for kept in [&kept_in, &kept_out] {
+            assert!(test_support::closed_at_exec(kept.as_raw_fd()), "descriptor {}", kept.as_raw_fd());
+        }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A service is handed its log and nothing else of embrad's: no
+    /// descriptor that would go through an exec, and not the machine's
+    /// console as its standard input. The serial console alone reads that,
+    /// and the copies kept for it are made in no other mode.
+    #[tokio::test]
+    async fn a_service_is_handed_none_of_embrads_descriptors() {
+        let _children = test_support::CHILDREN.lock().await;
+        let dir = std::env::temp_dir().join(format!("embrad-service-fds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let passing = test_support::Passing::new();
+        let said = dir.join("said");
+        let look = format!("{{ readlink /proc/$$/fd/0; [ -e /proc/$$/fd/{} ] && echo held; }} > {}", passing.0, said.display());
+        let mut sup = Supervisor::new();
+        sup.services.push(ServiceState {
+            def: ServiceDef {
+                name: "embra-stand-in".into(),
+                binary: "/bin/sh".into(),
+                args: vec!["-c".into(), look],
+                env: vec![],
+                health_check: HealthCheck::ProcessAlive,
+                restart_policy: RestartPolicy::default(),
+                essential: true,
+            },
+            child: None,
+            pid: None,
+            started_at: None,
+            restart_count: 0,
+            status: ServiceStatus::Stopped,
+        });
+        let _ = sup.start_service(0).await;
+        assert_eq!(std::fs::read_to_string(&said).unwrap(), "/dev/null\n");
+        let _ = std::fs::remove_dir_all(&dir);
+        let code = include_str!("supervisor.rs").split("\n#[cfg(test)]\nmod ").next().unwrap();
+        assert_eq!(code.matches("keep_boot_stdio()").count(), 2, "its definition and one call");
+        assert!(code.contains("                if name == \"embra-console\" {\n                    self.boot_stdio = keep_boot_stdio();\n"), "for the serial console alone");
+        // (What the test's own standard input is depends on who runs it.)
+        assert_eq!(code.matches("cmd.stdin(Stdio::inherit());").count(), 1, "and it alone reads the machine's console");
+        assert!(code.contains("            cmd.stdin(Stdio::null());\n            cmd.stdout(out);\n"), "every other one reads nothing");
     }
 }
 

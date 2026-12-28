@@ -522,17 +522,26 @@ mod tests {
 
     /// The bounds a reader runs under, as the child itself sees them: the
     /// limits, `/` as its directory, no way to more privilege, and none of
-    /// the brain's environment.
+    /// the brain's environment or its descriptors.
     #[tokio::test]
     async fn a_document_child_is_held_to_its_limits() {
-        let script = "ulimit -v; ulimit -t; ulimit -f; ulimit -n; ulimit -c; pwd; \
-            while IFS= read -r l; do case \"$l\" in NoNewPrivs*) echo \"$l\";; esac; done < /proc/self/status; export -p";
+        // SAFETY: a copy of this process's own standard input, which goes
+        // through an exec; closed once the child has run.
+        let passing = unsafe { libc::dup(0) };
+        let script = format!(
+            "ulimit -v; ulimit -t; ulimit -f; ulimit -n; ulimit -c; pwd; \
+            while IFS= read -r l; do case \"$l\" in NoNewPrivs*) echo \"$l\";; esac; done < /proc/self/status; export -p; \
+            [ ! -e /proc/self/fd/{passing} ] || echo \"holds the brain's descriptor {passing}\""
+        );
         let mut cmd = crate::tools::confined("/bin/sh", READER_LIMITS);
         cmd.arg("-c").arg(script);
         let ran = run(cmd, Input::Bytes(b""), 1 << 16, READER_WALL).await.unwrap();
+        // SAFETY: the descriptor made above.
+        unsafe { libc::close(passing) };
         assert!(ran.status.success(), "{}", ran.stderr);
         let out = String::from_utf8(ran.stdout).unwrap();
         let lines: Vec<&str> = out.lines().collect();
+        assert!(!out.contains("holds the brain's"), "{out}");
         assert_eq!(&lines[..7], ["1048576", "60", "0", "64", "0", "/", "NoNewPrivs:\t1"], "{out}");
         for word in ["HOME=", "CARGO", "RUST", "USER="] {
             assert!(!out.contains(word), "the child has none of the brain's environment: {out}");

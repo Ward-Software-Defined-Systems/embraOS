@@ -77,10 +77,10 @@ pub(crate) struct ChildLimits {
 
 /// A child that reads what it is handed and leaves nothing behind: built
 /// on [`subprocess`] (killed with the future that owns it), with no
-/// environment and `/` as its directory, `nobody`'s ids when the brain
-/// runs as root (std drops the supplementary groups with them), no way
-/// back to more privilege (`PR_SET_NO_NEW_PRIVS`), no core file, and the
-/// limits given. The document
+/// environment, none of the brain's descriptors and `/` as its directory,
+/// `nobody`'s ids when the brain runs as root (std drops the supplementary
+/// groups with them), no way back to more privilege
+/// (`PR_SET_NO_NEW_PRIVS`), no core file, and the limits given. The document
 /// readers run this way (`media::documents`): Poppler's programs and the
 /// brain's own reader, each with the document on its stdin and never a
 /// path. It separates privilege; it is not a sandbox, since the child
@@ -88,6 +88,7 @@ pub(crate) struct ChildLimits {
 pub(crate) fn confined(program: impl AsRef<std::ffi::OsStr>, limits: ChildLimits) -> tokio::process::Command {
     let mut cmd = subprocess(program);
     cmd.env_clear().current_dir("/");
+    embra_boot::exec::stdio_alone(cmd.as_std_mut());
     // SAFETY: geteuid has no preconditions and cannot fail.
     if unsafe { libc::geteuid() } == 0 {
         cmd.uid(UNPRIVILEGED_ID).gid(UNPRIVILEGED_ID);

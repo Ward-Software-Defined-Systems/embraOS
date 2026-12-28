@@ -17,8 +17,9 @@
 //! volume is, the mappings STATE and DATA are opened as, and the one builder
 //! of a cryptsetup call. So has the swarm (experimental): the ports and the
 //! group its service speaks on, where its files are, the operator's setting
-//! and embrad's record of the service; and the web console's two pages, with
-//! the URLs the banner prints for each. No runtime
+//! and embrad's record of the service; the web console's two pages, with
+//! the URLs the banner prints for each; and what a program is handed of its
+//! parent's descriptors. No runtime
 //! and no dependency but `libc`: embra-init runs it from the initramfs,
 //! before anything else exists.
 
@@ -29,6 +30,7 @@ pub mod console_login;
 pub mod disks;
 pub mod documents;
 pub mod esp;
+pub mod exec;
 pub mod gpu;
 pub mod gpu_meter;
 pub mod grubenv;

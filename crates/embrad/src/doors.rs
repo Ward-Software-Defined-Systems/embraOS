@@ -106,13 +106,8 @@ fn listen_on(port: u16) -> io::Result<TcpListener> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::supervisor::test_support::closed_at_exec;
     use std::net::{IpAddr, TcpStream};
-
-    /// Whether a descriptor is closed at an exec.
-    fn closed_at_exec(fd: i32) -> bool {
-        // SAFETY: a flag of this process's own descriptor is read.
-        unsafe { libc::fcntl(fd, libc::F_GETFD) & libc::FD_CLOEXEC != 0 }
-    }
 
     /// While embrad holds a door, no other socket is bound to its port: not
     /// on the loopback address the display console dials, not on every
@@ -167,6 +162,8 @@ mod tests {
         let child = |handed: bool| {
             let mut command = tokio::process::Command::new("/bin/sh");
             command.arg("-c").arg(&look);
+            // As embrad starts every service.
+            embra_boot::exec::stdio_alone(command.as_std_mut());
             if handed {
                 doors.hand_over(&mut command);
             }

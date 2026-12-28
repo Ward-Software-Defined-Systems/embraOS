@@ -270,13 +270,14 @@ fn own_directory(dir: &Path, id: Option<u32>) -> std::io::Result<()> {
     }
 }
 
-/// The service's program: without an environment, as the service's own
-/// user and group where embrad is root ([`service_id`]), and with
-/// `no_new_privs` set, so that nothing it executes gains a privilege
-/// through a set-user-id file.
+/// The service's program: without an environment, with none of embrad's
+/// descriptors, as the service's own user and group where embrad is root
+/// ([`service_id`]), and with `no_new_privs` set, so that nothing it
+/// executes gains a privilege through a set-user-id file.
 fn swarm_program(program: &Path, id: Option<u32>) -> Command {
     let mut command = Command::new(program);
     command.env_clear();
+    embra_boot::exec::stdio_alone(command.as_std_mut());
     if let Some(id) = id {
         // std drops root's supplementary groups with the user.
         command.uid(id).gid(id);
@@ -1407,6 +1408,17 @@ mod tests {
         let mut on = rig.keeper();
         on.announce();
         assert_eq!(rig.ledger_status(), Status::because(ServiceState::Starting, BEFORE_THE_SERVICES));
+    }
+
+    /// The swarm service and the ledger's database, which take other
+    /// machines' connections, hold none of embrad's descriptors.
+    #[tokio::test]
+    async fn the_swarm_service_is_handed_none_of_embrads_descriptors() {
+        use crate::supervisor::test_support::{CHILDREN, Passing, passes_on};
+        let _children = CHILDREN.lock().await;
+        let passing = Passing::new();
+        assert!(passes_on(Command::new("/bin/sh"), passing.0).await, "it goes through an exec");
+        assert!(!passes_on(swarm_program(Path::new("/bin/sh"), None), passing.0).await);
     }
 
     /// The keeper stops its service in place. A tick that is dropped while

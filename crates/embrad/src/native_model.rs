@@ -230,6 +230,7 @@ const NOT_THE_SERVERS: [libc::c_ulong; 2] = [CAP_SYS_MODULE, CAP_MKNOD];
 fn server_program(server: &Path) -> Command {
     let mut command = Command::new(server);
     command.env_clear();
+    embra_boot::exec::stdio_alone(command.as_std_mut());
     // SAFETY: the closure runs in the child between the fork and the exec and
     // makes two system calls, prctl and geteuid, both async-signal-safe; it
     // allocates nothing and takes no lock.
@@ -1169,6 +1170,16 @@ mod tests {
         assert_eq!(NOT_THE_SERVERS, [16, 27], "linux/capability.h: CAP_SYS_MODULE and CAP_MKNOD");
         assert_eq!(code.matches("server_program(&self.paths.server)").count(), 2, "the server and the question");
         assert_eq!(code.matches(".env_clear()").count(), 1, "no second place clears an environment: there is no second program");
+    }
+
+    /// The server holds none of embrad's descriptors.
+    #[tokio::test]
+    async fn the_server_is_handed_none_of_embrads_descriptors() {
+        use crate::supervisor::test_support::{CHILDREN, Passing, passes_on};
+        let _children = CHILDREN.lock().await;
+        let passing = Passing::new();
+        assert!(passes_on(Command::new("/bin/sh"), passing.0).await, "it goes through an exec");
+        assert!(!passes_on(server_program(Path::new("/bin/sh")), passing.0).await);
     }
 
     /// A scratch directory with a model installed and verified, a stand-in

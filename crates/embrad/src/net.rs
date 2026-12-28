@@ -857,14 +857,11 @@ mod this_machine {
                 Some((f, g)) => (Stdio::from(f), Stdio::from(g)),
                 None => (Stdio::null(), Stdio::null()),
             };
+            let mut command = Command::new(WPA_SUPPLICANT);
+            command.args(["-i", card, "-D", "nl80211", "-c"]).arg(&config).stdin(Stdio::null()).stdout(out).stderr(err);
+            embra_boot::exec::stdio_alone(&mut command);
             let mut list = helpers();
-            let spawned = Command::new(WPA_SUPPLICANT)
-                .args(["-i", card, "-D", "nl80211", "-c"])
-                .arg(&config)
-                .stdin(Stdio::null())
-                .stdout(out)
-                .stderr(err)
-                .spawn();
+            let spawned = command.spawn();
             match spawned {
                 Ok(child) => {
                     let pid = child.id();
@@ -953,14 +950,16 @@ mod this_machine {
             // five-second pause for as long as the card is there. Its own
             // lines are discarded: a card without a cable would write one
             // every few seconds for ever, and embrad logs what changes.
-            let mut list = helpers();
-            let spawned = Command::new(UDHCPC)
+            let mut command = Command::new(UDHCPC);
+            command
                 .args(["-f", "-i", &card.name, "-t", "3", "-T", "2", "-A", "5", "-x", &format!("hostname:{hostname}"), "-s", LEASE_SCRIPT])
                 .env("EMBRA_METRIC", cards::route_metric(card).to_string())
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
+                .stderr(Stdio::null());
+            embra_boot::exec::stdio_alone(&mut command);
+            let mut list = helpers();
+            let spawned = command.spawn();
             match spawned {
                 Ok(child) => {
                     let pid = child.id();
@@ -1813,6 +1812,18 @@ mod tests {
         host.leases = vec![lease("eth0", "10.0.2.9", "10.0.2.3", 102)];
         net.tick(&mut host, t + KEEPER_TICK);
         assert_eq!(note(&host, "eth0"), None);
+    }
+
+    /// The two programs that stay beside a card, and read what a network
+    /// sends for as long as the machine runs, are handed nothing of embrad's.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_programs_beside_a_card_are_handed_none_of_embrads_descriptors() {
+        let code = include_str!("net.rs").split("\n#[cfg(test)]\nmod ").next().unwrap();
+        for program in ["Command::new(WPA_SUPPLICANT)", "Command::new(UDHCPC)"] {
+            let start = code.split(program).nth(1).and_then(|rest| rest.split(".spawn()").next()).unwrap_or_else(|| panic!("{program}"));
+            assert!(start.contains("embra_boot::exec::stdio_alone(&mut command);"), "{program}");
+        }
     }
 
     #[test]
