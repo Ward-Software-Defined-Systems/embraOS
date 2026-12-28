@@ -90,10 +90,14 @@ impl ClientMsg {
 
     /// The message as its seat sends it on. A reading seat is shown every
     /// turn of the conversation, whatever its attach asked for: it starts
-    /// none of its own, so without the mirror it would be shown none.
+    /// none of its own, so without the mirror it would be shown none. And an
+    /// attach that names a session is a write in the brain: every console
+    /// moves to it, and it is made where there is none. Only the console
+    /// that writes names one; the page itself names none.
     pub fn for_seat(self, seat: Seat) -> Self {
         match (self, seat) {
-            (ClientMsg::Attach { session, .. }, Seat::Reading) => ClientMsg::Attach { session, mirror: true },
+            (ClientMsg::Attach { .. }, Seat::Reading) => ClientMsg::Attach { session: String::new(), mirror: true },
+            (ClientMsg::Attach { mirror, .. }, Seat::Console { writer: false }) => ClientMsg::Attach { session: String::new(), mirror },
             (msg, _) => msg,
         }
     }
@@ -127,10 +131,11 @@ pub enum ChatAction {
 }
 
 /// The one-writer rule on the chat page, pure: a message and a command reach
-/// the brain from the writer alone; an attach (it only reads) passes from
-/// anyone; a takeover is honoured from any console, as the terminal's is
-/// (`ws::terminal_action`). A reading seat attaches and nothing else. The
-/// handler asks `Arbiter::is_writer` and performs the action.
+/// the brain from the writer alone; an attach passes from anyone, and only
+/// the writer's may name a session ([`ClientMsg::for_seat`]); a takeover is
+/// honoured from any console, as the terminal's is (`ws::terminal_action`).
+/// A reading seat attaches and nothing else. The handler asks
+/// `Arbiter::is_writer` and performs the action.
 pub fn chat_action(msg: &ClientMsg, seat: Seat) -> ChatAction {
     match (msg, seat) {
         (ClientMsg::Attach { .. }, _) => ChatAction::Forward,
@@ -601,15 +606,19 @@ mod frame_tests {
         }
         assert_ne!(READING_REFUSAL, OBSERVER_REFUSAL, "a pane is not told to take control");
 
-        // Its attach mirrors; a console's is sent as the page asked.
-        let sent = attach().for_seat(Seat::Reading).into_proto().unwrap();
-        let Some(conversation_request::RequestType::SessionAttach(sent)) = sent.request_type else { panic!("an attach") };
-        assert_eq!((sent.session_name.as_str(), sent.mirror), ("epoch-3f9a1c2e77b0", true));
-        for writer in [true, false] {
-            let sent = attach().for_seat(Seat::Console { writer }).into_proto().unwrap();
+        // Its attach mirrors; a console's is sent as the page asked. An
+        // attach that names a session moves every console to it, and makes
+        // it when there is none: the console that writes may ask for that.
+        // Any other seat's attach names none, and lands where the consoles
+        // are.
+        let attached = |seat: Seat| {
+            let sent = attach().for_seat(seat).into_proto().unwrap();
             let Some(conversation_request::RequestType::SessionAttach(sent)) = sent.request_type else { panic!("an attach") };
-            assert!(!sent.mirror, "a console that did not ask is not mirrored to (writer: {writer})");
-        }
+            (sent.session_name, sent.mirror)
+        };
+        assert_eq!(attached(Seat::Reading), (String::new(), true));
+        assert_eq!(attached(Seat::Console { writer: true }), ("epoch-3f9a1c2e77b0".to_string(), false));
+        assert_eq!(attached(Seat::Console { writer: false }), (String::new(), false));
 
         // The query's word, and what takes the seat among the consoles.
         let reads = |uri: &str| crate::ws_chat::ChatQuery::of(&uri.parse().unwrap()).reads();
