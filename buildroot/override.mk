@@ -38,3 +38,9 @@ override LIBOPENSSL_VERSION = 3.5.10
 # 10.7p2: the tarball called 10.7p1 is the same.
 override OPENSSH_VERSION_MAJOR = 10.7
 override OPENSSH_VERSION_MINOR = p2
+#
+# curl over 8.20.0: git's transport over https. It takes a server's name from
+# the certificate's alternative names alone, and from its common name no more.
+# Its configure knows some options of the recipe no longer (NTLM, SMB, NSS:
+# gone from curl, and off in this image before), and says so in a warning.
+override LIBCURL_VERSION = 8.24.0

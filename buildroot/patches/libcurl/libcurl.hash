@@ -1,0 +1,7 @@
+# curl as buildroot/override.mk sets it. The tarball's signature was checked
+# against its author's key (27EDEAF22F3ABCEB50DB9A125CC908FDB71E12C2, of
+# https://daniel.haxx.se/mykey.asc); Buildroot's development tree has the same
+# sha256.
+# Computed here, over the tarball the signature is of
+sha256  fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174  curl-8.24.0.tar.xz
+sha512  531973c6eaaa93bb8951c8f8a9e625eead002f729fa4a9cc6dd1d57f11df1f3c4e9f24d6c494e122a876034248dce4817b67c724ac429b44707225afd30da52c  curl-8.24.0.tar.xz

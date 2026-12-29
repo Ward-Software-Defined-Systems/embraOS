@@ -23,6 +23,11 @@ WPEWEBKIT_CONF_OPTS += \
 	-DCMAKE_C_FLAGS="$(TARGET_CFLAGS) $(EMBRAOS_BUILD_DIR_MAP)" \
 	-DCMAKE_CXX_FLAGS="$(TARGET_CXXFLAGS) $(EMBRAOS_BUILD_DIR_MAP)"
 
+# The advisories of curl are published against the product `curl`. The recipe
+# names libcurl, and Buildroot's check (support/scripts/cve-check) then finds
+# none, whatever the version.
+LIBCURL_CPE_ID_PRODUCT = curl
+
 # Poppler, the brain's PDF reader, and openjpeg, which draws the JPEG 2000
 # pictures of a scanned page: the library and three of Poppler's utilities
 # are what the brain runs (crates/embra-brain/src/media/documents/). Poppler's
