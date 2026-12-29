@@ -441,8 +441,9 @@ const META: &str = "Meta Superintelligence Labs";
 
 /// What the operator is shown before Inkling 2 Mini is first installed,
 /// imported or loaded on a machine. The wording is the operator's licence
-/// review's (2026-11-26) and stays in step with LICENSE, Schedule A, Section
-/// A.3: it is changed there first, and here as it is given.
+/// review's (2026-11-26, its last sentence 2026-12-28) and stays in step with
+/// LICENSE, Schedule A, Section A.3: it is changed there first, and here as
+/// it is given.
 const INKLING_2_MINI_NOTICE: &str = "\
 Inkling 2 Mini is a model of Thinking Machines Lab, Inc. It is licensed
 under the Apache License 2.0 and comes with Thinking Machines' Model
@@ -455,8 +456,8 @@ Schedule A).
 Known limitations, from its model card: it can state false information
 as fact, get caught in repetitive reasoning, use tools unreliably, and
 delete or overwrite files without asking. Do not rely on it for medical,
-legal or safety-critical decisions. The replicant check does not run
-while a native model leads.";
+legal or safety-critical decisions. While a native model leads, it is
+itself the judge of the replicant check.";
 
 /// Thinking Machines' policy for the models it releases, as read on
 /// 2026-11-26 (the page's "Last updated July 15, 2026").
@@ -469,9 +470,9 @@ const THINKING_MACHINES_POLICY: UsePolicy = UsePolicy {
 
 /// What the operator is shown before Muse Glimmer 1.5 30B is first installed,
 /// imported or loaded on a machine, for each of its two files. The
-/// wording is the operator's (2026-12-22) and stays in step with LICENSE,
-/// Schedule A, Section A.4: it is changed there first, and here as it is
-/// given. It names the model's repository and the policy's file: the
+/// wording is the operator's (2026-12-22, its last sentence 2026-12-28) and
+/// stays in step with LICENSE, Schedule A, Section A.4: it is changed there
+/// first, and here as it is given. It names the model's repository and the policy's file: the
 /// policy's own address is longer than a line of a console.
 const MUSE_GLIMMER_1_5_NOTICE: &str = "\
 Muse Glimmer 1.5 30B is a model of Meta Platforms, Inc. It is licensed
@@ -485,8 +486,8 @@ Schedule A). Meta does not intend the model for anyone under 18.
 Known limitations, from its model card: it can give inaccurate, biased
 or objectionable answers and make errors in multi-step reasoning, and
 its safeguards can be weakened by modifying it. Meta recommends a
-person's confirmation before actions that cannot be undone. The
-replicant check does not run while a native model leads.";
+person's confirmation before actions that cannot be undone. While a
+native model leads, it is itself the judge of the replicant check.";
 
 /// Meta's policy for Muse Glimmer, as read on 2026-12-22 in the model's
 /// repository at revision `4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa`
@@ -2726,6 +2727,8 @@ mod tests {
             for must in must.iter().chain(&["Apache License 2.0", "LICENSE, Section 5 and", "Schedule A", "Known limitations"]) {
                 assert!(notice.contains(must), "{must}: {notice}");
             }
+            let said = notice.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(said.ends_with(" While a native model leads, it is itself the judge of the replicant check."), "{notice}");
         };
         for model in &CATALOGUE {
             match (model.family, model.use_policy) {
@@ -2801,6 +2804,12 @@ mod tests {
     fn the_licences_schedule_names_every_model_of_the_catalogue() {
         let text = include_str!("../../../LICENSE");
         let (_, schedule) = text.split_once("SCHEDULE A: THIRD-PARTY MODEL TERMS FOR NATIVE MODELS").expect("Schedule A");
+        // Who judges while a native model leads, in Section A.1 and in each
+        // section a model has of its own, as its notice says it.
+        let said = schedule.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(said.contains(" While a Native Model leads an Intelligence, it is itself the judge of the Guardian's replicant check. "));
+        assert_eq!(said.matches(", and this model is itself the judge of the replicant check. ").count(), 2);
+        assert_eq!(said.matches("replicant check").count(), 3);
         let schedule = schedule.split_whitespace().collect::<Vec<_>>().join(" ");
         // By the model's own name: two files of one model are one model of
         // the schedule (William, 2026-12-12: "The existing license line is

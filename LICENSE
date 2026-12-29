@@ -648,10 +648,11 @@ A.1 ABOUT NATIVE MODELS
    more slowly and with less judgment than a large hosted model. It is
    more likely to state false information, to misuse or invent tool calls,
    and to follow instructions hidden in content it reads. WSDS has not
-   vetted the Native Models against the Software's full set of tools, and
-   the Guardian's replicant check does not run while a Native Model leads
-   an Intelligence. Supervise an Intelligence that a Native Model leads,
-   and do not give it access that you cannot afford to have misused.
+   vetted the Native Models against the Software's full set of tools.
+   While a Native Model leads an Intelligence, it is itself the judge of
+   the Guardian's replicant check. Supervise an Intelligence that a
+   Native Model leads, and do not give it access that you cannot afford
+   to have misused.
 
 A.2 MODELS AND WHERE THEIR TERMS ARE FOUND
 
@@ -749,7 +750,8 @@ A.3 INKLING 2 MINI: ADDITIONAL TERMS
       a sandbox and requiring confirmation before destructive actions.
       Read the model card for the current list. Section A.1 applies as
       well: in the Software, an Intelligence that this model leads has the
-      Software's tools, and the replicant check does not run.
+      Software's tools, and this model is itself the judge of the
+      replicant check.
 
    7. The Model AUP can change. Thinking Machines may revise the Model AUP
       at any time, and it treats anyone who keeps using the model after a
@@ -837,7 +839,7 @@ A.4 MUSE GLIMMER 1.5 30B: ADDITIONAL TERMS
       actions, where the model can take real-world actions. Read the model
       card for the current list. Section A.1 applies as well: in the
       Software, an Intelligence that this model leads has the Software's
-      tools, and the replicant check does not run.
+      tools, and this model is itself the judge of the replicant check.
 
    8. The Usage Policy can change. Meta publishes the most recent copy of
       the Usage Policy at the address in Section A.2. You are responsible
