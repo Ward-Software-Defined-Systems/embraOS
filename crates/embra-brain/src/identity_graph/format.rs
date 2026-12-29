@@ -372,8 +372,8 @@ fn title_case_id(id: &str) -> String {
 
 /// What would describe one operator to every other in a file the image
 /// ships (an identity graph, a seed pack): the maintainer's name as a word,
-/// or a host under the maintainer's private `.wsds` domain. The public
-/// maintainer's name, "Ward Software Defined Systems", is no hit.
+/// or a host under the maintainer's private domain. The public maintainer's
+/// name, "Ward Software Defined Systems", is no hit.
 #[cfg(test)]
 pub(crate) fn maintainer_specifics(text: &str) -> Vec<String> {
     let mut hits: Vec<String> = text
@@ -382,15 +382,19 @@ pub(crate) fn maintainer_specifics(text: &str) -> Vec<String> {
         .map(str::to_string)
         .collect();
     let lower = text.to_lowercase();
-    for (at, _) in lower.match_indices(".wsds") {
-        let after = lower[at + ".wsds".len()..].chars().next();
+    for (at, _) in lower.match_indices(PRIVATE_DOMAIN) {
+        let after = lower[at + PRIVATE_DOMAIN.len()..].chars().next();
         if !after.is_some_and(char::is_alphanumeric) {
             let start = lower[..at].rfind(|c: char| !(c.is_alphanumeric() || c == '.' || c == '-')).map_or(0, |i| i + 1);
-            hits.push(text[start..at + ".wsds".len()].to_string());
+            hits.push(text[start..at + PRIVATE_DOMAIN.len()].to_string());
         }
     }
     hits
 }
+
+/// The domain [`maintainer_specifics`] looks for hosts of.
+#[cfg(test)]
+const PRIVATE_DOMAIN: &str = ".wsds";
 
 #[cfg(test)]
 mod format_tests {
@@ -424,10 +428,11 @@ mod format_tests {
 
     #[test]
     fn the_scan_finds_a_name_and_a_private_host_and_not_the_public_maintainer() {
-        let hits = maintainer_specifics(
-            "The operator (Will) runs gitlab.ops.wsds; Ward Software Defined Systems (WSDS) will ship it.",
-        );
-        assert_eq!(hits, vec!["Will".to_string(), "gitlab.ops.wsds".to_string()]);
+        let host = format!("a-host.of{PRIVATE_DOMAIN}");
+        let hits = maintainer_specifics(&format!(
+            "The operator (Will) runs {host}; Ward Software Defined Systems (WSDS) will ship it.",
+        ));
+        assert_eq!(hits, vec!["Will".to_string(), host]);
         assert!(maintainer_specifics("willing, Williams, Willow and wsds.io").is_empty());
     }
 

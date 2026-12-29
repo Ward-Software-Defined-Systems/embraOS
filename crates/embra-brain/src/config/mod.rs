@@ -2438,12 +2438,12 @@ mod anthropic_effort_serde_tests {
         let mut headers = std::collections::BTreeMap::new();
         headers.insert("authorization".to_string(), "Bearer t".to_string());
         let mut secrets = std::collections::BTreeMap::new();
-        secrets.insert("gitlab.ops.wsds".to_string(), headers);
+        secrets.insert("gitlab.ops.example".to_string(), headers);
         cfg.guardian_secrets = Some(secrets);
-        cfg.guardian_private_hosts = Some(vec!["gitlab.ops.wsds".into()]);
+        cfg.guardian_private_hosts = Some(vec!["gitlab.ops.example".into()]);
         let back: SystemConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
-        assert_eq!(back.guardian_secrets.unwrap()["gitlab.ops.wsds"]["authorization"], "Bearer t");
-        assert_eq!(back.guardian_private_hosts.unwrap(), vec!["gitlab.ops.wsds".to_string()]);
+        assert_eq!(back.guardian_secrets.unwrap()["gitlab.ops.example"]["authorization"], "Bearer t");
+        assert_eq!(back.guardian_private_hosts.unwrap(), vec!["gitlab.ops.example".to_string()]);
     }
 
     #[test]

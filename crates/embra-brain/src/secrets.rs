@@ -123,7 +123,7 @@ mod tests {
             "anthropic_api_key": "sk-ant-second-0123456789",
             "gemini_api_key": "AIzaSy-gemini-0123456789",
             "github_token": "ghp_0123456789abcdefghij",
-            "git_tokens": {"gitlab.ops.wsds": "glpat-0123456789abcdef"},
+            "git_tokens": {"gitlab.ops.example": "glpat-012345678"},
             "guardian_secrets": {"graph.microsoft.com": {"Authorization": "Bearer eyJ0eXAiOiJKV1Qi.body"}},
             "timezone": "UTC",
             "deployment_mode": "phase1",
@@ -141,7 +141,7 @@ mod tests {
             ("sk-ant-second-0123456789", "the provider API key"),
             ("AIzaSy-gemini-0123456789", "the provider API key"),
             ("token: ghp_0123456789abcdefghij", "the GitHub token"),
-            ("glpat-0123456789abcdef", "a git host token"),
+            ("glpat-012345678", "a git host token"),
             ("Bearer eyJ0eXAiOiJKV1Qi.body", "a /guardian secret"),
             ("eyJ0eXAiOiJKV1Qi.body", "a /guardian secret"),
             // base64 of the GitHub token

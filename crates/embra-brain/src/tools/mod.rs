@@ -1126,7 +1126,7 @@ mod get_tests {
             "anthropic_api_key": "sk-ant-second-0123456789",
             "gemini_api_key": "AIzaSy-0123456789",
             "github_token": "ghp_0123456789abcdefghij",
-            "git_tokens": {"gitlab.ops.wsds": "glpat-0123456789"},
+            "git_tokens": {"gitlab.ops.example": "glpat-012345678"},
             "guardian_secrets": {"graph.microsoft.com": {"Authorization": "Bearer eyJ0eXAi.body"}},
         });
         Mock::given(method("GET"))
@@ -1143,7 +1143,7 @@ mod get_tests {
             assert!(!out.contains(secret), "{secret} leaked: {out}");
         }
         assert_eq!(out.matches("[redacted]").count(), 6, "{out}");
-        assert!(out.contains("\"name\": \"Embra\"") && out.contains("gitlab.ops.wsds") && out.contains("Authorization"), "{out}");
+        assert!(out.contains("\"name\": \"Embra\"") && out.contains("gitlab.ops.example") && out.contains("Authorization"), "{out}");
     }
 }
 

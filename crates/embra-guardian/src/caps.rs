@@ -1827,11 +1827,11 @@ mod tests {
 
     #[test]
     fn the_list_matches_a_name_its_subdomains_and_an_ip_literal() {
-        assert!(host_matches("gitlab.ops.wsds", "ops.wsds"));
-        assert!(host_matches("ops.wsds", "ops.wsds"));
-        assert!(host_matches("gitlab.ops.wsds", "GitLab.OPS.wsds"));
-        assert!(!host_matches("evilops.wsds", "ops.wsds"));
-        assert!(!host_matches("ops.wsds.example", "ops.wsds"));
+        assert!(host_matches("gitlab.ops.example", "ops.example"));
+        assert!(host_matches("ops.example", "ops.example"));
+        assert!(host_matches("gitlab.ops.example", "GitLab.OPS.example"));
+        assert!(!host_matches("evilops.example", "ops.example"));
+        assert!(!host_matches("ops.example.test", "ops.example"));
         assert!(host_matches("10.0.0.5", "10.0.0.5"));
         assert!(!host_matches("110.0.0.5", "10.0.0.5"));
         assert!(!host_matches("10.0.0.5", "0.0.5"), "an IP entry matches only itself");

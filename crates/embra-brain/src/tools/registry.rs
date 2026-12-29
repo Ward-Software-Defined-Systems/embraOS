@@ -702,7 +702,7 @@ mod outbound_tests {
         };
         let out = dispatch(
             "gl_issue_comment",
-            serde_json::json!({"body": "probe: test-secret-0123456789", "host": "gitlab.ops.wsds", "iid": 23, "project": "embraOS/Embra"}),
+            serde_json::json!({"body": "probe: test-secret-0123456789", "host": "gitlab.ops.example", "iid": 23, "project": "embraOS/Embra"}),
             ctx,
         )
         .await;

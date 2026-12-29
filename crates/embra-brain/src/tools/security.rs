@@ -964,7 +964,7 @@ mod private_address_tests {
             "::ffff:10.0.0.1",
             // A name is not resolved, whatever it looks like.
             "example.com",
-            "gitlab.ops.wsds",
+            "gitlab.ops.example",
             "10.0.0.1.example.com",
             "localhost.example.com",
             // Not an address.
@@ -1644,8 +1644,7 @@ mod native_args_tests {
 
     /// A name other than `localhost` is refused by every gate, and the denial
     /// says why — a name is not resolved, the address is what passes — where
-    /// it read as a verdict on the host (William's live row, 2026-11-01:
-    /// `gitlab.ops.wsds` "is not a private address").
+    /// it read as a verdict on the host.
     #[tokio::test]
     async fn a_name_is_refused_and_the_denial_says_a_name_is_not_resolved() {
         let db = crate::db::WardsonDbClient::from_url("http://127.0.0.1:1");
@@ -1662,23 +1661,23 @@ mod native_args_tests {
             swarm_turn: None,
             swarm: None,
         };
-        let out = SshRemoteAdminArgs { target: "root@gitlab.ops.wsds".into(), command: "true".into() }
+        let out = SshRemoteAdminArgs { target: "root@gitlab.ops.example".into(), command: "true".into() }
             .run(ctx())
             .await
             .unwrap();
         assert!(
-            out.starts_with("Denied: 'gitlab.ops.wsds' is not a private address. ssh_remote_admin connects to"),
+            out.starts_with("Denied: 'gitlab.ops.example' is not a private address. ssh_remote_admin connects to"),
             "{out}"
         );
         assert!(out.contains("a name is not resolved, so give the host's IP address"), "{out}");
-        let out = PortScanArgs { host: "gitlab.ops.wsds".into(), ports: "80".into() }
+        let out = PortScanArgs { host: "gitlab.ops.example".into(), ports: "80".into() }
             .run(ctx())
             .await
             .unwrap();
         assert!(out.contains("port_scan connects to") && out.contains("a name is not resolved"), "{out}");
         for tool in ["ssh_session_start", "/ssh-copy-id"] {
-            let text = super::not_private_denial("gitlab.ops.wsds", tool);
-            assert!(text.starts_with("Denied: 'gitlab.ops.wsds' is not a private address. ") && text.contains(tool), "{text}");
+            let text = super::not_private_denial("gitlab.ops.example", tool);
+            assert!(text.starts_with("Denied: 'gitlab.ops.example' is not a private address. ") && text.contains(tool), "{text}");
             assert!(text.contains("`localhost` is the one name that passes"), "{text}");
         }
     }

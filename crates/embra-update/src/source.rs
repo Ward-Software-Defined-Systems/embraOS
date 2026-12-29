@@ -89,11 +89,11 @@ mod tests {
         assert_eq!(s.base, "https://github.com/Ward-Software-Defined-Systems/embraOS/releases/download/v0.24.0-phase2");
         assert_eq!(s.rootfs_url("f.squashfs"), format!("{}/f.squashfs", s.base));
         let file = std::env::temp_dir().join(format!("embra-update-source-{}", std::process::id()));
-        std::fs::write(&file, "https://gitlab.ops.wsds/api/v4/projects/2/packages/generic/embraos/latest/\n").unwrap();
+        std::fs::write(&file, "https://gitlab.ops.example/api/v4/projects/2/packages/generic/embraos/latest/\n").unwrap();
         let s = resolve(None, None, &file).unwrap();
-        assert_eq!(s.base, "https://gitlab.ops.wsds/api/v4/projects/2/packages/generic/embraos/latest");
+        assert_eq!(s.base, "https://gitlab.ops.example/api/v4/projects/2/packages/generic/embraos/latest");
         let s = resolve(None, Some("v1.0.0"), &file).unwrap();
-        assert_eq!(s.base, "https://gitlab.ops.wsds/api/v4/projects/2/packages/generic/embraos/latest", "a tag rewrites GitHub's base only");
+        assert_eq!(s.base, "https://gitlab.ops.example/api/v4/projects/2/packages/generic/embraos/latest", "a tag rewrites GitHub's base only");
         assert_eq!(resolve(Some("https://mirror.example/x/"), None, &file).unwrap().base, "https://mirror.example/x");
         assert!(resolve(None, Some("../x"), none).is_err());
         std::fs::remove_file(&file).unwrap();

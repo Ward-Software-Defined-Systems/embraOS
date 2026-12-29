@@ -1664,7 +1664,7 @@ mod update_tests {
         assert!(tag_selects_a_release(Some("\n")), "an empty file is the default");
         assert!(tag_selects_a_release(Some("https://github.com/someone/embraOS/releases/latest/download\n")));
         assert!(tag_selects_a_release(Some("https://github.com/someone/embraOS/releases/latest/download/")));
-        assert!(!tag_selects_a_release(Some("https://gitlab.ops.wsds/api/v4/projects/2/packages/generic/embraos/latest\n")));
+        assert!(!tag_selects_a_release(Some("https://gitlab.ops.example/api/v4/projects/2/packages/generic/embraos/latest\n")));
         assert!(!tag_selects_a_release(Some("http://10.0.0.5:8080/updates")));
         // The suffix is the updater's own: `source::resolve` strips it for a tag.
         let updater = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../embra-update/src/source.rs")).expect("the updater's source rule");

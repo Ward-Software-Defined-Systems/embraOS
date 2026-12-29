@@ -2416,15 +2416,15 @@ mod secret_and_egress_tests {
     #[test]
     fn secret_args_parse_every_form_and_keep_the_value_whole() {
         assert_eq!(parse_secret_args("  ").unwrap(), SecretOp::List);
-        assert_eq!(parse_secret_args("GitLab.OPS.wsds").unwrap(), SecretOp::Show("gitlab.ops.wsds".into()));
+        assert_eq!(parse_secret_args("GitLab.OPS.example").unwrap(), SecretOp::Show("gitlab.ops.example".into()));
         assert_eq!(parse_secret_args("https://api.example.com/v1 remove").unwrap(), SecretOp::RemoveHost("api.example.com".into()));
         assert_eq!(
             parse_secret_args("api.example.com X-API-Key remove").unwrap(),
             SecretOp::RemoveHeader("api.example.com".into(), "x-api-key".into())
         );
         assert_eq!(
-            parse_secret_args("gitlab.ops.wsds:8443 Authorization Bearer two words").unwrap(),
-            SecretOp::Set { host: "gitlab.ops.wsds:8443".into(), header: "authorization".into(), value: "Bearer two words".into() }
+            parse_secret_args("gitlab.ops.example:8443 Authorization Bearer two words").unwrap(),
+            SecretOp::Set { host: "gitlab.ops.example:8443".into(), header: "authorization".into(), value: "Bearer two words".into() }
         );
         assert!(parse_secret_args("api.example.com X Space v").is_ok(), "the value takes the rest");
         assert!(parse_secret_args("api.example.com [bad] v").unwrap_err().contains("header name"));
@@ -2528,11 +2528,11 @@ mod secret_and_egress_tests {
         let mut headers = std::collections::BTreeMap::new();
         headers.insert("Authorization".to_string(), "Bearer t".to_string());
         let mut secrets = std::collections::BTreeMap::new();
-        secrets.insert("GitLab.ops.wsds".to_string(), headers);
+        secrets.insert("GitLab.ops.example".to_string(), headers);
         cfg.guardian_secrets = Some(secrets);
         let flat = secrets_from(&cfg);
         assert_eq!(flat.len(), 1);
-        assert_eq!((flat[0].host.as_str(), flat[0].name.as_str(), flat[0].value.as_str()), ("gitlab.ops.wsds", "authorization", "Bearer t"));
+        assert_eq!((flat[0].host.as_str(), flat[0].name.as_str(), flat[0].value.as_str()), ("gitlab.ops.example", "authorization", "Bearer t"));
     }
 
     /// Where a secret goes is said where it is stored: a host without a port
@@ -2581,9 +2581,9 @@ mod secret_and_egress_tests {
     fn egress_args_allow_private_hosts_and_never_loopback() {
         assert_eq!(parse_egress_args("").unwrap(), EgressOp::List);
         assert_eq!(parse_egress_args("list").unwrap(), EgressOp::List);
-        assert_eq!(parse_egress_args("allow https://GitLab.ops.wsds/").unwrap(), EgressOp::Allow("gitlab.ops.wsds".into()));
+        assert_eq!(parse_egress_args("allow https://GitLab.ops.example/").unwrap(), EgressOp::Allow("gitlab.ops.example".into()));
         assert_eq!(parse_egress_args("allow 172.16.10.187").unwrap(), EgressOp::Allow("172.16.10.187".into()));
-        assert_eq!(parse_egress_args("deny gitlab.ops.wsds").unwrap(), EgressOp::Deny("gitlab.ops.wsds".into()));
+        assert_eq!(parse_egress_args("deny gitlab.ops.example").unwrap(), EgressOp::Deny("gitlab.ops.example".into()));
         for lo in ["allow localhost", "allow 127.0.0.1", "allow ::1", "allow 169.254.169.254", "allow 1.1.1.1"] {
             let err = parse_egress_args(lo).unwrap_err();
             assert!(err.contains("not a private host"), "{lo}: {err}");
