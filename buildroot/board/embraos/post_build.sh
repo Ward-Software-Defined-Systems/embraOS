@@ -208,6 +208,18 @@ ln -s /embra/ephemeral/resolv.conf "${TARGET_DIR}/etc/resolv.conf"
 . "${BOARD_DIR}/wireless.sh"
 WL_MODDIR="$(ls -d "${TARGET_DIR}"/lib/modules/*/ 2>/dev/null | head -n1)"
 [ -n "$WL_MODDIR" ] || { echo "ERROR: no module tree under ${TARGET_DIR}/lib/modules" >&2; exit 1; }
+# The arm64 base configuration makes modules of some thirteen hundred drivers
+# and protocols this image does not use (gpu.sh, embraos_drop_other_modules).
+# On x86_64 there is none: the fragments build in what the base configuration
+# makes a module, and one that is there stops the build.
+. "${BOARD_DIR}/gpu.sh"
+case "$RUST_TARGET" in
+    aarch64-*)
+        WL_DROPPED="$(embraos_drop_other_modules "$WL_MODDIR")"
+        "${HOST_DIR}/sbin/depmod" -a -b "${TARGET_DIR}" "$(basename "$WL_MODDIR")"
+        echo "post_build.sh: ${WL_DROPPED} modules of the base configuration left out, which nothing in the OS loads"
+        ;;
+esac
 WL_ALIAS="${TARGET_DIR}/usr/share/embra/wireless.alias"
 embraos_wireless_alias "$WL_MODDIR" "$WL_ALIAS"
 [ -s "$WL_ALIAS" ] || {
@@ -229,7 +241,6 @@ echo "post_build.sh: Wi-Fi: $(wc -l < "$WL_ALIAS") device patterns of $(awk '{pr
 # and amdgpu's from linux-firmware (the xe, i915 and amdgpu families),
 # NVIDIA's from its recipe; vmwgfx names none. The table fails the build on a
 # module none of whose firmware names is served.
-. "${BOARD_DIR}/gpu.sh"
 GPU_ALIAS="${TARGET_DIR}/usr/share/embra/gpu.alias"
 embraos_gpu_alias "$WL_MODDIR" "$GPU_ALIAS"
 GPU_TABLE="$(embraos_gpu_firmware_table "${TARGET_DIR}/lib/firmware" "$WL_MODDIR")" || {

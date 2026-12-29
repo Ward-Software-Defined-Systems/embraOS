@@ -13,6 +13,17 @@ CONFIG_TMPFS=y
 # configuration says it does, which holds for the modules built outside the
 # kernel's tree as well (NVIDIA's).
 # CONFIG_WERROR is not set
+# Neither user namespaces nor the bpf system call: nothing in the image uses
+# either, and each opens a large part of the kernel to a program without
+# privileges (in a namespace of its own it may load packet filters and
+# traffic classes). The x86_64 base configuration has neither; arm64's sets
+# both.
+# CONFIG_USER_NS is not set
+# CONFIG_BPF_SYSCALL is not set
+# No Bluetooth: the image has no program for it. arm64's base configuration
+# builds the stack as modules, and the Wi-Fi driver rsi would take it along,
+# with a family of sockets anyone may open.
+# CONFIG_BT is not set
 # UEFI boot through GRUB and the EFI System Partition, pinned here so a
 # Buildroot or base-defconfig change cannot drop them (the base configs of
 # both architectures set them today; CONFIG_EFI_HANDOVER_PROTOCOL is x86-only
@@ -275,10 +286,12 @@ CONFIG_BLK_DEV_SR=y
 # mounted (crates/embrad/src/wifi.rs, from /usr/share/embra/wireless.alias,
 # which post_build.sh writes from modules.alias: wireless drivers and no
 # other), the firmware is read from /lib/firmware like any file, and
-# cfg80211 finds the regulatory database the same way. On x86_64 these and
-# the GPU modules (xe of linux-x86_64.fragment, NVIDIA's of
-# package/embra-nvidia; board/embraos/gpu.sh) are the only modules in the
-# image (assert_kernel_fragments_applied).
+# cfg80211 finds the regulatory database the same way. These, the GPU
+# modules (the ones the fragments name, NVIDIA's of
+# package/embra-nvidia; board/embraos/gpu.sh) and what they depend on are the
+# only modules in the image: the ones x86_64's base configuration makes beside
+# them are built in here, and post_build.sh takes out arm64's
+# (embraos_drop_other_modules).
 # embra.wifi=0 on the kernel line loads none of them for that boot.
 CONFIG_CFG80211=m
 CONFIG_MAC80211=m
@@ -398,12 +411,19 @@ CONFIG_BRCMFMAC_USB=y
 CONFIG_BRCMFMAC_SDIO=y
 # Built in, because no line of modules.dep leads to them from a driver: the
 # transport ath11k and ath12k talk to their firmware over (QRTR is a socket
-# family, and its MHI side sits on a bus embrad does not scan), and Michael
-# MIC, which TKIP asks for by name.
+# family, and its MHI side sits on a bus embrad does not scan), and what the
+# 802.11 stack asks for by name: Michael MIC for TKIP, and for WPA2 and WPA3
+# the ciphers CCM and GCM with counter mode, and CMAC for protected
+# management frames. arm64's base configuration builds the first three of
+# those as modules, which the image does not carry.
 CONFIG_MHI_BUS=y
 CONFIG_QRTR=y
 CONFIG_QRTR_MHI=y
 CONFIG_CRYPTO_MICHAEL_MIC=y
+CONFIG_CRYPTO_CCM=y
+CONFIG_CRYPTO_GCM=y
+CONFIG_CRYPTO_CTR=y
+CONFIG_CRYPTO_CMAC=y
 
 # Disk encryption: STATE and DATA as LUKS2 volumes (embra-init opens them,
 # embra-update converts them; the plan of 2026-12-05, stage C). dm-crypt and

@@ -12,7 +12,7 @@ A cell has one of three states:
 | **In the image**, **Built**, **Scripted** | The driver is in the image, the file is built or the path is scripted, and nothing of that kind has run it yet. |
 | — | Not there. |
 
-A driver in the image is built into the kernel unless its row says module. The modules embrad loads are the wireless drivers and three GPU drivers on both architectures (`xe`, `vmwgfx` and NVIDIA's), and `amdgpu` on aarch64; it loads one for the device that needs it, and nothing else loads one. On x86_64 these are the image's only modules. On aarch64 the base configuration's own modules stay in the image beside them, and nothing loads them unless they are wireless drivers.
+A driver in the image is built into the kernel unless its row says module. The modules embrad loads are the wireless drivers and three GPU drivers on both architectures (`xe`, `vmwgfx` and NVIDIA's), and `amdgpu` on aarch64; it loads one for the device that needs it. These, with what they depend on, are the image's only modules. On aarch64 the wireless drivers of the base configuration are among them, and its other modules are left out.
 
 ## Requirements
 

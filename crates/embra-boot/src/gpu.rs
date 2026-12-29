@@ -314,6 +314,21 @@ mod tests {
             .output()
             .expect("bash");
         assert_eq!(String::from_utf8_lossy(&out.stdout), "kernel/drivers/net/ethernet/intel/e1000/e1000.ko\n");
+        // On aarch64 the base configuration makes modules of what nothing of
+        // the OS loads and the kernel would, for whoever asks: the build
+        // takes them out, and nothing else.
+        let tree = |dir: &std::path::Path| {
+            let out = Command::new("find").arg(dir).args(["-name", "*.ko"]).output().expect("find");
+            let mut found: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(|l| l.strip_prefix(dir.to_str().unwrap()).unwrap().to_string()).collect();
+            found.sort();
+            found
+        };
+        let before = tree(&modules);
+        let (code, said, err) = run(&[os("embraos_drop_other_modules"), modules.as_os_str()]);
+        assert_eq!((code, said.as_str()), (Some(0), "1\n"), "{err}");
+        let after = tree(&modules);
+        assert_eq!(before.iter().filter(|m| !after.contains(m)).collect::<Vec<_>>(), ["/kernel/drivers/net/ethernet/intel/e1000/e1000.ko"]);
+        assert!(!modules.join("kernel/drivers/net/ethernet").exists(), "nor a directory it left empty");
 
         // The firmware: none served fails the table; then NVIDIA's two files,
         // two of xe's three and one of amdgpu's two. A module with one name

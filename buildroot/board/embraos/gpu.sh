@@ -46,6 +46,24 @@ embraos_gpu_modules() {
     done | sed -e 's|.*/||' -e 's|\.ko$||' -e 's|-|_|g' | LC_ALL=C sort -u
 }
 
+# embraos_drop_other_modules <module tree>: removes the modules that are no
+# wireless driver, no GPU module and nothing one of those depends on, with
+# the directories that leaves empty, and says how many they were. For the
+# architecture whose base configuration makes modules of drivers and
+# protocols nothing here uses: the kernel loads such a module itself for
+# whoever opens a socket of its family, without a privilege. The caller runs
+# depmod after it.
+embraos_drop_other_modules() {
+    local moddir="${1%/}" mod count=0
+    while read -r mod; do
+        [ -n "$mod" ] || continue
+        rm -f "$moddir/$mod"
+        count=$((count + 1))
+    done < <(embraos_modules_outside "$moddir" "$EMBRAOS_WIRELESS_ROOTS $EMBRAOS_GPU_ROOTS")
+    find "$moddir/kernel" -mindepth 1 -type d -empty -delete
+    echo "$count"
+}
+
 # embraos_gpu_alias <module tree> <file>: the PCI lines of modules.alias
 # whose module is one embrad starts from (EMBRAOS_GPU_ENTRIES) and is in the
 # tree. embrad matches a display controller's modalias against these
@@ -103,7 +121,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ] && [ $# -ge 1 ]; then
     set -euo pipefail
     fn="$1"; shift
     case "$fn" in
-        embraos_gpu_modules|embraos_gpu_alias|embraos_gpu_firmware_table) "$fn" "$@" ;;
+        embraos_gpu_modules|embraos_gpu_alias|embraos_gpu_firmware_table|embraos_drop_other_modules) "$fn" "$@" ;;
         *) echo "gpu.sh: no function $fn" >&2; exit 2 ;;
     esac
 fi

@@ -806,16 +806,16 @@ assert_kernel_fragments_applied() {
     # modules on both architectures, and so are the GPU modules (xe, vmwgfx
     # and NVIDIA's on both, amdgpu on aarch64): the ones the OS loads
     # (embrad, from
-    # /usr/share/embra/wireless.alias and gpu.alias). On x86_64 nothing else
-    # may be one: the ten the base config built as modules are built in by
-    # the fragments, so every module in the rootfs is one of those or
-    # something one depends on (modules.dep, followed to its end). The arm64
-    # base config keeps its own modules (1383 of them, 71 MB under
-    # lib/modules, on the Apple Silicon build of 2026-11-09). Its own wireless
-    # drivers are on embrad's list like the fragment's, and the build holds
-    # them to their firmware the same way; nothing loads the others, a GPU
-    # driver among them included (board/embraos/gpu.sh names the ones embrad
-    # starts from).
+    # /usr/share/embra/wireless.alias and gpu.alias). Nothing else may be
+    # one on either: every module in the rootfs is one of those or something
+    # one depends on (modules.dep, followed to its end). On x86_64 the ten
+    # the base config built as modules are built in by the fragments. The
+    # arm64 base config makes some thirteen hundred of its own, which
+    # post_build.sh takes out (embraos_drop_other_modules, gpu.sh); its own
+    # wireless drivers stay, on embrad's list like the fragment's, and the
+    # build holds them to their firmware the same way. A module that is there
+    # is one the kernel loads by itself for a program that asks for what it
+    # provides, whether or not embrad has a list with it.
     local moddir="$BUILDROOT_DIR/output/target/lib/modules/$LINUX_KERNEL_VERSION" wireless
     # shellcheck source=/dev/null
     . buildroot/board/embraos/wireless.sh
@@ -823,15 +823,11 @@ assert_kernel_fragments_applied() {
     . buildroot/board/embraos/gpu.sh
     wireless="$(embraos_wireless_modules "$moddir" | wc -l)"
     [ "$wireless" -gt 0 ] || reject_image "the rootfs carries no wireless driver module under lib/modules/$LINUX_KERNEL_VERSION (the Wi-Fi block of board/embraos/linux.fragment)"
-    if [ "$arch" = "x86_64" ]; then
-        local others gpus
-        others="$(embraos_modules_outside "$moddir" "$EMBRAOS_WIRELESS_ROOTS $EMBRAOS_GPU_ROOTS" | tr '\n' ' ')"
-        [ -z "$others" ] || reject_image "the x86_64 rootfs carries kernel modules that are no wireless driver, no GPU module and nothing one depends on: ${others% } (a base-config module the fragments do not build in; nothing loads it)"
-        gpus="$(embraos_gpu_modules "$moddir" | wc -l)"
-        echo "kernel modules: $(find "$moddir" -name '*.ko' | wc -l) on x86_64, each a wireless driver, a GPU module or something one depends on ($wireless wireless drivers, $gpus GPU modules)"
-    else
-        echo "kernel modules: $wireless wireless drivers and $(embraos_gpu_modules "$moddir" | wc -l) GPU modules among the base configuration's modules"
-    fi
+    local others gpus
+    others="$(embraos_modules_outside "$moddir" "$EMBRAOS_WIRELESS_ROOTS $EMBRAOS_GPU_ROOTS" | tr '\n' ' ')"
+    [ -z "$others" ] || reject_image "the $arch rootfs carries kernel modules that are no wireless driver, no GPU module and nothing one depends on: ${others% } (on x86_64 a base-config module the fragments do not build in, on aarch64 one post_build.sh did not take out)"
+    gpus="$(embraos_gpu_modules "$moddir" | wc -l)"
+    echo "kernel modules: $(find "$moddir" -name '*.ko' | wc -l) on $arch, each a wireless driver, a GPU module or something one depends on ($wireless wireless drivers, $gpus GPU modules)"
 }
 
 # assert_firmware_families: the one symbol that selects every linux-firmware
