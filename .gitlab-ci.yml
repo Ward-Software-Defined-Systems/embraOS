@@ -150,8 +150,13 @@ guards:
       exit $fail
 
 # RustSec advisories over both lockfiles (the workspace's and embra-web-ui's,
-# which has its own). A vulnerability fails the job; an unmaintained crate is a
-# warning (`paste`, in both locks: the tokenizers tree here, the Leptos tree there). An advisory
+# which has its own). A vulnerability fails the job; an unmaintained crate and an
+# unsound call are warnings. Five stand, and the tree reaches none: `paste`, in
+# both locks (the tokenizers tree here, the Leptos tree there), goes when they
+# drop it; `chrono` and `chrono-tz` stay, since no defect stands behind their
+# notice and the vendored database is built on the first; `rustix` (calls on
+# extended attributes) and `tokio` (`AsyncFd::new`), of which nothing here makes
+# one, move at the next refresh of the lock. An advisory
 # whose fix moves a package inside the vendored database's dependency tree
 # (`cargo tree -p wardsondb`) is William's decision under the lock rules; until
 # it is taken, the advisory is named below with its fix, one id per line, and
