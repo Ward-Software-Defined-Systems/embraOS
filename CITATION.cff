@@ -18,8 +18,8 @@ authors:
     given-names: William
     affiliation: "Ward Software Defined Systems LLC"
     orcid: "https://orcid.org/0009-0004-4966-6644"
-version: "0.38.0-phase2"
-date-released: 2026-12-26
+version: "0.39.0-phase2"
+date-released: 2026-12-29
 repository-code: "https://github.com/Ward-Software-Defined-Systems/embraOS"
 url: "https://wsds.io"
 identifiers:
