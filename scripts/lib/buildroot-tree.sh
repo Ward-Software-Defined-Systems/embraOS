@@ -16,11 +16,13 @@
 #
 # 2026.02.3 is the last release of its series: Buildroot keeps one for three
 # months, and a long-term one, of which 2027.02 is the next, for three years.
-# What a release changes for this image is read before the pin moves: the recipes buildroot/override.mk and
-# buildroot/external.mk add to (Mesa, libdrm, WebKit, Poppler, openjpeg,
-# sqlite, the kernel's), and its own list of advisories for the packages the
-# image has (`make pkg-stats`, support/scripts/cve-check), which is read
-# before every release as well.
+# What a release changes for this image is read before the pin moves: the
+# versions buildroot/override.mk sets, each of which would hold an older one
+# than the release may bring (Mesa, libdrm, wayland-protocols, OpenSSL,
+# OpenSSH, curl, expat), the recipes buildroot/external.mk adds to (WebKit,
+# Poppler, openjpeg, sqlite, curl), the kernel's, and its own list of
+# advisories for the packages the image has (`make pkg-stats`,
+# support/scripts/cve-check), which is read before every release as well.
 BUILDROOT_PINNED_VERSION="2026.02.3"
 BUILDROOT_PINNED_COMMIT="679b9ead7620bbf193620d1ebf56f53c1764d37a"
 BUILDROOT_URL="https://github.com/buildroot/buildroot.git"

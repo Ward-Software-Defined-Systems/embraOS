@@ -1,0 +1,6 @@
+# expat as buildroot/override.mk sets it. The tarball's signature was checked
+# against its maintainer's key (3176EF7DB2367F1FCA4F306B1F9B0E909AF37285),
+# valid on the day it signed; Buildroot's development tree has the same sha256.
+# Computed here, over the tarball the signature is of
+sha256  61e7614b602201c28a189dafee78f5bceaee192bbde46a930752ff09cf5542fa  expat-2.11.0.tar.xz
+sha512  9a820eba2d2fc966d891e60e38c832a1477e16aa2f35c2f0e9cec36b10a70cccbf6b94dd2750b74925b74210543c57acb22b344ce522b7d03bfdadeeacbcca03  expat-2.11.0.tar.xz

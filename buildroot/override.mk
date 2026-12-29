@@ -44,3 +44,7 @@ override OPENSSH_VERSION_MINOR = p2
 # Its configure knows some options of the recipe no longer (NTLM, SMB, NSS:
 # gone from curl, and off in this image before), and says so in a warning.
 override LIBCURL_VERSION = 8.24.0
+#
+# expat over 2.8.1: git parses with it what a server says that takes a push
+# over WebDAV; fontconfig, D-Bus and Mesa read their own files with it.
+override EXPAT_VERSION = 2.11.0
