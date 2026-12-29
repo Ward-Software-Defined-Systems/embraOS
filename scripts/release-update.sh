@@ -190,6 +190,15 @@ if command -v unsquashfs >/dev/null 2>&1; then
         echo "ERROR: $ROOTFS is build '${IMAGE_BUILD_ID:-unnamed}' and $TAG is build $BUILD_ID: a release's slot image is built from the tagged commit, in a tree without uncommitted changes (-dirty names one that had some)" >&2
         exit 1
     }
+    # And with the Buildroot this tree is pinned to (scripts/lib/buildroot-tree.sh):
+    # its recipes and hashes made everything in the image but our own programs.
+    # shellcheck source=scripts/lib/buildroot-tree.sh
+    source "$ROOT/scripts/lib/buildroot-tree.sh"
+    IMAGE_BUILDROOT="$(echo "$REL" | sed -n 's/^BUILDROOT=//p' | head -n1)"
+    [ "$IMAGE_BUILDROOT" = "$BUILDROOT_PINNED_COMMIT" ] || {
+        echo "ERROR: $ROOTFS was built with Buildroot '${IMAGE_BUILDROOT:-unnamed}', and $TAG is pinned to $BUILDROOT_PINNED_COMMIT ($BUILDROOT_PINNED_VERSION)" >&2
+        exit 1
+    }
     case "$ARCH" in x86_64) KERNEL_IMAGE="bzImage" ;; aarch64) KERNEL_IMAGE="Image" ;; esac
     # A file is there when the listing has its own line. unsquashfs lists the
     # parents of a path the image lacks and exits 0, so its exit status says

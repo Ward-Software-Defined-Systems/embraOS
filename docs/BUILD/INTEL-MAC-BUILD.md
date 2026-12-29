@@ -173,11 +173,13 @@ backfilled (see `docs/BUILD/QUICK-START.md`).
 > `.engine` marker — switching later requires wiping DATA. `--buildroot-only`
 > ignores the flag (Rust is not rebuilt there). Back up before switching.
 
-> **Buildroot version:** `2026.02.1` (LTS), and the tree builds on that release
-> alone ([QUICK-START.md](QUICK-START.md), Buildroot version). A `buildroot-src`
-> checked out at another release is switched to it by the script, which wipes
-> `buildroot-src/output/` (one long full rebuild). The switch is refused if you
-> have local changes in `buildroot-src`: commit or stash them.
+> **Buildroot version:** `2026.02.1` (LTS), held by its commit, and the tree builds on
+> that release alone ([QUICK-START.md](QUICK-START.md), Buildroot version). A
+> `buildroot-src` checked out at another release is taken to it by the script,
+> which wipes `buildroot-src/output/` (one long full rebuild). A `buildroot-src`
+> with a changed or an added file stops the build: take the change out
+> ([AARCH64-BUILD.md](AARCH64-BUILD.md#error-buildroot-src-differs-from-buildroots-own-tree-nothing-is-built);
+> the volume here is `embraos-br-x86_64`).
 
 > **Build memory / parallel jobs (`JOBS`):** the Docker pass runs Buildroot at
 > `nproc` jobs per package. Buildroot is RAM-hungry — on a memory-limited host

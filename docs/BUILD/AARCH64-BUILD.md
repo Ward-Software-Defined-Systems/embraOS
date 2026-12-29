@@ -207,11 +207,11 @@ backfilled (see `docs/BUILD/QUICK-START.md`).
 > switching later requires wiping DATA. `--buildroot-only` ignores the flag (Rust is
 > not rebuilt there). Back up before switching.
 
-> **Buildroot version:** `2026.02.1` (LTS), and the tree builds on that release alone
-> ([QUICK-START.md](QUICK-START.md), Buildroot version). A `buildroot-src` checked out
-> at another release is switched to it by the script, which **wipes
-> `buildroot-src/output/`** (one long full rebuild). The switch is refused if you have
-> local changes in `buildroot-src`: commit or stash them.
+> **Buildroot version:** `2026.02.1` (LTS), held by its commit, and the tree builds on that
+> release alone ([QUICK-START.md](QUICK-START.md), Buildroot version). A `buildroot-src`
+> checked out at another release is taken to it by the script, which **wipes
+> `buildroot-src/output/`** (one long full rebuild). A `buildroot-src` with a changed or
+> an added file stops the build: take the change out ([Troubleshooting](#error-buildroot-src-differs-from-buildroots-own-tree-nothing-is-built)).
 
 > **Build memory / parallel jobs (`JOBS`):** the Docker pass runs Buildroot at `nproc`
 > jobs per package. Two phases want memory: the toolchain's bootstrap (GCC and glibc),
@@ -319,7 +319,7 @@ runs itself again in Docker's `linux/arm64` container, which takes the bundle as
   missing. Runs only when not `--buildroot-only`.
 - **Step 0.7 — Buildroot's tree and toolchain.** Linux-only. Clones Buildroot (into an
   existing-but-empty `buildroot-src` too — the named-volume mountpoint case), ensures it
-  is at `$BUILDROOT_VERSION` (default `2026.02.1`) via the safe-switch, removes an
+  is at the pinned commit with no other file in it (`take_buildroot`), removes an
   output built for another C library, dircleans the embraOS + upstream packages, stages
   the pinned kernel tarball (Step 4a, verified against `scripts/linux-kernel.sha256`:
   the toolchain's kernel headers are its), configures `embraos_aarch64_defconfig`, and
@@ -334,9 +334,9 @@ runs itself again in Docker's `linux/arm64` container, which takes the bundle as
   sibling repository).
 - **Step 3 — initramfs.** `create_initramfs.sh` (RUST_TARGET-aware) packs `embra-init`
   as `/init` into `initramfs.cpio.gz`, which `post_build.sh` places in the slot's
-  `/boot` beside the kernel.
+  `/boot` beside the kernel. This step and the next two run under `--buildroot-only` too.
 - **Step 3.5 — in-OS Rust toolchain.** See [In-OS Rust toolchain](#in-os-rust-toolchain-embra-guardian-v1)
-  below. Unconditional w.r.t. `--buildroot-only`.
+  below.
 - **Step 3.6 — embedding model.** Stages `BAAI/bge-small-en-v1.5` into
   `vendor/embedding-model`, verified against its pinned hashes (the Embedding model
   note above).
@@ -442,7 +442,7 @@ nothing is edited for either.
 |---|---|
 | Step 0.5 (Trunk → WASM) | Builds `crates/embra-web-ui` before the cargo cross-build; needs host `trunk` + `wasm32-unknown-unknown` |
 | Step 3.5 (in-OS Rust toolchain) | Stages `vendor/rust-toolchain` (aarch64 host triple); in the container on a Mac |
-| Buildroot pin | `2026.02.1`, with the idempotent safe-switch (refuses on local changes; wipes `output/` on switch) |
+| Buildroot pin | `2026.02.1` by its commit, on every build (stops on a changed or added file; wipes `output/` when it goes from another release to this one) |
 | dirclean list | The nine programs' packages, `embra-rust-toolchain`, `embra-embedding-model`, `git`, `openssl`, `libcurl` and `openssh` (`build-image.sh`) |
 | defconfig packages | `BR2_PACKAGE_EMBRA_WEB=y` and `BR2_PACKAGE_EMBRA_RUST_TOOLCHAIN=y`, as x86_64's |
 
@@ -676,18 +676,46 @@ A mismatch removes the tarball from `buildroot-src/dl/linux/` (the named volume)
 a missing line means the version moved without its pin. `KERNEL_MIRROR` overrides the
 `cdn.kernel.org` base.
 
-#### `ERROR: buildroot-src has local changes; refusing to switch to 2026.02.1`
+#### `ERROR: buildroot-src differs from Buildroot's own tree; nothing is built`
 
-**Cause:** `buildroot-src` is checked out at another release than `2026.02.1` (2024.02
-on a tree from before the pin moved), and the safe-switch refuses to discard local
-changes in it.
+**Cause:** a file of `buildroot-src` was changed, or one was added; the lines under the
+error name them. The recipes and the hash of every stock package's download are in that
+tree, so nothing is built from one that is not Buildroot's.
 
-**Fix:** Commit or stash the changes and run the build again. Staying on the old
-release is not a way out: the tree builds on `2026.02.1` alone
-([QUICK-START.md](QUICK-START.md), Buildroot version).
+**Fix:** Take the changes out and run the build again. On a Linux host
+`git -C buildroot-src stash -u` keeps them. On a Mac the tree is not in the checkout: it is
+the Docker volume `embraos-br-aarch64` (an Intel Mac's is `embraos-br-x86_64`). Copy out
+what is to be kept, then remove the volume; the next build clones the tree again and is one
+long full build:
 
-Note: the version switch wipes `buildroot-src/output/`, so the first `2026.02.1` build
-is one long full rebuild.
+```bash
+docker run --rm -v embraos-br-aarch64:/br -v "$PWD":/out ubuntu:24.04 cp -r /br/<path> /out/
+docker volume rm embraos-br-aarch64
+```
+
+What an image needs beyond Buildroot's recipes goes into this repository, under
+`buildroot/`.
+
+#### `ERROR: the programs under … were built on another Buildroot than this build's`
+
+**Cause:** `--buildroot-only` takes the programs of the last full build, and another
+release of Buildroot linked those. Nothing was removed.
+
+**Fix:** Run a full build (`--storage-engine <fjall|rocksdb>`).
+
+#### `ERROR: Buildroot's tag … names …, and this tree is pinned to …`
+
+**Cause:** the release's tag in `buildroot-src` is not the commit
+`scripts/lib/buildroot-tree.sh` names. A release's tag does not move: it was changed
+there, or where it was fetched from.
+
+**Fix:** Remove `buildroot-src` (on a Mac `docker volume rm embraos-br-aarch64`) and let
+the build clone it again. When the error stays, the clone's source is not Buildroot's
+repository as it was released: compare with the tag
+its maintainer signed (`git -C buildroot-src tag -v 2026.02.1`).
+
+Note: a `buildroot-src` that was at another release is taken to the pinned one with its
+`output/` wiped, so the first build on a new pin is one long full rebuild.
 
 #### embra-web shows a blank page
 

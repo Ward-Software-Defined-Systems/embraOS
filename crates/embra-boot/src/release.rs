@@ -510,7 +510,7 @@ mod tests {
                 at("\n    cargo rustc --release --locked --target \"$RUST_TARGET\" -p embra-init --bin embra-init -- -C target-feature=+crt-static\n"),
                 at("\n    assert_programs_name_no_builder_dir "),
                 at("\n    assert_init_is_static \"target/$RUST_TARGET/release/embra-init\" \"$RUST_TARGET\"\n"),
-                at("./scripts/create_initramfs.sh\n"),
+                at("\nRUST_TARGET=\"$RUST_TARGET\" ./scripts/create_initramfs.sh\n"),
                 at("\nstage_rust_toolchain \"$PWD/vendor/rust-toolchain\" \"$RUST_TARGET\"\n"),
                 at("\n(cd \"$BUILDROOT_DIR\" && make -j\"$JOBS\" BR2_JLEVEL=\"$JOBS\")\n"),
                 at("\nassert_rootfs_invariants \"$RUST_TARGET\"\n"),
@@ -521,7 +521,7 @@ mod tests {
             let handed = at("\n    build_in_linux_container \"$ARCH\" \"$BUILDROOT_ONLY\" \"$STORAGE_ENGINE\"\n    exit 0\nfi\n");
             assert!(order[0] < handed && handed < order[1], "{name}: the hand-off is the Darwin test's own block");
             // An unset knob is the container's default: the pins and the job count are read after the hand-off.
-            assert!(handed < at("\nBUILDROOT_VERSION=\"${BUILDROOT_VERSION:-") && handed < at("\nJOBS=\"${JOBS:-$(nproc)}\"\n"), "{name}: the knobs' defaults come after the hand-off");
+            assert!(handed < at("\n    BUILDROOT_VERSION=\"$BUILDROOT_PINNED_VERSION\"\n") && handed < at("\nJOBS=\"${JOBS:-$(nproc)}\"\n"), "{name}: the knobs' defaults come after the hand-off");
             assert!(handed < at("\nsource \"$(cd \"$(dirname \"$0\")\" && pwd)/lib/image-common.sh\"\n"), "{name}: the library is read on Linux alone");
             // Below the table and the reading of the arguments no line of code names an architecture.
             // (The slice begins with a line break and the line that reads the row, which names both in its message.)
@@ -879,7 +879,7 @@ mod tests {
             let text = std::fs::read_to_string(repo.join(script)).unwrap();
             let call = format!("\nclean_output_of_another_libc \"$BUILDROOT_DIR\" {defconfig}\n");
             let at = text.find(&call).unwrap_or_else(|| panic!("{script} calls clean_output_of_another_libc for its defconfig"));
-            let switch = text.find("git checkout \"$BUILDROOT_VERSION\"").unwrap();
+            let switch = text.find("\ntake_buildroot \"$BUILDROOT_DIR\" ").unwrap();
             let make = text.find("make BR2_EXTERNAL=\"$(pwd)/../buildroot\" ").unwrap();
             assert!(switch < at && at < make, "{script}: after the version's checkout, before Buildroot's make");
         }
@@ -2589,7 +2589,7 @@ mod tests {
             let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
             let mut cmd = Command::new("bash");
             cmd.arg(script).args(args).current_dir(&co).env("PATH", path).env("CALLS", &log);
-            for knob in ["JOBS", "BUILDROOT_VERSION", "LINUX_KERNEL_VERSION", "RUST_TOOLCHAIN_VERSION", "KERNEL_MIRROR", "RUST_DIST_BASE", "EMBED_BASE", "EMBED_MODEL_REPO", "EMBED_MODEL_NAME", "BUILDROOT_DIR", "EMBRA_BUILD_IN_CONTAINER", "BUNDLE_SAYS"] {
+            for knob in ["JOBS", "BUILDROOT_VERSION", "BUILDROOT_COMMIT", "LINUX_KERNEL_VERSION", "RUST_TOOLCHAIN_VERSION", "KERNEL_MIRROR", "RUST_DIST_BASE", "EMBED_BASE", "EMBED_MODEL_REPO", "EMBED_MODEL_NAME", "BUILDROOT_DIR", "EMBRA_BUILD_IN_CONTAINER", "BUNDLE_SAYS"] {
                 cmd.env_remove(knob);
             }
             let out = cmd.envs(env.iter().copied()).output().unwrap();
@@ -2682,8 +2682,9 @@ mod tests {
     /// stand-in Buildroot trees: an output whose compiler is the other
     /// architecture's stops the build with both named, and nothing of it is
     /// removed; one built for this architecture, and one that has built no
-    /// compiler, go on. The image script asks before it looks at the C
-    /// library, which removes an output, and before Buildroot is configured.
+    /// compiler, go on. The image script asks before the tree is taken to its
+    /// pin and before it looks at the C library, each of which removes an
+    /// output, and before Buildroot is configured.
     #[cfg(target_os = "linux")]
     #[test]
     fn an_output_built_for_the_other_architecture_is_refused_and_nothing_is_removed() {
@@ -2730,7 +2731,7 @@ mod tests {
         let script = std::fs::read_to_string(repo.join("scripts/build-image.sh")).unwrap();
         let at = |needle: &str| script.find(needle).unwrap_or_else(|| panic!("no `{needle}` in the image script"));
         let asked = at("\nrefuse_output_of_another_arch \"$BUILDROOT_DIR\" \"$ARCH\"\n");
-        assert!(at("git checkout \"$BUILDROOT_VERSION\"") < asked && asked < at("\nclean_output_of_another_libc ") && asked < at("make BR2_EXTERNAL="), "after the version's checkout, before anything is removed or configured");
+        assert!(asked < at("\ntake_buildroot \"$BUILDROOT_DIR\" ") && asked < at("\nclean_output_of_another_libc ") && asked < at("make BR2_EXTERNAL="), "before anything is removed or configured, the output of another release among it");
         let _ = std::fs::remove_dir_all(&root);
     }
 

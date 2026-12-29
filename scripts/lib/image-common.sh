@@ -28,6 +28,9 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/disk-layout.sh"
 # bakes the folder, and with release-update.sh, which signs no release from it.
 # shellcheck source=scripts/lib/imported-cas.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/imported-cas.sh"
+# Buildroot's release and commit, and the one way its tree is taken.
+# shellcheck source=scripts/lib/buildroot-tree.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/buildroot-tree.sh"
 # The build host's directories stay out of the programs and the root
 # filesystem: the stand-ins rustc is handed, the records post_build.sh
 # removes, and the functions the checks below read the result back with.
@@ -532,7 +535,7 @@ clean_output_of_another_libc() {
     [ -n "$have" ] || return 0
     if [ "$have" != "$want" ]; then
         echo "=== Buildroot: the output was built for another C library ($have; the defconfig names $want): wiping output/ ==="
-        rm -rf "$br/output"
+        remove_output "$br"
     fi
     return 0
 }
@@ -570,6 +573,9 @@ size_to_bytes() {
 # plain one and errs towards -dirty, which a release refuses. A file git does
 # not track is not seen: what a build bakes from Imported_Intelligence/ and
 # Seed_Knowledge/ beside the commit's files is for release-update.sh to refuse.
+# BUILDROOT is the commit of Buildroot's tree, which take_buildroot held to
+# the pin before this ran; another release named with BUILDROOT_VERSION is
+# seen here, and refused by release-update.sh.
 write_release_file() {
     local triple="$1" engine="$2" version build_id dirty="" out
     version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
@@ -585,8 +591,43 @@ write_release_file() {
         echo "ARCH=${triple%%-*}"
         echo "ENGINE=${engine}"
         echo "BUILT=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        echo "BUILDROOT=$(git -C "$BUILDROOT_DIR" rev-parse HEAD)"
     } > "$out"
     echo "release stamp ($out): $(tr '\n' ' ' < "$out")"
+}
+
+# assert_stamp_of_this_buildroot <stamp> <commit>: a run that builds no
+# programs takes the last full build's, and those are linked by the toolchain
+# of the Buildroot that build ran on.
+assert_stamp_of_this_buildroot() {
+    grep -qx "BUILDROOT=$2" "$1" || {
+        echo "ERROR: the programs under $(dirname "$1") were built on another Buildroot than this build's ($2):" >&2
+        echo "       run a full build (--storage-engine <fjall|rocksdb>)" >&2
+        exit 1
+    }
+}
+
+# drop_programs_of_another_buildroot <rust triple>: cargo builds a program
+# again when its sources or its flags changed. That the compiler and the C
+# library behind the same path are another release's is neither, so what they
+# linked would stay, embra-init with the older C library inside it. A file
+# beside the programs names the Buildroot they are built with; those of
+# another one, or of none that is named, are removed. So are the ones whose
+# release stamp names another or none: a script from before that file, on an
+# older commit of this repository, built them over the ones it names.
+drop_programs_of_another_buildroot() {
+    local dir="target/$1" stamp="target/$1/release/embraos-release" here named
+    here="$(git -C "$BUILDROOT_DIR" rev-parse HEAD)"
+    named="$(cat "$dir/.embraos-buildroot" 2>/dev/null || true)"
+    if [ -f "$stamp" ] && ! grep -qx "BUILDROOT=$here" "$stamp"; then named=""; fi
+    [ "$named" != "$here" ] || return 0
+    if [ -d "$dir" ]; then
+        echo "=== $dir was built with another Buildroot: removing it, and every program is built again ==="
+        rm -f "$dir/.embraos-buildroot"    # first, as remove_output does it
+        rm -rf "$dir"
+    fi
+    mkdir -p "$dir"
+    printf '%s\n' "$here" > "$dir/.embraos-buildroot"
 }
 
 # A build that fails one of the checks below has produced an image already:
@@ -1270,7 +1311,7 @@ assert_rootfs_invariants() {
         }
     fi
     local key stamped want
-    for key in VERSION BUILD_ID ARCH ENGINE BUILT; do
+    for key in VERSION BUILD_ID ARCH ENGINE BUILT BUILDROOT; do
         grep -q "^${key}=." "$tgt/etc/embraos-release" 2>/dev/null || {
             echo "ERROR: /etc/embraos-release in the rootfs lacks ${key} (post_build.sh installs write_release_file's stamp)" >&2
             reject_image

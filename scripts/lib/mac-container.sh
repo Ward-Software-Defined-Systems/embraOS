@@ -36,7 +36,7 @@
 
 # The knobs scripts/build-image.sh and scripts/lib/image-common.sh read from
 # the environment, each handed to the container when it is set here.
-CONTAINER_KNOBS="JOBS BUILDROOT_VERSION LINUX_KERNEL_VERSION RUST_TOOLCHAIN_VERSION KERNEL_MIRROR RUST_DIST_BASE EMBED_BASE EMBED_MODEL_REPO EMBED_MODEL_NAME"
+CONTAINER_KNOBS="JOBS BUILDROOT_VERSION BUILDROOT_COMMIT LINUX_KERNEL_VERSION RUST_TOOLCHAIN_VERSION KERNEL_MIRROR RUST_DIST_BASE EMBED_BASE EMBED_MODEL_REPO EMBED_MODEL_NAME"
 
 build_in_linux_container() {
     local arch="$1" buildroot_only="$2" engine="$3" root git_common="" only="" knob is_set inner

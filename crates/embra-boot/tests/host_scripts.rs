@@ -1,6 +1,7 @@
-//! The host's scripts that seed a disk image, run on stand-in directories
-//! with stand-in programs in front of the PATH: what a stand-in is asked to
-//! do goes into a log, and nothing of this machine is touched.
+//! The host's scripts that seed a disk image and that take Buildroot's tree,
+//! run on stand-in directories with stand-in programs in front of the PATH:
+//! what a stand-in is asked to do goes into a log, and nothing of this
+//! machine is touched.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -229,6 +230,207 @@ fn nothing_is_wiped_before_everything_that_is_to_be_copied_was_looked_at() {
     assert!(ok, "{said}");
     assert_eq!(asked.lines().map(|l| l.split(' ').next().unwrap()).collect::<Vec<_>>(), ["mkfs.ext4", "mount", "mount"], "{asked}");
     assert_eq!(host.copied(), ["update-signing.pub"]);
+}
+
+/// git in a stand-in repository, as nobody in particular.
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@t.example", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", "-c", "init.defaultBranch=master"])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("git runs");
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Buildroot's tree carries the hash of every stock package's download, so
+/// the tree is held by its commit, on every build: a tag that names another
+/// commit, a changed file, a file that is not Buildroot's and a directory
+/// that is no checkout each stop the build, and what was built there stays.
+/// A clean tree at another release is taken to the pinned one, and what the
+/// other release built is removed.
+#[test]
+fn buildroot_is_the_pinned_commit_and_nothing_else_on_every_build() {
+    let host = Host::new("buildroot");
+    let lib = repo().join("scripts/lib/buildroot-tree.sh");
+    let upstream = host.root.join("upstream");
+    let recipe = |text: &str| host.write("upstream/package/foo/foo.mk", text.as_bytes());
+    std::fs::create_dir_all(&upstream).unwrap();
+    git(&upstream, &["init", "-q"]);
+    host.write("upstream/.gitignore", b"/output*\n/dl\n/.config\n");
+    recipe("FOO_VERSION = 1\n");
+    git(&upstream, &["add", "-A"]);
+    git(&upstream, &["commit", "-q", "-m", "one"]);
+    git(&upstream, &["tag", "2026.01"]);
+    let older = git(&upstream, &["rev-parse", "HEAD"]);
+    recipe("FOO_VERSION = 2\n");
+    git(&upstream, &["commit", "-q", "-a", "-m", "two"]);
+    git(&upstream, &["tag", "-a", "-m", "Release 2026.02", "2026.02"]);
+    let pinned = git(&upstream, &["rev-parse", "HEAD"]);
+    let url = host.path("upstream");
+    let tree = host.root.join("br");
+    let take = |commit: &str| host.bash(&["-c", "set -euo pipefail; source \"$1\"; take_buildroot \"$2\" 2026.02 \"$3\" \"$4\"", "--", lib.to_str().unwrap(), tree.to_str().unwrap(), commit, &url]);
+    let built = || {
+        let (ok, said) = host.bash(&["-c", "set -euo pipefail; source \"$1\"; name_output \"$2\"", "--", lib.to_str().unwrap(), tree.to_str().unwrap()]);
+        assert!(ok, "{said}");
+        host.write("br/output/images/embraos.img", b"built")
+    };
+    let still_built = || tree.join("output/images/embraos.img").exists();
+
+    // An empty directory (a container's volume) and none are cloned into.
+    std::fs::create_dir_all(&tree).unwrap();
+    let (ok, said) = take(&pinned);
+    assert!(ok, "{said}");
+    assert_eq!(git(&tree, &["rev-parse", "HEAD"]), pinned);
+    built();
+    // A name that is right is not written again: a write that a full disk cut short would cost the output at the next run.
+    let name = std::fs::File::options().write(true).open(tree.join("output/.embraos-buildroot")).unwrap();
+    let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs(86_400);
+    name.set_modified(then).unwrap();
+    built();
+    assert_eq!(name.metadata().unwrap().modified().unwrap(), then);
+    host.write("br/dl/foo-2.tar.gz", b"download");
+    host.write("br/.config", b"BR2=y");
+    let (ok, said) = take(&pinned);
+    assert!(ok && still_built(), "a tree at the pin is built in as it is, its output, downloads and configuration kept: {said}");
+
+    // A changed recipe, and one that is not Buildroot's.
+    let of_the_tree = std::fs::read(tree.join("package/foo/foo.mk")).unwrap();
+    host.write("br/package/foo/foo.mk", b"FOO_VERSION = 3\n");
+    let (ok, said) = take(&pinned);
+    assert!(!ok && said.contains("package/foo/foo.mk") && said.contains("nothing is built") && still_built(), "{said}");
+    host.write("br/package/foo/foo.mk", &of_the_tree);
+    let stray = host.write("br/package/bar/bar.mk", b"BAR = 1\n");
+    let (ok, said) = take(&pinned);
+    assert!(!ok && said.contains("package/bar/") && still_built(), "{said}");
+    git(&tree, &["config", "status.showUntrackedFiles", "no"]);
+    let (ok, said) = take(&pinned);
+    assert!(!ok && said.contains("package/bar/"), "whatever the user's git shows of itself: {said}");
+    git(&tree, &["config", "--unset", "status.showUntrackedFiles"]);
+    std::fs::remove_file(stray).unwrap();
+
+    // The tag names another commit than the pin, in the tree that is there and in a fresh clone.
+    let (ok, said) = take(&older);
+    assert!(!ok && said.contains(&older) && said.contains(&pinned) && still_built(), "{said}");
+    assert_eq!(git(&tree, &["rev-parse", "HEAD"]), pinned, "the tree stays where it was");
+    std::fs::remove_dir_all(&tree).unwrap();
+    let (ok, said) = take(&older);
+    assert!(!ok && said.contains(&older) && said.contains(&pinned), "{said}");
+
+    // Another release, clean and with a change.
+    git(&tree, &["checkout", "-q", "2026.01"]);
+    built();
+    host.write("br/package/foo/foo.mk", b"FOO_VERSION = 3\n");
+    let (ok, said) = take(&pinned);
+    assert!(!ok && said.contains("package/foo/foo.mk") && still_built(), "{said}");
+    assert_eq!(git(&tree, &["rev-parse", "HEAD"]), older);
+    git(&tree, &["checkout", "-q", "package/foo/foo.mk"]);
+    let (ok, said) = take(&pinned);
+    assert!(ok && said.contains("2026.01") && !still_built(), "{said}");
+    assert_eq!(git(&tree, &["rev-parse", "HEAD"]), pinned);
+    // Cut short while it removed an output, the pin's own too: what is left of it names no release, or still the other one.
+    for left in [None, Some(older.as_str())] {
+        host.write("br/output/host/bin/gcc", b"half of a toolchain");
+        if let Some(commit) = left {
+            host.write("br/output/.embraos-buildroot", format!("{commit}\n").as_bytes());
+        }
+        let (ok, said) = take(&pinned);
+        assert!(ok && said.contains("another release's") && !tree.join("output").exists(), "{left:?}: {said}");
+    }
+    let source = std::fs::read_to_string(&lib).unwrap() + &std::fs::read_to_string(repo().join("scripts/lib/image-common.sh")).unwrap();
+    assert!(source.contains("    rm -f \"$1/output/.embraos-buildroot\"\n    rm -rf \"$1/output\"\n"), "the name goes first");
+    assert_eq!(source.lines().filter(|line| line.trim_start().starts_with("rm -rf ") && line.contains("/output\"")).count(), 1, "by remove_output alone");
+    // A clone that was ended before it had a branch.
+    built();
+    git(&tree, &["symbolic-ref", "HEAD", "refs/heads/nothing-yet"]);
+    git(&tree, &["read-tree", "--empty"]);
+    for entry in ["package", ".gitignore"] {
+        let entry = tree.join(entry);
+        if entry.is_dir() { std::fs::remove_dir_all(entry).unwrap() } else { std::fs::remove_file(entry).unwrap() }
+    }
+    std::fs::write(tree.join(".git/info/exclude"), "/output\n/dl\n/.config\n").unwrap();
+    let (ok, said) = take(&pinned);
+    assert!(ok && said.contains("an unfinished clone") && still_built(), "{said}");
+    assert_eq!(git(&tree, &["rev-parse", "HEAD"]), pinned);
+
+    // Another release asked for by name alone, for a port: its commit is said.
+    let (ok, said) = take("");
+    assert!(ok && said.contains(&pinned) && said.contains("no pinned commit"), "{said}");
+    std::fs::remove_dir_all(tree.join(".git")).unwrap();
+    let (ok, said) = take(&pinned);
+    assert!(!ok && said.contains("not a git checkout"), "{said}");
+
+    // The image script takes the tree so, before anything reads it, with a whole commit as its pin.
+    let script = std::fs::read_to_string(repo().join("scripts/build-image.sh")).unwrap();
+    let at = |needle: &str| script.find(needle).unwrap_or_else(|| panic!("build-image.sh: no `{needle}`"));
+    let taken = at("\ntake_buildroot \"$BUILDROOT_DIR\" \"$BUILDROOT_VERSION\" \"$BUILDROOT_COMMIT\"\n");
+    // What can refuse the run is asked first, since a tree at another release loses its output there. Where the commit is
+    // not known before the tree has the release, the programs are asked about once it has.
+    for asked in ["\nrefuse_output_of_another_arch \"$BUILDROOT_DIR\" \"$ARCH\"\n", "\n    [ -z \"$NAMED_COMMIT\" ] || assert_stamp_of_this_buildroot \"target/$RUST_TARGET/release/embraos-release\" \"$NAMED_COMMIT\"\n"] {
+        assert!(at(asked) < taken, "{asked}");
+    }
+    // The output is named once nothing removes it any more, before the first make.
+    assert!(taken < at("\nclean_output_of_another_libc ") && at("\nclean_output_of_another_libc ") < at("\nname_output \"$BUILDROOT_DIR\"\n") && at("\nname_output ") < at("make BR2_EXTERNAL="));
+    assert!(taken < at("\nif [ \"$BUILDROOT_ONLY\" = true ]; then\n    assert_stamp_of_this_buildroot \"target/$RUST_TARGET/release/embraos-release\" \"$(git -C \"$BUILDROOT_DIR\" rev-parse HEAD)\"\nelse\n    drop_programs_of_another_buildroot \"$RUST_TARGET\"\nfi\n"));
+    // A full build that stops among the programs leaves no stamp that would vouch for them.
+    assert!(at("\n    rm -f \"target/$RUST_TARGET/release/embraos-release\"\n") < at("\n    cargo build ") && at("\n    cargo build ") < at("\n    write_release_file "));
+    assert_eq!(script.matches("git clone").count() + script.matches("git checkout").count(), 0, "by take_buildroot alone");
+    let pins = std::fs::read_to_string(&lib).unwrap();
+    let pin = pins.lines().find_map(|l| l.strip_prefix("BUILDROOT_PINNED_COMMIT=\"")).and_then(|v| v.strip_suffix('"')).expect("the pin");
+    assert!(pin.len() == 40 && pin.bytes().all(|b| b.is_ascii_hexdigit()), "{pin}");
+}
+
+/// The release stamp names Buildroot's commit beside this repository's, a
+/// run that builds no programs takes the stamp of a build on the same one,
+/// and a release is signed from the pinned one alone.
+#[test]
+fn the_release_stamp_names_the_buildroot_an_image_was_built_with() {
+    let host = Host::new("stamp");
+    let lib = repo().join("scripts/lib/image-common.sh");
+    std::fs::create_dir_all(host.root.join("br")).unwrap();
+    git(&host.root, &["init", "-q"]);
+    host.write("Cargo.toml", b"[workspace.package]\nversion = \"1.2.3\"\n");
+    git(&host.root, &["add", "Cargo.toml"]);
+    git(&host.root, &["commit", "-q", "-m", "one"]);
+    git(&host.root.join("br"), &["init", "-q"]);
+    git(&host.root.join("br"), &["commit", "-q", "--allow-empty", "-m", "buildroot"]);
+    let commit = git(&host.root.join("br"), &["rev-parse", "HEAD"]);
+    let run = |code: &str| host.bash(&["-c", &format!("set -euo pipefail; source \"$1\"; BUILDROOT_DIR=br; {code}"), "--", lib.to_str().unwrap()]);
+    let (ok, said) = run("write_release_file x86_64-unknown-linux-gnu fjall");
+    assert!(ok, "{said}");
+    let file = host.root.join("target/x86_64-unknown-linux-gnu/release/embraos-release");
+    let stamp = std::fs::read_to_string(&file).unwrap();
+    assert!(stamp.contains(&format!("\nBUILDROOT={commit}\n")), "{stamp}");
+    let same = format!("assert_stamp_of_this_buildroot target/x86_64-unknown-linux-gnu/release/embraos-release {commit}");
+    let same = same.as_str();
+    assert!(run(same).0);
+    // The programs stay while Buildroot does. Those of another one, and those from before a file said whose they are, go.
+    let programs = host.root.join("target/x86_64-unknown-linux-gnu");
+    let drop = "drop_programs_of_another_buildroot x86_64-unknown-linux-gnu";
+    let (ok, said) = run(drop);
+    assert!(ok && said.contains("built with another Buildroot") && !file.exists(), "{said}");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, &stamp).unwrap();
+    assert!(run(drop).0 && file.exists(), "linked by this one");
+    host.write("target/release/embrad", b"of the host");
+    std::fs::write(programs.join(".embraos-buildroot"), format!("{}\n", "0".repeat(40))).unwrap();
+    let (ok, said) = run(drop);
+    assert!(ok && said.contains("every program is built again") && !file.exists() && host.root.join("target/release/embrad").exists(), "{said}");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    for other in [stamp.replace(&commit, &"0".repeat(40)), stamp.lines().filter(|l| !l.starts_with("BUILDROOT=")).collect::<Vec<_>>().join("\n")] {
+        std::fs::write(&file, other).unwrap();
+        let (ok, said) = run(same);
+        assert!(!ok && said.contains("--storage-engine"), "{said}");
+        // The script of an older commit, which writes no such name, built them over the ones it stands for.
+        assert_eq!(std::fs::read_to_string(programs.join(".embraos-buildroot")).unwrap().trim(), commit);
+        let (ok, said) = run(drop);
+        assert!(ok && said.contains("every program is built again") && !file.exists(), "{said}");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    }
+    let release = std::fs::read_to_string(repo().join("scripts/release-update.sh")).unwrap();
+    assert!(release.contains("[ \"$IMAGE_BUILDROOT\" = \"$BUILDROOT_PINNED_COMMIT\" ] || {"), "a release's slot image is built with the pinned Buildroot");
 }
 
 /// A copy that fails ends the run with its name, and a key an earlier run

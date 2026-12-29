@@ -139,12 +139,6 @@ fi
 # the hand-off: a knob the operator did not set is the container's own default,
 # never this host's (a Mac's count of processors is not its Docker VM's).
 
-# Buildroot release pin. The tree builds on this release alone: the firmware
-# family check, the kernel-headers series the defconfigs name and the patches
-# under buildroot/patches/ are written for it. BUILDROOT_VERSION names another
-# checkout, for a port to a newer release.
-BUILDROOT_VERSION="${BUILDROOT_VERSION:-2026.02.1}"
-
 # Parallel build jobs for Buildroot. Defaults to all cores. Lower it on a
 # memory-constrained host: Buildroot's GCC + glibc toolchain bootstrap can
 # OOM with many concurrent compilers in a small Docker VM (e.g. OrbStack's
@@ -167,6 +161,22 @@ export CARGO_BUILD_JOBS="$JOBS"
 # The pins and the post-Buildroot checks (#43).
 # shellcheck source=scripts/lib/image-common.sh
 source "$(cd "$(dirname "$0")" && pwd)/lib/image-common.sh"
+# Buildroot's release and its commit (scripts/lib/buildroot-tree.sh). The tree
+# builds on this release alone: the firmware family check, the kernel-headers
+# series the defconfigs name and the patches under buildroot/patches/ are
+# written for it. BUILDROOT_VERSION names another one, for a port, with its
+# commit in BUILDROOT_COMMIT where that is to be held as well; no release is
+# signed from such a build.
+if [ -n "${BUILDROOT_VERSION:-}" ] && [ "$BUILDROOT_VERSION" != "$BUILDROOT_PINNED_VERSION" ]; then
+    BUILDROOT_COMMIT="${BUILDROOT_COMMIT:-}"
+elif [ "${BUILDROOT_COMMIT:-$BUILDROOT_PINNED_COMMIT}" != "$BUILDROOT_PINNED_COMMIT" ]; then
+    echo "ERROR: BUILDROOT_COMMIT=$BUILDROOT_COMMIT names no release: BUILDROOT_VERSION goes with it." >&2
+    echo "       $BUILDROOT_PINNED_VERSION is pinned to $BUILDROOT_PINNED_COMMIT." >&2
+    exit 1
+else
+    BUILDROOT_VERSION="$BUILDROOT_PINNED_VERSION"
+    BUILDROOT_COMMIT="$BUILDROOT_PINNED_COMMIT"
+fi
 # The defconfig names the pinned kernel and its headers series, or the build
 # stops here, before anything is compiled.
 assert_kernel_pin_in_defconfig "buildroot/configs/$BUILDROOT_DEFCONFIG"
@@ -192,6 +202,15 @@ if [ "$BUILDROOT_ONLY" = true ] && [ ! -f "target/$RUST_TARGET/release/embraos-r
     echo "ERROR: --buildroot-only needs the release stamp of a full build:" >&2
     echo "       target/$RUST_TARGET/release/embraos-release (run with --storage-engine first)" >&2
     exit 1
+fi
+# And they are this build's Buildroot's, which is asked before a tree at another
+# release is taken to it and loses its output/. A release that is named without
+# its commit is the one its tag names in the tree that is there; where that is
+# not known yet, it is asked once the tree has the release.
+BUILDROOT_DIR="${BUILDROOT_DIR:-buildroot-src}"
+if [ "$BUILDROOT_ONLY" = true ]; then
+    NAMED_COMMIT="${BUILDROOT_COMMIT:-$(git -C "$BUILDROOT_DIR" rev-parse -q --verify "refs/tags/$BUILDROOT_VERSION^{commit}" 2>/dev/null || true)}"
+    [ -z "$NAMED_COMMIT" ] || assert_stamp_of_this_buildroot "target/$RUST_TARGET/release/embraos-release" "$NAMED_COMMIT"
 fi
 
 if [ "$BUILDROOT_ONLY" = false ]; then
@@ -254,44 +273,23 @@ fi
 echo "fd limits: soft $(ulimit -Sn) / hard $(ulimit -Hn); system-wide $(awk '{print $1 "/" $3}' /proc/sys/fs/file-nr 2>/dev/null || echo 'n/a')"
 echo "Buildroot parallelism: -j${JOBS}, BR2_JLEVEL=${JOBS} (override: docker run -e JOBS=N ...)"
 
-BUILDROOT_DIR="${BUILDROOT_DIR:-buildroot-src}"
-# Clone when missing OR empty: if BUILDROOT_DIR is a mountpoint (e.g. a Docker
-# named volume), the directory always exists — an empty one must still get the
-# clone (git clones into an existing empty dir).
-if [ ! -d "$BUILDROOT_DIR" ] || [ -z "$(ls -A "$BUILDROOT_DIR" 2>/dev/null)" ]; then
-    git clone https://github.com/buildroot/buildroot.git "$BUILDROOT_DIR"
-fi
-# Ensure the clone is at the pinned version. Switching versions wipes
-# output/ to avoid mixing stale Buildroot state across releases; refuse
-# the switch if the user has local changes in $BUILDROOT_DIR.
-(
-    cd "$BUILDROOT_DIR"
-    if ! git rev-parse --git-dir >/dev/null 2>&1; then
-        echo "ERROR: $BUILDROOT_DIR exists but is not a git checkout (non-empty, no .git)." >&2
-        echo "       Remove or empty it so this script can clone Buildroot fresh." >&2
-        exit 1
-    fi
-    current=$(git describe --tags --exact-match 2>/dev/null || echo "")
-    if [ "$current" != "$BUILDROOT_VERSION" ]; then
-        if ! git diff-index --quiet HEAD --; then
-            echo "ERROR: $BUILDROOT_DIR has local changes; refusing to switch to $BUILDROOT_VERSION." >&2
-            echo "       Commit or stash them and run the build again. Staying on ${current:-the release it is at} is no way out:" >&2
-            echo "       the tree builds on $BUILDROOT_VERSION alone." >&2
-            exit 1
-        fi
-        echo "=== Buildroot: switching ${current:-unknown} -> $BUILDROOT_VERSION (wiping output/) ==="
-        git fetch --tags
-        git checkout "$BUILDROOT_VERSION"
-        rm -rf output/
-    fi
-)
-
 # An output built for the other architecture is another image's build: it is
-# refused, and nothing is removed (scripts/lib/image-common.sh).
+# refused, and nothing is removed (scripts/lib/image-common.sh). Asked before
+# the tree is taken to its pin, which removes an output of another release.
 refuse_output_of_another_arch "$BUILDROOT_DIR" "$ARCH"
+# Cloned when missing, at the pinned commit on every build, and with nothing
+# in it that is not Buildroot's (take_buildroot, scripts/lib/buildroot-tree.sh).
+take_buildroot "$BUILDROOT_DIR" "$BUILDROOT_VERSION" "$BUILDROOT_COMMIT"
+if [ "$BUILDROOT_ONLY" = true ]; then
+    assert_stamp_of_this_buildroot "target/$RUST_TARGET/release/embraos-release" "$(git -C "$BUILDROOT_DIR" rev-parse HEAD)"
+else
+    drop_programs_of_another_buildroot "$RUST_TARGET"
+fi
+
 # A defconfig that names another C library than the one the output's
 # toolchain was built for: the output is removed (scripts/lib/image-common.sh).
 clean_output_of_another_libc "$BUILDROOT_DIR" "buildroot/configs/$BUILDROOT_DEFCONFIG"
+name_output "$BUILDROOT_DIR"
 
 # Clean stale Buildroot package caches so fresh binaries are picked up
 # Includes embraOS packages AND upstream packages whose config may have changed.
@@ -379,6 +377,9 @@ clean_packages_with_changed_config "$BUILDROOT_DIR"
 
 if [ "$BUILDROOT_ONLY" = false ]; then
     echo "=== Step 1: Build Rust binaries ($RUST_TARGET) ==="
+    # The last build's stamp goes first: a build that stops in this step leaves
+    # programs of two, which --buildroot-only would pack under it.
+    rm -f "target/$RUST_TARGET/release/embraos-release"
     # Linked by Buildroot's toolchain (Step 0.7) against the image's own
     # glibc and libstdc++ (export_image_toolchain, scripts/lib/image-common.sh).
     export_image_toolchain "$RUST_TARGET"
@@ -406,10 +407,12 @@ if [ "$BUILDROOT_ONLY" = false ]; then
     # binary up from target/${RUST_TARGET}/release/ as before.
     # (Step numbering keeps the gap deliberately — Steps 3/3.5/4/5 are
     # referenced by name across the build guides.)
-
-    echo "=== Step 3: Create initramfs ==="
-    RUST_TARGET="$RUST_TARGET" ./scripts/create_initramfs.sh
 fi
+
+# Runs unconditionally (also under --buildroot-only): a build of the other
+# architecture writes the same file.
+echo "=== Step 3: Create initramfs ==="
+RUST_TARGET="$RUST_TARGET" ./scripts/create_initramfs.sh
 
 # Runs unconditionally (also under --buildroot-only): Buildroot's local
 # SITE rsync needs vendor/rust-toolchain present before Step 4.
