@@ -36,6 +36,8 @@ use super::{Replication, StreamHead, hex, internal, journal};
 /// is given.
 const ADDRESSES_MAX: usize = 16;
 const COLLECTIONS_MAX: usize = 4096;
+/// The longest reason that is kept of a reading that ended, in bytes.
+const ERROR_MAX: usize = 512;
 
 /// The provider every TLS configuration of the replication names.
 pub(crate) fn provider() -> Arc<CryptoProvider> {
@@ -160,8 +162,14 @@ impl Peer {
         note(self.links.lock().entry(collection.to_string()).or_default());
     }
 
-    /// Note why the reading of one collection ended.
-    pub(crate) fn note_error(&self, collection: &str, why: String) {
+    /// Note why the reading of one collection ended. What a peer's answer
+    /// said can stand in it: as much is kept as somebody reads.
+    pub(crate) fn note_error(&self, collection: &str, mut why: String) {
+        if why.len() > ERROR_MAX {
+            let end = (0..=ERROR_MAX).rev().find(|end| why.is_char_boundary(*end));
+            why.truncate(end.unwrap_or(0));
+            why.push('…');
+        }
         self.note(collection, |link| {
             link.error = Some(why);
             link.error_at = Some(chrono::Utc::now().to_rfc3339());

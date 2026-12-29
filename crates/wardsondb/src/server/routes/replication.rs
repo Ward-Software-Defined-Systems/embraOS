@@ -58,6 +58,9 @@ pub struct EnableRequest {
     /// Every change of the collection is a new document of its own
     /// stream. Fixed when the collection is enabled.
     pub append_only: Option<bool>,
+    /// The largest document of the collection, in bytes as it is stored.
+    /// Fixed when the collection is enabled.
+    pub document_max: Option<u64>,
 }
 
 /// Replicate the collection from here on, or change which streams it
@@ -77,9 +80,12 @@ pub async fn enable(
     };
     let admit = request.admit.unwrap_or(Admit::All);
     let status = super::query::with_query_timeout(0, move || {
-        state
-            .storage
-            .enable_replication(&collection, admit, request.append_only)
+        state.storage.enable_replication(
+            &collection,
+            admit,
+            request.append_only,
+            request.document_max,
+        )
     })
     .await?;
     Ok(Json(ApiResponse::success(serde_json::to_value(&status)?)))
@@ -163,6 +169,7 @@ pub async fn apply(
                 after,
                 journal_id: body.journal_id.unwrap_or(JournalId::NONE),
                 head: body.head.unwrap_or(after),
+                own: None,
             },
             body.changes,
         ),

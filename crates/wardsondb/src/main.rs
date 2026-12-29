@@ -261,6 +261,13 @@ async fn main() {
         });
     }
 
+    // A seal the last stop cut short is taken up: beside the service, since
+    // it may set much aside.
+    if config.replication {
+        let state = state.clone();
+        tokio::task::spawn_blocking(move || state.storage.complete_waiting_seals());
+    }
+
     // Replication between databases: the pullers read the peers' journals,
     // and the replication port serves this database's to them.
     if let Some(identity) = pullers_identity {

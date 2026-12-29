@@ -32,7 +32,8 @@
 //!
 //! and in `_meta`, under `repl:<collection>`, the stream's key, the
 //! journal's id, the admission rule, whether every change is a new
-//! document of its own stream, the freeze and the seal; under
+//! document of its own stream, its largest document, the freeze and the
+//! seal; under
 //! `replpeer:<name>`, a peer.
 
 pub mod apply;
@@ -57,7 +58,7 @@ use crate::engine::backend::{PartitionId, StorageBackend, collect_keys};
 use crate::engine::storage::Storage;
 use crate::error::AppError;
 
-use change::{Change, Hash, JournalId, Origin, StreamKey};
+use change::{Change, Hash, JournalId, Op, Origin, Signature, StreamKey};
 
 /// Which streams a collection takes changes of, beside its own.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,13 +71,6 @@ pub enum Admit {
 }
 
 impl Admit {
-    fn takes(&self, origin: &Origin) -> bool {
-        match self {
-            Admit::All => true,
-            Admit::Listed(origins) => origins.contains(origin),
-        }
-    }
-
     /// Whether this rule takes every stream `other` takes.
     fn covers(&self, other: &Admit) -> bool {
         match (self, other) {
@@ -95,8 +89,54 @@ pub struct Head {
     /// The origin wrote two histories: the change that does not continue
     /// the one held here. Its stream is followed no further.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fork: Option<Box<Change>>,
+    pub fork: Option<Fork>,
 }
+
+/// A change that does not continue its stream's history, as far as it is
+/// kept: all of it but its document, and the version that document was
+/// written over. Its origin's signature over its hash is
+/// the evidence that the origin wrote it; what it says stands in the journal
+/// of a replica that took that history. A head is read with every look at
+/// its stream, and all of them are when the database opens.
+///
+/// A change without its document reads as a change: a version of this
+/// database that kept the whole of it here opens with such a head too.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fork {
+    pub origin: Origin,
+    pub oseq: u64,
+    pub prev: Hash,
+    pub op: Op,
+    pub id: String,
+    pub hash: Hash,
+    pub sig: Signature,
+}
+
+impl Fork {
+    pub(crate) fn of(change: &Change) -> Fork {
+        Fork {
+            origin: change.origin,
+            oseq: change.oseq,
+            prev: change.prev,
+            op: change.op,
+            id: change.id.clone(),
+            hash: change.hash,
+            sig: change.sig,
+        }
+    }
+}
+
+/// How many streams a collection that takes whoever writes has places for.
+/// A replica writes one, and another after it was brought back from a copy.
+/// Each stream is told in every page and in every status: without a bound
+/// one writer made as many as it liked, and no answer about the collection
+/// was read by anybody any more. A stream that has a place keeps it.
+///
+/// One writer that fills the places keeps no other replica out. Taken
+/// whatever their number are this replica's own stream, the ones the
+/// collection's rule lists, the ones a seal that waits names, and of each
+/// source that is read the one it says is its own.
+pub(crate) const STREAMS_MAX: usize = 1_024;
 
 impl Head {
     const NONE: Head = Head {
@@ -137,6 +177,8 @@ pub(crate) struct Stored {
     pub(crate) admit: Admit,
     #[serde(default)]
     pub(crate) append_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) document_max: Option<u64>,
     pub(crate) created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) frozen: Option<Frozen>,
@@ -164,6 +206,9 @@ pub(crate) struct State {
     pub(crate) sealed: Option<seal::Seal>,
     /// How many changes a seal set aside.
     pub(crate) discarded: u64,
+    /// The stream each source said was its own when it was given a place
+    /// beyond [`STREAMS_MAX`]: a source is given one.
+    pub(crate) own_of: HashMap<String, Origin>,
     /// When the collection was enabled, as `_meta` says it.
     pub(crate) created_at: String,
 }
@@ -189,8 +234,15 @@ pub struct Replicated {
     /// Every change is a new document of its own stream. Fixed when the
     /// collection was enabled.
     pub(crate) append_only: bool,
+    /// The largest document of the collection, in bytes as it is stored,
+    /// where it was given one. Fixed when the collection was enabled.
+    pub(crate) document_max: Option<u64>,
     /// Taken after the journal's lock, never before it.
     pub(crate) held: Mutex<Held>,
+    /// Held while a seal is completed, and taken before every other lock:
+    /// what others wrote past it is read a piece at a time without one, and
+    /// two threads that read the same piece would both set it aside.
+    pub(crate) completing: Mutex<()>,
     /// Counts up when the journal's place on the disk moved or the
     /// collection's state changed: what a reader that waits looks at.
     pub(crate) moved: tokio::sync::watch::Sender<u64>,
@@ -235,8 +287,12 @@ pub struct Status {
     pub synced: u64,
     pub admit: Admit,
     pub append_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document_max: Option<u64>,
     /// Each stream's head that is on the disk here.
     pub streams: Vec<StreamStatus>,
+    /// How many streams the collection has places for.
+    pub streams_max: usize,
     pub conflicts: u64,
     /// How far each source's journal was read.
     pub pulls: Vec<PullStatus>,
@@ -280,6 +336,8 @@ pub enum Why {
     /// The collection is append-only, and the change is no new document
     /// of its own stream.
     AppendOnly,
+    /// The document is larger than the collection takes.
+    Size,
 }
 
 /// A change that was journaled and not applied to its document.
@@ -316,6 +374,7 @@ impl Replicated {
         key: StreamKey,
         partition: PartitionId,
         append_only: bool,
+        document_max: Option<u64>,
         state: State,
     ) -> Replicated {
         let synced = state.lseq;
@@ -334,7 +393,9 @@ impl Replicated {
             state: Mutex::new(state),
             synced: AtomicU64::new(synced),
             append_only,
+            document_max,
             held: Mutex::new(held),
+            completing: Mutex::new(()),
             moved: tokio::sync::watch::Sender::new(0),
         }
     }
@@ -535,6 +596,7 @@ impl Storage {
                 key,
                 partition,
                 config.append_only,
+                config.document_max,
                 state,
             )));
         }
@@ -550,12 +612,18 @@ impl Storage {
     /// document of its own stream, whose id begins with the stream's name,
     /// so that no document of it is replaced, patched or deleted. It is
     /// fixed when the collection is enabled; `None` leaves it as it is,
-    /// and is `false` for a collection that is enabled now.
+    /// and is `false` for a collection that is enabled now. So is the
+    /// largest document the collection takes (`document_max`, in bytes as
+    /// it is stored; none for a collection that is given none): a larger
+    /// one is refused where it is written, and one another replica wrote
+    /// is journaled and left out of the documents, so that a query reads
+    /// none past it.
     pub fn enable_replication(
         &self,
         collection: &str,
         admit: Admit,
         append_only: Option<bool>,
+        document_max: Option<u64>,
     ) -> Result<Status, AppError> {
         self.check_not_poisoned()?;
         if !self.replication.is_on() {
@@ -567,6 +635,11 @@ impl Storage {
             if append_only.is_some_and(|asked| asked != replicated.append_only) {
                 return Err(AppError::InvalidReplication(format!(
                     "collection '{collection}': whether it is append-only was fixed when it was enabled"
+                )));
+            }
+            if document_max.is_some_and(|asked| Some(asked) != replicated.document_max) {
+                return Err(AppError::InvalidReplication(format!(
+                    "collection '{collection}': its largest document was fixed when it was enabled"
                 )));
             }
             let mut state = replicated.state.lock();
@@ -585,6 +658,11 @@ impl Storage {
             self.sync()?;
             replicated.note_moved();
             return self.replication_status(collection);
+        }
+        if document_max == Some(0) {
+            return Err(AppError::InvalidReplication(format!(
+                "collection '{collection}': its largest document is one byte or more"
+            )));
         }
         let docs = self.get_docs_partition(collection)?;
         if self.engine.first_key(&docs)?.is_some() {
@@ -607,6 +685,7 @@ impl Storage {
             journal_id,
             admit: admit.clone(),
             append_only,
+            document_max,
             created_at: created_at.clone(),
             frozen: None,
             sealing: None,
@@ -625,6 +704,7 @@ impl Storage {
             key,
             partition,
             append_only,
+            document_max,
             State {
                 lseq: 0,
                 heads: HashMap::new(),
@@ -635,6 +715,7 @@ impl Storage {
                 sealing: None,
                 sealed: None,
                 discarded: 0,
+                own_of: HashMap::new(),
                 created_at,
             },
         )));
@@ -690,7 +771,9 @@ impl Storage {
             synced: replicated.synced.load(Ordering::Acquire),
             admit: state.admit.clone(),
             append_only: replicated.append_only,
+            document_max: replicated.document_max,
             streams,
+            streams_max: STREAMS_MAX,
             conflicts: state.conflicts,
             pulls,
             frozen: state.frozen.clone(),
@@ -727,6 +810,7 @@ impl Storage {
             journal_id: state.journal_id,
             admit: state.admit.clone(),
             append_only: replicated.append_only,
+            document_max: replicated.document_max,
             created_at: state.created_at.clone(),
             frozen: state.frozen.clone(),
             sealing: state.sealing.clone(),

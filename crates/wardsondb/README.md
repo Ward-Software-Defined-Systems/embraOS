@@ -335,7 +335,7 @@ Full API documentation: [API.md](API.md)
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/_replication` | The replicated collections, the certificates shown (the port's and the pullers'), the replication port, the peers |
-| PUT | `/{collection}/replication` | Replicate an empty collection; set which streams it admits, and whether it is append-only |
+| PUT | `/{collection}/replication` | Replicate an empty collection; set which streams it admits, whether it is append-only, and its largest document |
 | GET | `/{collection}/replication` | Status: this replica's stream, the journal, each stream's head, conflicts, the freeze, the seal |
 | GET | `/{collection}/replication/changes` | Read the journal, a page at a time; `wait` holds an answer without a change back |
 | POST | `/{collection}/replication/apply` | Apply another database's changes |

@@ -530,14 +530,22 @@ impl Storage {
                 let mut writer = replicated.local_write()?;
                 let mut too_large: HashSet<usize> = HashSet::new();
                 for ((i, id, bytes, doc, _), deleted) in to_write.iter_mut().zip(deleted) {
-                    match writer.local_put(&mut batch, id, doc, deleted, deleted.is_some()) {
-                        Ok(stamped) => *bytes = stamped,
-                        Err(AppError::DocumentTooLarge) => {
-                            errors.push((*i, format!("Document {i}: exceeds 16 MB size limit")));
-                            too_large.insert(*i);
-                        }
-                        Err(e) => return Err(e),
-                    }
+                    // A document that is too large stages nothing, and the
+                    // others are written without it.
+                    let why =
+                        match writer.local_put(&mut batch, id, doc, deleted, deleted.is_some()) {
+                            Ok(stamped) => {
+                                *bytes = stamped;
+                                continue;
+                            }
+                            Err(AppError::DocumentTooLarge) => {
+                                "exceeds 16 MB size limit".to_string()
+                            }
+                            Err(AppError::InvalidDocument(why)) => why,
+                            Err(e) => return Err(e),
+                        };
+                    errors.push((*i, format!("Document {i}: {why}")));
+                    too_large.insert(*i);
                 }
                 to_write.retain(|(i, ..)| !too_large.contains(i));
                 journal = Some(writer);

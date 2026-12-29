@@ -6,7 +6,8 @@
 //! is not at the version it was written over is a **conflict**, recorded
 //! and left out of the document, which keeps its local value. In an
 //! append-only collection a change that is no new document of its own
-//! stream is a conflict too.
+//! stream is a conflict too, and so is one whose document is larger than
+//! the collection takes.
 //!
 //! Applying is idempotent: a change this replica took before is `same`,
 //! and writes nothing.
@@ -85,6 +86,9 @@ pub struct Read<'a> {
     /// The journal's last place on the source's disk, as the page said it:
     /// a page without a change moves the checkpoint there.
     pub head: u64,
+    /// The source's own stream of the collection, as the page said it: it
+    /// is taken whatever places for streams there are ([`super::STREAMS_MAX`]).
+    pub own: Option<Origin>,
 }
 
 /// Where the offered changes come from.
@@ -275,7 +279,18 @@ impl Storage {
 
         for (at, (one, bytes)) in offered.iter().zip(bytes_of).enumerate() {
             let change = &one.change;
-            if !journal.admits(&change.origin) {
+            let named = sealing
+                .as_ref()
+                .is_some_and(|seal| seal.heads.contains_key(&change.origin));
+            let as_own = |journal: &mut super::journal::JournalWriter<'_>| match &source {
+                Source::Read(Read {
+                    source,
+                    own: Some(own),
+                    ..
+                }) => journal.admits_as_own(source, *own, &change.origin),
+                _ => false,
+            };
+            if !journal.admits(&change.origin, named) && !as_own(&mut journal) {
                 outcomes.push(Outcome::Unadmitted);
                 read_to = Some(one.lseq);
                 continue;
@@ -366,7 +381,9 @@ impl Storage {
             // A delete is of a document that is there.
             let over = change.base == local_version
                 && (change.op == Op::Put || matches!(local, Local::Doc(_)));
-            if !allowed || !over {
+            let size = bytes.as_ref().map_or(0, |bytes| bytes.len() as u64);
+            let fits = replicated.document_max.is_none_or(|max| size <= max);
+            if !allowed || !over || !fits {
                 journal.stage_conflict(
                     &mut batch,
                     &Conflict {
@@ -375,10 +392,12 @@ impl Storage {
                         change: change.version(),
                         base: change.base,
                         local: local_version,
-                        why: if allowed {
-                            Why::Version
-                        } else {
+                        why: if !allowed {
                             Why::AppendOnly
+                        } else if !fits {
+                            Why::Size
+                        } else {
+                            Why::Version
                         },
                     },
                 )?;

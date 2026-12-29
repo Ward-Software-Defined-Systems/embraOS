@@ -138,9 +138,18 @@ Behavior changes an existing client could observe, most significant first.
   - **Applying** another database's changes is idempotent, and answers
     each as `applied`, `same`, `conflict` (journaled, recorded, the local
     document kept), `unadmitted`, `forked` (its origin wrote two histories:
-    the stream is followed no further) or `outside` (the collection waits
+    the stream is followed no further, and of the second the change's
+    number, hash and signature are kept) or `outside` (the collection waits
     for a seal that does not name the change); a gap or a change that does
     not verify stops the batch.
+  - **A place for 1,024 streams** (`streams_max` in the status): a change of
+    a further stream is `unadmitted`, but for the one a peer says is its own
+    and the ones a waiting seal names. A page that tells of more than twice
+    as many, or whose label for a freeze or whose statement of a seal is none
+    a database makes, is refused, and none of its changes is taken.
+  - **A size for its documents** (`"document_max"` when a collection is
+    enabled): a larger one is refused where it is written, and another
+    database's is journaled and left out of the documents.
   - **Peers and the replication port** (`--replication-bind`,
     `--replication-port`, `--replication-cert`, `--replication-key`,
     `--replication-client-cert`, `--replication-client-key`;
@@ -169,7 +178,9 @@ Behavior changes an existing client could observe, most significant first.
     holds them seals; what it holds past them is taken back out of the
     documents and set aside (`GET /{collection}/replication/discarded`).
     One that holds less takes the changes the seal names and no other,
-    and seals when it holds the last. Databases that sealed with one seal
+    and seals when it holds the last. What other databases wrote past it
+    is set aside in pieces, however much it is, in an append-only
+    collection. A statement is 4 MB at most. Databases that sealed with one seal
     hold the same changes and show one digest.
   - **Rotate** (`POST /{collection}/replication/rotate`): a new stream and
     a new journal id, for a database that was brought back from a copy.

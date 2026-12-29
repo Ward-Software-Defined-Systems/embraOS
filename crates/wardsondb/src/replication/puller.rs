@@ -34,12 +34,14 @@ use tokio_rustls::TlsConnector;
 use crate::error::AppError;
 use crate::server::AppState;
 
+use super::STREAMS_MAX;
 use super::apply::Read;
 use super::change::JournalId;
 use super::hex;
 use super::journal::{PAGE_CHANGES, Page};
 use super::listener::encoded;
 use super::peers::{Identity, Peer, Shown, known_by, provider};
+use super::seal::{SEALED_AT_MAX, STATEMENT_MAX, label_fault};
 
 /// How long an answer without a change is waited for at the peer.
 const WAIT_SECS: u64 = 20;
@@ -297,7 +299,42 @@ async fn ask(
     if status != StatusCode::OK {
         return Err(format!("the peer answered {status}"));
     }
-    serde_json::from_slice(&body).map_err(|e| format!("the peer's answer does not read: {e}"))
+    // A large answer takes a while to read, and this thread has others to
+    // serve.
+    tokio::task::spawn_blocking(move || page_of(&body))
+        .await
+        .map_err(|e| format!("the peer's answer was not read: {e}"))?
+}
+
+/// The page an answer holds. What a peer says of itself is kept here for as
+/// long as the peer is, and shown with this database's own state: it is
+/// held to what a database that freezes and seals is held to itself.
+fn page_of(body: &[u8]) -> Result<Page, String> {
+    let page: Page = serde_json::from_slice(body)
+        .map_err(|e| format!("the peer's answer does not read: {e}"))?;
+    if let Some(why) = page.frozen.as_deref().and_then(label_fault) {
+        return Err(format!("the peer's label for its freeze is none: {why}"));
+    }
+    // A database has its own streams beside the ones it admits.
+    let sealed = page.sealed.as_ref().map_or(0, |seal| seal.heads.len());
+    if page.streams.len().max(sealed) > 2 * STREAMS_MAX {
+        return Err(format!(
+            "the peer tells of more than {} streams",
+            2 * STREAMS_MAX
+        ));
+    }
+    if let Some(seal) = &page.sealed {
+        if seal.sealed_at.len() > SEALED_AT_MAX {
+            return Err("the time the peer sealed at is none".to_string());
+        }
+        let statement = serde_json::to_vec(&seal.statement).map_err(|e| e.to_string())?;
+        if statement.len() > STATEMENT_MAX {
+            return Err(format!(
+                "the statement of the peer's seal is over {STATEMENT_MAX} bytes"
+            ));
+        }
+    }
+    Ok(page)
 }
 
 /// Where the reading of a peer's journal stands here.
@@ -390,7 +427,8 @@ async fn read_on(
                     .map_err(|e| e.to_string())?;
                 continue;
             }
-            let (journal_id, head, changes) = (page.journal_id, page.head, page.changes);
+            let (journal_id, head, own) = (page.journal_id, page.head, Some(page.origin));
+            let changes = page.changes;
             let applied = blocking(move || {
                 state_of.storage.apply_read(
                     &collection_name,
@@ -399,6 +437,7 @@ async fn read_on(
                         after,
                         journal_id,
                         head,
+                        own,
                     },
                     changes,
                 )
@@ -545,6 +584,101 @@ mod tests {
 
         fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             Poll::Ready(Ok(()))
+        }
+    }
+
+    /// What a peer says of itself is kept with this database's own state
+    /// and shown with it: a label or a statement no database of this
+    /// version makes is no page of one.
+    #[test]
+    fn what_a_page_says_of_its_peer_is_held_to_what_a_database_says_of_itself() {
+        use super::super::change::{Hash, Origin};
+        use super::super::seal::LABEL_MAX;
+        let page_of_all = |label: &str,
+                           statement: usize,
+                           streams: usize,
+                           heads: usize,
+                           at: usize| {
+            let origin = |n: usize| {
+                let mut origin = [0u8; 32];
+                origin[..8].copy_from_slice(&n.to_be_bytes());
+                Origin(origin)
+            };
+            let told: Vec<_> = (0..streams)
+                .map(|n| serde_json::json!({"origin": origin(n), "oseq": 1, "hash": Hash([4; 32])}))
+                .collect();
+            serde_json::to_vec(&serde_json::json!({
+                "changes": [],
+                "head": 0,
+                "journal_id": JournalId([1; 16]),
+                "origin": Origin([2; 32]),
+                "streams": told,
+                "frozen": label,
+                "sealed": {
+                    "sealed_at": "t".repeat(at),
+                    "heads": (0..heads)
+                        .map(|n| (origin(n).to_hex(), serde_json::json!({"oseq": 1, "hash": Hash([4; 32])})))
+                        .collect::<serde_json::Map<_, _>>(),
+                    "statement": "s".repeat(statement),
+                    "digest": Hash([3; 32]),
+                },
+            }))
+            .unwrap()
+        };
+        let page_with = |label: &str, statement: usize, streams: usize| {
+            page_of_all(label, statement, streams, 0, 0)
+        };
+        let page = |label: usize, statement: usize| page_with(&"l".repeat(label), statement, 0);
+        assert!(page_of(&page(LABEL_MAX, STATEMENT_MAX - 2)).is_ok());
+        let why = page_of(&page(LABEL_MAX + 1, 0)).unwrap_err();
+        assert!(why.contains("label"), "{why}");
+        let why = page_of(&page(0, STATEMENT_MAX)).unwrap_err();
+        assert!(why.contains("statement"), "{why}");
+        let why = page_of(&page_with("a\nline", 0, 0)).unwrap_err();
+        assert!(why.contains("control character"), "{why}");
+        assert!(page_of(&page_with("", 0, 2 * STREAMS_MAX)).is_ok());
+        let why = page_of(&page_with("", 0, 2 * STREAMS_MAX + 1)).unwrap_err();
+        assert!(why.contains("streams"), "{why}");
+        // The seal's own: the streams it names, and the time it was made.
+        assert!(page_of(&page_of_all("", 0, 0, 2 * STREAMS_MAX, SEALED_AT_MAX)).is_ok());
+        let why = page_of(&page_of_all("", 0, 0, 2 * STREAMS_MAX + 1, 0)).unwrap_err();
+        assert!(why.contains("streams"), "{why}");
+        let why = page_of(&page_of_all("", 0, 0, 0, SEALED_AT_MAX + 1)).unwrap_err();
+        assert!(why.contains("the time"), "{why}");
+    }
+
+    /// Why a reading ended is kept and shown with this database's own state,
+    /// and a peer's words can stand in it: a page with a field that is none
+    /// is refused with that field's name.
+    #[test]
+    fn a_reason_with_a_peers_words_in_it_is_kept_as_far_as_it_is_read() {
+        use super::super::peers::PeerConfig;
+        let named =
+            serde_json::json!({"changes": [{"lseq": 1, "change": {"origin": "é".repeat(4_000)}}]});
+        let why = page_of(&serde_json::to_vec(&named).unwrap()).unwrap_err();
+        let peer = Peer {
+            name: "p".to_string(),
+            config: PeerConfig {
+                anchor: String::new(),
+                addresses: Vec::new(),
+                collections: Default::default(),
+            },
+            anchor: CertificateDer::from(vec![0u8; 4]),
+            generation: 1,
+            links: Default::default(),
+        };
+        for (why, whole) in [
+            (why.clone(), why.len() <= 512),
+            ("é".repeat(4_000), false),
+            ("no answer in time".to_string(), true),
+        ] {
+            peer.note_error("ledger", why.clone());
+            let kept = peer.links.lock()["ledger"].error.clone().unwrap();
+            assert!(
+                kept.len() <= 512 + '…'.len_utf8() && why.starts_with(kept.trim_end_matches('…')),
+                "{kept}"
+            );
+            assert_eq!(kept == why, whole);
         }
     }
 

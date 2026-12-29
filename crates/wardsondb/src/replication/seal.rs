@@ -32,12 +32,34 @@ use super::change::{
     Change, Hash, JournalId, KEY_LEN, Op, Origin, StreamKey, Version, write_canonical,
 };
 use super::journal::{self, Offered, version_of_doc};
-use super::{Admit, Frozen, Head, Replicated, State, Status, StreamHead, hex, internal};
+use super::{
+    Admit, Frozen, Head, Replicated, STREAMS_MAX, State, Status, StreamHead, hex, internal,
+};
 
 /// What the digest begins with.
 const DOMAIN: &[u8] = b"wardsondb.seal.v1\0";
 /// The longest label a freeze is known by.
-const LABEL_MAX: usize = 256;
+pub(crate) const LABEL_MAX: usize = 256;
+/// The largest statement of a seal, in bytes as JSON. Each peer's is shown
+/// with this database's own state.
+pub(crate) const STATEMENT_MAX: usize = 4 * 1024 * 1024;
+/// The longest time of a seal, as a peer says it (RFC 3339).
+pub(super) const SEALED_AT_MAX: usize = 64;
+/// How much of what other replicas wrote past a seal is set aside in one
+/// batch: so many changes, and so many bytes as they are journaled.
+pub(super) const ASIDE_CHANGES: usize = 1_000;
+const ASIDE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Why a text is no label of a freeze, when it is none.
+pub(crate) fn label_fault(label: &str) -> Option<&'static str> {
+    if label.len() > LABEL_MAX {
+        return Some("it is over 256 bytes");
+    }
+    if label.chars().any(char::is_control) {
+        return Some("it holds a control character");
+    }
+    None
+}
 /// How often a seal looks again at a journal that moved under it.
 const SEAL_LOOKS: usize = 8;
 
@@ -149,7 +171,7 @@ impl Storage {
     /// waits for its seal, or is sealed, stays as it is.
     pub fn freeze_replication(&self, collection: &str, label: &str) -> Result<Status, AppError> {
         self.check_not_poisoned()?;
-        if label.len() > LABEL_MAX || label.chars().any(char::is_control) {
+        if label_fault(label).is_some() {
             return Err(AppError::InvalidReplication(format!(
                 "a freeze's label is {LABEL_MAX} bytes at most, without a control character"
             )));
@@ -185,7 +207,10 @@ impl Storage {
     }
 
     /// Thaw a frozen collection: it is written again, and a seal it waited
-    /// for is forgotten. A sealed collection is not thawed.
+    /// for is forgotten. A sealed collection is not thawed. Where a stop cut
+    /// that seal short, what others wrote past it is partly set aside: it is
+    /// read again, but for a stream with two histories, which is followed no
+    /// further than it is held then, and it stays among what was set aside.
     pub fn thaw_replication(&self, collection: &str) -> Result<Status, AppError> {
         self.check_not_poisoned()?;
         let replicated = self.replicated(collection)?;
@@ -298,6 +323,11 @@ impl Storage {
                 "a seal names each stream's last change: its number is 1 or more".to_string(),
             ));
         }
+        if serde_json::to_vec(&statement)?.len() > STATEMENT_MAX {
+            return Err(AppError::InvalidReplication(format!(
+                "a seal's statement is {STATEMENT_MAX} bytes at most"
+            )));
+        }
         let replicated = self.replicated(collection)?;
         let digest = digest_of(collection, &heads, &statement);
         {
@@ -347,8 +377,9 @@ impl Storage {
                     stored.sealing = Some(seal.clone());
                 })?;
                 // Another seal waited: what lay outside it and is named
-                // by this one was passed by.
-                if state.sealing.is_some() {
+                // by this one was passed by. So was a stream there was no
+                // place for.
+                if state.sealing.is_some() || state.heads.len() >= STREAMS_MAX {
                     self.stage_no_pulls(&mut batch, &replicated)?;
                 }
                 self.commit_batch(batch)?;
@@ -393,17 +424,38 @@ impl Storage {
         Ok(Some((seal, past)))
     }
 
+    /// Take up each seal a stop cut short: the changes it names may all be
+    /// here, and no peer there to bring one that completes it.
+    pub fn complete_waiting_seals(&self) {
+        for collection in self.replication.names() {
+            let waits = self
+                .replication
+                .get(&collection)
+                .is_some_and(|replicated| replicated.state.lock().sealing.is_some());
+            if waits && let Err(e) = self.complete_seal(&collection) {
+                tracing::warn!(collection, error = %e, "A seal that waits could not be completed");
+            }
+        }
+    }
+
     /// Seal the collection with the seal it waits for, if it holds every
-    /// change that seal names: `true` when it sealed.
-    pub(crate) fn complete_seal(&self, collection: &str) -> Result<bool, AppError> {
+    /// change that seal names: when it sealed, in how many pieces what
+    /// others wrote past the seal was set aside before.
+    pub(crate) fn complete_seal(&self, collection: &str) -> Result<Option<usize>, AppError> {
         let replicated = self.replicated(collection)?;
+        let _alone = replicated.completing.lock();
+        let pieces = if replicated.append_only {
+            self.set_aside_the_others(&replicated)?
+        } else {
+            0
+        };
         let docs_partition = self.get_docs_partition(collection)?;
         for _ in 0..SEAL_LOOKS {
             // What lies past the heads is read first, for its documents'
             // shards: they are taken before the journal's lock, as every
             // write takes them.
             let Some((seal, past)) = self.seal_that_is_due(&replicated)? else {
-                return Ok(false);
+                return Ok(None);
             };
             let shards =
                 self.lock_documents(collection, past.iter().map(|one| one.change.id.as_str()));
@@ -595,11 +647,168 @@ impl Storage {
             if delta != 0 {
                 self.doc_counts.increment(collection, delta);
             }
-            return Ok(true);
+            return Ok(Some(pieces));
         }
         Err(internal(
             "the journal moved at every look while its collection was sealed",
         ))
+    }
+
+    /// Set aside what other replicas wrote past the seal that waits, once
+    /// the replica holds every change the seal names: the newest first, in
+    /// pieces that are each a batch of their own. What others wrote has no
+    /// bound, and one batch held all of it in memory.
+    ///
+    /// In an append-only collection no change lies over another, so none is
+    /// in the way of a document that stays. A stop between two pieces
+    /// leaves a collection that waits for its seal, with streams that end
+    /// earlier. This replica's own changes past the seal are not among
+    /// them: they go with the seal itself, and a thaw that comes before it
+    /// finds this replica's stream whole. How many pieces there were.
+    pub(super) fn set_aside_the_others(&self, replicated: &Replicated) -> Result<usize, AppError> {
+        let collection = replicated.name.as_str();
+        let docs_partition = self.get_docs_partition(collection)?;
+        let own = replicated.key.read().origin();
+        let mut below = u64::MAX;
+        let mut pieces = 0;
+        loop {
+            let seal = {
+                let state = replicated.state.lock();
+                match &state.sealing {
+                    Some(seal) if self.holds(replicated, &seal.heads)? => seal.clone(),
+                    _ => return Ok(pieces),
+                }
+            };
+            let piece = self.newest_past(replicated, &seal.heads, &own, below)?;
+            let Some(last) = piece.last() else {
+                return Ok(pieces);
+            };
+            below = last.lseq;
+
+            let ids = piece.iter().map(|one| one.change.id.as_str());
+            let shards = self.lock_documents(collection, ids);
+            let mut writer = replicated.write();
+            // A thaw may have come between, or another seal: the next look
+            // says what is to be done.
+            if writer.state.sealing.as_ref() != Some(&seal) {
+                return Ok(pieces);
+            }
+            let mut batch = self.write_batch();
+            let mut heads_now: HashMap<Origin, Option<Head>> = HashMap::new();
+            let mut gone: Vec<(&str, Value)> = Vec::new();
+            let mut conflicts_gone = 0u64;
+            for one in &piece {
+                let (change, id) = (&one.change, one.change.id.as_str());
+                let held = match self.engine.get(&docs_partition, id.as_bytes())? {
+                    Some(bytes) => Some(serde_json::from_slice::<Value>(&bytes)?)
+                        .filter(|doc| journal::version_of_doc(doc) == Some(change.version())),
+                    None => None,
+                };
+                match held {
+                    Some(doc) => {
+                        self.index_manager
+                            .remove_index_entries_from_batch(&mut batch, collection, id, &doc)?;
+                        batch.remove(&docs_partition, id.as_bytes())?;
+                        gone.push((id, doc));
+                    }
+                    // It was journaled and never applied: its record goes
+                    // with it.
+                    None => {
+                        let key = journal::conflict_key(one.lseq);
+                        if self.engine.get(&replicated.partition, &key)?.is_some() {
+                            batch.remove(&replicated.partition, &key)?;
+                            conflicts_gone += 1;
+                        }
+                    }
+                }
+                batch.remove(&replicated.partition, &journal::journal_key(one.lseq))?;
+                let place = journal::stream_key(&change.origin, change.oseq);
+                batch.remove(&replicated.partition, &place)?;
+                batch.insert(
+                    &replicated.partition,
+                    &discard_key(one.lseq),
+                    &serde_json::to_vec(change)?,
+                )?;
+                // Newest first: the stream ends at the change before the
+                // last of its own this piece holds.
+                let head = (change.oseq > 1).then(|| Head {
+                    oseq: change.oseq - 1,
+                    hash: change.prev,
+                    fork: writer.head(&change.origin).fork,
+                });
+                heads_now.insert(change.origin, head);
+            }
+            for (origin, head) in &heads_now {
+                let mark = journal::mark_key(origin);
+                match head {
+                    Some(head) => {
+                        batch.insert(&replicated.partition, &mark, &serde_json::to_vec(head)?)?
+                    }
+                    None => batch.remove(&replicated.partition, &mark)?,
+                }
+            }
+            self.commit_batch(batch)?;
+            for (origin, head) in heads_now {
+                match head {
+                    Some(head) => writer.state.heads.insert(origin, head),
+                    None => writer.state.heads.remove(&origin),
+                };
+            }
+            writer.state.conflicts -= conflicts_gone.min(writer.state.conflicts);
+            writer.state.discarded += piece.len() as u64;
+            pieces += 1;
+            drop(writer);
+            drop(shards);
+
+            for (id, doc) in &gone {
+                self.scan_accelerator.on_delete(collection, id, doc);
+            }
+            if !gone.is_empty() {
+                self.doc_counts.increment(collection, -(gone.len() as i64));
+            }
+        }
+    }
+
+    /// The newest of the journal's changes below place `below` that lie
+    /// past `heads` and are not `own`'s: one at the least while there is
+    /// one, [`ASIDE_CHANGES`] and about [`ASIDE_BYTES`] at the most.
+    pub(super) fn newest_past(
+        &self,
+        replicated: &Replicated,
+        heads: &BTreeMap<Origin, SealedHead>,
+        own: &Origin,
+        below: u64,
+    ) -> Result<Vec<Offered>, AppError> {
+        let mut piece = Vec::new();
+        let mut bytes = 0usize;
+        let mut fault = false;
+        let end = journal::journal_key(below);
+        self.engine
+            .scan_range_rev(&replicated.partition, b"j", &end, &mut |key, value| {
+                let lseq: Option<[u8; 8]> = key.get(1..).and_then(|lseq| lseq.try_into().ok());
+                let (Some(lseq), Ok(change)) = (lseq, serde_json::from_slice::<Change>(value))
+                else {
+                    fault = true;
+                    return ControlFlow::Break(());
+                };
+                let stays = heads
+                    .get(&change.origin)
+                    .is_some_and(|head| change.oseq <= head.oseq);
+                if stays || change.origin == *own {
+                    return ControlFlow::Continue(());
+                }
+                bytes += value.len();
+                let lseq = u64::from_be_bytes(lseq);
+                piece.push(Offered { lseq, change });
+                if piece.len() >= ASIDE_CHANGES || bytes >= ASIDE_BYTES {
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
+            })?;
+        if fault {
+            return Err(internal("a journaled change does not read"));
+        }
+        Ok(piece)
     }
 
     /// The journal's changes that lie past `heads`, in the journal's order.

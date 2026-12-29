@@ -1554,9 +1554,9 @@ Replicas reach each other by themselves: each serves its journals on a **replica
 |---|---|
 | `applied` | Journaled, and the document is what the change says |
 | `same` | Taken here before: nothing was written. Applying is idempotent |
-| `conflict` | Journaled, and left out of the document, which is as it was. The conflict is recorded with its reason: the document here was at another version than the change was written over (`version`), or the collection is append-only and the change is no new document of its own stream (`append_only`) |
-| `unadmitted` | The change's stream is not one this collection admits: nothing was written |
-| `forked` | The change does not continue the history of its stream that is held here (its origin wrote two histories): the stream is followed no further, and the change is kept as evidence |
+| `conflict` | Journaled, and left out of the document, which is as it was. The conflict is recorded with its reason: the document here was at another version than the change was written over (`version`), the collection is append-only and the change is no new document of its own stream (`append_only`), or the document is larger than the collection takes (`size`) |
+| `unadmitted` | The change's stream is not one this collection admits, or it is new and there is no place for it (`streams_max` in the status): nothing was written |
+| `forked` | The change does not continue the history of its stream that is held here (its origin wrote two histories): the stream is followed no further, and the change's number, its hash and its signature are kept as evidence |
 | `outside` | The collection waits for a seal here, and the change is not one the seal names: nothing was written |
 
 A change that is not its stream's next one (a gap) stops the batch it came in, and so does a change that does not verify, one whose document id does not read, one whose document does not carry its id or its version, and one whose document is over 16 MB; what came before it in the batch is committed.
@@ -1569,7 +1569,7 @@ A collection enabled with `"append_only": true` holds documents that are written
 - A replace, a partial update and a delete are `409 APPEND_ONLY`, and so are `_delete_by_query` and `_update_by_query` when their filter matches a document (one that matches none answers a count of 0).
 - A change of another replica that is no new document of its own stream (an id under another stream's name, a change over a document that is there, a delete) is journaled and left out of the documents: a `conflict` with the reason `append_only`.
 
-So no replica can change or remove what another wrote, and two replicas that hold the same changes hold the same documents. Whether a collection is append-only is fixed when it is enabled, and every replica of it is enabled the same way.
+So no replica can change or remove what another wrote, and two replicas that hold the same changes hold the same documents. Whether a collection is append-only is fixed when it is enabled, and so is its largest document; every replica of it is enabled the same way.
 
 ### PUT /{collection}/replication — Enable Replication
 
@@ -1586,6 +1586,7 @@ curl -X PUT http://localhost:8080/ledger/replication \
 |-------|------|---------|-------------|
 | `admit` | `"all"` or `{"listed": [...]}` | `"all"` | Which streams the collection takes changes of, beside its own |
 | `append_only` | boolean | `false` | Every change is a new document of its own stream. Fixed when the collection is enabled: a later call that says otherwise is `400` |
+| `document_max` | number | none | The largest document of the collection, in bytes as it is stored (16 MB is the largest of any). Fixed when the collection is enabled, and to be given the same at every replica of it. A larger one is refused where it is written (`400 INVALID_DOCUMENT`; a bulk insert names it and writes the others, and an update by query stops at the first, with the documents it had changed before it, 256 at a time, changed); one another replica wrote is journaled and left out of the documents: a `conflict` with the reason `size` |
 
 ### GET /{collection}/replication — Replication Status
 
@@ -1614,7 +1615,9 @@ curl -X PUT http://localhost:8080/ledger/replication \
 | `origin` | This replica's stream of the collection |
 | `journal_id` | The id of this replica's journal |
 | `journal`, `synced` | The journal's last place, and the last one that is on the disk |
+| `document_max` | The largest document the collection takes, in bytes as it is stored, where it was given one |
 | `streams` | Each stream this replica holds changes of on its disk: the number and hash of its last change here, and whether it forked |
+| `streams_max` | How many streams a collection that admits `"all"` has places for. A stream that has one keeps it, and a further one is `unadmitted`, but for the stream each peer whose journal is read says is its own (one a peer), and the streams a seal that waits names |
 | `conflicts` | How many changes were journaled and not applied to their documents |
 | `pulls` | How far each source's journal was read, and that journal's id when the reader was told it |
 | `frozen` | When the collection is frozen: the label, the time, and each stream's head when it was frozen |
@@ -1692,7 +1695,7 @@ When a change stops the batch, `stopped` says where and why (`{"at": 3, "why": "
 
 ### GET /{collection}/replication/conflicts — Recorded Conflicts
 
-The changes that were journaled and not applied to their documents, oldest first: the change's place in this journal, the document's id, the change's version, the version it was written over (`base`), the version the document was at here (`local`) and the reason (`why`: `version` or `append_only`).
+The changes that were journaled and not applied to their documents, oldest first: the change's place in this journal, the document's id, the change's version, the version it was written over (`base`), the version the document was at here (`local`) and the reason (`why`: `version`, `append_only` or `size`).
 
 ### Freezing a collection
 
@@ -1714,11 +1717,11 @@ A **seal** ends a collection: it names, for each stream, the last change that be
 ```
 
 - A replica that holds every stream as far as the seal names it is **sealed** by the call. What it holds past the heads is taken back out of its documents, newest first, and **set aside**: `GET /{collection}/replication/discarded` lists those changes, in the order they were journaled. Nothing is dropped.
-- A replica that holds less is frozen and **waits** (`sealing` in its status). From then on it takes only the changes the seal names (any other is `outside`), and the apply that brings the last of them seals it. A thaw forgets a seal that waits, and another seal replaces it; either way every source's journal is read from its start again, since changes outside the seal were passed by.
+- A replica that holds less is frozen and **waits** (`sealing` in its status). From then on it takes only the changes the seal names (any other is `outside`), and the apply that brings the last of them seals it. A thaw forgets a seal that waits, and another seal replaces it; either way every source's journal is read from its start again, since changes outside the seal were passed by. A server that was stopped while it set changes aside goes on when it is started.
 - A sealed collection takes no change, of this database or of another (`409 COLLECTION_SEALED`), and is not thawed. Its journal's pages carry the seal, so a replica that was away reads the seal and the changes it names from any replica that sealed.
 - A seal that names another change of a stream than the one this replica holds is `400`, and so is one that names no change of a stream. A second seal of a sealed collection is `409`, unless it is the same seal.
 
-Replicas that sealed with one seal hold the same changes and show the same `digest`. They hold the same documents when none of them recorded a conflict among those changes; in an append-only collection none can arise between two streams.
+Replicas that sealed with one seal hold the same changes and show the same `digest`. They hold the same documents when none of them recorded a conflict among those changes; in an append-only collection whose replicas were all given the same largest document none can arise between two streams.
 
 To close a collection at every replica: freeze it at each; wait until one replica holds what every other tells it holds (`streams` in each peer's link, [Peers](#peers)); seal that replica at its own heads (`streams` of its status); seal the others with the seal they read from it.
 
@@ -1780,7 +1783,7 @@ The names of the replicated collections, the fingerprints (SHA-256) of the certi
 | 404 | `REPLICATION_OFF` | The server runs without `--replication`: on every route of this section, and on a write to a collection that was replicated |
 | 404 | `NOT_REPLICATED` | The collection exists and is not replicated |
 | 404 | `PEER_NOT_FOUND` | No peer of that name |
-| 400 | `INVALID_REPLICATION` | Enabling a collection that holds documents or has a TTL policy; changing whether a replicated collection is append-only; a TTL policy for a replicated collection; a seal that names another change than the one held, or a head numbered 0; an apply of more than 1000 changes, or under a source name that does not read; `after` without `source`; a freeze label over 256 bytes or with a control character; a peer whose anchor, address or name does not read; an enable or a freeze body that does not read (an apply's, a seal's or a peer's body that is not JSON of its shape is `400 INVALID_DOCUMENT`) |
+| 400 | `INVALID_REPLICATION` | Enabling a collection that holds documents or has a TTL policy; changing whether a replicated collection is append-only, or its largest document, or one of 0 bytes; a TTL policy for a replicated collection; a seal that names another change than the one held, a head numbered 0, or a statement over 4 MB; an apply of more than 1000 changes, or under a source name that does not read; `after` without `source`; a freeze label over 256 bytes or with a control character; a peer whose anchor, address or name does not read; an enable or a freeze body that does not read (an apply's, a seal's or a peer's body that is not JSON of its shape is `400 INVALID_DOCUMENT`) |
 | 409 | `COLLECTION_FROZEN` | A write of this database's own to a frozen collection or to one that waits for its seal; a rotation while a seal waits |
 | 409 | `COLLECTION_SEALED` | A write, an apply, a thaw, a rotation or another seal of a sealed collection |
 | 409 | `APPEND_ONLY` | A replace, a partial update or a delete in an append-only collection, and `_delete_by_query` or `_update_by_query` whose filter matches a document there |
@@ -1792,6 +1795,7 @@ The names of the replicated collections, the fingerprints (SHA-256) of the certi
 - The journal is not cut: it grows with every change.
 - Replication is enabled on an empty collection, and ends with the collection's drop.
 - A replicated collection takes no TTL policy.
+- A collection has places for 1,024 streams. A stream one peer alone passes on, and that found none, is missing here until a seal names it.
 - A stream that forked is followed no further, and a seal that names it past the fork does not complete at a replica that holds the other history.
 - A connection of the replication port is looked at again for the peers it is known as when a peer is put or removed, and once a minute: a certificate that runs out is served for that long at most.
 

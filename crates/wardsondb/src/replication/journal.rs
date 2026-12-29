@@ -14,7 +14,10 @@ use crate::engine::storage::Storage;
 use crate::error::AppError;
 
 use super::change::{Change, Draft, Hash, JOURNAL_ID_LEN, JournalId, KEY_LEN, Op, Origin, Version};
-use super::{Admit, Conflict, Head, PullStatus, Replicated, State, StreamHead, id_scope, internal};
+use super::{
+    Admit, Conflict, Fork, Head, PullStatus, Replicated, STREAMS_MAX, State, StreamHead, id_scope,
+    internal,
+};
 
 /// The largest document, as `engine::document` bounds it.
 const MAX_DOCUMENT_SIZE: usize = 16 * 1024 * 1024;
@@ -145,6 +148,7 @@ pub(crate) fn read_state(
         sealing: None,
         sealed: None,
         discarded,
+        own_of: HashMap::new(),
         created_at: String::new(),
     })
 }
@@ -322,8 +326,37 @@ pub(crate) struct JournalWriter<'a> {
 }
 
 impl JournalWriter<'_> {
-    pub(crate) fn admits(&self, origin: &Origin) -> bool {
-        *origin == self.key.origin() || self.state.admit.takes(origin)
+    /// Whether a change of `origin` is taken here: one's own always, one the
+    /// collection's rule lists, and where the rule takes whoever writes, a
+    /// stream that has a place, one there is a place for ([`STREAMS_MAX`]),
+    /// and one that is `named` by the seal that waits.
+    pub(crate) fn admits(&self, origin: &Origin, named: bool) -> bool {
+        if *origin == self.key.origin() {
+            return true;
+        }
+        let is_held = self.heads.contains_key(origin) || self.state.heads.contains_key(origin);
+        match &self.state.admit {
+            Admit::Listed(origins) => origins.contains(origin),
+            Admit::All => is_held || named || self.streams() < STREAMS_MAX,
+        }
+    }
+
+    /// Whether `origin` is taken beyond the places there are, as the stream
+    /// `source` says is its own: the first it says so of is.
+    pub(crate) fn admits_as_own(&mut self, source: &str, own: Origin, origin: &Origin) -> bool {
+        own == *origin
+            && self.state.admit == Admit::All
+            && *self.state.own_of.entry(source.to_string()).or_insert(own) == own
+    }
+
+    /// How many streams the collection has, with what this batch staged.
+    fn streams(&self) -> usize {
+        let held = &self.state.heads;
+        let staged = self
+            .heads
+            .keys()
+            .filter(|origin| !held.contains_key(*origin));
+        held.len() + staged.count()
     }
 
     /// The origin's head, with what this batch staged.
@@ -366,14 +399,14 @@ impl JournalWriter<'_> {
     }
 
     /// Stage the end of `origin`'s stream here: `theirs` does not continue
-    /// the history this replica holds.
+    /// the history this replica holds. What is kept of it is [`Fork`]'s.
     pub(crate) fn stage_fork(
         &mut self,
         batch: &mut WriteBatchWrapper,
         theirs: &Change,
     ) -> Result<(), AppError> {
         let mut head = self.head(&theirs.origin);
-        head.fork = Some(Box::new(theirs.clone()));
+        head.fork = Some(Fork::of(theirs));
         batch.insert(
             &self.replicated.partition,
             &mark_key(&theirs.origin),
@@ -469,6 +502,15 @@ impl JournalWriter<'_> {
         let bytes = serde_json::to_vec(doc)?;
         if bytes.len() > MAX_DOCUMENT_SIZE {
             return Err(AppError::DocumentTooLarge);
+        }
+        if let Some(max) = self.replicated.document_max
+            && bytes.len() as u64 > max
+        {
+            return Err(AppError::InvalidDocument(format!(
+                "the document is {} bytes, and collection '{}' takes {max} at most",
+                bytes.len(),
+                self.replicated.name
+            )));
         }
         let change = Change::signed(
             &self.replicated.name,
