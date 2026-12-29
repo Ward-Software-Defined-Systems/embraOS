@@ -467,6 +467,13 @@ assert_image_layout "$BUILDROOT_DIR/output/images/embraos.img"
 
 echo "=== Step 5: Copy outputs ==="
 mkdir -p output/images
+# What the last build left goes first: the files are written one after the
+# other over some minutes, and a build that stops between them would leave a
+# new slot image beside the older installer medium. Removed and not written
+# over, so that a machine that runs the older disk image keeps its file.
+rm -f output/images/embraos.img output/images/rootfs.squashfs output/images/embraos.iso "output/images/$KERNEL_NAME" \
+    output/images/vmware/embraos.ova output/images/vmware/embraos.vmdk output/images/hyper-v/embraos.vhdx \
+    output/images/parallels/embraos.vmx output/images/parallels/embraos.vmdk
 cp "$BUILDROOT_DIR/output/images/embraos.img" output/images/
 # The kernel serves the launcher's direct-kernel path (EMBRA_BOOT=direct);
 # the squashfs is the slot image an OS update ships (scripts/release-update.sh).

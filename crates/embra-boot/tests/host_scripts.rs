@@ -433,6 +433,114 @@ fn the_release_stamp_names_the_buildroot_an_image_was_built_with() {
     assert!(release.contains("[ \"$IMAGE_BUILDROOT\" = \"$BUILDROOT_PINNED_COMMIT\" ] || {"), "a release's slot image is built with the pinned Buildroot");
 }
 
+/// What a release script signs it has read: the slot image and the installer
+/// medium, on a stand-in repository at its tag. Without the tool that reads
+/// one, and with an image that is not the tagged commit's build, nothing is
+/// signed, whatever the flags; `--allow-imported-cas` waives the builder's own
+/// certificate authorities and nothing else.
+#[test]
+fn a_release_is_signed_from_images_that_were_read() {
+    let host = Host::new("release");
+    let tree = host.root.join("repo");
+    for script in ["release-update.sh", "lib/imported-cas.sh", "lib/buildroot-tree.sh"] {
+        host.write(&format!("repo/scripts/{script}"), &std::fs::read(repo().join("scripts").join(script)).unwrap());
+    }
+    host.write("repo/scripts/lib/image-common.sh", b"LINUX_KERNEL_VERSION=\"${LINUX_KERNEL_VERSION:-6.18.67}\"\n");
+    host.write("repo/scripts/update-signing.pub", block("PUBLIC KEY").as_bytes());
+    host.write("repo/CITATION.cff", b"version: \"1.2.3\"\n");
+    host.write("repo/crates/embra-brain/src/migrations/mod.rs", b"pub const CURRENT_SCHEMA_VERSION: u32 = 14;\n");
+    host.write("repo/Imported_Intelligence/a.graph.json", b"graph");
+    host.write("repo/Seed_Knowledge/b.knowledge.json", b"pack");
+    host.write("repo/.gitignore", b"/Imported_CAs/*\n/out/\n");
+    git(&tree, &["init", "-q"]);
+    git(&tree, &["add", "-A"]);
+    git(&tree, &["commit", "-q", "-m", "release"]);
+    git(&tree, &["tag", "v1.2.3"]);
+    let build = git(&tree, &["rev-parse", "--short=10", "HEAD"]);
+    let pins = std::fs::read_to_string(repo().join("scripts/lib/buildroot-tree.sh")).unwrap();
+    let buildroot = pins.lines().find_map(|l| l.strip_prefix("BUILDROOT_PINNED_COMMIT=")).unwrap().trim_matches('"').to_string();
+    let rootfs = host.write("rootfs.squashfs", b"a slot image");
+    let iso = host.write("embraos.iso", b"a medium");
+    let key = host.write("release.key", b"a key");
+    // The tools: only what this list names is on the PATH.
+    std::fs::create_dir_all(host.root.join("only")).unwrap();
+    for tool in ["bash", "sh", "sed", "grep", "cut", "tr", "cat", "ls", "head", "awk", "sort", "wc", "mktemp", "mkdir", "rm", "rmdir", "mv", "cp", "date", "stat", "basename", "dirname", "base64", "sha256sum", "git", "env"] {
+        let real = ["/usr/bin", "/bin"].iter().map(|d| Path::new(d).join(tool)).find(|p| p.exists()).unwrap_or_else(|| panic!("this host has no {tool}"));
+        std::os::unix::fs::symlink(real, host.root.join("only").join(tool)).unwrap();
+    }
+    // A signature here is the file itself, and every one verifies.
+    host.program("openssl", "case \"$1 $2\" in version*) echo 'OpenSSL 3.0.0';; 'pkeyutl -sign') while [ $# -gt 0 ]; do [ \"$1\" != -in ] || cat \"$2\"; shift; done;; esac");
+    let stamp = |build: &str, buildroot: &str| host.write("image/etc/embraos-release", format!("VERSION=1.2.3\nBUILD_ID={build}\nARCH=x86_64\nENGINE=fjall\nBUILT=then\nBUILDROOT={buildroot}\n").as_bytes());
+    for file in ["boot/bzImage", "boot/initramfs.cpio.gz", "boot/firmware.cpio.gz", "boot/ucode.cpio", "boot/embraos-slot.cfg"] {
+        host.write(&format!("image/{file}"), b"x");
+    }
+    host.write("image/usr/share/embra/imported-intelligence/a.graph.json", b"graph");
+    host.write("image/usr/share/embra/seed-knowledge/b.knowledge.json", b"pack");
+    let image = host.path("image");
+    let read_slot = format!("case \"$1\" in -cat) cat \"{image}/$3\";; -ls) if [ -d \"{image}/$3\" ]; then for f in \"{image}/$3\"/*; do echo \"squashfs-root/$3/${{f##*/}}\"; done; fi;; esac");
+    host.program("unsquashfs", &read_slot);
+    let medium = |build: &str| host.write("medium.manifest", format!("VERSION=1.2.3\nBUILD_ID={build}\nARCH=x86_64\nENGINE=fjall\n").as_bytes());
+    let read_medium = format!("for last; do :; done; {{ cat '{}'; echo \"ROOTFS_SHA256=$(sha256sum '{rootfs}' | cut -d' ' -f1)\"; }} > \"$last\"", host.path("medium.manifest"));
+    host.program("xorriso", &read_medium);
+    let run = |more: &[&str]| {
+        let _ = std::fs::remove_dir_all(tree.join("out"));
+        let script = tree.join("scripts/release-update.sh");
+        let mut args = vec!["--tag", "v1.2.3", "--arch", "x86_64", "--engine", "fjall", "--key", &key, "--rootfs", &rootfs, "--iso", &iso, "--out", "out"];
+        args.extend(more);
+        let out = Command::new("bash").arg(script).args(args).current_dir(&tree).env_clear().env("PATH", format!("{}:{}", host.path("bin"), host.path("only"))).env("TMPDIR", host.path("tmp")).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+        let written = std::fs::read_dir(tree.join("out")).map(|d| d.count()).unwrap_or(0);
+        (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)), written)
+    };
+    let refused = |more: &[&str], word: &str| {
+        let (ok, said, written) = run(more);
+        assert!(!ok && said.contains(word) && written == 0, "{more:?}, {word}: {written} files written: {said}");
+    };
+    stamp(&build, &buildroot);
+    medium(&build);
+    let (ok, said, written) = run(&[]);
+    assert!(ok && written == 6, "{written}: {said}");
+
+    // Another build of the slot image, another Buildroot, another build of the medium.
+    let own: &[&[&str]] = &[&[], &["--allow-imported-cas"]];
+    for flags in own {
+        stamp("0123456789", &buildroot);
+        refused(flags, "is build '0123456789'");
+        stamp(&build, &"0".repeat(40));
+        refused(flags, "was built with Buildroot");
+        stamp(&build, &buildroot);
+        medium("0123456789");
+        refused(flags, "is build '0123456789'");
+        medium(&build);
+        // No tool to read the one or the other with.
+        std::fs::remove_file(host.root.join("bin/unsquashfs")).unwrap();
+        refused(flags, "there is no unsquashfs");
+        host.program("unsquashfs", &read_slot);
+        std::fs::remove_file(host.root.join("bin/xorriso")).unwrap();
+        refused(flags, "there is no xorriso");
+        host.program("xorriso", &read_medium);
+        // A graph that is not the commit's.
+        let stray = host.write("image/usr/share/embra/imported-intelligence/mine.graph.json", b"mine");
+        refused(flags, "mine.graph.json");
+        std::fs::remove_file(stray).unwrap();
+    }
+
+    // The builder's own authorities, in the image and in the tree.
+    let baked = host.write("image/usr/share/embra/ca-certificates/mine.pem", block("CERTIFICATE").as_bytes());
+    refused(&[], "carries imported certificate authorities");
+    assert!(run(&["--allow-imported-cas"]).0);
+    std::fs::remove_file(baked).unwrap();
+    std::fs::remove_dir_all(host.root.join("image/usr/share/embra/ca-certificates")).unwrap();
+    host.write("repo/Imported_CAs/mine.pem", block("CERTIFICATE").as_bytes());
+    refused(&[], "holds certificate files");
+    assert!(run(&["--allow-imported-cas"]).0);
+
+    // The image script removes the last build's files before it writes the first of this one.
+    let script = std::fs::read_to_string(repo().join("scripts/build-image.sh")).unwrap();
+    let step = &script[script.find("\necho \"=== Step 5: Copy outputs ===\"\n").expect("Step 5")..];
+    let removed = step.find("\nrm -f output/images/embraos.img output/images/rootfs.squashfs output/images/embraos.iso ").expect("the older files go first");
+    assert!(removed < step.find("\ncp ").unwrap());
+}
+
 /// A copy that fails ends the run with its name, and a key an earlier run
 /// left in STATE's folder is named.
 #[test]

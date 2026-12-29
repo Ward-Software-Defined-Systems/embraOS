@@ -42,12 +42,15 @@
 # built with files in Imported_CAs/ carries them under
 # /usr/share/embra/ca-certificates, and every machine that installs or updates
 # from it would trust them. Nothing is signed when the slot image carries any
-# (read with unsquashfs when one is at hand) or when the tree's Imported_CAs/
-# holds certificate files, which are not in git and so survive the checkout
-# of a tag. With an xorriso at hand the ISO must be the medium of the same
-# root filesystem, so the check of the slot image covers it.
+# or when the tree's Imported_CAs/ holds certificate files, which are not in
+# git and so survive the checkout of a tag. The ISO must be the medium of the
+# same root filesystem, so the check of the slot image covers it.
 # --allow-imported-cas signs all the same, for a release meant for machines
-# of one's own.
+# of one's own; it waives this check alone.
+#
+# Both images are read before anything is signed, the slot image with
+# unsquashfs and the installer medium with xorriso: without either tool the
+# script stops.
 #
 # A release carries the intelligence graphs and the seed knowledge packs of
 # its commit and no other. A build bakes every *.graph.json of
@@ -166,88 +169,84 @@ if [ -z "$ROOTFS" ]; then
 fi
 [ -n "$ROOTFS" ] && [ -f "$ROOTFS" ] || { echo "ERROR: no rootfs.squashfs (build the image, or --rootfs <path>)" >&2; exit 1; }
 
-# The slot image names its own arch and engine; with unsquashfs present they
-# are checked against the flags, and the slot's /boot is checked whole: the
+# The tools that read an image. A release is what its images hold, and without
+# them nothing here could tell: a guard that passes what it cannot see is none,
+# so nothing is signed, whatever the flags. The host's xorriso, or Buildroot's
+# under buildroot-src/output/host/bin.
+command -v unsquashfs >/dev/null 2>&1 || {
+    echo "ERROR: nothing is signed: there is no unsquashfs to read the slot image with (Ubuntu: apt-get install squashfs-tools; macOS: brew install squashfs)" >&2
+    exit 1
+}
+XORRISO="$(command -v xorriso || ls buildroot-src/output/host/bin/xorriso 2>/dev/null | head -n1 || true)"
+[ -n "$XORRISO" ] || {
+    echo "ERROR: nothing is signed: there is no xorriso to read the installer medium with (Ubuntu: apt-get install xorriso; macOS: brew install xorriso)" >&2
+    exit 1
+}
+
+# The slot image names its own arch and engine: they are checked against the
+# flags, and the slot's /boot is checked whole: the
 # five files GRUB reads from a slot (boot_slot and the slot's version line,
 # buildroot/board/embraos/grub.cfg.in), the kernel under the name of the
 # architecture. A slot that lacks one does not boot, and the machine that
 # took the update falls back after its trial.
-if command -v unsquashfs >/dev/null 2>&1; then
-    REL="$(unsquashfs -cat "$ROOTFS" etc/embraos-release 2>/dev/null || true)"
-    [ -n "$REL" ] || { echo "ERROR: $ROOTFS carries no /etc/embraos-release" >&2; exit 1; }
-    for pair in "ARCH=$ARCH" "ENGINE=$ENGINE" "VERSION=$VERSION"; do
-        grep -qx "$pair" <<< "$REL" || { echo "ERROR: $ROOTFS says $(echo "$REL" | grep "^${pair%%=*}=" ), not $pair" >&2; exit 1; }
-    done
-    # The build of the tagged commit and no other. The stamp's BUILD_ID is the
-    # commit the image was built from, with -dirty behind it when that tree had
-    # changes (write_release_file, scripts/lib/image-common.sh), and the
-    # manifest signed below names HEAD's. An image of the same version from
-    # another commit would go out under this commit's id, and a machine
-    # installed from it would read the release as another build of its own
-    # version: until 2026-11-13 nothing here compared the two.
-    IMAGE_BUILD_ID="$(echo "$REL" | sed -n 's/^BUILD_ID=//p' | head -n1)"
-    [ "$IMAGE_BUILD_ID" = "$BUILD_ID" ] || {
-        echo "ERROR: $ROOTFS is build '${IMAGE_BUILD_ID:-unnamed}' and $TAG is build $BUILD_ID: a release's slot image is built from the tagged commit, in a tree without uncommitted changes (-dirty names one that had some)" >&2
-        exit 1
-    }
-    # And with the Buildroot this tree is pinned to (scripts/lib/buildroot-tree.sh):
-    # its recipes and hashes made everything in the image but our own programs.
-    # shellcheck source=scripts/lib/buildroot-tree.sh
-    source "$ROOT/scripts/lib/buildroot-tree.sh"
-    IMAGE_BUILDROOT="$(echo "$REL" | sed -n 's/^BUILDROOT=//p' | head -n1)"
-    [ "$IMAGE_BUILDROOT" = "$BUILDROOT_PINNED_COMMIT" ] || {
-        echo "ERROR: $ROOTFS was built with Buildroot '${IMAGE_BUILDROOT:-unnamed}', and $TAG is pinned to $BUILDROOT_PINNED_COMMIT ($BUILDROOT_PINNED_VERSION)" >&2
-        exit 1
-    }
-    case "$ARCH" in x86_64) KERNEL_IMAGE="bzImage" ;; aarch64) KERNEL_IMAGE="Image" ;; esac
-    # A file is there when the listing has its own line. unsquashfs lists the
-    # parents of a path the image lacks and exits 0, so its exit status says
-    # nothing: this loop read it until 2026-11-11 and could not fail.
-    BOOT_LISTING="$(unsquashfs -ls "$ROOTFS" boot 2>/dev/null || true)"
-    for f in "boot/$KERNEL_IMAGE" boot/initramfs.cpio.gz boot/firmware.cpio.gz boot/ucode.cpio boot/embraos-slot.cfg; do
-        printf '%s\n' "$BOOT_LISTING" | grep -Fx "squashfs-root/$f" >/dev/null || { echo "ERROR: $ROOTFS lacks /$f" >&2; exit 1; }
-    done
-else
-    echo "WARNING: unsquashfs is not installed; the slot image is not inspected" >&2
-fi
+REL="$(unsquashfs -cat "$ROOTFS" etc/embraos-release 2>/dev/null || true)"
+[ -n "$REL" ] || { echo "ERROR: $ROOTFS carries no /etc/embraos-release" >&2; exit 1; }
+for pair in "ARCH=$ARCH" "ENGINE=$ENGINE" "VERSION=$VERSION"; do
+    grep -qx "$pair" <<< "$REL" || { echo "ERROR: $ROOTFS says $(echo "$REL" | grep "^${pair%%=*}=" ), not $pair" >&2; exit 1; }
+done
+# The build of the tagged commit and no other. The stamp's BUILD_ID is the
+# commit the image was built from, with -dirty behind it when that tree had
+# changes (write_release_file, scripts/lib/image-common.sh), and the
+# manifest signed below names HEAD's. An image of the same version from
+# another commit would go out under this commit's id, and a machine
+# installed from it would read the release as another build of its own
+# version: until 2026-11-13 nothing here compared the two.
+IMAGE_BUILD_ID="$(echo "$REL" | sed -n 's/^BUILD_ID=//p' | head -n1)"
+[ "$IMAGE_BUILD_ID" = "$BUILD_ID" ] || {
+    echo "ERROR: $ROOTFS is build '${IMAGE_BUILD_ID:-unnamed}' and $TAG is build $BUILD_ID: a release's slot image is built from the tagged commit, in a tree without uncommitted changes (-dirty names one that had some)" >&2
+    exit 1
+}
+# And with the Buildroot this tree is pinned to (scripts/lib/buildroot-tree.sh):
+# its recipes and hashes made everything in the image but our own programs.
+# shellcheck source=scripts/lib/buildroot-tree.sh
+source "$ROOT/scripts/lib/buildroot-tree.sh"
+IMAGE_BUILDROOT="$(echo "$REL" | sed -n 's/^BUILDROOT=//p' | head -n1)"
+[ "$IMAGE_BUILDROOT" = "$BUILDROOT_PINNED_COMMIT" ] || {
+    echo "ERROR: $ROOTFS was built with Buildroot '${IMAGE_BUILDROOT:-unnamed}', and $TAG is pinned to $BUILDROOT_PINNED_COMMIT ($BUILDROOT_PINNED_VERSION)" >&2
+    exit 1
+}
+case "$ARCH" in x86_64) KERNEL_IMAGE="bzImage" ;; aarch64) KERNEL_IMAGE="Image" ;; esac
+# A file is there when the listing has its own line. unsquashfs lists the
+# parents of a path the image lacks and exits 0, so its exit status says
+# nothing: this loop read it until 2026-11-11 and could not fail.
+BOOT_LISTING="$(unsquashfs -ls "$ROOTFS" boot 2>/dev/null || true)"
+for f in "boot/$KERNEL_IMAGE" boot/initramfs.cpio.gz boot/firmware.cpio.gz boot/ucode.cpio boot/embraos-slot.cfg; do
+    printf '%s\n' "$BOOT_LISTING" | grep -Fx "squashfs-root/$f" >/dev/null || { echo "ERROR: $ROOTFS lacks /$f" >&2; exit 1; }
+done
 
 # No certificate authority of the builder's own in a release (the header says
 # why). The slot image's own listing decides, and the tree's folder is asked
-# as well, since the next build of this tree bakes what it holds. An image
-# that cannot be read is not signed either: without an unsquashfs nothing
-# here could tell, and a guard that passes what it cannot see is none.
+# as well, since the next build of this tree bakes what it holds.
+# --allow-imported-cas waives this and no other check.
 # shellcheck source=scripts/lib/imported-cas.sh
 source "$ROOT/scripts/lib/imported-cas.sh"
-IMAGE_CAS=""; IMAGE_UNREAD=0
-if command -v unsquashfs >/dev/null 2>&1; then
-    # A listing of a path the image lacks is its parents and exit 0, so the
-    # files are the lines under the directory, and no line is no file.
-    IMAGE_CAS="$( (unsquashfs -ls "$ROOTFS" "$IMPORTED_CAS_ROOTFS_DIR" 2>/dev/null || true) \
-        | sed -n "s|^squashfs-root/$IMPORTED_CAS_ROOTFS_DIR/||p" | tr '\n' ' ')"
-else
-    IMAGE_UNREAD=1
-fi
+# A listing of a path the image lacks is its parents and exit 0, so the
+# files are the lines under the directory, and no line is no file.
+IMAGE_CAS="$( (unsquashfs -ls "$ROOTFS" "$IMPORTED_CAS_ROOTFS_DIR" 2>/dev/null || true) \
+    | sed -n "s|^squashfs-root/$IMPORTED_CAS_ROOTFS_DIR/||p" | tr '\n' ' ')"
 TREE_CAS="$(imported_cas_list "$ROOT" | tr '\n' ' ')"
-if [ -n "$IMAGE_CAS" ] || [ -n "$TREE_CAS" ] || [ "$IMAGE_UNREAD" -eq 1 ]; then
+if [ -n "$IMAGE_CAS" ] || [ -n "$TREE_CAS" ]; then
     if [ -n "$IMAGE_CAS" ]; then
         echo "$ROOTFS carries imported certificate authorities under /$IMPORTED_CAS_ROOTFS_DIR: ${IMAGE_CAS% }" >&2
     fi
     if [ -n "$TREE_CAS" ]; then
         echo "$IMPORTED_CAS_FOLDER/ of this tree holds certificate files: ${TREE_CAS% }" >&2
     fi
-    if [ "$IMAGE_UNREAD" -eq 1 ]; then
-        echo "$ROOTFS cannot be read for imported certificate authorities: no unsquashfs (Ubuntu: apt-get install squashfs-tools; macOS: brew install squashfs)" >&2
-    fi
     if [ "$ALLOW_IMPORTED_CAS" -eq 1 ]; then
         echo "NOTE: --allow-imported-cas: signing all the same. Every machine that installs or updates from this release trusts whatever authorities the image carries." >&2
     else
         echo "ERROR: nothing is signed. A release trusts no certificate authority of the builder's own: every machine that installs or updates from it would trust them." >&2
-        if [ -n "$IMAGE_CAS" ] || [ -n "$TREE_CAS" ]; then
-            echo "       Move the files out of $IMPORTED_CAS_FOLDER/ and rebuild." >&2
-        fi
-        if [ "$IMAGE_UNREAD" -eq 1 ]; then
-            echo "       Install unsquashfs, so that the slot image can be read." >&2
-        fi
+        echo "       Move the files out of $IMPORTED_CAS_FOLDER/ and rebuild." >&2
         echo "       --allow-imported-cas signs all the same, for a release meant for machines of your own." >&2
         exit 1
     fi
@@ -312,18 +311,13 @@ baked_is_the_commits() {
     done <<< "$commit"
     [ "$faults" -eq 0 ]
 }
-if [ "$IMAGE_UNREAD" -eq 1 ]; then
-    # Reached under --allow-imported-cas alone: the slot image was not read.
-    echo "NOTE: the slot image's intelligence graphs and seed knowledge packs are not compared with $TAG: no unsquashfs." >&2
-else
-    BAKED_OK=1
-    baked_is_the_commits usr/share/embra/imported-intelligence Imported_Intelligence graph.json "intelligence graph" || BAKED_OK=0
-    baked_is_the_commits usr/share/embra/seed-knowledge Seed_Knowledge knowledge.json "seed knowledge pack" || BAKED_OK=0
-    if [ "$BAKED_OK" -eq 0 ]; then
-        echo "ERROR: nothing is signed. A release carries the intelligence graphs and the seed knowledge packs of its commit and no other: every machine installed or updated from it would offer the one for import and load the other into its knowledge graph." >&2
-        echo "       Move the files that are not the commit's out of Imported_Intelligence/ and Seed_Knowledge/, build again at $TAG and sign that build." >&2
-        exit 1
-    fi
+BAKED_OK=1
+baked_is_the_commits usr/share/embra/imported-intelligence Imported_Intelligence graph.json "intelligence graph" || BAKED_OK=0
+baked_is_the_commits usr/share/embra/seed-knowledge Seed_Knowledge knowledge.json "seed knowledge pack" || BAKED_OK=0
+if [ "$BAKED_OK" -eq 0 ]; then
+    echo "ERROR: nothing is signed. A release carries the intelligence graphs and the seed knowledge packs of its commit and no other: every machine installed or updated from it would offer the one for import and load the other into its knowledge graph." >&2
+    echo "       Move the files that are not the commit's out of Imported_Intelligence/ and Seed_Knowledge/, build again at $TAG and sign that build." >&2
+    exit 1
 fi
 
 # From here on nothing is written until every check has passed: the slot
@@ -340,43 +334,35 @@ SHA="$( (sha256sum "$ROOTFS" 2>/dev/null || shasum -a 256 "$ROOTFS") | cut -d' '
 
 # The installer ISO of the same build, on either architecture: copied under
 # the release's name, its sha256sum line signed with the same key. Its
-# embedded manifest is checked against the flags when an xorriso is at hand:
-# the host's, or Buildroot's under buildroot-src/output/host/bin (on a Mac
-# the Buildroot tree is inside the Docker volume, so there it is Homebrew's
-# xorriso or the warning below).
+# embedded manifest is checked against the flags and against the slot image.
 if [ -z "$ISO" ]; then
     for c in output/images/embraos.iso; do
         [ -f "$c" ] && { ISO="$c"; break; }
     done
 fi
 [ -n "$ISO" ] && [ -f "$ISO" ] || { echo "ERROR: no embraos.iso (build the image, or --iso <path>): the installer medium is a release asset" >&2; exit 1; }
-XORRISO="$(command -v xorriso || ls buildroot-src/output/host/bin/xorriso 2>/dev/null | head -n1 || true)"
-if [ -n "$XORRISO" ]; then
-    ISO_TMP="$(mktemp -d)"
-    "$XORRISO" -osirrox on -indev "$ISO" -extract /embraos/install.manifest "$ISO_TMP/manifest" >/dev/null 2>&1 || true
-    ISO_MANIFEST="$(cat "$ISO_TMP/manifest" 2>/dev/null || true)"
-    rm -rf "$ISO_TMP"
-    [ -n "$ISO_MANIFEST" ] || { echo "ERROR: $ISO carries no /embraos/install.manifest" >&2; exit 1; }
-    for pair in "ARCH=$ARCH" "ENGINE=$ENGINE" "VERSION=$VERSION"; do
-        grep -qx "$pair" <<< "$ISO_MANIFEST" || { echo "ERROR: $ISO says $(echo "$ISO_MANIFEST" | grep "^${pair%%=*}="), not $pair" >&2; exit 1; }
-    done
-    # The medium of the tagged commit's build, as the slot image is: the ISO's
-    # manifest takes its BUILD_ID from the same release stamp.
-    ISO_BUILD_ID="$(echo "$ISO_MANIFEST" | sed -n 's/^BUILD_ID=//p' | head -n1)"
-    [ "$ISO_BUILD_ID" = "$BUILD_ID" ] || {
-        echo "ERROR: $ISO is build '${ISO_BUILD_ID:-unnamed}' and $TAG is build $BUILD_ID: a release's installer medium is built from the tagged commit, in a tree without uncommitted changes (-dirty names one that had some)" >&2
-        exit 1
-    }
-    # The medium of the same build: its root filesystem is the slot image
-    # this run signs, so what was checked of that image holds for the ISO
-    # too (the imported certificate authorities among it).
-    grep -qx "ROOTFS_SHA256=$SHA" <<< "$ISO_MANIFEST" || {
-        echo "ERROR: $ISO was built around another root filesystem ($(echo "$ISO_MANIFEST" | grep '^ROOTFS_SHA256=')) than $ROOTFS (sha256 $SHA): a release's installer medium is the one of the same build" >&2
-        exit 1
-    }
-else
-    echo "WARNING: no xorriso; the ISO's embedded manifest is not inspected" >&2
-fi
+ISO_TMP="$(mktemp -d)"
+"$XORRISO" -osirrox on -indev "$ISO" -extract /embraos/install.manifest "$ISO_TMP/manifest" >/dev/null 2>&1 || true
+ISO_MANIFEST="$(cat "$ISO_TMP/manifest" 2>/dev/null || true)"
+rm -rf "$ISO_TMP"
+[ -n "$ISO_MANIFEST" ] || { echo "ERROR: $ISO carries no /embraos/install.manifest" >&2; exit 1; }
+for pair in "ARCH=$ARCH" "ENGINE=$ENGINE" "VERSION=$VERSION"; do
+    grep -qx "$pair" <<< "$ISO_MANIFEST" || { echo "ERROR: $ISO says $(echo "$ISO_MANIFEST" | grep "^${pair%%=*}="), not $pair" >&2; exit 1; }
+done
+# The medium of the tagged commit's build, as the slot image is: the ISO's
+# manifest takes its BUILD_ID from the same release stamp.
+ISO_BUILD_ID="$(echo "$ISO_MANIFEST" | sed -n 's/^BUILD_ID=//p' | head -n1)"
+[ "$ISO_BUILD_ID" = "$BUILD_ID" ] || {
+    echo "ERROR: $ISO is build '${ISO_BUILD_ID:-unnamed}' and $TAG is build $BUILD_ID: a release's installer medium is built from the tagged commit, in a tree without uncommitted changes (-dirty names one that had some)" >&2
+    exit 1
+}
+# The medium of the same build: its root filesystem is the slot image
+# this run signs, so what was checked of that image holds for the ISO
+# too (the imported certificate authorities among it).
+grep -qx "ROOTFS_SHA256=$SHA" <<< "$ISO_MANIFEST" || {
+    echo "ERROR: $ISO was built around another root filesystem ($(echo "$ISO_MANIFEST" | grep '^ROOTFS_SHA256=')) than $ROOTFS (sha256 $SHA): a release's installer medium is the one of the same build" >&2
+    exit 1
+}
 
 # The key: its public half is in scripts/update-signing.pub, or the OS
 # verifies nothing this run would sign. A probe is signed and checked before
