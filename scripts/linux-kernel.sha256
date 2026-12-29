@@ -7,4 +7,4 @@
 # sha256sums.asc of the series (https://cdn.kernel.org/pub/linux/kernel/v6.x/).
 # The pin moves with LINUX_KERNEL_VERSION in scripts/lib/image-common.sh and
 # with the two defconfigs; a version without its line stops the build.
-5101aecb9198c8153f6915b5f5186333b8e5f01b7f19ae465f39c14dc3a0a54c  linux-6.18.67.tar.xz
+d11c81147c62c5e79497a5b21c53e157cc76ffca768b677f52d8433664896536  linux-6.18.71.tar.xz
