@@ -1005,18 +1005,37 @@ mod tests {
     /// recipe's, buildroot/patches/<package>/<package>.hash (the package's
     /// directory is its variable's name in lower case, `_` as `-`): without
     /// them the build stops at the download, hours in. The file sets versions
-    /// and nothing else, so a misspelt line cannot pass unchecked.
+    /// and nothing else, so a misspelt line cannot pass unchecked. OpenSSH's
+    /// recipe has its version in two parts and makes its CPE id of them, by
+    /// which the advisories are looked up: both are set, and the whole is not.
+    /// No other recipe here has parts, and a part it does not have would
+    /// leave Buildroot's own version in the image without a word.
     #[test]
     fn each_version_override_mk_sets_has_its_tarballs_hashes() {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let read = |p: &str| std::fs::read_to_string(repo.join(p)).unwrap_or_else(|e| panic!("{p}: {e}"));
-        let mut packages = Vec::new();
+        let mut versions: Vec<(String, String)> = Vec::new();
+        let mut halves: Vec<String> = Vec::new();
         for line in read("buildroot/override.mk").lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-            let (name, version) = line
-                .strip_prefix("override ")
-                .and_then(|l| l.split_once("_VERSION = "))
-                .unwrap_or_else(|| panic!("override.mk sets versions alone: {line:?}"));
-            assert!(version.split('.').all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())), "{name}: a dotted numeric version, not {version:?}");
+            let set = line.strip_prefix("override ").and_then(|l| l.split_once(" = ")).and_then(|(name, value)| Some((name.split_once("_VERSION")?, value)));
+            match set {
+                Some(((name, ""), version)) if name != "OPENSSH" => {
+                    assert!(version.split('.').all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())), "{name}: a dotted numeric version, not {version:?}");
+                    versions.push((name.to_string(), version.to_string()));
+                }
+                Some((("OPENSSH", "_MAJOR"), version)) => halves.push(version.to_string()),
+                Some((("OPENSSH", "_MINOR"), rest)) => {
+                    let version = halves.pop().unwrap_or_else(|| panic!("{line:?}: the first part of the version stands in front of it")) + rest;
+                    // `10.7p2`: the portable release's number behind the version.
+                    assert!(version.split(['.', 'p']).count() == 3 && version.split(['.', 'p']).all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())), "OpenSSH: {version:?}");
+                    versions.push(("OPENSSH".to_string(), version));
+                }
+                _ => panic!("override.mk sets versions alone: {line:?}"),
+            }
+        }
+        assert!(halves.is_empty(), "a version without its second part: {halves:?}");
+        let mut packages = Vec::new();
+        for (name, version) in &versions {
             let package = name.to_ascii_lowercase().replace('_', "-");
             let hashes = read(&format!("buildroot/patches/{package}/{package}.hash"));
             let tarball = format!("-{version}.tar.");

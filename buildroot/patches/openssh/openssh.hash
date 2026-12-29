@@ -1,0 +1,6 @@
+# OpenSSH as buildroot/override.mk sets it. The tarball's signature was checked
+# against the release key (7168B983815A5EEF59A4ADFD2A3F414E736060BA, of
+# https://ftp.openbsd.org/pub/OpenBSD/OpenSSH/RELEASE_KEY.asc).
+# Computed here, over the tarball the signature is of
+sha256  16f91007ae0b9730bafaa2d5f2ecf085e03e815d2c4283c325b4bfbb20d12460  openssh-10.7p2.tar.gz
+sha512  3eed63031736c1dd9d6569d2fabf1731239bce469d533eb5c8e0836a0e07242afb3cae52b4975762ce7a7321163a10d2be1b9de75d3beef6e84b811e83ff5b47  openssh-10.7p2.tar.gz

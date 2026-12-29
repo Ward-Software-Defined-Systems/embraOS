@@ -31,3 +31,10 @@ override WAYLAND_PROTOCOLS_VERSION = 1.50
 # 2026.11 as well. buildroot/patches/libopenssl has the one upstream fix 3.5
 # needs beside Buildroot's own patches.
 override LIBOPENSSL_VERSION = 3.5.10
+#
+# OpenSSH over 10.2p1, whose ssh uses freed memory when a server changes its
+# host key during a new key exchange (CVE-2026-60002, fixed in 10.4). The
+# recipe has the version in two parts. OpenSSH published 10.7 under the name
+# 10.7p2: the tarball called 10.7p1 is the same.
+override OPENSSH_VERSION_MAJOR = 10.7
+override OPENSSH_VERSION_MINOR = p2
