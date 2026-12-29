@@ -1346,7 +1346,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(150)).await;
         };
         assert!(sent >= 5, "it was in use well past the idle time: {sent} frames");
-        assert!(ended.contains("the connection reached its lifetime") || ended.contains("is closed"), "{ended}");
+        // The last one: refused for the reason, on a connection that is closed, or on its way as it closed.
+        let ends = ["the connection reached its lifetime", "is closed", "the connection closed before the frame left"];
+        assert!(ends.iter().any(|end| ended.contains(end)), "{ended}");
 
         let gone = receive(&broker, &idle, take(WsPick::Next, 0)).await.unwrap();
         assert_eq!(gone.closed.as_ref().map(|c| c.reason.as_str()), Some("closed by the OS: no call used the connection"), "{gone:?}");
