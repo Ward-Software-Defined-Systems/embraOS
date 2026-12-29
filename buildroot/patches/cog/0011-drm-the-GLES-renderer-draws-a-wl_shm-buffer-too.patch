@@ -12,7 +12,9 @@ The renderer takes those buffers too. Their pixels go into its texture
 (cog_gl_renderer_paint_pixels: BGRA as it is where GLES takes it, the rows
 packed, which GLES 2 wants), the buffer goes back to the web process at
 once, and the frame is presented as an EGL image's is. The renderer's
-presentation is one function both paths call.
+presentation is one function both paths call. A buffer whose rows are too
+short for its width is released and not drawn: libwayland takes one, and the
+copy would read past the end of its memory.
 
 Upstream: not yet submitted (embraOS carries this until it is).
 Signed-off-by: William Mangum <william@wsds.io>
@@ -27,7 +29,7 @@ Signed-off-by: William Mangum <william@wsds.io>
  
  void
  cog_gl_shader_id_destroy(CogGLShaderId *shader_id)
-@@ -221,19 +222,10 @@ cog_gl_renderer_finalize(CogGLRenderer *self)
+@@ -221,19 +222,10 @@ cog_gl_renderer_finalize(CogGLRenderer *
      self->uniform_texture = 0;
  }
  
@@ -50,7 +52,7 @@ Signed-off-by: William Mangum <william@wsds.io>
      glUniform1i(self->uniform_texture, 0);
  
      if (self->vao > 0)
-@@ -258,3 +250,83 @@ cog_gl_renderer_paint(CogGLRenderer *self, EGLImage *image, CogGLRendererRotatio
+@@ -258,3 +250,83 @@ cog_gl_renderer_paint(CogGLRenderer *sel
      if (self->vao > 0)
          glBindVertexArray(0);
  }
@@ -93,9 +95,9 @@ Signed-off-by: William Mangum <william@wsds.io>
 +                             CogGLRendererRotation rotation)
 +{
 +    g_assert(self);
-+    g_assert(pixels);
-+    g_assert(stride >= width * 4);
 +    g_assert(eglGetCurrentContext() != EGL_NO_CONTEXT);
++    g_return_if_fail(pixels);
++    g_return_if_fail((uint64_t) width * 4 <= stride);
 +    g_assert(rotation == COG_GL_RENDERER_ROTATION_0 || rotation == COG_GL_RENDERER_ROTATION_90 ||
 +             rotation == COG_GL_RENDERER_ROTATION_180 || rotation <= COG_GL_RENDERER_ROTATION_270);
 +
@@ -144,7 +146,7 @@ Signed-off-by: William Mangum <william@wsds.io>
  
  G_BEGIN_DECLS
  
-@@ -84,4 +85,17 @@ bool cog_gl_renderer_initialize(CogGLRenderer *self, GError **error);
+@@ -84,4 +85,17 @@ bool cog_gl_renderer_initialize(CogGLRen
  void cog_gl_renderer_finalize(CogGLRenderer *self);
  void cog_gl_renderer_paint(CogGLRenderer *self, EGLImage *image, CogGLRendererRotation rotation);
  
@@ -183,7 +185,7 @@ Signed-off-by: William Mangum <william@wsds.io>
  static void
  cog_drm_gles_renderer_handle_egl_image(void *data, struct wpe_fdo_egl_exported_image *image)
  {
-@@ -87,7 +92,53 @@ cog_drm_gles_renderer_handle_egl_image(void *data, struct wpe_fdo_egl_exported_i
+@@ -87,7 +92,61 @@ cog_drm_gles_renderer_handle_egl_image(v
      }
  
      wpe_view_backend_exportable_fdo_egl_dispatch_release_exported_image(self->exportable, image);
@@ -206,13 +208,21 @@ Signed-off-by: William Mangum <william@wsds.io>
 +        wpe_view_backend_exportable_fdo_egl_dispatch_release_shm_exported_buffer(self->exportable, buffer);
 +        return;
 +    }
+ 
++    /* The sizes are the web process's word. libwayland holds a row to as many
++     * bytes as the buffer is pixels wide; these pixels have four each. */
++    if ((uint64_t) wl_shm_buffer_get_stride(shm) < (uint64_t) wl_shm_buffer_get_width(shm) * 4) {
++        g_warning("%s: a shm buffer whose rows are shorter than its width is not drawn", __func__);
++        wpe_view_backend_exportable_fdo_egl_dispatch_release_shm_exported_buffer(self->exportable, buffer);
++        return;
++    }
 +
 +    if (!eglMakeCurrent(self->egl_display, self->egl_surface, self->egl_surface, self->egl_context)) {
 +        g_critical("%s: Cannot activate EGL context for rendering (%#04x)", __func__, eglGetError());
 +        wpe_view_backend_exportable_fdo_egl_dispatch_release_shm_exported_buffer(self->exportable, buffer);
 +        return;
 +    }
- 
++
 +    glViewport(0, 0, self->mode.hdisplay, self->mode.vdisplay);
 +    glClearColor(0, 0, 0, 0);
 +    glClear(GL_COLOR_BUFFER_BIT);
@@ -237,7 +247,7 @@ Signed-off-by: William Mangum <william@wsds.io>
      int drm_fd = gbm_device_get_fd(self->gbm_device);
  
      struct gbm_bo *bo = gbm_surface_lock_front_buffer(self->gbm_surface);
-@@ -387,6 +438,7 @@ cog_drm_gles_renderer_create_exportable(CogDrmRenderer *renderer, uint32_t width
+@@ -387,6 +446,7 @@ cog_drm_gles_renderer_create_exportable(
  
      static const struct wpe_view_backend_exportable_fdo_egl_client client = {
          .export_fdo_egl_image = cog_drm_gles_renderer_handle_egl_image,
