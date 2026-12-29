@@ -312,8 +312,8 @@ pub(crate) struct Work<'a> {
 
 /// Sessions of one epoch by their names, in order, as they stand after
 /// "in". They are numbered (`Place::session_no`), so the second and the
-/// last name many of them, and none is left out: one between them that is
-/// not in the count is one its operator deleted, and the tools say so.
+/// last name many of them; one between them that is not in the count was
+/// deleted.
 pub(crate) fn sessions_named(sessions: &[String]) -> String {
     match sessions {
         [] => "no session".to_string(),
@@ -706,6 +706,12 @@ pub(crate) fn held(command: &str, epoch: &str, session: &str) -> String {
 /// answered with, also while the epoch is paused.
 pub(crate) fn held_own_session(epoch: &str, session: &str) -> String {
     format!("Not run: /sessions delete. Session '{session}' is the session of epoch {epoch}, which this instance is in: it is deleted like any other once the epoch is over.")
+}
+
+/// The same while the swarm is switched off here: `off` says by what, and
+/// how it is on again.
+pub(crate) fn held_switched_off(epoch: &str, session: &str, off: &str) -> String {
+    format!("Not run: /sessions delete. Session '{session}' is a session of epoch {epoch}, which may still go on here: it can be deleted like any other once the epoch is over or put away. {off} With the swarm on, /swarm shows where the epoch stands.")
 }
 
 /// What every console is told when the brain has moved it into an epoch's

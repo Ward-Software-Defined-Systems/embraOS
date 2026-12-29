@@ -2114,7 +2114,11 @@ async fn run_request(
                 } else {
                     delete_flow_verdict(&last_response_text)
                 };
+                // Begun while the swarm's service did not answer, it may be a
+                // deletion in the epoch this instance is in by now.
+                let held = super::swarm::held_as_its_own(swarm, &del.name);
                 let (kind, note) = match verdict {
+                    DeleteVerdict::Ready if held.is_some() => (SystemMessageType::Warning, held.unwrap_or_default()),
                     DeleteVerdict::Ready => {
                         let store = session_mgr.read().await.store();
                         let result = store.soft_delete(&del.name, msg.content.trim()).await;

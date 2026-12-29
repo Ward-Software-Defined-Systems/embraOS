@@ -524,10 +524,15 @@ fn not_run(form: &str, why: impl AsRef<str>) -> Reply {
 
 /// Why nothing of the swarm is run while it is off, by why it is off.
 fn while_off(form: &str, off: &Off) -> Reply {
+    not_run(form, off_words(off))
+}
+
+/// Why the swarm is off here, and what switches it on where a switch is off.
+pub(crate) fn off_words(off: &Off) -> String {
     match off {
-        Off::Switched => not_run(form, "embraOS-Epoch-Swarm is switched off on this instance: /swarm on switches it on."),
-        Off::KernelLine => not_run(form, "The swarm is switched off on the kernel line for this boot (embra.swarm=0): it runs from a boot without that knob."),
-        Off::Away(why) => not_run(form, format!("The swarm service does not answer ({why}).")),
+        Off::Switched => "embraOS-Epoch-Swarm is switched off on this instance: /swarm on switches it on.".to_string(),
+        Off::KernelLine => "The swarm is switched off on the kernel line for this boot (embra.swarm=0): it runs from a boot without that knob.".to_string(),
+        Off::Away(why) => format!("The swarm service does not answer ({why})."),
     }
 }
 

@@ -382,7 +382,7 @@ pub(super) fn held(hub: &Hub, command: &str, args: &str) -> Option<String> {
             let mut words = args.split_whitespace();
             match (words.next(), words.next()) {
                 (Some("delete"), Some(_)) if running => Some(texts::held("/sessions delete", &place.epoch, &session)),
-                (Some("delete"), Some(name)) if place.is_session(name) => Some(texts::held_own_session(&place.epoch, name)),
+                (Some("delete"), Some(name)) => held_as_its_own(hub, name),
                 _ => None,
             }
         }
@@ -407,17 +407,53 @@ async fn open_tag(store: &SessionStore) -> Option<EpochTag> {
         .map(|(_, tag)| tag)
 }
 
+/// Why session `name` is not deleted while this instance is in the epoch
+/// that has it among its sessions, whether its work goes on or is paused.
+/// Asked when the command is given ([`held`]), and again before a deletion
+/// is executed: it may have been begun while the service did not answer.
+pub(super) fn held_as_its_own(hub: &Hub, name: &str) -> Option<String> {
+    let (Standing::Running(place) | Standing::Paused(place, _)) = hub.standing() else { return None };
+    place.is_session(name).then(|| texts::held_own_session(&place.epoch, name))
+}
+
+/// Why session `name` is not deleted while the swarm is switched off here:
+/// the standing names no epoch then, and the sessions' records say of one
+/// that has `name` among its sessions that it is not over. It may go on once
+/// the swarm is on, and is left, ended or put away there. A standing that
+/// names an epoch, also one that came since [`held`] was asked, answers
+/// with that. No other state holds a session by a record alone: a service
+/// that cannot start ends no epoch, and a record that came back with a
+/// backup may be of one that was put away. The deletion is taken there, and
+/// an epoch that goes on goes on past the session ([`sessions_of`]); where
+/// it is the newest, once it is restored or removed: the consoles are told
+/// to restore it ([`Mover::enter`]).
+pub(super) async fn held_while_switched_off(hub: &Hub, store: &SessionStore, name: &str) -> anyhow::Result<Option<String>> {
+    let off = match hub.standing() {
+        Standing::Off(off @ (Off::Switched | Off::KernelLine)) => off,
+        Standing::Off(Off::Away(_)) => return Ok(None),
+        _ => return Ok(held(hub, "/sessions", &format!("delete {name}"))),
+    };
+    if !name.starts_with(SESSION_PREFIX) {
+        return Ok(None);
+    }
+    let open = store.list().await?.into_iter().filter_map(|meta| meta.epoch).filter(|tag| tag.ended.is_none());
+    Ok(open.map(|tag| Place { epoch: tag.id, role: tag.role }).find(|place| place.is_session(name)).map(|place| texts::held_switched_off(&place.epoch, name, &command::off_words(&off))))
+}
+
 /// The sessions of `place`'s epoch that are here, in the order its turns
 /// were saved in them: the first, `epoch-<id>`, and each one the epoch went
-/// on in since ([`Runner::roll_over`]).
+/// on in since ([`Runner::roll_over`]). They are found by their numbers and
+/// past one that is gone, which its operator deleted and the database has
+/// removed: counted up to the first that is missing, the epoch went on in an
+/// older one or began its first anew, and the later ones were lost to it.
 async fn sessions_of(store: &SessionStore, place: &Place) -> Result<Vec<String>, String> {
+    let mut names = store.names_where(|name| place.number_of(name).is_some()).await.map_err(|why| format!("the sessions could not be listed ({why})"))?;
+    names.sort_by_key(|name| place.number_of(name));
     let mut found = Vec::new();
-    for n in 1.. {
-        let name = place.session_no(n);
-        if !store.session_exists(&name).await.map_err(|why| format!("session '{name}' could not be checked ({why})"))? {
-            break;
+    for name in names {
+        if store.session_exists(&name).await.map_err(|why| format!("session '{name}' could not be checked ({why})"))? {
+            found.push(name);
         }
-        found.push(name);
     }
     Ok(found)
 }
@@ -437,8 +473,8 @@ async fn open_sessions_of(store: &SessionStore, place: &Place) -> Result<Vec<(Se
     Ok(open)
 }
 
-/// The names of those of an epoch's sessions whose turns can be read: its
-/// operator may have deleted one while the swarm was off.
+/// The names of those of an epoch's sessions whose turns can be read: not of
+/// one its operator deleted, whose record is there for a while yet.
 fn readable<'a>(open: impl IntoIterator<Item = &'a (SessionMeta, EpochTag)>) -> Vec<String> {
     open.into_iter().filter(|(meta, _)| meta.state != SessionState::Deleted).map(|(meta, _)| meta.name.clone()).collect()
 }
@@ -460,9 +496,10 @@ async fn newest_session(store: &SessionStore, place: &Place) -> Result<(String, 
     })
 }
 
-/// The session after every one the epoch has: the first number that is free.
+/// The session after every one the epoch has: the number after the last.
 async fn next_session(store: &SessionStore, place: &Place) -> Result<String, String> {
-    Ok(place.session_no(sessions_of(store, place).await?.len() as u32 + 1))
+    let last = sessions_of(store, place).await?.last().and_then(|name| place.number_of(name)).unwrap_or(0);
+    Ok(place.session_no(last + 1))
 }
 
 /// The pause before a move that could not be made is tried again.
@@ -478,7 +515,8 @@ pub(super) const MOVE_RETRY: Duration = Duration::from_secs(5);
 /// - Its operator paused this instance ([`Pause::Here`]): the consoles
 ///   are back in the session they came from.
 /// - Anything else: no seat. A pause of the whole epoch leaves the
-///   consoles where they are, and the session commands free.
+///   consoles where they are, and the session commands free, but for the
+///   deletion of the epoch's own sessions ([`held`]).
 ///
 /// Every move is made under the turn gate: no turn runs across one, and a
 /// turn that runs is waited for.
@@ -595,6 +633,11 @@ impl Mover {
             if tag.as_ref().is_some_and(|tag| tag.role != place.role) {
                 let _ = store.retag_epoch(&session, |tag| tag.role = place.role).await;
             }
+            // The consoles stayed there while the epoch's work did not go
+            // on. A deletion begun meanwhile ends: none is run in a running
+            // epoch, no swarm turn runs while a console is asked something,
+            // and a member's operator could not give the reason any more.
+            self.asked.end_the_deletions(&self.bus, "the work of this instance's epoch goes on.").await;
             self.hub.set_seat(Some(Seat { epoch: place.epoch.clone(), session, before }));
             return Ok(());
         }
@@ -686,11 +729,11 @@ impl Mover {
         };
         let place = Place { epoch: epoch.to_string(), role: Role::Member };
         let (mut closed, mut came_from, mut role) = (Vec::new(), None, Role::Member);
-        for n in 1.. {
-            let name = place.session_no(n);
-            if !store.session_exists(&name).await.unwrap_or(false) {
-                break;
-            }
+        let sessions = sessions_of(&store, &place).await.unwrap_or_else(|why| {
+            warn!("swarm: the sessions of epoch {epoch} are not closed as put away: {why}");
+            Vec::new()
+        });
+        for name in sessions {
             let Some(tag) = store.get_meta(&name).await.ok().flatten().and_then(|meta| meta.epoch).filter(|tag| tag.ended.is_none()) else { continue };
             role = tag.role;
             came_from = tag.came_from.or(came_from);
@@ -2824,6 +2867,13 @@ mod tests {
         conversation_request::RequestType::SlashCommand(SlashCommand { command: command.to_string(), args: args.to_string() })
     }
 
+    /// The collections every boot's migrations make.
+    fn made_by_every_boot(mem: &MemDb) {
+        for collection in ["tools.turn_trace", "memory.entries", "memory.semantic", "memory.procedural", "memory.edges"] {
+            mem.make(collection);
+        }
+    }
+
     impl Brain {
         /// As member `me` of the epoch: 0 leads it.
         async fn in_epoch(me: u32) -> Brain {
@@ -2838,10 +2888,7 @@ mod tests {
         async fn configured(hub: Arc<Hub>, link: Arc<FakeLink>, config: serde_json::Value) -> Brain {
             let (server, mem, db) = MemDb::start().await;
             mem.put("config.system", config);
-            // The collections every boot's migrations make.
-            for collection in ["tools.turn_trace", "memory.entries", "memory.semantic", "memory.procedural", "memory.edges"] {
-                mem.make(collection);
-            }
+            made_by_every_boot(&mem);
             let db = Arc::new(db);
             let mut manager = SessionManager::new((*db).clone());
             let store = manager.store();
@@ -2861,6 +2908,7 @@ mod tests {
         /// disk, and nothing the brain before it kept in memory.
         async fn started_again(&self, hub: Arc<Hub>, link: Arc<FakeLink>) -> Brain {
             let (server, mem, db) = MemDb::start().await;
+            made_by_every_boot(&mem);
             let of_the_epoch = (1..=3).map(|n| Place { epoch: EPOCH.into(), role: Role::Member }.session_no(n));
             let sessions = std::iter::once("main".to_string()).chain(of_the_epoch).flat_map(|name| [format!("sessions.{name}.meta"), format!("sessions.{name}.history")]);
             for collection in std::iter::once("config.system".to_string()).chain(sessions) {
@@ -3343,7 +3391,7 @@ mod tests {
         let mut brain = Brain::in_epoch(1).await;
         brain.mem.fail(&format!("sessions.{SESSION}.meta"), true);
         let failed = brain.mover.settle(&brain.hub.standing()).await.unwrap_err();
-        assert!(failed.starts_with(&format!("session '{SESSION}' could not be checked (")), "{failed}");
+        assert!(failed.starts_with(&format!("session '{SESSION}' could not be made (")), "{failed}");
         assert_eq!((brain.hub.seat(), brain.active().await.as_deref()), (None, Some("main")));
 
         // The deadlines are ones no loaded machine reaches when the thing waited for comes.
@@ -3358,7 +3406,7 @@ mod tests {
         .expect("the move is tried again while the database refuses");
         let said = brain.on_the_bus();
         assert_eq!(said.len(), 1, "{said:?}");
-        assert!(said[0].starts_with(&format!("notice:The swarm could not move this instance to the session of its epoch: session '{SESSION}' could not be checked (")), "{}", said[0]);
+        assert!(said[0].starts_with(&format!("notice:The swarm could not move this instance to the session of its epoch: session '{SESSION}' could not be made (")), "{}", said[0]);
         assert!(said[0].ends_with("No swarm turn runs here until it can; it is tried again until then."), "{}", said[0]);
         assert_eq!(brain.hub.seat(), None);
 
@@ -4237,7 +4285,7 @@ mod tests {
 
         // The brain starts again in the third, and holds nothing of what a
         // block showed. Then once more, after its operator deleted the
-        // second while the swarm was off: there is nothing to read in it.
+        // second (the service did not answer): there is nothing to read in it.
         let both = format!("the sessions '{first}' and '{second}', in this order");
         let mut last = brain;
         for (seq, deleted, before, named) in [(8, false, vec![first.clone(), second.clone()], both), (9, true, vec![first.clone()], format!("session '{first}'"))] {
@@ -7264,6 +7312,167 @@ mod tests {
             record.1
         );
         assert_eq!(runner.step().await, Next::Wait, "once");
+    }
+
+    /// While the swarm is switched off, by its switch or on the kernel line,
+    /// a session of an epoch that is not over is not deleted: the standing
+    /// names no epoch, the sessions' records do, and the answer says how the
+    /// swarm is on again. All the names of the epoch's are held; another
+    /// session, and one of an epoch that is over, are not. Where the service
+    /// does not answer, or knows the epoch as lost, held apart or put away
+    /// (a record that came back with a backup says that it goes on), nothing
+    /// is held by the record alone: no command there may end the epoch, and
+    /// the session could never be deleted.
+    #[tokio::test]
+    async fn a_session_of_an_unfinished_epoch_is_not_deleted_while_the_swarm_is_switched_off() {
+        use embra_boot::swarm::{ServiceState, Status as Service};
+        let brain = Brain::in_epoch(1).await;
+        brain.settle().await;
+        let mut runner = brain.runner();
+        runner.roll_over(&Place { epoch: EPOCH.into(), role: Role::Member }, &brain.hub.seat().unwrap(), Rolled::Window).await.unwrap();
+        let (ctx, second) = (brain.ctx(), format!("{SESSION}-2"));
+        for (state, off) in [
+            (ServiceState::Off, "embraOS-Epoch-Swarm is switched off on this instance: /swarm on switches it on."),
+            (ServiceState::Disabled, "The swarm is switched off on the kernel line for this boot (embra.swarm=0): it runs from a boot without that knob."),
+        ] {
+            brain.hub.set_status(Some(Service::of(state)));
+            for session in [SESSION, second.as_str()] {
+                let refused = format!("info:Not run: /sessions delete. Session '{session}' is a session of epoch {EPOCH}, which may still go on here: it can be deleted like any other once the epoch is over or put away. {off} With the swarm on, /swarm shows where the epoch stands.");
+                assert_eq!(answered(&ctx, typed("/sessions", &format!("delete {session}"))).await, [refused]);
+            }
+        }
+        assert!(ctx.pending_session_delete.lock().await.is_none(), "no deletion was begun");
+
+        // What is asked of the sessions' records is not guessed when they cannot be read.
+        brain.mem.fail("sessions.main.meta", true);
+        let answer = answered(&ctx, typed("/sessions", &format!("delete {SESSION}"))).await;
+        assert!(answer.len() == 1 && answer[0].starts_with(&format!("info:Could not check session '{SESSION}': ")) && answer[0].ends_with(" Nothing was changed; try again."), "{answer:?}");
+        brain.mem.fail("sessions.main.meta", false);
+
+        let store = brain.sessions.read().await.store();
+        let held = |name: String| {
+            let (hub, store) = (brain.hub.clone(), store.clone());
+            async move { held_while_switched_off(&hub, &store, &name).await.unwrap() }
+        };
+        for name in ["main", "epoch-aa11bb22cc33", &format!("{SESSION}2"), &format!("{SESSION}-x")] {
+            assert_eq!(held(name.to_string()).await, None, "{name}");
+        }
+        // The service was switched on since `held` was asked: the epoch goes on.
+        brain.hub.set_status(None);
+        assert_eq!(held("main".to_string()).await, super::held(&brain.hub, "/sessions", "delete main"));
+        assert!(held("main".to_string()).await.is_some());
+        // It does not answer, or holds the epoch no more.
+        brain.hub.set_status(Some(Service::because(ServiceState::Halted, "it ended 3 times")));
+        assert_eq!(held(SESSION.to_string()).await, None);
+        brain.hub.set_status(None);
+        for told in [idle(1, true), held_apart(1, true), idle(1, false)] {
+            brain.hub.told(told);
+            assert_eq!(held(SESSION.to_string()).await, None);
+        }
+        // Switched off again, and the epoch over by its sessions' records.
+        brain.hub.set_status(Some(Service::of(ServiceState::Off)));
+        assert!(held(second.clone()).await.is_some());
+        for name in [SESSION, second.as_str()] {
+            store.retag_epoch(name, |tag| tag.ended = Some("satisfied".to_string())).await.unwrap();
+        }
+        assert_eq!((held(SESSION.to_string()).await, held(second).await), (None, None));
+    }
+
+    /// An epoch's sessions are found past one that is gone: its operator
+    /// deleted it, and the database has removed what was in it, with its
+    /// collections there until the brain's next start. The epoch stays in
+    /// its newest session, goes on in the number after the last, names the
+    /// ones that are left to its intelligence, and at its end or when it is
+    /// put away each of them says so and is in the record. Counted up to the
+    /// first that is missing it went back into an older session, or began
+    /// its first anew, and the later ones were lost to it.
+    #[tokio::test]
+    async fn an_epochs_sessions_are_found_past_one_that_is_gone() {
+        let place = Place { epoch: EPOCH.into(), role: Role::Member };
+        let session = |n: u32| place.session_no(n);
+        for (gone, left) in [(1, 2), (2, 1)] {
+            for put_away in [false, true] {
+                let (brain, model) = Brain::scripted(1).await;
+                let mut runner = brain.runner();
+                for _ in 0..2 {
+                    runner.roll_over(&place, &brain.hub.seat().unwrap(), Rolled::Window).await.unwrap();
+                }
+                for part in ["meta", "history"] {
+                    brain.mem.clear(&format!("sessions.{}.{part}", session(gone)));
+                }
+                let store = brain.sessions.read().await.store();
+                assert_eq!(sessions_of(&store, &place).await.unwrap(), [session(left), session(3)], "without the {gone}.");
+                assert_eq!((newest_session(&store, &place).await.unwrap(), next_session(&store, &place).await.unwrap()), ((session(3), true), session(4)));
+
+                // The brain starts again: the collections of the one that is gone went with it.
+                let (hub, link) = hub_in_epoch(1);
+                let again = brain.started_again(hub, link).await;
+                assert!(!again.mem.has(&format!("sessions.{}.meta", session(gone))));
+                again.settle().await;
+                assert_eq!(again.hub.seat(), Some(Seat { epoch: EPOCH.into(), session: session(3), before: vec![session(left)] }));
+                let mut runner = again.runner();
+                again.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+                model.script.then(says("Mapped."));
+                assert_eq!(runner.step().await, Next::Again);
+                assert_eq!(sessions_named_in(&last_of(model.asked().await.last().unwrap(), "user")), [format!("session '{}'", session(left))]);
+                runner.roll_over(&place, &again.hub.seat().unwrap(), Rolled::Window).await.unwrap();
+                assert_eq!(again.active().await, Some(session(4)));
+
+                if put_away {
+                    assert!(again.mover.shut(EPOCH, End::Lost).await);
+                } else {
+                    again.hub.told(over(1, wire::Outcome::Satisfied, "the map is whole"));
+                    again.settle().await;
+                    model.script.then(says("Kept."));
+                    assert_eq!(runner.step().await, Next::Again);
+                }
+                for n in [left, 3, 4] {
+                    assert_eq!(again.state(&session(n)).await, SessionState::Closed, "{n}, put away: {put_away}");
+                }
+                let record = nodes(&again).into_iter().find(|(tags, _)| tags.iter().any(|tag| tag == "swarm-epoch")).expect("the record");
+                assert!(record.1.ends_with(&format!(" Its turns here are in the sessions '{}', '{}' and '{}', in this order.", session(left), session(3), session(4))), "{}", record.1);
+            }
+        }
+        // In the order of their numbers, which is not the one of their names.
+        let brain = Brain::in_epoch(1).await;
+        brain.settle().await;
+        let store = brain.sessions.read().await.store();
+        for n in 2..=11 {
+            store.create_next_for_epoch(&session(n), brain.tag().await.unwrap()).await.unwrap();
+        }
+        assert_eq!(sessions_of(&store, &place).await.unwrap(), (1..=11).map(session).collect::<Vec<_>>());
+        // Which of them a name is; none that the brain does not give.
+        for (name, is) in [(session(1), Some(1)), (session(2), Some(2)), (session(17), Some(17)), (format!("{SESSION}-1"), None), (format!("{SESSION}-02"), None), (format!("{SESSION}-"), None), (format!("{SESSION}-x"), None), (format!("{SESSION}2"), None), ("main".to_string(), None)] {
+            assert_eq!(place.number_of(&name), is, "{name}");
+        }
+    }
+
+    /// A deletion that waits for its reason ends when the epoch's work goes
+    /// on in the session the consoles stayed in. It was begun while the
+    /// epoch was paused, or its service did not answer. Left open it held
+    /// the instance: no swarm turn runs while a console is asked something,
+    /// and a member's message, the reason, is not sent on in a running epoch.
+    #[tokio::test]
+    async fn a_deletion_that_waits_ends_when_the_epochs_work_goes_on_where_the_consoles_are() {
+        let (mut brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        let ctx = brain.ctx();
+        let mut paused = running(1);
+        (paused.seq, paused.phase) = (20, wire::Phase::Paused as i32);
+        brain.hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(paused)) });
+        brain.settle().await;
+        assert_eq!((brain.active().await.as_deref(), brain.hub.seat()), (Some(SESSION), None), "the consoles stay in the epoch's session");
+        *ctx.pending_session_delete.lock().await = Some(super::super::attach::PendingSessionDelete { name: "main".to_string(), phase: super::super::attach::DeleteFlowPhase::AwaitingReason });
+        brain.on_the_bus();
+
+        brain.hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(running(1))) });
+        brain.settle().await;
+        assert!(brain.hub.seat().is_some() && ctx.pending_session_delete.lock().await.is_none());
+        assert_eq!(brain.on_the_bus(), ["notice:Session delete flow for 'main' cancelled: the work of this instance's epoch goes on."]);
+        brain.hub.told(delivery(0, 4, "atlas", "task", &[1], None, TASK));
+        model.script.then(says("Mapped."));
+        assert_eq!(runner.step().await, Next::Again);
+        assert_eq!(brain.sent().len(), 1, "the member works");
     }
 
     /// An epoch the service holds apart (it was formed under another build

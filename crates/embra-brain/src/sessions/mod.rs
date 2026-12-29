@@ -557,6 +557,15 @@ impl SessionStore {
         Ok(self.first_doc_id(&format!("sessions.{name}.meta")).await?.is_some())
     }
 
+    /// The names `wanted` takes among those that have a session's
+    /// collections, in no order. A session whose documents the database has
+    /// removed is among them until the brain's next start
+    /// ([`Self::session_exists`] tells it).
+    pub(crate) async fn names_where(&self, wanted: impl Fn(&str) -> bool) -> Result<Vec<String>> {
+        let collections = self.db.list_collections().await?;
+        Ok(collections.iter().filter_map(|name| name.strip_prefix("sessions.")?.strip_suffix(".meta")).filter(|name| wanted(name)).map(str::to_string).collect())
+    }
+
     /// Create the session's two documents. Runtime state is the caller's:
     /// a session is made active on the manager. A name that begins as an
     /// epoch's session does is refused here, for every way an operator

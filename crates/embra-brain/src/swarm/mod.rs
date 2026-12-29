@@ -315,6 +315,14 @@ impl Place {
         if n <= 1 { self.session() } else { format!("{}-{n}", self.session()) }
     }
 
+    /// Which of the epoch's sessions `name` is, from one; `None` for a name
+    /// the brain gives none of them.
+    pub(crate) fn number_of(&self, name: &str) -> Option<u32> {
+        let first = self.session();
+        let n = if name == first { 1 } else { name.strip_prefix(&first)?.strip_prefix('-')?.parse().ok()? };
+        (self.session_no(n) == name).then_some(n)
+    }
+
     /// Whether `name` is a session of this epoch's.
     pub(crate) fn is_session(&self, name: &str) -> bool {
         let first = self.session();

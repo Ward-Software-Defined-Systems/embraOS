@@ -438,6 +438,20 @@ pub(super) async fn handle_slash_command(
                         )).await;
                         return None;
                     }
+                    // `held` answered above where this instance is in the
+                    // epoch; with the swarm switched off the sessions'
+                    // records say it.
+                    match super::swarm::held_while_switched_off(&ctx.swarm, &store, rest).await {
+                        Ok(None) => {}
+                        Ok(Some(why)) => {
+                            send_msg(tx, why).await;
+                            return None;
+                        }
+                        Err(why) => {
+                            send_msg(tx, format!("Could not check session '{rest}': {why}. Nothing was changed; try again.")).await;
+                            return None;
+                        }
+                    }
                     if !attached {
                         send_msg(tx, "The delete flow runs as a conversation — attach a session first (/switch <name> or /new <name>).".to_string()).await;
                         return None;

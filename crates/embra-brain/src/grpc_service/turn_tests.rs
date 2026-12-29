@@ -1387,6 +1387,28 @@ async fn a_cut_reply_that_carries_the_delete_marker_deletes_nothing() {
     assert!(said.iter().any(|m| m.contains("not executed")), "{said:?}");
 }
 
+/// A deletion is looked at again before it is executed: begun while the
+/// swarm's service did not answer, its session may be one of the epoch this
+/// instance is in by now. It stands then, and the operator is told why.
+/// The deletion of another session is executed all the same.
+#[tokio::test]
+async fn a_deletion_is_not_executed_on_a_session_of_the_epoch_this_instance_is_in_by_now() {
+    use embra_common::proto::swarm as wire;
+    for (name, stands) in [("epoch-3f9a1c2e77b0", true), ("epoch-3f9a1c2e77b0-2", true), (SESSION, false)] {
+        let rig = Rig::new().await;
+        let mut paused = crate::swarm::view::test_support::running(0);
+        paused.phase = wire::Phase::Paused as i32;
+        rig.ctx.swarm.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(paused)) });
+        rig.then(says("Kept what matters. [SESSION_DELETE_READY]"));
+        *rig.ctx.pending_session_delete.lock().await = Some(PendingSessionDelete { name: name.to_string(), phase: DeleteFlowPhase::AwaitingReason });
+
+        let frames = rig.say("it is finished").await;
+
+        let told = complaints(&frames).into_iter().any(|m| m == format!("Not run: /sessions delete. Session '{name}' is the session of epoch 3f9a1c2e77b0, which this instance is in: it is deleted like any other once the epoch is over."));
+        assert_eq!((told, rig.meta.now()["deleted_at"].is_null()), (stands, stands), "{name}: {frames:?}");
+    }
+}
+
 /// A deletion that executes on the session the consoles are in moves every
 /// console into none: a deletion that waits at another console ends with
 /// it, said to every console after the move.
