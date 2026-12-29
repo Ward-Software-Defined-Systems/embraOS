@@ -131,10 +131,19 @@ pub fn ledger_client(authority: &Authority, address: std::net::IpAddr) -> Result
     client_of_a_database(LEDGER_SERVICE, authority, address, None)
 }
 
+/// How long a client keeps a connection to a database it does not use: less
+/// than the database keeps one on which no request was let in
+/// (`crates/wardsondb/src/server/callers.rs`, `KEYLESS_FOR`). The client's
+/// pool can hold one it opened and never used, and a request on it at the
+/// moment the database closes it would fail.
+#[cfg(feature = "database-client")]
+const DATABASE_IDLE: std::time::Duration = std::time::Duration::from_secs(20);
+
 #[cfg(feature = "database-client")]
 fn client_of_a_database(service: &str, authority: &Authority, address: std::net::IpAddr, api_key: Option<&str>) -> Result<reqwest::ClientBuilder, TlsError> {
     let config = client_config(authority, None, ALPN_HTTP11)?;
     let mut builder = reqwest::Client::builder()
+        .pool_idle_timeout(DATABASE_IDLE)
         .use_preconfigured_tls((*config).clone())
         .resolve(&name_of(service), SocketAddr::new(address, 0))
         .https_only(true)
@@ -1177,6 +1186,20 @@ mod tests {
     use crate::proto::trust::trust_service_server::{TrustService, TrustServiceServer};
     use crate::proto::trust::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A client lets an idle connection to a database go before the database
+    /// closes one on which nobody was let in.
+    #[cfg(feature = "database-client")]
+    #[test]
+    fn a_databases_client_lets_an_idle_connection_go_before_the_database_does() {
+        let read = |path: &str| std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path)).unwrap();
+        let callers = read("../wardsondb/src/server/callers.rs");
+        let (_, kept) = callers.split_once("pub const KEYLESS_FOR: Duration = Duration::from_secs(").expect("the database's bound");
+        let kept: u64 = kept.split(')').next().unwrap().parse().unwrap();
+        assert!(DATABASE_IDLE.as_secs() < kept, "{DATABASE_IDLE:?} against {kept} s");
+        let own = read("src/tls.rs");
+        assert_eq!(own.matches(concat!(".pool_idle", "_timeout(DATABASE_IDLE)")).count(), 1);
+    }
 
     async fn listener() -> (TcpListener, SocketAddr) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

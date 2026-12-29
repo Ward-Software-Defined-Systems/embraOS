@@ -31,6 +31,9 @@ struct Instance {
     api: String,
     api_port: u16,
     port: u16,
+    /// The key of its API: another instance's is another one, so what
+    /// answers to this one is this instance, whoever took its port.
+    key: String,
     /// The certificate its peers know it by.
     anchor: String,
     /// What its replication port shows, and what its pullers show: the
@@ -106,6 +109,7 @@ impl Instance {
             .arg("--replication-key")
             .arg(&key)
             .args(&readers)
+            .args(["--api-key", &self.key])
             .arg("--no-bitmap")
             .arg("--data-dir")
             .arg(self.dir.path().join("data"))
@@ -118,8 +122,12 @@ impl Instance {
         self.child = Some(child);
         let client = Client::new();
         for _ in 0..600 {
-            let health = client.get(format!("{}/_health", self.api)).send().await;
-            if health.is_ok_and(|answer| answer.status().is_success()) {
+            let asked = client
+                .get(format!("{}/_collections", self.api))
+                .header("x-api-key", &self.key)
+                .send()
+                .await;
+            if asked.is_ok_and(|answer| answer.status().is_success()) {
                 return true;
             }
             let ended = self
@@ -170,6 +178,7 @@ impl Instance {
             api: String::new(),
             api_port: 0,
             port: 0,
+            key: uuid::Uuid::now_v7().simple().to_string(),
             anchor,
             port_papers,
             reader_papers,
@@ -214,6 +223,7 @@ impl Instance {
     }
 
     async fn send(&self, request: reqwest::RequestBuilder) -> (StatusCode, Value) {
+        let request = request.header("x-api-key", &self.key);
         let answer = request.send().await.unwrap();
         let status = answer.status();
         (status, answer.json::<Value>().await.unwrap())
@@ -288,6 +298,7 @@ impl Instance {
     async fn is_there(&self, id: &str) -> bool {
         let answer = Client::new()
             .get(format!("{}/{C}/docs/{id}", self.api))
+            .header("x-api-key", &self.key)
             .send()
             .await
             .unwrap();
@@ -613,6 +624,30 @@ async fn two_instances(engine_a: &'static str, engine_b: &'static str, issued_un
         .collect();
     assert_eq!(at_a.len(), at_b.len());
     assert_eq!(differ, [&json!("a7")]);
+}
+
+/// A request that is refused is one line of the log, and nothing its caller
+/// wrote stands in it: whoever reaches the port wrote it, as long as it
+/// liked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_request_is_logged_without_what_it_asked_for() {
+    let mut instance = Instance::start("alone", "fjall", false).await;
+    let asked = "a-path-nobody-is-let-in-to";
+    let answer = Client::new()
+        .get(format!("{}/{asked}", instance.api))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::UNAUTHORIZED);
+    let log = instance.dir.path().join("wardsondb.log");
+    let said = until("the refusal is logged", || async {
+        std::fs::read_to_string(&log)
+            .ok()
+            .filter(|said| said.contains("Unauthorized request"))
+    })
+    .await;
+    assert!(!said.contains(asked), "{said}");
+    instance.kill();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

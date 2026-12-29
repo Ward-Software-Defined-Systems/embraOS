@@ -27,6 +27,11 @@ Behavior changes an existing client could observe, most significant first.
   alone and the reported count is the documents actually changed at
   commit. A storage error mid-way answers 5xx with the earlier chunks
   applied; nothing is ever half-applied within a chunk.
+- **A connection whose caller showed no key is closed after 30 seconds**,
+  counted from its start and from each answer; one that sent nothing was
+  kept for as long as its caller liked. A connection on which a request was
+  let in is not touched. The log line of a refused request no longer carries
+  its path.
 - **A number is read back as the one that was stored.** The JSON reader's
   exact mode is on. Without it some numbers of many digits, most of them
   very small or very large, came back as their neighbour, and a replicated

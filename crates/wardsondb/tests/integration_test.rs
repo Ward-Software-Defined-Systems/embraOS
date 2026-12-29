@@ -5,8 +5,11 @@ use std::sync::Arc;
 use std::time::Instant;
 use tempfile::TempDir;
 
+use axum_server::accept::DefaultAcceptor;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use wardsondb::config::Config;
 use wardsondb::engine::storage::Storage;
+use wardsondb::server::callers::Keyless;
 use wardsondb::server::metrics::Metrics;
 use wardsondb::server::{AppState, build_router};
 
@@ -134,6 +137,193 @@ async fn start_test_server_with_keys(api_keys: Vec<String>) -> (String, TempDir)
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
     (base_url, tmp)
+}
+
+/// `app` on a port of its own, behind the acceptor the program serves with:
+/// a caller that was not let in has `within` for each request.
+fn served(app: axum::Router, within: std::time::Duration) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = axum_server::from_tcp(listener)
+        .unwrap()
+        .acceptor(Keyless::over(DefaultAcceptor::new(), within));
+    tokio::spawn(async move { server.serve(app.into_make_service()).await });
+    address
+}
+
+/// The same for a server that asks for the key `right`, and whose
+/// `/slow/answer/of/none` takes three times as long as a caller has.
+fn served_with_a_key(within: std::time::Duration) -> (std::net::SocketAddr, TempDir) {
+    let tmp = TempDir::new().unwrap();
+    let state = Arc::new(AppState {
+        storage: Storage::open(tmp.path()).unwrap(),
+        config: test_config(&tmp, 0),
+        started_at: Instant::now(),
+        metrics: Arc::new(Metrics::new()),
+        api_keys: vec!["right".to_string()],
+    });
+    let slow = axum::routing::get(move || async move {
+        tokio::time::sleep(within * 3).await;
+        "done"
+    });
+    let app = build_router(state).merge(axum::Router::new().route("/slow/answer/of/none", slow));
+    (served(app, within), tmp)
+}
+
+const HEALTH: &str = "GET /_health HTTP/1.1\r\nhost: a\r\n\r\n";
+
+/// A request for the collections that shows `key`.
+fn keyed(key: &str) -> String {
+    let header = format!("x-api-key: {key}");
+    ["GET /_collections HTTP/1.1", "host: a", &header, "", ""].join("\r\n")
+}
+
+/// One request on a connection that stays: the answer, by its length, or
+/// `None` where the connection was closed.
+async fn asked_on(stream: &mut tokio::net::TcpStream, request: &str) -> Option<String> {
+    stream.write_all(request.as_bytes()).await.ok()?;
+    let mut answer = Vec::new();
+    loop {
+        let mut more = [0u8; 4096];
+        let count = stream
+            .read(&mut more)
+            .await
+            .ok()
+            .filter(|count| *count > 0)?;
+        answer.extend_from_slice(&more[..count]);
+        let text = String::from_utf8_lossy(&answer).into_owned();
+        let Some((head, body)) = text.split_once("\r\n\r\n") else {
+            continue;
+        };
+        let length = head
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length: ")
+                    .map(str::to_string)
+            })
+            .map(|length| length.trim().parse::<usize>().unwrap());
+        if length.is_some_and(|length| body.len() >= length) {
+            return Some(text);
+        }
+    }
+}
+
+/// A caller that shows no key keeps no connection: one that says nothing,
+/// one that sends a part of a request, one that asked for the server's
+/// health, one that was refused and one that begins HTTP/2 and says no more
+/// are closed. The connection of one that showed its key is its own, however
+/// long it says nothing, and a request that is being answered is not cut.
+#[tokio::test]
+async fn a_caller_without_a_key_keeps_no_connection() {
+    let within = std::time::Duration::from_millis(300);
+    let (address, _tmp) = served_with_a_key(within);
+    for (said, answered) in [
+        ("", ""),
+        ("GET /_collections HTTP/1.1\r\nx-api-key: right\r\n", ""),
+        (HEALTH, "200 OK"),
+        (keyed("wrong").as_str(), "401 Unauthorized"),
+        (
+            "GET /slow/answer/of/none HTTP/1.1\r\nhost: a\r\n\r\n",
+            "done",
+        ),
+        ("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", ""),
+    ] {
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        stream.write_all(said.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        let closed = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            stream.read_to_end(&mut answer),
+        );
+        assert!(closed.await.is_ok(), "it is held: {said:?}");
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.contains(answered), "{said:?}: {answer}");
+    }
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let request = keyed("right");
+    for request in [request.as_str(), HEALTH, request.as_str()] {
+        let answer = asked_on(&mut stream, request)
+            .await
+            .expect("it is not closed");
+        assert!(answer.contains("200 OK"), "{answer}");
+        tokio::time::sleep(within * 4).await;
+    }
+}
+
+/// One that sends a request byte by byte has the time of a request for all of
+/// it, and no more.
+#[tokio::test]
+async fn a_request_that_never_ends_keeps_no_connection() {
+    let within = std::time::Duration::from_millis(300);
+    let (address, _tmp) = served_with_a_key(within);
+    let began = Instant::now();
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let sent = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        stream
+            .write_all(b"GET /_health HTTP/1.1\r\nx-word: ")
+            .await
+            .unwrap();
+        while stream.write_all(b"a").await.is_ok() {
+            tokio::time::sleep(within / 10).await;
+        }
+    });
+    assert!(sent.await.is_ok(), "it is held");
+    assert!(
+        began.elapsed() >= within,
+        "closed after {:?}",
+        began.elapsed()
+    );
+}
+
+/// The program serves behind it, over TLS and without.
+#[test]
+fn the_program_lets_go_of_a_caller_without_a_key() {
+    let program = include_str!("../src/main.rs");
+    assert_eq!(program.matches(".acceptor(Keyless::over(").count(), 2);
+    assert_eq!(program.matches(".serve(").count(), 2);
+    assert!(!program.contains("axum::serve("));
+}
+
+/// Each answer gives such a caller the whole time again: who asks for the
+/// server's health now and then keeps the connection it asks on.
+#[tokio::test]
+async fn an_answer_gives_a_caller_without_a_key_its_time_again() {
+    let within = std::time::Duration::from_millis(800);
+    let (address, _tmp) = served_with_a_key(within);
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let began = Instant::now();
+    let mut answered = began;
+    while began.elapsed() < within * 3 {
+        tokio::time::sleep(within / 8).await;
+        let asked = Instant::now();
+        if asked_on(&mut stream, HEALTH).await.is_some() {
+            answered = asked;
+            continue;
+        }
+        // On a machine that kept this test waiting its time was over.
+        let since = answered.elapsed();
+        assert!(
+            since >= within,
+            "closed {since:?} after a request that was answered"
+        );
+        stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        answered = Instant::now();
+    }
+}
+
+/// One that goes on asking and takes none of its answers is closed too:
+/// once they find no room, nothing more of it is read.
+#[tokio::test]
+async fn a_caller_without_a_key_that_takes_no_answer_keeps_no_connection() {
+    let (address, _tmp) = served_with_a_key(std::time::Duration::from_millis(300));
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let many = HEALTH.repeat(200);
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        while stream.write_all(many.as_bytes()).await.is_ok() {}
+    });
+    assert!(closed.await.is_ok(), "it is held");
 }
 
 async fn start_test_server_with_max_query_limit(max: u64) -> (String, TempDir) {

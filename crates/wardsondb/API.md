@@ -1836,6 +1836,7 @@ curl -H "X-API-Key: my-secret-key" http://localhost:8080/_stats
 - Keys configured → all endpoints require auth except `GET /_health`
 - `GET /_metrics` follows auth policy unless `--metrics-public` is set
 - Invalid/missing key returns `401 UNAUTHORIZED`
+- A connection on which no request was let in is closed 30 seconds after it was opened, over TLS after its handshake, or after its last answer, which is as long as its caller has to take that answer. Where keys are configured, an endpoint that needs none lets nobody in. Once a request was let in, the connection stays open for as long as its caller keeps it
 
 ---
 

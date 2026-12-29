@@ -21,8 +21,11 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer, fmt};
 
+use axum_server::accept::DefaultAcceptor;
+use axum_server::tls_rustls::RustlsAcceptor;
 use config::Config;
 use engine::storage::Storage;
+use server::callers::{KEYLESS_FOR, Keyless};
 use server::metrics::Metrics;
 use server::{AppState, build_router};
 
@@ -314,7 +317,8 @@ async fn main() {
                 .expect("Failed to load TLS certificate/key");
 
         let bind_addr: std::net::SocketAddr = addr.parse().expect("Invalid bind address");
-        axum_server::bind_rustls(bind_addr, tls_config)
+        axum_server::bind(bind_addr)
+            .acceptor(Keyless::over(RustlsAcceptor::new(tls_config), KEYLESS_FOR))
             .serve(app.into_make_service())
             .await
             .expect("Server error");
@@ -323,9 +327,15 @@ async fn main() {
 
         let listener = tokio::net::TcpListener::bind(&addr)
             .await
+            .and_then(|listener| listener.into_std())
             .expect("Failed to bind address");
 
-        axum::serve(listener, app).await.expect("Server error");
+        axum_server::from_tcp(listener)
+            .expect("Failed to take the listener")
+            .acceptor(Keyless::over(DefaultAcceptor::new(), KEYLESS_FOR))
+            .serve(app.into_make_service())
+            .await
+            .expect("Server error");
     }
 }
 

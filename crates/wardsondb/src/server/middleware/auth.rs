@@ -9,6 +9,7 @@ use subtle::ConstantTimeEq;
 use tracing::warn;
 
 use crate::server::AppState;
+use crate::server::callers::LetIn;
 
 /// Constant-time API key comparison to prevent timing attacks.
 fn key_matches(candidate: &str, stored: &str) -> bool {
@@ -21,6 +22,13 @@ fn key_matches(candidate: &str, stored: &str) -> bool {
     candidate.as_bytes().ct_eq(stored.as_bytes()).into()
 }
 
+/// The answer to a request that was let in: its connection is its caller's
+/// ([`crate::server::callers`]).
+fn let_in(mut answer: Response) -> Response {
+    answer.extensions_mut().insert(LetIn);
+    answer
+}
+
 /// Authentication middleware. If API keys are configured, all endpoints except
 /// `/_health` and optionally `/_metrics` require a valid key.
 pub async fn auth_middleware(
@@ -30,7 +38,7 @@ pub async fn auth_middleware(
 ) -> Response {
     // If no API keys configured, auth is disabled
     if state.api_keys.is_empty() {
-        return next.run(request).await;
+        return let_in(next.run(request).await);
     }
 
     let path = request.uri().path();
@@ -66,12 +74,10 @@ pub async fn auth_middleware(
     };
 
     if authorized {
-        next.run(request).await
+        let_in(next.run(request).await)
     } else {
-        warn!(
-            path = path,
-            "Unauthorized request — invalid or missing API key"
-        );
+        // Without what was asked for: whoever reaches the port writes it.
+        warn!("Unauthorized request — invalid or missing API key");
         let body = serde_json::json!({
             "ok": false,
             "error": {
