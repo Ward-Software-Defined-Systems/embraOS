@@ -23,7 +23,7 @@
 //! [`LOOK_EVERY`], and makes it be what it is to be at each look: a call
 //! that failed is made again at the next.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -49,6 +49,21 @@ pub const TITLE_MAX_BYTES: usize = 200;
 pub const BODY_MAX_BYTES: usize = 64 << 10;
 pub const REFS_MAX: usize = 16;
 pub const REF_MAX_BYTES: usize = 128;
+/// The largest document of an epoch's ledger, as the database stores it. The
+/// bounds above are this service's own before it writes: what another
+/// member's service writes, its database is held to this by every other one,
+/// and a larger one is journaled there and shown nowhere. JSON writes a
+/// control character of a body in six bytes.
+const DOCUMENT_MAX: usize = 512 << 10;
+const _: () = assert!(6 * BODY_MAX_BYTES + 6 * TITLE_MAX_BYTES + REFS_MAX * (REF_MAX_BYTES + 3) + (16 << 10) <= DOCUMENT_MAX);
+/// The largest answer that is read of the database.
+const ANSWER_MAX: usize = 64 << 20;
+/// How much of a ledger's records one answer to the brain holds, as the
+/// database stores them: its client reads no message past 16 MiB.
+const PAGE_BYTES: usize = 8 << 20;
+/// The most streams of one member a close counts. A member has one, and
+/// another after its database was lost.
+const STREAMS_OF_A_MEMBER: usize = 16;
 /// How many records one answer carries at most.
 pub const PAGE_MAX: u64 = 100;
 
@@ -127,6 +142,8 @@ pub struct Replica {
     pub sealed: Option<Seal>,
     /// How many changes the seal set aside.
     pub discarded: u64,
+    /// How many streams it has places for, where it says so.
+    pub streams_max: Option<usize>,
 }
 
 impl Replica {
@@ -251,6 +268,7 @@ struct ReplicaJson {
     sealed: Option<SealJson>,
     #[serde(default)]
     discarded: u64,
+    streams_max: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -311,6 +329,7 @@ fn replica_of(data: Value) -> Result<Replica, Fault> {
         sealing: said.sealing.map(seal_of).transpose()?,
         sealed: said.sealed.map(seal_of).transpose()?,
         discarded: said.discarded,
+        streams_max: said.streams_max,
     })
 }
 
@@ -382,9 +401,16 @@ impl HttpDb {
         if let Some(body) = body {
             request = request.json(body);
         }
-        let answered = request.send().await.map_err(|e| Fault::Unreached(with_causes(&e)))?;
+        let mut answered = request.send().await.map_err(|e| Fault::Unreached(with_causes(&e)))?;
         let status = answered.status().as_u16();
-        let mut said: Value = answered.json().await.map_err(|e| Fault::Unread(with_causes(&e)))?;
+        let mut body = Vec::new();
+        while let Some(more) = answered.chunk().await.map_err(|e| Fault::Unread(with_causes(&e)))? {
+            if body.len() + more.len() > ANSWER_MAX {
+                return Err(Fault::Unread(format!("its answer is over {} MiB", ANSWER_MAX >> 20)));
+            }
+            body.extend_from_slice(&more);
+        }
+        let mut said: Value = serde_json::from_slice(&body).map_err(|e| Fault::Unread(with_causes(&e)))?;
         if !(200..300).contains(&status) || said.get("ok").and_then(Value::as_bool) != Some(true) {
             let error = said.get("error");
             let text = |name: &str| error.and_then(|error| error.get(name)).and_then(Value::as_str).unwrap_or_default().to_string();
@@ -413,12 +439,19 @@ impl Db for HttpDb {
     }
 
     async fn make(&self, collection: &str) -> Result<(), Fault> {
+        let replication = format!("/{collection}/replication");
         match self.call(reqwest::Method::POST, "/_collections", Some(&json!({"name": collection}))).await {
             Ok(_) => {}
-            Err(fault) if fault.is("COLLECTION_EXISTS") => {}
+            // What a collection takes is fixed as it is enabled, and one an
+            // earlier release enabled was given no largest document.
+            Err(fault) if fault.is("COLLECTION_EXISTS") => match self.call(reqwest::Method::GET, &replication, None).await {
+                Ok(_) => return Ok(()),
+                Err(fault) if fault.is("NOT_REPLICATED") => {}
+                Err(fault) => return Err(fault),
+            },
             Err(fault) => return Err(fault),
         }
-        self.call(reqwest::Method::PUT, &format!("/{collection}/replication"), Some(&json!({"admit": "all", "append_only": true}))).await.map(|_| ())
+        self.call(reqwest::Method::PUT, &replication, Some(&json!({"admit": "all", "append_only": true, "document_max": DOCUMENT_MAX}))).await.map(|_| ())
     }
 
     async fn document(&self, collection: &str, id: &str) -> Result<Option<Value>, Fault> {
@@ -631,10 +664,20 @@ fn link_of<'a>(machine: &Machine, collection: &str, peers: &'a [Peer]) -> Option
 /// What the protocol is told of the ledgers: this machine's own database,
 /// and each machine's as it told this one when it last answered. A
 /// machine whose database did not answer at the last try says nothing.
-pub fn seen_of(me: usize, machines: &[Machine], collection: &str, own: Option<&Replica>, peers: &[Peer]) -> Seen {
+/// `nobodys` are the streams that are no member's: anyone who writes to a
+/// member's database makes as many as it likes, and the epoch's end names
+/// the head of every stream it is told of, in one entry. They are told to
+/// nobody, and the seal sets them aside. Once this machine's database has no
+/// place for a further stream, one that a member tells and it does not hold
+/// is left out too: it would be waited for in vain.
+pub fn seen_of(me: usize, machines: &[Machine], collection: &str, own: Option<&Replica>, peers: &[Peer], nobodys: &BTreeSet<[u8; NAME_LEN]>) -> Seen {
+    let theirs = |heads: &[Head]| heads.iter().filter(|head| !nobodys.contains(&head.origin)).copied().collect::<Vec<_>>();
+    let is_full = |replica: &&Replica| replica.streams_max.is_some_and(|max| replica.streams.len() >= max);
+    let held: Option<BTreeSet<[u8; NAME_LEN]>> = own.filter(is_full).map(|replica| replica.streams.iter().map(|head| head.origin).collect());
     let own = own.map(|replica| Own {
         frozen: replica.frozen.as_ref().map(|(label, _)| label.clone()),
-        heads: replica.streams.clone(),
+        heads: theirs(&replica.streams),
+        unsure: false,
         seal: replica.sealed.as_ref().or(replica.sealing.as_ref()).map(|seal| seal.heads.clone()),
     });
     let members = machines
@@ -642,7 +685,9 @@ pub fn seen_of(me: usize, machines: &[Machine], collection: &str, own: Option<&R
         .enumerate()
         .map(|(machine, of)| {
             let link = link_of(of, collection, peers).filter(|link| machine != me && link.answers)?;
-            Some(Told { frozen: link.frozen.clone(), heads: link.streams.clone() })
+            let mut heads = theirs(&link.streams);
+            heads.retain(|head| held.as_ref().is_none_or(|held| held.contains(&head.origin)));
+            Some(Told { frozen: link.frozen.clone(), heads })
         })
         .collect();
     Seen { own, members }
@@ -912,8 +957,12 @@ pub struct Worker<D: Db> {
     replica: Option<Replica>,
     peers: Vec<Peer>,
     fault: Option<Fault>,
-    /// The members the streams are bound to, as their bindings read.
-    streams: HashMap<[u8; NAME_LEN], usize>,
+    /// The members the streams are bound to, as their bindings read, and
+    /// the streams that were found to be nobody's: a binding is a stream's
+    /// first record, so one that has records and no binding that reads has
+    /// none for good.
+    streams: BTreeMap<[u8; NAME_LEN], usize>,
+    nobodys: BTreeSet<[u8; NAME_LEN]>,
     /// The ledgers that were fetched from a holder, as the database's own
     /// list names them ([`FETCHED`]), once it was read; and those of them
     /// that are sealed here as the holder sealed them.
@@ -939,7 +988,8 @@ impl<D: Db> Worker<D> {
             replica: None,
             peers: Vec::new(),
             fault: None,
-            streams: HashMap::new(),
+            streams: BTreeMap::new(),
+            nobodys: BTreeSet::new(),
             fetched: None,
             fetched_sealed: Vec::new(),
             counted: None,
@@ -973,6 +1023,7 @@ impl<D: Db> Worker<D> {
                     self.charter_written = false;
                     self.replica = None;
                     self.streams.clear();
+                    self.nobodys.clear();
                     self.counted = None;
                 }
                 self.epoch = epoch;
@@ -1141,7 +1192,12 @@ impl<D: Db> Worker<D> {
             let peers = self.peers.clone();
             self.seal_what_was_fetched(&peers).await;
         }
-        let seen = seen_of(epoch.me, &epoch.machines, &collection, self.replica.as_ref(), &self.peers);
+        let told: BTreeSet<[u8; NAME_LEN]> = self.replica.iter().flat_map(|replica| replica.streams.iter().map(|head| head.origin)).collect();
+        let each_is_known = self.bind_streams(&epoch, &collection, told.into_iter()).await;
+        let mut seen = seen_of(epoch.me, &epoch.machines, &collection, self.replica.as_ref(), &self.peers, &self.left_out());
+        if let Some(own) = &mut seen.own {
+            own.unsure = !each_is_known;
+        }
         let _ = self.out.send(Said::Seen(seen)).await;
         // How much is held and settled, for the epoch's line: said when it moved.
         if let Some(replica) = &self.replica {
@@ -1300,17 +1356,51 @@ impl<D: Db> Worker<D> {
 
     /// The member each of these streams is of, as the stream's own binding
     /// says it: its record of that id, which nobody else can write. What a
-    /// stream was once found to be it stays.
-    async fn bind_streams(&mut self, epoch: &Epoch, collection: &str, origins: impl Iterator<Item = [u8; NAME_LEN]>) {
-        let unknown: std::collections::BTreeSet<[u8; NAME_LEN]> = origins.filter(|origin| !self.streams.contains_key(origin)).collect();
+    /// stream was once found to be it stays. Whether each is known now: a
+    /// database holds so many streams and no more, and all of them are
+    /// looked up in one look.
+    async fn bind_streams(&mut self, epoch: &Epoch, collection: &str, origins: impl Iterator<Item = [u8; NAME_LEN]>) -> bool {
+        let unknown: BTreeSet<[u8; NAME_LEN]> = origins.filter(|origin| !self.streams.contains_key(origin) && !self.nobodys.contains(origin)).collect();
+        let mut each_is_known = true;
         for origin in unknown {
-            let Ok(Some(document)) = self.db.document(collection, &format!("{}.binding", hex(&origin))).await else { continue };
-            let Some(within) = document.get("_origin").and_then(Value::as_str).and_then(unhex) else { continue };
-            let Some(binding) = document.get("binding").and_then(Value::as_str).and_then(bytes_of).and_then(|bytes| LedgerBinding::decode(bytes.as_slice()).ok()) else { continue };
-            if within == origin && let Ok(member) = rules::read_binding(&epoch.sealed, &X509, &binding, &within) {
-                self.streams.insert(origin, member);
+            // A database that does not answer says nothing of the stream,
+            // and is asked about no further one in this look.
+            let found = match self.db.document(collection, &format!("{}.binding", hex(&origin))).await {
+                Ok(found) => found,
+                Err(Fault::Unreached(_)) => return false,
+                Err(_) => {
+                    each_is_known = false;
+                    continue;
+                }
+            };
+            let member = found.and_then(|document| {
+                let within = document.get("_origin").and_then(Value::as_str).and_then(unhex).filter(|within| *within == origin)?;
+                let binding = document.get("binding").and_then(Value::as_str).and_then(bytes_of).and_then(|bytes| LedgerBinding::decode(bytes.as_slice()).ok())?;
+                rules::read_binding(&epoch.sealed, &X509, &binding, &within).ok()
+            });
+            match member {
+                Some(member) => drop(self.streams.insert(origin, member)),
+                None => drop(self.nobodys.insert(origin)),
             }
         }
+        each_is_known
+    }
+
+    /// The streams a close leaves out ([`left_out_of`]).
+    fn left_out(&self) -> BTreeSet<[u8; NAME_LEN]> {
+        left_out_of(&self.streams, &self.nobodys)
+    }
+
+    /// One page of a ledger's records and the answer's `meta`: as many as
+    /// were asked for, and fewer where they come to more than [`PAGE_BYTES`].
+    async fn page(&self, collection: &str, query: &Query, limit: u64) -> Result<(Vec<Value>, Value), Fault> {
+        let (found, meta) = self.db.query(collection, asked_of(query, limit)).await?;
+        let fit = fitting(&found);
+        if fit == found.len() {
+            return Ok((found, meta));
+        }
+        // Asked for anew: where the next page begins is the database's to say.
+        self.db.query(collection, asked_of(query, fit as u64)).await
     }
 
     fn found(&self, epoch: &Epoch, told: &[Vec<Head>], document: &Value) -> Option<Found> {
@@ -1376,7 +1466,7 @@ impl<D: Db> Worker<D> {
             return self.query_held(&query, limit).await;
         };
         let collection = collection_of(&epoch.id);
-        let (found, meta) = self.db.query(&collection, asked_of(&query, limit)).await.map_err(|fault| fault.to_string())?;
+        let (found, meta) = self.page(&collection, &query, limit).await.map_err(|fault| fault.to_string())?;
         let origins: Vec<[u8; NAME_LEN]> = found.iter().filter_map(|document| unhex(document.get("_origin")?.as_str()?)).collect();
         self.bind_streams(&epoch, &collection, origins.into_iter()).await;
         let told = self.told(&epoch, &collection);
@@ -1395,7 +1485,7 @@ impl<D: Db> Worker<D> {
     async fn query_held(&mut self, query: &Query, limit: u64) -> Result<Page, String> {
         let collection = collection_of(&query.epoch);
         let replica = self.db.replica(&collection).await.map_err(|fault| if fault.is("COLLECTION_NOT_FOUND") { "this machine holds no ledger of that epoch".to_string() } else { fault.to_string() })?;
-        let (found, meta) = self.db.query(&collection, asked_of(query, limit)).await.map_err(|fault| fault.to_string())?;
+        let (found, meta) = self.page(&collection, query, limit).await.map_err(|fault| fault.to_string())?;
         let sealed = replica.sealed.is_some();
         let records = found
             .iter()
@@ -1502,6 +1592,29 @@ pub fn spawn<D: Db, I: Send + 'static>(db: D, port: u16, inputs: mpsc::Sender<I>
         }
     });
     cmds
+}
+
+/// The streams a close leaves out: the ones that are nobody's, and the ones
+/// of a member past [`STREAMS_OF_A_MEMBER`].
+fn left_out_of(streams: &BTreeMap<[u8; NAME_LEN], usize>, nobodys: &BTreeSet<[u8; NAME_LEN]>) -> BTreeSet<[u8; NAME_LEN]> {
+    let mut of: BTreeMap<usize, usize> = BTreeMap::new();
+    let past = streams.iter().filter(|(_, member)| {
+        let count = of.entry(**member).or_default();
+        *count += 1;
+        *count > STREAMS_OF_A_MEMBER
+    });
+    past.map(|(origin, _)| *origin).chain(nobodys.iter().copied()).collect()
+}
+
+/// How many of `found`, from the first, come to no more than [`PAGE_BYTES`]:
+/// one at the least.
+fn fitting(found: &[Value]) -> usize {
+    let mut bytes = 0;
+    let fit = found.iter().take_while(|document| {
+        bytes += document.to_string().len();
+        bytes <= PAGE_BYTES
+    });
+    fit.count().max(1).min(found.len())
 }
 
 /// What the database is asked for a page of records: one record by its id,
@@ -1634,6 +1747,8 @@ pub(crate) mod fake {
         /// Every call it refused, with the code: the real database counts
         /// each among its clients' errors in its `[stats]` line.
         pub(crate) refused: Vec<(&'static str, String)>,
+        /// A document that is asked for by its id does not read.
+        pub(crate) keeps_documents_back: bool,
         next_id: u64,
     }
 
@@ -1769,7 +1884,7 @@ pub(crate) mod fake {
         async fn replica(&self, collection: &str) -> Result<Replica, Fault> {
             self.call("replica", |state| {
                 let held = Self::collection(state, collection)?;
-                Ok(Replica { origin: held.origin, streams: held.heads(), frozen: held.frozen.clone(), sealing: held.sealing.clone(), sealed: held.sealed.clone(), discarded: held.discarded.len() as u64 })
+                Ok(Replica { origin: held.origin, streams: held.heads(), frozen: held.frozen.clone(), sealing: held.sealing.clone(), sealed: held.sealed.clone(), discarded: held.discarded.len() as u64, streams_max: None })
             })
         }
 
@@ -1782,7 +1897,12 @@ pub(crate) mod fake {
         }
 
         async fn document(&self, collection: &str, id: &str) -> Result<Option<Value>, Fault> {
-            self.call("document", |state| Ok(Self::collection(state, collection)?.streams.values().flatten().find(|document| document["_id"] == id).cloned()))
+            self.call("document", |state| {
+                if state.keeps_documents_back {
+                    return Err(Fault::Unread("the document does not read".to_string()));
+                }
+                Ok(Self::collection(state, collection)?.streams.values().flatten().find(|document| document["_id"] == id).cloned())
+            })
         }
 
         async fn collections(&self) -> Result<Vec<String>, Fault> {
@@ -2036,17 +2156,27 @@ mod tests {
         let peers = [peer(0, Some(link(true, Some("pause 1.4"), &[head(1, 3)]))), peer(2, Some(link(false, Some("pause 1.4"), &[head(1, 2), head(2, 7)]))), peer(3, None)];
         let own = Replica { origin: [2; NAME_LEN], streams: vec![head(1, 3), head(2, 8)], frozen: Some(("pause 1.4".to_string(), vec![head(1, 3), head(2, 6)])), sealing: Some(Seal { heads: vec![head(2, 8)], ..Seal::default() }), ..Replica::default() };
 
-        let seen = seen_of(1, &machines, collection, Some(&own), &peers);
-        assert_eq!(seen.own, Some(Own { frozen: Some("pause 1.4".to_string()), heads: vec![head(1, 3), head(2, 8)], seal: Some(vec![head(2, 8)]) }), "its own: what is on its disk, and the seal asked of it");
+        let seen = seen_of(1, &machines, collection, Some(&own), &peers, &BTreeSet::new());
+        assert_eq!(seen.own, Some(Own { frozen: Some("pause 1.4".to_string()), heads: vec![head(1, 3), head(2, 8)], seal: Some(vec![head(2, 8)]), unsure: false }), "its own: what is on its disk, and the seal asked of it");
         assert_eq!(
             seen.members,
             [Some(Told { frozen: Some("pause 1.4".to_string()), heads: vec![head(1, 3)] }), None, None, None],
             "the first answers; this machine's own place, a database that did not answer at the last try, and one that was never read say nothing"
         );
-        assert_eq!(seen_of(1, &machines, collection, None, &peers).own, None);
-        assert_eq!(seen_of(1, &machines, "epoch_cc", Some(&own), &peers).members, [None, None, None, None], "another collection's links say nothing of this one");
+        assert_eq!(seen_of(1, &machines, collection, None, &peers, &BTreeSet::new()).own, None);
+        assert_eq!(seen_of(1, &machines, "epoch_cc", Some(&own), &peers, &BTreeSet::new()).members, [None, None, None, None], "another collection's links say nothing of this one");
         // A machine is not told of by a link of its own name at its own place.
-        assert_eq!(seen_of(0, &machines, collection, Some(&own), &peers).members[0], None);
+        assert_eq!(seen_of(0, &machines, collection, Some(&own), &peers, &BTreeSet::new()).members[0], None);
+        // A database with no place left holds no further stream: the ones
+        // of a member it does not hold are left out of what that member tells.
+        let few = |max: Option<usize>| Replica { streams: vec![head(2, 8)], streams_max: max, ..own.clone() };
+        let of_the_first = |own: &Replica| seen_of(1, &machines, collection, Some(own), &peers, &BTreeSet::new()).members[0].clone().unwrap().heads;
+        assert_eq!((of_the_first(&few(None)), of_the_first(&few(Some(2)))), (vec![head(1, 3)], vec![head(1, 3)]));
+        assert_eq!(of_the_first(&few(Some(1))), Vec::new());
+        // A stream that is nobody's is told of by none of them.
+        let nobodys = BTreeSet::from([[1; NAME_LEN]]);
+        let seen = seen_of(1, &machines, collection, Some(&own), &peers, &nobodys);
+        assert_eq!((seen.own.unwrap().heads, seen.members[0].clone().unwrap().heads), (vec![head(2, 8)], Vec::new()));
 
         // Who holds what: the members in effect (the fourth is removed here).
         let told = told_by(1, 0b0111, &machines, collection, Some(&own), &peers);
@@ -2120,6 +2250,60 @@ mod tests {
         assert_eq!(record_fault(&Record { body: String::new(), refs: Vec::new(), title: "t".repeat(TITLE_MAX_BYTES), ..record.clone() }), None, "at the bounds");
     }
 
+    /// A member counts with sixteen streams at a close, the same ones at
+    /// every machine, and nobody's with none.
+    #[test]
+    fn a_member_counts_with_so_many_streams_at_a_close() {
+        let named = |n: u8| [n; NAME_LEN];
+        let streams: BTreeMap<_, _> = (0..40u8).map(|n| (named(n), usize::from(n % 2 == 0))).collect();
+        let nobodys = BTreeSet::from([named(200)]);
+        let out = left_out_of(&streams, &nobodys);
+        assert_eq!(out.len(), 2 * (20 - STREAMS_OF_A_MEMBER) + 1);
+        assert!(out.contains(&named(200)) && out.contains(&named(39)) && out.contains(&named(38)) && !out.contains(&named(31)));
+    }
+
+    /// A collection that is there is left as it is. One an earlier release
+    /// enabled was given no largest document, and refuses to be asked for
+    /// one: no further ledger was fetched on a machine that had fetched one.
+    #[tokio::test]
+    async fn a_collection_an_earlier_release_enabled_is_left_as_it_is() {
+        use embra_common::tls::test_support::{StandInDatabase, TestCa};
+        use embra_common::tls::{LEDGER_SERVICE, name_of};
+
+        let dir = std::env::temp_dir().join(format!("embra-swarmd-ledger-earlier-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ca_file, key_file) = (dir.join("ca.crt"), dir.join("api.key"));
+        let ca = TestCa::new();
+        std::fs::write(&ca_file, &ca.pem).unwrap();
+        std::fs::write(&key_file, "0123456789abcdef0123456789abcdef").unwrap();
+        let refused = |code: &str| json!({"ok": false, "error": {"code": code, "message": "as it stands"}}).to_string();
+        let done = || json!({"ok": true, "data": {}, "meta": {}}).to_string();
+        let database = StandInDatabase::start_asked(&ca, &name_of(LEDGER_SERVICE), move |asked| match (asked.method.as_str(), asked.path.as_str()) {
+            ("POST", "/_collections") => (409, refused("COLLECTION_EXISTS")),
+            ("GET", "/earlier/replication") | ("PUT", "/bare/replication") => (200, done()),
+            ("GET", "/bare/replication") => (404, refused("NOT_REPLICATED")),
+            ("PUT", _) => (400, refused("INVALID_REPLICATION")),
+            _ => (500, String::new()),
+        })
+        .await;
+        let db = HttpDb::new(ca_file, At { address: database.address, key_file, replication_port: 3348 });
+        db.make("earlier").await.expect("it is there");
+        db.make("bare").await.expect("one that was made and not enabled is enabled");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// One answer to the brain holds as many records as fit it, one at the
+    /// least: a hundred of the largest are more than its client reads.
+    #[test]
+    fn a_page_of_records_is_held_to_what_the_brain_reads() {
+        let record = |bytes: usize| json!({"_id": "aa.r1", "body": "b".repeat(bytes)});
+        let small: Vec<Value> = (0..PAGE_MAX).map(|_| record(100)).collect();
+        assert_eq!(fitting(&small), PAGE_MAX as usize);
+        let large: Vec<Value> = (0..PAGE_MAX).map(|_| record(1 << 20)).collect();
+        assert_eq!(fitting(&large), (PAGE_BYTES >> 20) - 1, "with what stands around each");
+        assert_eq!((fitting(&[record(PAGE_BYTES + 1), record(1)]), fitting(&[])), (1, 0));
+    }
+
     /// What the database says is read as the vendored database writes it:
     /// the names this service reads are fields of its structs, and the
     /// paths it calls are routes of its router.
@@ -2159,15 +2343,18 @@ mod tests {
             "/{collection}/replication/thaw",
             "/{collection}/replication/seal",
             "/{collection}/docs",
+            "/{collection}/docs/{id}",
             "/{collection}/query",
         ] {
             assert!(router.contains(&format!("\"{route}\"")), "the router has no {route}");
             assert!(code.contains(&format!("\"{route}\"")) || code.contains(&format!("format!(\"{route}\")")), "this service calls no {route}");
         }
+        // A collection is given its largest document as it is enabled.
+        assert!(source("server/routes/replication.rs").contains("pub document_max: Option<u64>,") && code.contains("\"document_max\": DOCUMENT_MAX"));
         // The peers are answered under their own name, the collections as a bare list.
         assert!(source("server/routes/replication.rs").contains("serde_json::json!({ \"peers\": peers })") && code.contains("data.get_mut(\"peers\")"));
         let errors = source("error.rs");
-        for refusal in ["COLLECTION_NOT_FOUND", "NOT_REPLICATED", "COLLECTION_EXISTS", "COLLECTION_FROZEN", "COLLECTION_SEALED", "DOCUMENT_CONFLICT"] {
+        for refusal in ["DOCUMENT_NOT_FOUND", "COLLECTION_NOT_FOUND", "NOT_REPLICATED", "COLLECTION_EXISTS", "COLLECTION_FROZEN", "COLLECTION_SEALED", "DOCUMENT_CONFLICT"] {
             assert!(errors.contains(&format!("\"{refusal}\"")), "the database has no refusal {refusal}");
             assert!(code.contains(&format!("\"{refusal}\"")), "this service reads no refusal {refusal}");
         }
@@ -2479,6 +2666,12 @@ mod tests {
         let (listed, _) = dbs[1].query(FETCHED, every()).await.unwrap();
         assert_eq!(listed.iter().filter_map(|document| document.get("collection").and_then(Value::as_str)).collect::<Vec<_>>(), [collection.as_str()]);
         assert!(dbs[0].query(FETCHED, every()).await.unwrap_err().is("COLLECTION_NOT_FOUND"), "it is this database's own: no peer is served it");
+        // One an earlier release enabled, with no largest document, is taken
+        // as it is.
+        dbs[0].call(reqwest::Method::POST, "/_collections", Some(&json!({"name": "earlier"}))).await.unwrap();
+        dbs[0].call(reqwest::Method::PUT, "/earlier/replication", Some(&json!({"append_only": true, "admit": "all"}))).await.unwrap();
+        dbs[0].make("earlier").await.unwrap();
+        assert!(dbs[0].replica("earlier").await.unwrap().streams.is_empty());
         drop(programs);
     }
 }

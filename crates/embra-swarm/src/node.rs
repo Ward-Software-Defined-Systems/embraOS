@@ -2192,7 +2192,7 @@ mod tests {
         fn ledgers_seen(&self, machine: usize) -> ledger::Seen {
             let own = &self.ledgers[machine];
             ledger::Seen {
-                own: own.answers.then(|| ledger::Own { frozen: own.frozen.clone(), heads: Vec::new(), seal: own.seal.clone() }),
+                own: own.answers.then(|| ledger::Own { frozen: own.frozen.clone(), heads: Vec::new(), seal: own.seal.clone(), unsure: false }),
                 members: (0..self.ledgers.len())
                     .map(|other| {
                         let theirs = &self.ledgers[other];

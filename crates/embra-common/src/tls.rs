@@ -961,8 +961,20 @@ pub mod test_support {
     /// A request to a [`StandInDatabase`]: its path, and the key it carried.
     pub type Request = (String, Option<String>);
 
+    /// A request as a stand-in may answer it: with its method.
+    pub struct Asked {
+        pub method: String,
+        pub path: String,
+        pub key: Option<String>,
+    }
+
     impl StandInDatabase {
         pub async fn start(ca: &TestCa, name: &str, answer: impl Fn(&str, Option<&str>) -> (u16, String) + Send + Sync + 'static) -> StandInDatabase {
+            Self::start_asked(ca, name, move |asked| answer(&asked.path, asked.key.as_deref())).await
+        }
+
+        /// The same, with an answer that depends on the request's method.
+        pub async fn start_asked(ca: &TestCa, name: &str, answer: impl Fn(&Asked) -> (u16, String) + Send + Sync + 'static) -> StandInDatabase {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             use tokio_stream::StreamExt;
             let identity = ca.issue(&[name], &[], Usage::Server, 1970, 9999);
@@ -985,13 +997,14 @@ pub mod test_support {
                             head.push(byte[0]);
                         }
                         let head = String::from_utf8_lossy(&head).into_owned();
-                        let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                        let mut words = head.split_whitespace().map(str::to_string);
+                        let (method, path) = (words.next().unwrap_or_default(), words.next().unwrap_or_default());
                         let key = head.lines().find_map(|line| {
                             let (name, value) = line.split_once(':')?;
                             name.trim().eq_ignore_ascii_case("authorization").then(|| value.trim().strip_prefix("Bearer ").map(str::to_string)).flatten()
                         });
                         kept.lock().unwrap().push((path.clone(), key.clone()));
-                        let (code, body) = answer(&path, key.as_deref());
+                        let (code, body) = answer(&Asked { method, path, key });
                         let moved = if (300..400).contains(&code) { "location: /moved\r\n" } else { "" };
                         let reply = format!("HTTP/1.1 {code} Answer\r\ncontent-type: application/json\r\n{moved}content-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
                         let _ = connection.write_all(reply.as_bytes()).await;

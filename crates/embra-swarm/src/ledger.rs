@@ -113,6 +113,9 @@ pub struct Own {
     /// The heads of the seal that was asked of it, taken or still waited
     /// for.
     pub seal: Option<Vec<Head>>,
+    /// Whose some stream of `heads` is, is not known yet: it may be no
+    /// member's, and no part of the epoch's end.
+    pub unsure: bool,
 }
 
 /// What this machine's service saw of the ledgers when it last looked.
@@ -234,14 +237,15 @@ pub enum Gathered {
     Waits(Vec<usize>),
 }
 
-/// The close's rule. This machine's ledger is frozen under `label`; a
+/// The close's rule. This machine's ledger is frozen under `label`, and
+/// whose each of its streams is, is known; a
 /// member counts when its database tells that it is frozen under `label`
 /// too and tells no head this machine's does not hold; every member the
 /// leader hears (`hears`: the swarm's own pulses) counts, and those that
 /// count are a majority of the members in effect. A member that is not
 /// heard and does not count is not waited for.
 pub fn gathered(view: &View, me: usize, label: &str, seen: &Seen, hears: impl Fn(usize) -> bool) -> Gathered {
-    let Some(own) = seen.own.as_ref().filter(|own| own.frozen.as_deref() == Some(label) && own.seal.is_none()) else {
+    let Some(own) = seen.own.as_ref().filter(|own| own.frozen.as_deref() == Some(label) && own.seal.is_none() && !own.unsure) else {
         return Gathered::Waits(vec![me]);
     };
     let (mut waits, mut unheard, mut with) = (Vec::new(), Vec::new(), 1);
@@ -440,7 +444,7 @@ mod tests {
         let label = pause_label(2, 9);
         assert_eq!(label, "pause 2.9");
         let held = [head(1, 5), head(2, 3), head(3, 1)];
-        let own = |frozen: Option<&str>| Some(Own { frozen: frozen.map(str::to_string), heads: held.to_vec(), seal: None });
+        let own = |frozen: Option<&str>| Some(Own { frozen: frozen.map(str::to_string), heads: held.to_vec(), ..Own::default() });
         let seen = |own_label: Option<&str>, members: Vec<Option<Told>>| Seen { own: own(own_label), members };
         let nobody = |_: usize| false;
         let everybody = |_: usize| true;
@@ -467,8 +471,13 @@ mod tests {
         assert_eq!(gathered(&five, 0, &label, &seen(None, others.clone()), nobody), Gathered::Waits(vec![0]));
         assert_eq!(gathered(&five, 0, &label, &seen(Some("pause 2.8"), others.clone()), nobody), Gathered::Waits(vec![0]));
         assert_eq!(gathered(&five, 0, &label, &Seen { own: None, members: others.clone() }, nobody), Gathered::Waits(vec![0]));
-        let sealing = Seen { own: Some(Own { frozen: Some(label.clone()), heads: held.to_vec(), seal: Some(Vec::new()) }), members: others };
+        let sealing = Seen { own: Some(Own { frozen: Some(label.clone()), heads: held.to_vec(), seal: Some(Vec::new()), unsure: false }), members: others.clone() };
         assert_eq!(gathered(&five, 0, &label, &sealing, nobody), Gathered::Waits(vec![0]));
+        // Nor does it close while whose a stream is, is not known.
+        let mut unsure = seen(Some(&label), others);
+        assert_eq!(gathered(&five, 0, &label, &unsure, nobody), Gathered::Ready(held.to_vec()));
+        unsure.own.as_mut().unwrap().unsure = true;
+        assert_eq!(gathered(&five, 0, &label, &unsure, nobody), Gathered::Waits(vec![0]));
         // A machine that was removed is not counted and not waited for.
         let three = view(0b01011);
         let removed = seen(Some(&label), vec![None, told(Some(&label), &[]), told(None, &[head(9, 9)]), None, None]);
@@ -479,7 +488,7 @@ mod tests {
         assert_eq!(gathered(&two, 0, &label, &seen(Some(&label), vec![None, None]), nobody), Gathered::Waits(vec![1]));
         assert_eq!(gathered(&two, 1, &label, &seen(Some(&label), vec![told(Some(&label), &held), None]), everybody), Gathered::Ready(held.to_vec()));
         // The heads are said in the streams' order.
-        let unordered = Seen { own: Some(Own { frozen: Some(label.clone()), heads: vec![head(3, 1), head(1, 5)], seal: None }), members: vec![told(Some(&label), &[]), None] };
+        let unordered = Seen { own: Some(Own { frozen: Some(label.clone()), heads: vec![head(3, 1), head(1, 5)], ..Own::default() }), members: vec![told(Some(&label), &[]), None] };
         assert_eq!(gathered(&two, 1, &label, &unordered, nobody), Gathered::Ready(vec![head(1, 5), head(3, 1)]));
     }
 
@@ -501,7 +510,7 @@ mod tests {
         let statement = LedgerStatement::default();
         let sealed = |heads: &[Head]| Stand::Sealed { heads: heads.to_vec(), statement: statement.clone() };
         let frozen = |label: &str| Stand::Frozen(label.to_string());
-        let own = |label: Option<&str>, seal: Option<&[Head]>| Own { frozen: label.map(str::to_string), heads: Vec::new(), seal: seal.map(<[Head]>::to_vec) };
+        let own = |label: Option<&str>, seal: Option<&[Head]>| Own { frozen: label.map(str::to_string), seal: seal.map(<[Head]>::to_vec), ..Own::default() };
         let by = |stand: &Stand| ByState { stand: stand.clone(), paused: None, is_final: true };
         let at = |term: u64, seq: u64| move |t: u64, s: u64| (t, s) == (term, seq);
         let never = |_: u64, _: u64| false;
@@ -553,7 +562,7 @@ mod tests {
     fn nothing_a_database_cannot_take_back_is_done_on_a_state_that_may_be_undone() {
         let sealed = Stand::Sealed { heads: vec![head(1, 2)], statement: LedgerStatement::default() };
         let frozen = |label: &str| Stand::Frozen(label.to_string());
-        let own = |label: Option<&str>| Own { frozen: label.map(str::to_string), heads: Vec::new(), seal: None };
+        let own = |label: Option<&str>| Own { frozen: label.map(str::to_string), ..Own::default() };
         let not_final = |stand: &Stand, paused: Option<(u64, u64)>| ByState { stand: stand.clone(), paused, is_final: false };
         let always = |_: u64, _: u64| true;
         // The state says the epoch ended, runs, or that this machine is

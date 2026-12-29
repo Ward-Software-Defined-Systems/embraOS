@@ -573,6 +573,69 @@ mod tests {
         });
     }
 
+    /// A stream that is no member's is no part of the epoch's end. Any
+    /// machine that writes to a member's database makes as many as it likes,
+    /// and the entry that ends the epoch names the head of each stream: with
+    /// enough of them it was larger than an entry may be, and the epoch
+    /// could not be closed. The seal sets their records aside everywhere.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stream_that_is_no_members_is_left_out_of_the_close() {
+        use crate::ledger::{collection_of, statement_of};
+        use serde_json::json;
+        let net = crate::ledger::fake::Net::default();
+        let (cas, mut machines) = formed_with_ledgers("ledger-nobodys", &net).await;
+        let ders: Vec<Vec<u8>> = cas.iter().map(Ca::der).collect();
+        let collection = collection_of(&machines[0].snapshot().await.epoch.unwrap().id);
+        eventually("every stream's binding is everywhere", || {
+            ders.iter().all(|der| net.of(der, |db| db.collections.get(&collection).is_some_and(|held| held.documents().iter().filter(|document| document["kind"] == crate::ledger::KIND_BINDING).count() == 3)))
+        })
+        .await;
+        // The third machine's database takes changes of two dozen
+        // streams more: with no binding, and one whose binding is another
+        // machine's. For a while no database says whose they are.
+        for der in &ders {
+            net.of(der, |db| db.keeps_documents_back = true);
+        }
+        let bindings: Vec<serde_json::Value> = net.of(&ders[2], |db| db.collections[&collection].documents().into_iter().filter(|document| document["kind"] == crate::ledger::KIND_BINDING).collect());
+        let strangers: Vec<[u8; 32]> = (0..24u8).map(|n| std::array::from_fn(|at| if at == 0 { n } else { 0xa1 })).collect();
+        net.of(&ders[2], |db| {
+            let held = db.collections.get_mut(&collection).unwrap();
+            for (n, stranger) in strangers.iter().enumerate() {
+                let mut first = if n == 7 { bindings[0].clone() } else { json!({"kind": "finding", "title": "What nobody found"}) };
+                let id = if first["kind"] == crate::ledger::KIND_BINDING { "binding" } else { "r1" };
+                first["_id"] = json!(format!("{}.{id}", hex_of(stranger)));
+                first["_origin"] = json!(hex_of(stranger));
+                first["_oseq"] = json!(1);
+                held.streams.insert(*stranger, vec![first]);
+            }
+        });
+        eventually("every machine reads them", || ders.iter().all(|der| net.of(der, |db| strangers.iter().all(|stranger| db.collections[&collection].streams.contains_key(stranger))))).await;
+
+        assert_eq!(machines[0].control(end("Every archive is mapped.")).await.unwrap(), embra_swarm::node::CLOSING);
+        // The end is not written before that is known: it would name each as a
+        // member's. It is refused in its time, as one whose ledgers are not
+        // gathered is, and asked for again.
+        machines[0].until("the end is refused", |s| ledger_of(s).refused.contains("was not gathered in time")).await;
+        assert!(ders.iter().all(|der| net.of(der, |db| db.collections[&collection].sealed.is_none() && db.collections[&collection].sealing.is_none())));
+        for der in &ders {
+            net.of(der, |db| db.keeps_documents_back = false);
+        }
+        assert_eq!(machines[0].control(end("Every archive is mapped.")).await.unwrap(), embra_swarm::node::CLOSING);
+        for machine in machines.iter_mut() {
+            machine.until("the epoch ended and its ledger is sealed", |s| s.phase == Phase::Ended as i32 && ledger_of(s).stand() == LedgerStand::Sealed).await;
+        }
+        eventually("every database took the seal", || ders.iter().all(|der| net.of(der, |db| db.collections[&collection].sealed.is_some()))).await;
+        let seal = net.of(&ders[1], |db| db.collections[&collection].sealed.clone().unwrap());
+        assert_eq!(seal.heads.len(), 3, "a head a member: {:?}", seal.heads);
+        assert!(seal.heads.iter().all(|head| !strangers.contains(&head.origin)) && statement_of(&seal.statement).is_some());
+        for der in &ders {
+            net.of(der, |db| {
+                let held = &db.collections[&collection];
+                assert!(strangers.iter().all(|stranger| !held.streams.contains_key(stranger)) && held.sealed.as_ref().unwrap().digest == seal.digest);
+            });
+        }
+    }
+
     /// The three machines whose services keep the ledger, started and in no
     /// epoch yet: a test that sets a database up before the epoch begins
     /// forms it itself.

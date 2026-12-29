@@ -161,6 +161,7 @@ impl SimLedger {
             frozen: self.frozen.as_ref().map(|(label, _)| label.clone()),
             heads: ledger_heads(&self.held),
             seal: self.sealed.as_ref().or(self.sealing.as_ref()).map(|heads| ledger_heads(heads)),
+            unsure: false,
         }
     }
 
@@ -4470,7 +4471,7 @@ mod ledgers {
         let now = world.time();
         let shown = |world: &mut World, seal: Option<Vec<Head>>| {
             world.with(0, |member, _, outs| {
-                member.ledger_seen(Seen { own: Some(Own { frozen: None, heads: named.clone(), seal }), members: vec![None; 3] });
+                member.ledger_seen(Seen { own: Some(Own { frozen: None, heads: named.clone(), seal, unsure: false }), members: vec![None; 3] });
                 member.end_by_statement(&statement, false, now, outs)
             })
         };
