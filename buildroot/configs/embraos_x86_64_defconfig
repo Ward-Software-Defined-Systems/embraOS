@@ -8,7 +8,7 @@ BR2_x86_64=y
 # package's own. Empty directories are fine; a patch is removed when it lands
 # upstream and the bump arrives.
 BR2_GLOBAL_PATCH_DIR="$(BR2_EXTERNAL_EMBRAOS_PATH)/patches"
-# Package versions this tree sets over Buildroot's own (Mesa): buildroot/override.mk,
+# Package versions this tree sets over Buildroot's own (Mesa, OpenSSL and others): buildroot/override.mk,
 # read before the recipes, with each tarball's hashes under buildroot/patches/.
 BR2_PACKAGE_OVERRIDE_FILE="$(BR2_EXTERNAL_EMBRAOS_PATH)/override.mk"
 # glibc, the C library of every program of the image; its toolchain also links

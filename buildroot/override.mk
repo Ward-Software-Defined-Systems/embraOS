@@ -19,3 +19,15 @@ override MESA3D_VERSION = 26.3.1
 # wayland-protocols 1.49 for its Wayland platform, which both images build.
 override LIBDRM_VERSION = 2.4.134
 override WAYLAND_PROTOCOLS_VERSION = 1.50
+#
+# What git, curl, ssh and the Wi-Fi supplicant hand to other machines or take
+# from them goes through the packages below; cryptsetup has its hashes from
+# OpenSSL as well. Buildroot 2026.02.3 is the last release of its series, so
+# their authors' later fixes are set here. A line goes when the pin moves to a
+# release with that version or a newer one: an `override` would hold the older.
+#
+# OpenSSL over 3.6.2: the 3.6 series ended on 2026-11-01, and 3.5 is the
+# long-term one, supported to April 2030. Buildroot went back to it for
+# 2026.11 as well. buildroot/patches/libopenssl has the one upstream fix 3.5
+# needs beside Buildroot's own patches.
+override LIBOPENSSL_VERSION = 3.5.10

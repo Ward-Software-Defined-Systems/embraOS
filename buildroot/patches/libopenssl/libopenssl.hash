@@ -1,0 +1,8 @@
+# OpenSSL as buildroot/override.mk sets it. The tarball's signature was checked
+# against the project's key (B146647E45A7B33947AB226B2A2C87D161692D40, of
+# https://openssl-library.org/source/pubkeys.asc); the sha256 is the one the
+# release carries, and Buildroot 2026.11's.
+# From https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz.sha256
+sha256  809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03  openssl-3.5.10.tar.gz
+# Computed here, over the tarball the signature is of
+sha512  49493c3a39e46275140dba404d6f0130a5c9a55523284ac2982954fb4797eeb04ae5bccd01efc86f97444cff2416b3a1f684a664be8d7ca098455d9a741987dd  openssl-3.5.10.tar.gz
