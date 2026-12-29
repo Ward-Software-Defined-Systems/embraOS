@@ -230,8 +230,8 @@ arrow([(300, 272), (300, 307)], "gRPC TLS :50000 · chat, sessions, stop, media,
 arrow([(690, 272), (690, 307)], "gRPC TLS :50000 · Converse", (702, 293))
 # apid → brain
 arrow([(300, 364), (300, 399)], "gRPC TLS :50002 · the consoles' brain RPCs", (312, 385))
-# brain → the model server, on loopback
-arrow([(124, 399), (124, 385)], "HTTP :8091", (132, 396), label_dy=0)
+# brain → the model server, on its socket
+arrow([(124, 399), (124, 385)], "HTTP, socket", (132, 396), label_dy=0)
 # apid → trustd, routed right of the brain
 arrow([(720, 336), (800, 336), (800, 609), (741, 609)], "gRPC TLS :50001", (794, 548), anchor="end", label_dy=0)
 # brain → wardsondb
@@ -285,12 +285,12 @@ slab(Y_EMBRAD, H_EMBRAD, "embrad · PID 1 · init and service supervisor", SLAB,
     "the network: a udhcpc for every card on DHCP, started and stopped as the cards come and go, the wired cards first · Wi-Fi: the card's driver loaded as a module, a wpa_supplicant with the stored networks",
     "/network: a card's own address, the machine's name, the time servers, the Wi-Fi networks and mDNS, kept on STATE · the clock: never before the image's build time, set by SNTP at boot, checked every hour",
     "GPUs: embrad loads a card's module (xe, vmwgfx, NVIDIA's, amdgpu on aarch64; embra.gpu=0: none) · the display console on the card's GL, a VM's too, or in software · a native model on a GPU or the processor",
-    "native models (experimental): one llama-server on 127.0.0.1:8091 while a model is kept loaded, for one checked file on DATA · never awaited, started again when it ends, the first the kernel ends for memory",
+    "native models (experimental): one llama-server on a socket of root's while a model is kept loaded, for one checked file on DATA · never awaited, started again when it ends, the first the kernel ends for memory",
     "the swarm service (experimental) under its own user, kept while the swarm or mDNS is on · while the swarm is on, the ledger's database too: a second wardsondb, started before it as the same user",
     "before any service: a token for each, made at every boot · the database's and the backups' directories root's alone · the ledger's database ended if it answers a request without its key",
     "a stop — /reboot now (SIGTERM, a restart) or /reboot halt (SIGUSR2, a power-off): the services stopped in reverse order, every other process ended, the workspace, DATA and STATE unmounted",
 ])
-slab(Y_KERNEL, H_KERNEL, "Linux kernel 6.18 LTS · Buildroot 2026.02.1 · initramfs /init = embra-init", KERNEL, [
+slab(Y_KERNEL, H_KERNEL, "Linux kernel 6.18 LTS · Buildroot 2026.02.3 · initramfs /init = embra-init", KERNEL, [
     "drivers built in: virtio, AHCI, NVMe, pvscsi, vmxnet3, Hyper-V, wired NICs, SAS, RAID, USB · modules: Wi-Fi, some GPUs' · every linux-firmware family on the rootfs · probe-time firmware and CPU microcode as initrds",
     "SquashFS (xz) · ext4 · the display through the kernel's own driver, the hypervisor's, or the firmware's framebuffer (simpledrm): the boot log, then the display console, on the GPU or in software",
     "on the kernel line: console=tty0 console=ttyS0 | ttyAMA0 · embra.slot=a|b",

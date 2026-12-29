@@ -3330,6 +3330,40 @@ mod tests {
         assert!(missing.is_empty(), "scripts that are named and are not in the tree:\n{}", missing.join("\n"));
     }
 
+    /// The guides and the architecture figure name the Buildroot release the
+    /// scripts pin, and the kernel's line: a bump changes them with it.
+    #[test]
+    fn the_pages_name_the_buildroot_and_the_kernel_the_scripts_pin() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |rel: &str| std::fs::read_to_string(repo.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+        let pin = |file: &str, name: &str| {
+            let text = read(file);
+            let value = text.lines().find_map(|line| line.trim_start().strip_prefix(name)?.strip_prefix('=')).unwrap_or_else(|| panic!("{file}: {name}"));
+            // A knob's default stands behind `:-`.
+            value.trim_matches('"').rsplit(":-").next().unwrap().trim_end_matches('}').to_string()
+        };
+        let buildroot = pin("scripts/lib/buildroot-tree.sh", "BUILDROOT_PINNED_VERSION");
+        let kernel = pin("scripts/lib/image-common.sh", "LINUX_KERNEL_VERSION");
+        assert!(buildroot.split('.').count() == 3 && kernel.split('.').count() == 3, "{buildroot} {kernel}");
+        let series = |version: &str| version.rsplit_once('.').unwrap().0.to_string();
+        for page in ["docs/BUILD/QUICK-START.md", "docs/BUILD/AARCH64-BUILD.md", "docs/BUILD/INTEL-MAC-BUILD.md", "assets/system-architecture.py", "assets/system-architecture.svg"] {
+            let text = read(page);
+            assert!(text.contains(&buildroot), "{page} does not name Buildroot {buildroot}");
+            // A point release of the same series stands nowhere but as the pinned one.
+            let series = format!("{}.", series(&buildroot));
+            for (at, _) in text.match_indices(&series) {
+                let named: String = text[at..].chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+                let named = named.trim_end_matches('.');
+                assert!(named == buildroot || format!("{named}.") == series, "{page} names Buildroot {named}, and the scripts pin {buildroot}");
+            }
+        }
+        let quick = read("docs/BUILD/QUICK-START.md");
+        assert!(quick.contains(&format!("`{kernel}`")), "QUICK-START.md does not name the kernel {kernel}");
+        for figure in ["assets/system-architecture.py", "assets/system-architecture.svg"] {
+            assert!(read(figure).contains(&format!("Linux kernel {} LTS", series(&kernel))), "{figure}: the kernel's line");
+        }
+    }
+
     /// The compatibility page says what the tree builds. Every kernel driver
     /// a row of `docs/VALIDATION-STATUS.md` names is, for each architecture
     /// whose cell is not a dash, a line of a fragment that architecture
