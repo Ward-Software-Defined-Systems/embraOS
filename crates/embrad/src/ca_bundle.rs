@@ -23,6 +23,7 @@
 //! break TLS to github.com and every other public host. If the base bundle
 //! cannot be read, the feature aborts and no env is exported.
 
+use embra_common::certificates::{self, OfFile};
 use tracing::{debug, info, warn};
 
 /// Stock bundle baked into the rootfs by Buildroot's ca-certificates package.
@@ -47,43 +48,14 @@ const CA_MERGED_BUNDLE: &str = "/embra/ephemeral/ca-bundle.crt";
 /// semantics).
 const CA_DIR_ENV: &str = "EMBRA_CA_DIR";
 
-/// Per-file size cap. A root CA PEM is ~2 KB; this rejects accidental junk
-/// (a dropped tarball, a log file) without being fussy about chains.
-const MAX_CA_FILE_SIZE: u64 = 256 * 1024;
-
-const PEM_BEGIN: &str = "-----BEGIN CERTIFICATE-----";
-const PEM_END: &str = "-----END CERTIFICATE-----";
-
-/// Count well-formed BEGIN/END CERTIFICATE pairs. This is deliberately not
-/// an ASN.1 parse — git/OpenSSL do the real validation; we only filter files
-/// that plainly aren't PEM certificate material.
-fn pem_cert_count(content: &str) -> usize {
-    let mut count = 0;
-    let mut rest = content;
-    while let Some(begin) = rest.find(PEM_BEGIN) {
-        let after_begin = &rest[begin + PEM_BEGIN.len()..];
-        match after_begin.find(PEM_END) {
-            Some(end) => {
-                count += 1;
-                rest = &after_begin[end + PEM_END.len()..];
-            }
-            None => break,
-        }
+/// What one drop-in file gives the bundle, or why it gives nothing.
+fn ca_file(path: &std::path::Path) -> Result<OfFile, String> {
+    let found = certificates::of_drop_in(path).map_err(|e| format!("it could not be read: {e}"))?;
+    if found.whole.is_empty() {
+        let key = if found.key { "; it holds a private key, which this machine does not need: /ca remove takes the file away" } else { "" };
+        return Err(format!("{}{key}", found.fault().unwrap_or_default()));
     }
-    count
-}
-
-/// Accept/reject decision for one candidate drop-in file, separated from the
-/// filesystem walk so it is unit-testable. Returns a rejection reason.
-fn check_ca_file(size: u64, content: &str) -> Result<usize, String> {
-    if size > MAX_CA_FILE_SIZE {
-        return Err(format!("{} bytes exceeds the {} byte cap", size, MAX_CA_FILE_SIZE));
-    }
-    let certs = pem_cert_count(content);
-    if certs == 0 {
-        return Err("no BEGIN/END CERTIFICATE pair found".to_string());
-    }
-    Ok(certs)
+    Ok(found)
 }
 
 /// Merge the stock bundle with operator certs. Extras must be pre-sorted by
@@ -103,9 +75,12 @@ fn merge_bundle(base: &str, extras: &[(String, String)]) -> String {
     out
 }
 
-/// Collect valid operator certs from `dir`, sorted by filename. Invalid
-/// files are warned about and skipped — a bad drop-in must never poison the
-/// bundle or block boot.
+/// Collect valid operator certs from `dir`, sorted by filename: of each
+/// file its certificates, each written anew, and nothing beside them
+/// ([`certificates::of_drop_in`], the brain's reader too). The bundle is read by
+/// every program of the OS, and a file can hold a key beside its certificate.
+/// Invalid files are warned about and skipped — a bad drop-in must never
+/// poison the bundle or block boot.
 fn collect_operator_certs(dir: &std::path::Path) -> Vec<(String, String)> {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
@@ -122,16 +97,16 @@ fn collect_operator_certs(dir: &std::path::Path) -> Vec<(String, String)> {
         if !path.is_file() || !is_cert_ext {
             continue;
         }
-        let size = entry.metadata().map(|m| m.len()).unwrap_or(u64::MAX);
-        let content = if size <= MAX_CA_FILE_SIZE {
-            std::fs::read_to_string(&path).unwrap_or_default()
-        } else {
-            String::new()
-        };
-        match check_ca_file(size, &content) {
-            Ok(n) => {
-                debug!("Operator CA file accepted: {} ({} cert(s))", name, n);
-                certs.push((name, content));
+        match ca_file(&path) {
+            Ok(found) => {
+                debug!("Operator CA file accepted: {} ({} cert(s))", name, found.whole.len());
+                if found.key {
+                    warn!("Operator CA file {}: a private key beside the certificate, which this machine does not need; the certificate alone is used", name);
+                }
+                if let Some(fault) = found.fault() {
+                    warn!("Operator CA file {}: {}", name, fault);
+                }
+                certs.push((name, found.whole.iter().map(|der| certificates::written(der)).collect()));
             }
             Err(reason) => {
                 warn!("Operator CA file skipped: {}: {}", name, reason);
@@ -217,7 +192,7 @@ pub fn setup_operator_ca_trust() {
         std::env::set_var("GIT_SSL_CAINFO", CA_MERGED_BUNDLE);
         std::env::set_var("SSL_CERT_FILE", CA_MERGED_BUNDLE);
     }
-    let total_certs: usize = extras.iter().map(|(_, c)| pem_cert_count(c)).sum();
+    let total_certs: usize = extras.iter().map(|(_, c)| c.matches("-----BEGIN CERTIFICATE-----").count()).sum();
     let names: Vec<&str> = extras.iter().map(|(n, _)| n.as_str()).collect();
     info!(
         "Operator CA trust: merged {} cert(s) from {} file(s) [{}] into {}; \
@@ -233,8 +208,14 @@ pub fn setup_operator_ca_trust() {
 mod tests {
     use super::*;
 
-    const CERT_A: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
-    const CERT_B: &str = "-----BEGIN CERTIFICATE-----\nBBBB\n-----END CERTIFICATE-----";
+    // The frame of a certificate and nothing of one, for what reads no more than that.
+    const CERT_A: &str = "-----BEGIN CERTIFICATE-----\nMAEF\n-----END CERTIFICATE-----\n";
+    const CERT_B: &str = "-----BEGIN CERTIFICATE-----\nMAEG\n-----END CERTIFICATE-----";
+
+    /// An authority of the test's own, its certificate as the bundle has one.
+    fn authority() -> String {
+        embra_common::tls::test_support::TestCa::new().pem.replace("\r\n", "\n")
+    }
 
     /// The INVARIANT at the decision: no base, an empty base or no extras
     /// export nothing; a real base with extras exports a superset that
@@ -252,19 +233,22 @@ mod tests {
     }
 
     #[test]
-    fn pem_cert_count_counts_pairs() {
-        assert_eq!(pem_cert_count(CERT_A), 1);
-        assert_eq!(pem_cert_count(&format!("{}{}", CERT_A, CERT_B)), 2);
-        assert_eq!(pem_cert_count("-----BEGIN CERTIFICATE-----\nAAAA\n"), 0);
-        assert_eq!(pem_cert_count(""), 0);
-        assert_eq!(pem_cert_count("not a certificate"), 0);
-    }
-
-    #[test]
-    fn check_ca_file_rejects_oversize_and_garbage() {
-        assert!(check_ca_file(MAX_CA_FILE_SIZE + 1, CERT_A).is_err());
-        assert!(check_ca_file(10, "garbage").is_err());
-        assert_eq!(check_ca_file(CERT_A.len() as u64, CERT_A), Ok(1));
+    fn a_file_that_is_too_large_or_holds_no_certificate_gives_nothing_and_says_why() {
+        let path = std::env::temp_dir().join(format!("embrad-ca-file-{}.pem", std::process::id()));
+        let of = |file: &str| {
+            std::fs::write(&path, file).unwrap();
+            ca_file(&path)
+        };
+        let ours = authority();
+        assert_eq!(of(&ours).unwrap().whole.len(), 1);
+        let larger = format!("{ours}{}", "#".repeat(usize::try_from(certificates::LARGEST_FILE).unwrap()));
+        assert!(of(&larger).unwrap_err().starts_with("it is larger than 1024 KiB"));
+        assert!(of("garbage").unwrap_err().starts_with("it holds no certificate in PEM"));
+        assert!(of(CERT_A).unwrap_err().starts_with("it holds no whole certificate"));
+        let key = format!("-----BEGIN {0} KEY-----\nMAEF\n-----END {0} KEY-----\n", "PRIVATE");
+        assert!(of(&key).unwrap_err().ends_with("; it holds a private key, which this machine does not need: /ca remove takes the file away"));
+        std::fs::remove_file(&path).unwrap();
+        assert!(ca_file(&path).unwrap_err().starts_with("it could not be read: "));
     }
 
     #[test]
@@ -297,14 +281,37 @@ mod tests {
     fn collect_operator_certs_skips_invalid_keeps_valid_sorted() {
         let dir = std::env::temp_dir().join(format!("embrad-ca-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("b-valid.pem"), CERT_B).unwrap();
-        std::fs::write(dir.join("a-valid.crt"), CERT_A).unwrap();
+        let (a, b) = (authority(), authority());
+        std::fs::write(dir.join("b-valid.pem"), b.trim_end()).unwrap();
+        std::fs::write(dir.join("a-valid.crt"), &a).unwrap();
         std::fs::write(dir.join("garbage.pem"), "not a cert").unwrap();
-        std::fs::write(dir.join("ignored.txt"), CERT_A).unwrap();
+        std::fs::write(dir.join("d-frame.pem"), CERT_A).unwrap();
+        // One block git cannot read costs it the whole bundle: the good one beside it is taken alone. A comment in another
+        // encoding is no text to Rust.
+        std::fs::write(dir.join("c-half.pem"), [b"# caf\xe9\n", b.as_bytes(), CERT_A.as_bytes(), b"-----BEGIN CERTIFICATE-----\nMAEF\n"].concat()).unwrap();
+        std::fs::write(dir.join("ignored.txt"), &a).unwrap();
         let certs = collect_operator_certs(&dir);
         std::fs::remove_dir_all(&dir).ok();
         let names: Vec<&str> = certs.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names, vec!["a-valid.crt", "b-valid.pem"]);
+        assert_eq!(names, vec!["a-valid.crt", "b-valid.pem", "c-half.pem"]);
+        assert_eq!([&certs[0].1, &certs[1].1, &certs[2].1], [&a, &b, &b]);
+    }
+
+    /// A file that carries a key, or anything else, beside its certificate
+    /// gives the bundle its certificates and nothing more: every local
+    /// reader can open the bundle.
+    #[test]
+    fn a_file_with_a_key_beside_its_certificate_gives_the_bundle_the_certificate_alone() {
+        let key = format!("-----BEGIN {0} KEY-----\nSECRET\n-----END {0} KEY-----\n", "PRIVATE");
+        let (a, b) = (authority(), authority());
+        let dir = std::env::temp_dir().join(format!("embrad-ca-key-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a-both.pem"), format!("Bag Attributes\n{key}{a}between\n{b}\n")).unwrap();
+        std::fs::write(dir.join("b-key.pem"), &key).unwrap();
+        let certs = collect_operator_certs(&dir);
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(merge_bundle("BASE\n", &certs), format!("BASE\n{a}{b}"));
+        assert_eq!(certs.len(), 1, "a key alone is no certificate file");
     }
 
     #[test]
@@ -332,13 +339,14 @@ mod tests {
     fn the_image_s_certificates_are_merged_before_the_operator_s() {
         let root = std::env::temp_dir().join(format!("embrad-ca-sources-{}", std::process::id()));
         let (image, state) = (root.join("image"), root.join("state"));
+        let (a, b) = (authority(), authority());
         std::fs::create_dir_all(&image).unwrap();
         std::fs::create_dir_all(&state).unwrap();
-        std::fs::write(image.join("z-build.pem"), CERT_A).unwrap();
-        std::fs::write(image.join("shared.crt"), CERT_A).unwrap();
+        std::fs::write(image.join("z-build.pem"), &a).unwrap();
+        std::fs::write(image.join("shared.crt"), &a).unwrap();
         std::fs::write(image.join("garbage.pem"), "not a cert").unwrap();
-        std::fs::write(state.join("a-operator.pem"), CERT_B).unwrap();
-        std::fs::write(state.join("shared.crt"), CERT_B).unwrap();
+        std::fs::write(state.join("a-operator.pem"), &b).unwrap();
+        std::fs::write(state.join("shared.crt"), &b).unwrap();
         let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
         let sources = vec![("image", s(&image)), ("state", s(&state))];
         let found = collect_from(&sources);
@@ -346,9 +354,9 @@ mod tests {
         assert_eq!(names, vec!["image/shared.crt", "image/z-build.pem", "state/a-operator.pem", "state/shared.crt"]);
         let merged = plan_bundle(Some("ROOTS\n"), &found).expect("a bundle");
         assert!(merged.starts_with("ROOTS\n"), "the stock roots first: {merged}");
-        assert_eq!(merged.matches(CERT_A.trim()).count(), 2, "both of the image's files");
-        assert_eq!(merged.matches(CERT_B.trim()).count(), 2, "both of the operator's");
-        assert!(merged.find(CERT_A.trim()).unwrap() < merged.find(CERT_B.trim()).unwrap(), "the image's before the operator's");
+        assert_eq!(merged.matches(a.trim()).count(), 2, "both of the image's files");
+        assert_eq!(merged.matches(b.trim()).count(), 2, "both of the operator's");
+        assert!(merged.find(a.trim()).unwrap() < merged.find(b.trim()).unwrap(), "the image's before the operator's");
 
         let only_image = collect_from(&[("image", s(&image)), ("state", s(&root.join("absent")))]);
         assert_eq!(only_image.len(), 2, "an install with nothing on STATE trusts the image's alone");

@@ -11,6 +11,8 @@ tonic = { workspace = true }
 tonic-prost = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# A certificate's text (`certificates.rs`). In the lock already.
+base64 = "0.22"
 # TLS between the OS's services (`tls.rs`): every one of these is in the
 # lock already, so it gains edges and no package.
 tokio = { workspace = true }

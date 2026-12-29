@@ -1545,6 +1545,7 @@ dependencies = [
 name = "embra-common"
 version = "0.38.0-phase2"
 dependencies = [
+ "base64 0.22.1",
  "hyper",
  "hyper-util",
  "libc",

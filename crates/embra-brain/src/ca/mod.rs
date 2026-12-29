@@ -185,8 +185,11 @@ struct CaFile {
     origin: Origin,
     name: String,
     entries: Vec<Entry>,
-    /// Why the file gives no certificates, when it gives none.
-    problem: Option<&'static str>,
+    /// Why the file gives no certificate, or what of it was left out.
+    problem: Option<String>,
+    /// It holds a private key: a seeded folder brought it. The file tools
+    /// do not read such a file (`tools::jail`).
+    key: bool,
 }
 
 impl CaFile {
@@ -251,13 +254,14 @@ impl CaEnv<'_> {
                 .collect();
             names.sort();
             for name in names {
-                let (entries, problem) = match std::fs::read(dir.join(&name)).map(|bytes| cert::file_certificates(&bytes)) {
-                    Ok(Ok(ders)) if ders.is_empty() => (Vec::new(), Some("it holds no certificate")),
-                    Ok(Ok(ders)) => (ders.into_iter().map(Entry::of).collect(), None),
-                    Ok(Err(fault)) => (Vec::new(), Some(fault)),
-                    Err(_) => (Vec::new(), Some("it could not be read")),
+                let (entries, problem, key) = match cert::of_drop_in(&dir.join(&name)) {
+                    Ok(found) => {
+                        let fault = found.fault();
+                        (found.whole.into_iter().map(Entry::of).collect(), fault, found.key)
+                    }
+                    Err(_) => (Vec::new(), Some("it could not be read".to_string()), false),
                 };
-                files.push(CaFile { origin, name, entries, problem });
+                files.push(CaFile { origin, name, entries, problem, key });
             }
         }
         files
@@ -274,9 +278,7 @@ impl CaEnv<'_> {
     /// The certificates of the bundle git and the OS updater read this boot.
     fn boot_bundle_holds(&self) -> HashSet<Fingerprint> {
         std::fs::read(&self.boot_bundle)
-            .ok()
-            .and_then(|bytes| cert::file_certificates(&bytes).ok())
-            .map(|ders| ders.iter().map(|der| Fingerprint::of(der)).collect())
+            .map(|bytes| cert::of_file(&bytes).whole.iter().map(|der| Fingerprint::of(der)).collect())
             .unwrap_or_default()
     }
 
@@ -299,8 +301,12 @@ impl CaEnv<'_> {
                 Origin::State => "on this machine's STATE",
             };
             out.push(format!("{} ({whose})", file.shown()));
-            if let Some(problem) = file.problem {
+            if let Some(problem) = &file.problem {
                 out.push(format!("  not read: {problem}"));
+            }
+            if file.key {
+                let with_it = if file.entries.is_empty() { "" } else { ", its certificate with it: import the certificate alone again" };
+                out.push(format!("  key      it holds a private key, which this machine does not need: /ca remove {} takes the file away{with_it}", file.name));
             }
             for entry in &file.entries {
                 out.extend(entry.described(now));
@@ -407,8 +413,7 @@ impl CaEnv<'_> {
             });
         }
         let held: Vec<(Fingerprint, String)> = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| cert::file_certificates(&bytes).ok())
+            .map(|bytes| cert::of_file(&bytes).whole)
             .unwrap_or_default()
             .into_iter()
             .map(Entry::of)
@@ -897,7 +902,7 @@ mod tests {
         assert_eq!(text.matches("-----BEGIN ").count(), 1, "the build refuses another block");
         assert!(!text.contains("PRIVATE KEY"), "and a key");
         assert_eq!(reqwest::Certificate::from_pem_bundle(text.as_bytes()).unwrap().len(), 1, "the brain's loader");
-        assert_eq!(cert::file_certificates(text.as_bytes()).unwrap(), vec![minted.ca_der.clone()]);
+        assert_eq!(cert::of_file(text.as_bytes()).whole, vec![minted.ca_der.clone()], "embrad's reader is this one");
 
         // A subject with nothing to name a file by.
         let nameless = Entry { der: Vec::new(), fingerprint, info: None, refused: None };
@@ -965,6 +970,9 @@ mod tests {
         std::fs::write(scratch.root.join("image/build.crt"), &build.ca_pem).unwrap();
         std::fs::write(scratch.root.join("state/broken.pem"), "-----BEGIN CERTIFICATE-----\nAAAA\n").unwrap();
         std::fs::write(scratch.root.join("state/ignored.txt"), &gateway.ca_pem).unwrap();
+        // One that is whole beside one that was cut: git trusts the first, and so it is listed.
+        let half = mint("Half CA");
+        std::fs::write(scratch.root.join("state/half.pem"), format!("{}-----BEGIN CERTIFICATE-----\nAAAA\n", half.ca_pem)).unwrap();
         // The bundle of this boot: the image's certificate was there at boot.
         std::fs::write(scratch.root.join("ca-bundle.crt"), &build.ca_pem).unwrap();
         scratch.store.reload(&env.dirs());
@@ -977,7 +985,9 @@ mod tests {
         let image_at = listing.find("image/build.crt (came with the image, read-only)").expect(&listing);
         let state_at = listing.find(&format!("state/{gateway_file} (on this machine's STATE)")).expect(&listing);
         assert!(image_at < state_at, "the image's first: {listing}");
-        assert!(listing.contains("state/broken.pem (on this machine's STATE)\n  not read: a block has no END line"), "{listing}");
+        assert!(listing.contains("state/broken.pem (on this machine's STATE)\n  not read: it holds no whole certificate; what is read is a line"), "{listing}");
+        assert!(listing.contains("state/half.pem (on this machine's STATE)\n  not read: 1 more block(s) of it are named a certificate and are left out"), "{listing}");
+        assert!(listing.contains(&format!("  SHA-256  {}\n  trusted  the brain: now;", Fingerprint::of(&half.ca_der).shown())), "{listing}");
         assert!(!listing.contains("ignored.txt"), "{listing}");
         assert!(
             listing.contains(&format!("  SHA-256  {}\n  trusted  the brain: now; git and the OS updater: this boot", Fingerprint::of(&build.ca_der).shown())),
@@ -988,6 +998,25 @@ mod tests {
             "{listing}"
         );
         assert!(listing.contains("  subject  CN=Gateway CA\n  issuer   (itself)\n  valid    "), "{listing}");
+    }
+
+    /// A private key that came into STATE's folder with a seeded directory
+    /// is named, with the line that takes the file away.
+    #[tokio::test]
+    async fn a_private_key_in_states_folder_is_named_with_the_way_to_take_it_away() {
+        let scratch = Scratch::new("key");
+        let env = scratch.env();
+        let ca = mint("Workshop CA");
+        let key = format!("-----BEGIN {0} KEY-----\nAAAA\n-----END {0} KEY-----\n", "PRIVATE");
+        std::fs::write(scratch.root.join("state/rootCA-key.pem"), &key).unwrap();
+        std::fs::write(scratch.root.join("state/rootCA.pem"), &ca.ca_pem).unwrap();
+        let listing = answer("", &env).await.text;
+        assert!(listing.contains("\n  key      it holds a private key, which this machine does not need: /ca remove rootCA-key.pem takes the file away"), "{listing}");
+        assert_eq!(listing.matches("private key").count(), 1, "the certificate alone is not marked: {listing}");
+        let removed = answer("remove rootCA-key.pem", &env).await;
+        assert!(!removed.refused, "{}", removed.text);
+        assert_eq!(scratch.state_files(), ["rootCA.pem"]);
+        assert!(!answer("", &env).await.text.contains("private key"));
     }
 
     /// A certificate that is no certificate authority is imported and said

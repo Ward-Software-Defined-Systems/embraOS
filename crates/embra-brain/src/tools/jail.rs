@@ -361,17 +361,21 @@ fn is_the_swarm_services_log(path: &Path) -> bool {
 
 /// The operator's STATE partition.
 const STATE_ROOT: &str = "/embra/state";
+/// STATE's folder of certificate authorities, readable but for a private
+/// key ([`state_refusal`]).
+const STATE_CA_DIR: &str = "ca-certificates";
 /// The operator's drop-in directories under STATE, readable: the CA
 /// certificates, the seed packs, the importable identities, the models.
 const STATE_READABLE_DIRS: &[&str] =
-    &["ca-certificates", "seed-knowledge", "imported-intelligence", "models"];
+    &[STATE_CA_DIR, "seed-knowledge", "imported-intelligence", "models"];
 /// The plain STATE files that hold no secret, readable. `halt_reason` is
 /// read through the intelligence: the OS has no shell.
 const STATE_READABLE_FILES: &[&str] = &["halt_reason", "timezone", "api_provider", "guardian_declined"];
 
 /// The places the model's readers do not reach, by canonical path: the
 /// process tables (a service's command line and environment carry keys),
-/// STATE except the operator's drop-ins and four plain files, the
+/// STATE except the operator's drop-ins (a private key among the
+/// certificates is refused by what it holds) and four plain files, the
 /// database's own files, the backups on DATA (each a copy of STATE), the
 /// swarm service's files on DATA and its log on the tmpfs (what other
 /// instances wrote, raw), the
@@ -441,20 +445,46 @@ pub(crate) fn read_denied(canonical: &Path) -> Option<&'static str> {
     if embra_boot::web_token::left_by_the_display_console(canonical) {
         return Some("the display console's own files (its log and its profile carry the web console's access token)");
     }
-    if let Ok(rest) = canonical.strip_prefix(STATE_ROOT) {
-        let mut parts = rest.components();
-        let first = parts.next().map(|c| c.as_os_str().to_string_lossy().into_owned());
-        let readable = match first.as_deref() {
-            None => false,
-            Some(name) if STATE_READABLE_DIRS.contains(&name) => true,
-            Some(name) if STATE_READABLE_FILES.contains(&name) => parts.next().is_none(),
-            Some(_) => false,
-        };
-        if !readable {
-            return Some("the operator's STATE partition");
-        }
+    state_refusal(Path::new(STATE_ROOT), canonical)
+}
+
+/// The read rule on STATE: its drop-in directories and four plain files,
+/// and of the certificate folder what is no private key. A folder of
+/// certificates that was seeded from the directory its authority was made
+/// in can hold the authority's key, which nothing on the machine uses.
+fn state_refusal(state: &Path, canonical: &Path) -> Option<&'static str> {
+    let rest = canonical.strip_prefix(state).ok()?;
+    let mut parts = rest.components();
+    let first = parts.next().map(|c| c.as_os_str().to_string_lossy().into_owned());
+    match first.as_deref() {
+        Some(STATE_CA_DIR) if holds_a_private_key(canonical) => Some("a private key in the folder of certificate authorities"),
+        Some(name) if STATE_READABLE_DIRS.contains(&name) => None,
+        Some(name) if STATE_READABLE_FILES.contains(&name) && parts.next().is_none() => None,
+        _ => Some("the operator's STATE partition"),
     }
-    None
+}
+
+/// How much of a file [`holds_a_private_key`] looks at in one go.
+const KEY_LOOK_BYTES: usize = 64 * 1024;
+
+/// Whether a file carries a PEM private key of any kind, wherever in it.
+fn holds_a_private_key(path: &Path) -> bool {
+    use std::io::Read;
+    const LABEL: &[u8] = b"PRIVATE KEY-----";
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let (mut seen, mut buf) = (Vec::new(), vec![0u8; KEY_LOOK_BYTES]);
+    while let Ok(read @ 1..) = file.read(&mut buf) {
+        seen.extend_from_slice(&buf[..read]);
+        if seen.windows(LABEL.len()).any(|w| w == LABEL) {
+            return true;
+        }
+        // The label may lie across two reads.
+        seen.drain(..seen.len().saturating_sub(LABEL.len() - 1));
+    }
+    false
 }
 
 // `pub(crate)`: every writer's canonical check (`jail::real`) and
@@ -722,6 +752,45 @@ pub(crate) async fn jailed_remove_path(root: &str, raw: &str) -> Result<PathBuf,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// STATE's folder of certificate authorities is open to the readers for
+    /// what it is meant to hold. A file there with a private key in it, as a
+    /// seeded folder brought one, is refused as the rest of STATE is.
+    #[test]
+    fn a_private_key_in_the_folder_of_certificate_authorities_is_not_read() {
+        let state = std::env::temp_dir().join(format!("brain-jail-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        for dir in ["ca-certificates/deeper", "seed-knowledge"] {
+            std::fs::create_dir_all(state.join(dir)).unwrap();
+        }
+        let certificate = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        let key = format!("-----BEGIN RSA {0} KEY-----\nAAAA\n-----END RSA {0} KEY-----\n", "PRIVATE");
+        let write = |name: &str, text: String| std::fs::write(state.join(name), text).unwrap();
+        write("ca-certificates/rootCA.pem", certificate.into());
+        write("ca-certificates/rootCA-key.pem", key.clone());
+        write("ca-certificates/both.pem", format!("{certificate}{key}"));
+        write("ca-certificates/deeper/key", key.clone());
+        // The label across the border of two reads, and nowhere else.
+        write("ca-certificates/late.pem", format!("{}-----BEGIN RSA {} KEY-----\nAAAA\n", "x".repeat(KEY_LOOK_BYTES - 20), "PRIVATE"));
+        write("seed-knowledge/about-keys.knowledge.json", key.clone());
+        write("api_key", key);
+        let refused = |name: &str| state_refusal(&state, &state.join(name));
+        let with_a_key = Some("a private key in the folder of certificate authorities");
+        for (name, says) in [
+            ("ca-certificates", None),
+            ("ca-certificates/rootCA.pem", None),
+            ("ca-certificates/nothing-there.pem", None),
+            ("ca-certificates/rootCA-key.pem", with_a_key),
+            ("ca-certificates/both.pem", with_a_key),
+            ("ca-certificates/deeper/key", with_a_key),
+            ("ca-certificates/late.pem", with_a_key),
+            ("seed-knowledge/about-keys.knowledge.json", None),
+            ("api_key", Some("the operator's STATE partition")),
+        ] {
+            assert_eq!(refused(name), says, "{name}");
+        }
+        std::fs::remove_dir_all(&state).unwrap();
+    }
 
     /// Any `.git` component is fenced; `.gitignore` and a repository's own
     /// path are not.

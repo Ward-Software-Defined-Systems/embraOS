@@ -53,7 +53,9 @@ Options:
   --soul-hash <hash>      Write <hash> to STATE/soul.sha256
   --import-dir <dir>      Copy *.graph.json into STATE/imported-intelligence/
   --seed-dir <dir>        Copy *.knowledge.json into STATE/seed-knowledge/
-  --ca-dir <dir>          Copy *.pem / *.crt into STATE/ca-certificates/
+  --ca-dir <dir>          Copy *.pem / *.crt into STATE/ca-certificates/ (certificates alone:
+                          a file that holds a private key is refused; at most 1 MiB a
+                          file, its name letters, digits, dots, dashes and underscores)
   --update-key <pem>      Copy an Ed25519 public key (SubjectPublicKeyInfo PEM) to STATE/update-signing.pub:
                           the operator's own release signing key, trusted beside the image's
   --wipe <targets>        Reformat before seeding: state | data | state,data | all
@@ -273,16 +275,17 @@ MAP="  --image
       ${IMG_ABS}
    →  ${IMG_CPATH}${IMG_NOTE}"
 
+# What is to be copied is looked at here as the inner script looks at it
+# (lib/seed-inputs.sh), so a wrong file is named by its host path and no
+# container starts for it.
+# shellcheck source=lib/seed-inputs.sh
+source "$SCRIPT_DIR/lib/seed-inputs.sh"
+seed_inputs_check "$PHASE0_DATA" "$IMPORT_DIR" "$SEED_DIR" "$CA_DIR" "$UPDATE_KEY" "$(command -v openssl || true)"
+
 add_dir --phase0-data "$PHASE0_DATA" phase0
 add_dir --import-dir  "$IMPORT_DIR"  import
 add_dir --seed-dir    "$SEED_DIR"    seed
 add_dir --ca-dir      "$CA_DIR"      ca
-# The release signing key: one PEM file. Checked here as the inner script
-# checks it, so a wrong file is named by its host path and no container
-# starts for it.
-if [ -n "$UPDATE_KEY" ] && [ -f "$UPDATE_KEY" ] && ! grep -q 'BEGIN PUBLIC KEY' "$UPDATE_KEY"; then
-    die "--update-key: not a PEM public key: $UPDATE_KEY"
-fi
 add_file --update-key "$UPDATE_KEY" update-key.pem
 
 # A literal, not a path — no translation.

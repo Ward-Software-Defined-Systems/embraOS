@@ -3,6 +3,7 @@
 //! All inter-service communication uses types generated from the proto/ definitions.
 
 pub mod args;
+pub mod certificates;
 pub mod open_port;
 pub mod tls;
 

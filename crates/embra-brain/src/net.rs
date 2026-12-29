@@ -225,10 +225,9 @@ pub(crate) fn roots() -> Arc<Roots> {
 }
 
 /// The certificates of the `*.pem` and `*.crt` files in `dir`. A missing
-/// directory is no drop-in. A file that does not parse, and a certificate
-/// the root store refuses (PEM framing around something that is not a
-/// certificate), are skipped with a warning and never fail a client's
-/// build: `builder()` feeds every client of the brain, and a trust anchor
+/// directory is no drop-in. A block that is no whole certificate, and a
+/// certificate the root store refuses, are skipped with a warning and never
+/// fail a client's build: `builder()` feeds every client of the brain, and a trust anchor
 /// that is truly missing shows as the TLS error of the request itself.
 fn loaded_roots_in(dir: &Path) -> Vec<(reqwest::Certificate, Vec<u8>)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -244,20 +243,15 @@ fn loaded_roots_in(dir: &Path) -> Vec<(reqwest::Certificate, Vec<u8>)> {
         if !path.is_file() || !is_cert_ext {
             continue;
         }
-        let Ok(bytes) = std::fs::read(&path) else { continue };
-        // The parser `reqwest::Certificate::from_pem_bundle` runs, called
-        // here so that each certificate's bytes are in hand for its
-        // fingerprint.
-        let ders = match crate::ca::cert::file_certificates(&bytes) {
-            Ok(ders) => ders,
-            Err(fault) => {
-                tracing::warn!("operator CA file skipped: {}: {fault}", path.display());
-                continue;
-            }
-        };
-        for der in ders {
-            // The split checks the PEM framing; the root store checks the
-            // certificate when a client is built. `as_root` builds a
+        // The reader embrad has too, so that git trusts what the brain does;
+        // each certificate's bytes are in hand for its fingerprint.
+        let Ok(found) = crate::ca::cert::of_drop_in(&path) else { continue };
+        if let Some(fault) = found.fault() {
+            tracing::warn!("operator CA file {}: {fault}", path.display());
+        }
+        for der in found.whole {
+            // The reader asks the root store's parser, and the root store is
+            // asked again when a client is built. `as_root` builds a
             // throwaway client to find that out here, so no
             // `build().expect(..)` of the brain is reachable through a bad
             // drop-in.
@@ -1133,7 +1127,7 @@ mod tests {
     /// and the updater read (`crates/embrad/src/ca_bundle.rs`), and the
     /// clients built here trust it. A drift would leave a baked certificate
     /// that one of them never reads; the same holds for STATE's directory
-    /// and for the size above which embrad skips a file, which the build
+    /// and for the size above which neither reads a file, which the build
     /// refuses to bake.
     #[test]
     fn the_image_s_ca_directory_is_the_one_the_build_bakes_and_embrad_merges() {
@@ -1157,12 +1151,9 @@ mod tests {
             embrad.contains(&format!("const CA_DROPIN_DIR: &str = \"{OPERATOR_CA_DIR}\";")),
             "embrad merges another STATE directory than {OPERATOR_CA_DIR}"
         );
-        assert!(
-            embrad.contains("const MAX_CA_FILE_SIZE: u64 = 256 * 1024;"),
-            "embrad's per-file cap moved: the build's IMPORTED_CAS_MAX_BYTES follows it"
-        );
-        assert_eq!(shell_value("IMPORTED_CAS_MAX_BYTES"), (256 * 1024).to_string());
-        assert_eq!(crate::ca::cert::MAX_SOURCE_BYTES, 256 * 1024, "the /ca command takes what embrad would merge");
+        let largest = embra_common::certificates::LARGEST_FILE;
+        assert_eq!(shell_value("IMPORTED_CAS_MAX_BYTES"), largest.to_string(), "what is baked is what is read");
+        assert!(crate::ca::cert::MAX_SOURCE_BYTES as u64 <= largest, "the /ca command writes what is read");
         assert!(
             embrad.contains(&format!("const CA_MERGED_BUNDLE: &str = \"{}\";", crate::ca::BOOT_BUNDLE)),
             "embrad writes its bundle elsewhere than {}: /ca list reads it there",
@@ -1400,37 +1391,39 @@ mod tests {
         }
     }
 
-    /// The trust loader splits a file with the parser `reqwest` runs for a
-    /// bundle, called by hand since the `/ca` command so that a
-    /// certificate's bytes are there for its fingerprint. On every kind of
-    /// file a directory has held, the two give the same number of
-    /// certificates, and refuse the same files.
+    /// The trust loader reads a file by the reader embrad has too, and
+    /// `reqwest` has one of its own for a bundle. Where every block is a
+    /// whole certificate the two take the same ones; where one is not,
+    /// `reqwest` refuses the file or takes the damaged block, and the loader
+    /// takes what is whole.
     #[test]
-    fn the_loader_splits_a_file_as_reqwest_does() {
+    fn the_loader_takes_the_whole_certificates_of_a_file_as_reqwest_does() {
         let (ca_pem, _, _) = mint_ca_and_leaf();
         let (other_pem, _, _) = mint_ca_and_leaf();
-        let files: Vec<(&str, String)> = vec![
-            ("one certificate", ca_pem.clone()),
-            ("two certificates", format!("{ca_pem}{other_pem}")),
-            ("text around the blocks", format!("# ours\n{ca_pem}\nand theirs\n{other_pem}trailing")),
-            ("CRLF line ends", ca_pem.replace('\n', "\r\n")),
-            ("no final line end", ca_pem.trim_end().to_string()),
-            ("not PEM", "not a certificate".to_string()),
-            ("empty", String::new()),
-            ("a block of another kind", format!("-----BEGIN X509 CRL-----\nAAAA\n-----END X509 CRL-----\n{ca_pem}")),
-            ("a key beside the certificate", format!("{ca_pem}-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n")),
-            ("a block without its end", "-----BEGIN CERTIFICATE-----\nAAAA\n".to_string()),
-            ("a block that is not base64", "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n".to_string()),
-            ("framing around what is no certificate", "-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydGlmaWNhdGU=\n-----END CERTIFICATE-----\n".to_string()),
+        let files: Vec<(&str, String, usize)> = vec![
+            ("one certificate", ca_pem.clone(), 1),
+            ("two certificates", format!("{ca_pem}{other_pem}"), 2),
+            ("text around the blocks", format!("# ours\n{ca_pem}\nand theirs\n{other_pem}trailing"), 2),
+            ("CRLF line ends", ca_pem.replace('\n', "\r\n"), 1),
+            ("no final line end", ca_pem.trim_end().to_string(), 1),
+            ("not PEM", "not a certificate".to_string(), 0),
+            ("empty", String::new(), 0),
+            ("a block of another kind", format!("-----BEGIN X509 CRL-----\nAAAA\n-----END X509 CRL-----\n{ca_pem}"), 1),
+            ("a key beside the certificate", format!("{ca_pem}-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"), 1),
         ];
-        let mut refused = 0;
-        for (what, file) in files {
+        for (what, file, whole) in &files {
             let reqwest_says = reqwest::Certificate::from_pem_bundle(file.as_bytes()).map(|certs| certs.len()).ok();
-            let ours = crate::ca::cert::file_certificates(file.as_bytes()).map(|ders| ders.len()).ok();
-            assert_eq!(ours, reqwest_says, "{what}");
-            refused += usize::from(ours.is_none());
+            let ours = crate::ca::cert::of_file(file.as_bytes());
+            assert_eq!((ours.whole.len(), ours.passed_over, reqwest_says), (*whole, 0, Some(*whole)), "{what}");
         }
-        assert!(refused >= 2, "the two malformed files are refused by both");
+        for (what, block) in [
+            ("a block without its end", "-----BEGIN CERTIFICATE-----\nAAAA\n"),
+            ("a block that is not base64", "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n"),
+            ("framing around what is no certificate", "-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydGlmaWNhdGU=\n-----END CERTIFICATE-----\n"),
+        ] {
+            let ours = crate::ca::cert::of_file(format!("{ca_pem}{block}").as_bytes());
+            assert_eq!((ours.whole.len(), ours.passed_over), (1, 1), "{what}, behind a whole one");
+        }
     }
 
     /// Every client the brain builds names the OS to the host it asks: the

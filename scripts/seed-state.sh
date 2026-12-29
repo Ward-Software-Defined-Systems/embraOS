@@ -19,7 +19,8 @@
 # ignored at boot (the image's copy loads; the boot journal names the copy).
 #
 # --ca-dir copies *.pem / *.crt root CA certificates into STATE's
-# ca-certificates/ directory; embrad merges them with the stock CA bundle
+# ca-certificates/ directory (certificates alone: a private key among them
+# is refused, scripts/lib/seed-inputs.sh); embrad merges them with the stock CA bundle
 # at boot and exports GIT_SSL_CAINFO/SSL_CERT_FILE so the git tools trust
 # self-hosted git servers (e.g. GitLab behind an mkcert CA). The brain's
 # HTTP clients read the same directory themselves, once per boot: the
@@ -70,7 +71,9 @@ Options:
   --import-dir <dir>      Copy *.graph.json into STATE/imported-intelligence/
   --seed-dir <dir>        Copy *.knowledge.json (your own packs) into STATE/seed-knowledge/;
                           a copy of a pack the OS ships is ignored at boot
-  --ca-dir <dir>          Copy *.pem / *.crt into STATE/ca-certificates/
+  --ca-dir <dir>          Copy *.pem / *.crt into STATE/ca-certificates/ (certificates alone:
+                          a file that holds a private key is refused; at most 1 MiB a
+                          file, its name letters, digits, dots, dashes and underscores)
   --update-key <pem>      Copy an Ed25519 public key (SubjectPublicKeyInfo PEM) to STATE/update-signing.pub:
                           the operator's own release signing key, trusted beside the image's
   -h, --help              Show this help
@@ -162,6 +165,12 @@ fi
 echo "Seeding disk image: $IMAGE"
 echo "  (resolved from: $IMAGE_SOURCE)"
 
+# --- What is to be copied -------------------------------------------------
+# Before anything is wiped or mounted (lib/seed-inputs.sh).
+# shellcheck source=lib/seed-inputs.sh
+source "$SCRIPT_DIR/lib/seed-inputs.sh"
+seed_inputs_check "$PHASE0_DATA" "$IMPORT_DIR" "$SEED_DIR" "$CA_DIR" "$UPDATE_KEY" "$(command -v openssl || true)"
+
 # --- Safety: refuse to seed an image a running VM has open ---------------
 # Seeding an image QEMU has open corrupts it. Unlike embraos-backup.sh's bare
 # pgrep, this compares every drive of each running QEMU, and the chain under
@@ -237,6 +246,25 @@ wipe_partition() {   # wipe_partition <gpt name> <label>
     echo "  wiped $label ('${part_name}', $((PART_SIZE / 1048576)) MiB)"
 }
 
+# What can be known before anything is wiped is looked at here: both
+# partitions are mounted below, whichever is wiped, and a database has to fit
+# DATA, of which a fresh filesystem has nine tenths to give. What a DATA that
+# is not wiped has left is seen once it is mounted.
+for part in "$STATE_PART" "$DATA_PART"; do
+    ! partition_is_luks "$IMAGE" "$part" \
+        || die "partition '${part}' is encrypted (LUKS2): such an image is neither wiped nor seeded from the host; nothing was changed"
+    get_partition_geometry "$part"
+done
+if [ -n "$PHASE0_DATA" ]; then
+    out=$($SUDO du -sk "$PHASE0_DATA/wardsondb/.") || die "$PHASE0_DATA/wardsondb could not be read whole (the line above); nothing was changed"
+    read -r need_kb _ <<< "$out"
+    # PART_SIZE is DATA's, the last one looked at.
+    room_kb=$((PART_SIZE / 1024 * 9 / 10))
+    [ "$need_kb" -le "$room_kb" ] || die "Phase 0 WardSONDB data does not fit on DATA
+  need $((need_kb / 1024)) MiB, and DATA has room for $((room_kb / 1024)) MiB; nothing was changed
+  Grow DATA (EMBRAOS_DATA_SIZE in buildroot/board/embraos/layout.sh) and rebuild, or seed less data."
+fi
+
 if [ -n "$WIPE" ]; then
     unknown=$(echo "$WIPE" | tr ',' '\n' | grep -vxE 'state|data|all|' || true)
     [ -z "$unknown" ] || die "--wipe: unknown target(s): $(echo $unknown | tr '\n' ' ')
@@ -299,13 +327,24 @@ if [ "${wipe_data:-0}" -eq 1 ] && [ "${wipe_state:-0}" -eq 0 ] && [ -f "$MOUNT_S
     echo "Removed STATE/soul.sha256 (DATA was wiped; the next boot enters Learning Mode)."
 fi
 
+# copy_into <directory of STATE> <file>…: each file into the directory, a
+# pattern that matched nothing passed over. The first that cannot be copied
+# ends the run: a list that says "Done" is a list that is there.
+copy_into() {
+    local dir="$1" f copied=0
+    shift
+    $SUDO mkdir -p "$MOUNT_STATE/$dir"
+    for f in "$@"; do
+        [ -f "$f" ] || continue
+        $SUDO cp -- "$f" "$MOUNT_STATE/$dir/" || die "$f could not be copied into STATE's $dir/, which holds $copied of the files; run the command again"
+        copied=$((copied + 1))
+    done
+    echo "Done: $copied file(s)."
+}
+
 # Seed WardSONDB data from Phase 0
 if [ -n "$PHASE0_DATA" ]; then
-    # A bad path used to fall through to the "skipping" branch below, so a typo
-    # produced a seemingly-successful run. Hard-fail like the other dir flags.
-    [ -d "$PHASE0_DATA" ] || die "--phase0-data '$PHASE0_DATA' is not a directory"
     SRC_DB="$PHASE0_DATA/wardsondb"
-    [ -d "$SRC_DB" ] || die "--phase0-data '$PHASE0_DATA' has no wardsondb/ subdirectory"
 
     # Pre-flight the size. DATA has a fixed size in the image (EMBRAOS_DATA_SIZE
     # in buildroot/board/embraos/layout.sh) and a real
@@ -313,14 +352,14 @@ if [ -n "$PHASE0_DATA" ]; then
     # than leaving a half-copied database behind. Coarse by design: du/df
     # blocks, no filesystem-overhead margin; it catches the gross case.
     need_kb=""; free_kb=""
-    if out=$($SUDO du -sk "$SRC_DB" 2>/dev/null); then read -r need_kb _ <<< "$out"; fi
+    if out=$($SUDO du -sk "$SRC_DB/." 2>/dev/null); then read -r need_kb _ <<< "$out"; fi
     # df -P guarantees one unwrapped line: Filesystem Blocks Used Avail Cap Mount
     if out=$($SUDO df -Pk "$MOUNT_DATA" 2>/dev/null | tail -1); then
         read -r _ _ _ free_kb _ <<< "$out"
     fi
     if [ -n "$need_kb" ] && [ -n "$free_kb" ] && [ "$need_kb" -gt "$free_kb" ]; then
         die "Phase 0 WardSONDB data does not fit on DATA
-  need $((need_kb / 1024)) MiB, available $((free_kb / 1024)) MiB
+  need $((need_kb / 1024)) MiB, available $((free_kb / 1024)) MiB${WIPE:+; what --wipe names ($WIPE) is wiped already}
   Grow DATA (EMBRAOS_DATA_SIZE in buildroot/board/embraos/layout.sh) and rebuild, or seed less data."
     fi
 
@@ -370,52 +409,31 @@ fi
 
 # Seed importable intelligence graphs (kg-native-identity)
 if [ -n "$IMPORT_DIR" ]; then
-    if [ -d "$IMPORT_DIR" ] && ls "$IMPORT_DIR"/*.graph.json >/dev/null 2>&1; then
-        echo "Copying intelligence graphs into STATE imported-intelligence/..."
-        $SUDO mkdir -p "$MOUNT_STATE/imported-intelligence"
-        $SUDO cp "$IMPORT_DIR"/*.graph.json "$MOUNT_STATE/imported-intelligence/"
-        echo "Done: $(ls "$IMPORT_DIR"/*.graph.json | wc -l) file(s)."
-    else
-        echo "ERROR: --import-dir '$IMPORT_DIR' has no *.graph.json files"
-        exit 1
-    fi
+    echo "Copying intelligence graphs into STATE imported-intelligence/..."
+    copy_into imported-intelligence "$IMPORT_DIR"/*.graph.json
 fi
 
 # Seed knowledge packs (knowledge.v1)
 if [ -n "$SEED_DIR" ]; then
-    if [ -d "$SEED_DIR" ] && ls "$SEED_DIR"/*.knowledge.json >/dev/null 2>&1; then
-        echo "Copying seed knowledge packs into STATE seed-knowledge/..."
-        $SUDO mkdir -p "$MOUNT_STATE/seed-knowledge"
-        $SUDO cp "$SEED_DIR"/*.knowledge.json "$MOUNT_STATE/seed-knowledge/"
-        echo "Done: $(ls "$SEED_DIR"/*.knowledge.json | wc -l) file(s)."
-    else
-        echo "ERROR: --seed-dir '$SEED_DIR' has no *.knowledge.json files"
-        exit 1
-    fi
+    echo "Copying seed knowledge packs into STATE seed-knowledge/..."
+    copy_into seed-knowledge "$SEED_DIR"/*.knowledge.json
 fi
 
 # Seed the operator's release signing key (trusted beside the image's own)
 if [ -n "$UPDATE_KEY" ]; then
-    if [ -f "$UPDATE_KEY" ] && grep -q 'BEGIN PUBLIC KEY' "$UPDATE_KEY"; then
-        echo "Seeding the release signing key into STATE/update-signing.pub..."
-        $SUDO cp "$UPDATE_KEY" "$MOUNT_STATE/update-signing.pub"
-        echo "Done."
-    else
-        echo "ERROR: --update-key '$UPDATE_KEY' is not a PEM public key"
-        exit 1
-    fi
+    echo "Seeding the release signing key into STATE/update-signing.pub..."
+    $SUDO cp -- "$UPDATE_KEY" "$MOUNT_STATE/update-signing.pub" || die "$UPDATE_KEY could not be copied; run the command again"
+    echo "Done."
 fi
 
 if [ -n "$CA_DIR" ]; then
-    if [ -d "$CA_DIR" ] && { ls "$CA_DIR"/*.pem >/dev/null 2>&1 || ls "$CA_DIR"/*.crt >/dev/null 2>&1; }; then
-        echo "Copying operator CA certificates into STATE ca-certificates/..."
-        $SUDO mkdir -p "$MOUNT_STATE/ca-certificates"
-        $SUDO cp "$CA_DIR"/*.pem "$MOUNT_STATE/ca-certificates/" 2>/dev/null || true
-        $SUDO cp "$CA_DIR"/*.crt "$MOUNT_STATE/ca-certificates/" 2>/dev/null || true
-        echo "Done: $(ls "$CA_DIR"/*.pem "$CA_DIR"/*.crt 2>/dev/null | wc -l) file(s)."
-    else
-        echo "ERROR: --ca-dir '$CA_DIR' has no *.pem or *.crt files"
-        exit 1
+    echo "Copying operator CA certificates into STATE ca-certificates/..."
+    copy_into ca-certificates "$CA_DIR"/*.pem "$CA_DIR"/*.crt
+    # What an earlier run copied is still there, a key it took along among it.
+    left="$($SUDO grep -rl 'PRIVATE KEY' "$MOUNT_STATE/ca-certificates" 2>/dev/null | sed 's|.*/||' | tr '\n' ' ' || true)"
+    if [ -n "$left" ]; then
+        echo "WARNING: STATE's ca-certificates/ holds a private key from an earlier seed: ${left% }" >&2
+        echo "         No machine needs it. On the running machine /ca remove <file> takes it away; backups made since hold it as well." >&2
     fi
 fi
 

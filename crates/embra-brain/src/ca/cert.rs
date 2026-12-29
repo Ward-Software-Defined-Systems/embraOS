@@ -3,21 +3,22 @@
 //! the few fields an operator tells certificates apart by, and the PEM the
 //! command writes.
 //!
-//! The PEM parser is `rustls-pki-types`', the one `reqwest` reads a bundle
-//! with (`Certificate::from_pem_bundle`) and the one the web console reads
-//! its own chain with, so a source is split here as the brain's trust
-//! loader splits a file. The fields are read by a small DER walker of this
+//! What stands in a certificate directory is read by the reader embrad has too
+//! (`embra_common::certificates`), so that the brain, git and `/ca` agree about
+//! a file. What the command is given to import is held to more: the PEM parser
+//! is `rustls-pki-types`', and one block that does not parse, or a key, refuses
+//! the whole source. The fields are read by a small DER walker of this
 //! file's own, for display alone: nothing is trusted or refused on what it
 //! reads, and a certificate it cannot read is shown by its fingerprint.
 //! Whether a certificate can be a root is the root store's verdict
 //! ([`as_root`]).
 
+pub(crate) use embra_common::certificates::{holds_a_private_key, of_drop_in, of_file, written as canonical_pem};
 use rustls_pki_types::pem::{self, PemObject, SectionKind};
 use sha2::{Digest, Sha256};
 
-/// The most bytes a source may hold: embrad's cap on a drop-in file
-/// (`ca_bundle.rs`, `MAX_CA_FILE_SIZE`) and the build's
-/// (`IMPORTED_CAS_MAX_BYTES`).
+/// The most bytes a source may hold: a certificate and its chain, and less
+/// than a file of a certificate directory may (`LARGEST_FILE`).
 pub(crate) const MAX_SOURCE_BYTES: usize = 256 * 1024;
 /// The most certificates one source may hold.
 pub(crate) const MAX_CERTIFICATES: usize = 16;
@@ -72,21 +73,8 @@ fn pem_fault(e: pem::Error) -> &'static str {
     }
 }
 
-/// The certificates of a file in a certificate directory, split as the
-/// trust loader has always split one (`reqwest::Certificate::from_pem_bundle`
-/// runs this parser): every CERTIFICATE block in order, any other block
-/// passed over, and a block that does not parse refusing the whole file.
-/// No cap and no refusal of a key: a file an operator seeded keeps loading
-/// as it did. A source the command is given is read by
-/// [`certificates_of`], which is stricter.
-pub(crate) fn file_certificates(file: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
-    rustls_pki_types::CertificateDer::pem_slice_iter(file)
-        .map(|block| block.map(|der| der.to_vec()).map_err(pem_fault))
-        .collect()
-}
-
-/// The certificates of a source, each as DER, in the source's order. PEM is
-/// split by the parser the trust loader uses: text outside the blocks and
+/// The certificates of a source, each as DER, in the source's order: text
+/// outside the blocks and
 /// blocks of another kind (a revocation list, a request) are passed over,
 /// and a private key refuses the whole source. A source without PEM armor
 /// is one certificate in DER.
@@ -104,9 +92,7 @@ pub(crate) fn certificates_of(source: &[u8]) -> Result<Vec<Vec<u8>>, SourceError
             _ => Err(SourceError::NoCertificate),
         };
     }
-    // Every private-key label ends this way, the ones the parser does not
-    // know among them (an encrypted key, an OpenSSH key).
-    if find(source, b"PRIVATE KEY-----").is_some() {
+    if holds_a_private_key(source) {
         return Err(SourceError::PrivateKey);
     }
     let mut certificates = Vec::new();
@@ -182,23 +168,6 @@ impl Fingerprint {
     pub(crate) fn hex(&self) -> String {
         hex::encode(self.0)
     }
-}
-
-/// One certificate as the command writes it: a `CERTIFICATE` block of
-/// 64-column base64 and nothing else. Every reader of the certificate
-/// directories takes it: the brain's loader, embrad's bundle (which merges
-/// a file's whole text) and the build's check of `Imported_CAs/`.
-pub(crate) fn canonical_pem(der: &[u8]) -> String {
-    use base64::Engine as _;
-    let encoded = base64::engine::general_purpose::STANDARD.encode(der);
-    let mut pem = String::with_capacity(encoded.len() + encoded.len() / 64 + 64);
-    pem.push_str("-----BEGIN CERTIFICATE-----\n");
-    for line in encoded.as_bytes().chunks(64) {
-        pem.push_str(&String::from_utf8_lossy(line));
-        pem.push('\n');
-    }
-    pem.push_str("-----END CERTIFICATE-----\n");
-    pem
 }
 
 /// The most characters one attribute's value is shown with.
