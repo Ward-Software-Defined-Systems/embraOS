@@ -207,7 +207,7 @@ backfilled (see `docs/BUILD/QUICK-START.md`).
 > switching later requires wiping DATA. `--buildroot-only` ignores the flag (Rust is
 > not rebuilt there). Back up before switching.
 
-> **Buildroot version:** `2026.02.1` (LTS), held by its commit, and the tree builds on that
+> **Buildroot version:** `2026.02.3`, held by its commit, and the tree builds on that
 > release alone ([QUICK-START.md](QUICK-START.md), Buildroot version). A `buildroot-src`
 > checked out at another release is taken to it by the script, which **wipes
 > `buildroot-src/output/`** (one long full rebuild). A `buildroot-src` with a changed or
@@ -442,7 +442,7 @@ nothing is edited for either.
 |---|---|
 | Step 0.5 (Trunk → WASM) | Builds `crates/embra-web-ui` before the cargo cross-build; needs host `trunk` + `wasm32-unknown-unknown` |
 | Step 3.5 (in-OS Rust toolchain) | Stages `vendor/rust-toolchain` (aarch64 host triple); in the container on a Mac |
-| Buildroot pin | `2026.02.1` by its commit, on every build (stops on a changed or added file; wipes `output/` when it goes from another release to this one) |
+| Buildroot pin | `2026.02.3` by its commit, on every build (stops on a changed or added file; wipes `output/` when it goes from another release to this one) |
 | dirclean list | The nine programs' packages, `embra-rust-toolchain`, `embra-embedding-model`, `git`, `openssl`, `libcurl` and `openssh` (`build-image.sh`) |
 | defconfig packages | `BR2_PACKAGE_EMBRA_WEB=y` and `BR2_PACKAGE_EMBRA_RUST_TOOLCHAIN=y`, as x86_64's |
 
@@ -484,7 +484,6 @@ Only these lines differ — everything else (packages, overlay, filesystem) is i
 | Kernel fragments | `linux.fragment` + `linux-x86_64.fragment`, read back at build time; the wireless drivers and the GPU modules (`xe`, `vmwgfx`, NVIDIA's) as modules and no other | `linux.fragment` + `linux-aarch64.fragment` (the five frequency drivers the base configuration leaves as modules, built in), read back the same way; the wireless drivers and the GPU modules (those and `amdgpu`) as modules beside the arm64 base configuration's own (about 1,490 modules with them, 125 MB uncompressed under `/lib/modules`). The base configuration's own wireless drivers are on embrad's list like the fragment's, but for Qualcomm's WCN36xx, which the fragment turns off (its firmware is named by a board's device tree); nothing loads the others |
 | Installer medium | `embraos.iso`, UEFI, bare metal and the hypervisors | `embraos.iso` for this architecture: GRUB's arm64 loader (`BOOTAA64.EFI`), the same menu and installer, `EMBRA_ISO` on the launcher ([Boot](#3-boot)) |
 | Microcode | `/boot/ucode.cpio` with Intel's and AMD's files, loaded first | the empty archive, so GRUB's line is the same |
-| A Buildroot tree from before `v0.24.0-phase2` | `make util-linux-libs-dirclean util-linux-dirclean mesa3d-dirclean eudev-dirclean` once | the same, inside the Docker build |
 
 ### Backup & Restore
 
@@ -711,8 +710,9 @@ there, or where it was fetched from.
 
 **Fix:** Remove `buildroot-src` (on a Mac `docker volume rm embraos-br-aarch64`) and let
 the build clone it again. When the error stays, the clone's source is not Buildroot's
-repository as it was released: compare with the tag
-its maintainer signed (`git -C buildroot-src tag -v 2026.02.1`).
+repository as it was released: clone it yourself and check the tag its maintainer signed
+(`git -C <clone> tag -v 2026.02.3`, with the public key
+`18C7DF2819C1733D822D599EA500D6EE9CB0E540` in your keyring).
 
 Note: a `buildroot-src` that was at another release is taken to the pinned one with its
 `output/` wiped, so the first build on a new pin is one long full rebuild.

@@ -3,8 +3,8 @@
 # embra-intel-microcode
 #
 # Intel's processor microcode at the release embraOS pins. Buildroot's own
-# intel-microcode recipe names one release per Buildroot version (2026.02.1:
-# 20260210-rev1) and Intel publishes several a year, so the bundle is this
+# intel-microcode recipe names one release per Buildroot version (2026.02.3:
+# 20260512) and Intel publishes several a year, so the bundle is this
 # recipe's and Buildroot's package is not selected (the two would write the
 # same images directory; Config.in says so).
 #

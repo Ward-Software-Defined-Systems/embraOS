@@ -173,7 +173,7 @@ backfilled (see `docs/BUILD/QUICK-START.md`).
 > `.engine` marker — switching later requires wiping DATA. `--buildroot-only`
 > ignores the flag (Rust is not rebuilt there). Back up before switching.
 
-> **Buildroot version:** `2026.02.1` (LTS), held by its commit, and the tree builds on
+> **Buildroot version:** `2026.02.3`, held by its commit, and the tree builds on
 > that release alone ([QUICK-START.md](QUICK-START.md), Buildroot version). A
 > `buildroot-src` checked out at another release is taken to it by the script,
 > which wipes `buildroot-src/output/` (one long full rebuild). A `buildroot-src`

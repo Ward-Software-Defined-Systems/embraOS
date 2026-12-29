@@ -3,7 +3,7 @@
 # embra-llama-cpp
 #
 # The model server of native models (experimental): llama.cpp's llama-server.
-# Buildroot's own llama-cpp recipe names an older build (2026.02.1: b7271)
+# Buildroot's own llama-cpp recipe names an older build (2026.02.3: b7271)
 # and has no switch for the CPU backends as libraries, so the server is this
 # recipe's and Buildroot's package is not selected (Config.in says so).
 #

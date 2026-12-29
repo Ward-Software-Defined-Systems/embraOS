@@ -13,8 +13,16 @@
 # The release this tree builds on, and the commit its tag names. The commit
 # was read from the tag Buildroot's maintainer signed (`git tag -v`); it moves
 # with the release, and the signature is looked at when it does.
-BUILDROOT_PINNED_VERSION="2026.02.1"
-BUILDROOT_PINNED_COMMIT="0141ca3fa5302c0c3c583cb898bd3f8792bced69"
+#
+# 2026.02.3 is the last release of its series: Buildroot keeps one for three
+# months, and a long-term one, of which 2027.02 is the next, for three years.
+# What a release changes for this image is read before the pin moves: the recipes buildroot/override.mk and
+# buildroot/external.mk add to (Mesa, libdrm, WebKit, Poppler, openjpeg,
+# sqlite, the kernel's), and its own list of advisories for the packages the
+# image has (`make pkg-stats`, support/scripts/cve-check), which is read
+# before every release as well.
+BUILDROOT_PINNED_VERSION="2026.02.3"
+BUILDROOT_PINNED_COMMIT="679b9ead7620bbf193620d1ebf56f53c1764d37a"
 BUILDROOT_URL="https://github.com/buildroot/buildroot.git"
 
 # take_buildroot <directory> <release> <commit, or empty> [<url>]: the

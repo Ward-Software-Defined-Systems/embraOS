@@ -70,8 +70,8 @@ KERNEL_MIRROR="${KERNEL_MIRROR:-https://cdn.kernel.org/pub/linux/kernel}"
 # buildroot/package/embra-intel-microcode/embra-intel-microcode.mk and the
 # archive's sha256 in the hash file beside it, which Buildroot checks at the
 # download (a wrong hash or a missing line stops the build). Buildroot's own
-# intel-microcode recipe names one release per Buildroot version (2026.02.1:
-# 20260210-rev1), so that package is not selected. assert_boot_initrds proves
+# intel-microcode recipe names one release per Buildroot version, months
+# behind Intel's, so that package is not selected. assert_boot_initrds proves
 # that the image carries the files and the licence of the bundle the recipe
 # names.
 INTEL_MICROCODE_RECIPE="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/buildroot/package/embra-intel-microcode/embra-intel-microcode.mk"
