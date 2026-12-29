@@ -1306,7 +1306,7 @@ async fn a_briefing_that_is_cut_saves_nothing() {
 /// saved. In any other session both run as they did.
 #[tokio::test]
 async fn a_briefing_or_a_trigger_decided_on_before_the_seat_is_not_run_in_the_epochs_session() {
-    let seat = crate::swarm::hub::Seat { epoch: "3f9a1c2e77b0".to_string(), session: SESSION.to_string() };
+    let seat = crate::swarm::hub::Seat { epoch: "3f9a1c2e77b0".to_string(), session: SESSION.to_string(), before: Vec::new() };
 
     let rig = Rig::new().await;
     rig.ctx.swarm.set_seat(Some(seat.clone()));

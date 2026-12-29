@@ -13,7 +13,7 @@
 use chrono::{DateTime, Utc};
 use tracing::warn;
 
-use super::texts::End;
+use super::texts::{sessions_named, End};
 use super::Role;
 use crate::config::SystemConfig;
 use crate::db::WardsonDbClient;
@@ -68,15 +68,11 @@ impl Epoch<'_> {
 }
 
 /// Where the turns of an epoch are, as a sentence of its record: every
-/// session of it, in order. They are numbered (`Place::session_no`), so the
-/// second and the last name many of them, and none is left out.
+/// session of it, in order.
 fn turns_in(sessions: &[String]) -> String {
     match sessions {
         [] => "No turn of it is saved here.".to_string(),
-        [one] => format!("Its turns here are in session '{one}'."),
-        [first, second] => format!("Its turns here are in the sessions '{first}' and '{second}', in this order."),
-        [first, second, third] => format!("Its turns here are in the sessions '{first}', '{second}' and '{third}', in this order."),
-        [first, second, .., last] => format!("Its turns here are in {} sessions, in this order: '{first}', then '{second}' to '{last}'.", sessions.len()),
+        some => format!("Its turns here are in {}.", sessions_named(some)),
     }
 }
 

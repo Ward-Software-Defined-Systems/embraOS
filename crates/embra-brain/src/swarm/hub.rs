@@ -88,6 +88,11 @@ pub(crate) struct Seat {
     /// The epoch's id as it is shown.
     pub epoch: String,
     pub session: String,
+    /// The epoch's sessions before this one, in order, without one its
+    /// operator deleted: the turns saved in them are not in the model's
+    /// view, and the turns in this one say where they are. Empty in the
+    /// epoch's first.
+    pub before: Vec<String>,
 }
 
 /// An epoch its operator asked to form here. Its frame is drafted first,
@@ -255,8 +260,9 @@ impl Inner {
 /// What the blocks of the swarm turns saved in one session of an epoch in
 /// this start of the brain show the model already: the version of the frame
 /// the last of them showed, and the messages they listed or carried. A block
-/// shows the frame whole where its version is another, and lists what no
-/// block listed (`grpc_service::swarm::told`). By session: the model reads
+/// shows the frame whole where its version is another, lists what no block
+/// listed, and names the epoch's sessions before this one where no block
+/// was shown (`grpc_service::swarm::told`). By session: the model reads
 /// the turns of the session it is in, and an epoch that goes on in a new one
 /// (`epoch-<id>-2`) holds nothing there yet. In memory: the first block
 /// after a start, or in another session, shows everything; one whose turn is
@@ -975,8 +981,10 @@ impl Hub {
     }
 
     /// The line the leader's intelligence reads at the head of its
-    /// operator's own turn in the epoch's session: where the epoch stands.
-    /// `None` on a member, and where no epoch's work goes on.
+    /// operator's own turn in the epoch's session: where the epoch stands,
+    /// and the sessions before this one while no swarm turn's block is
+    /// shown there ([`Shown`]). `None` on a member, and where no epoch's
+    /// work goes on.
     pub(crate) fn leader_header(&self) -> Option<String> {
         let standing = self.standing();
         let place = standing.running().filter(|place| place.role == Role::Leader)?;
@@ -984,7 +992,8 @@ impl Hub {
         let view = inner.view.as_ref()?;
         let epoch = view.epoch.as_ref()?;
         let open = tasks_of(view).iter().filter(|task| task.kind == rules::TASK && task.state == "waiting").count();
-        Some(super::texts::epoch_header(&place.epoch, view.names().len(), view.frame.version, open, inner.owed.len() + inner.behind.iter().sum::<usize>(), &epoch.goal))
+        let before = inner.seat.as_ref().filter(|seat| seat.session != inner.shown.session).map(|seat| super::texts::sessions_before(&seat.before)).unwrap_or_default();
+        Some(super::texts::epoch_header(&place.epoch, view.names().len(), view.frame.version, open, inner.owed.len() + inner.behind.iter().sum::<usize>(), &epoch.goal, &before))
     }
 
     // ----- forming
@@ -2029,7 +2038,7 @@ mod tests {
             assert_eq!((hub.kept(), hub.paused_here()), (None, false), "{phase:?}");
         }
 
-        let seat = Seat { epoch: "3f9a1c2e77b0".to_string(), session: "epoch-3f9a1c2e77b0".to_string() };
+        let seat = Seat { epoch: "3f9a1c2e77b0".to_string(), session: "epoch-3f9a1c2e77b0".to_string(), before: Vec::new() };
         assert_eq!(hub.seat(), None);
         let stirred = hub.stirred();
         tokio::pin!(stirred);

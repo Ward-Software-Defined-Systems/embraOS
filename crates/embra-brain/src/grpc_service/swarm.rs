@@ -28,7 +28,7 @@ use super::{check_session_provider, leading_model_id, ServiceCtx};
 use crate::brain::Message;
 use crate::db::WardsonDbClient;
 use crate::network::Reply;
-use crate::sessions::{EpochTag, SessionManager, SessionState, SessionStore};
+use crate::sessions::{EpochTag, SessionManager, SessionMeta, SessionState, SessionStore};
 use crate::swarm::act::{self, Deps, Done, Paths};
 use crate::provider::context::{fullness_before_a_turn, Fullness, LastRequest};
 use crate::provider::ir::{EarlyStopReason, TurnOutcome};
@@ -424,15 +424,31 @@ async fn sessions_of(store: &SessionStore, place: &Place) -> Result<Vec<String>,
 
 /// Those of them that say no end yet: the epoch's own, where one before it
 /// began with the same digits and its end was seen to.
-async fn open_sessions_of(store: &SessionStore, place: &Place) -> Result<Vec<(String, EpochTag)>, String> {
+async fn open_sessions_of(store: &SessionStore, place: &Place) -> Result<Vec<(SessionMeta, EpochTag)>, String> {
     let mut open = Vec::new();
     for name in sessions_of(store, place).await? {
         let meta = store.get_meta(&name).await.map_err(|why| format!("session '{name}' could not be read ({why})"))?;
-        if let Some(tag) = meta.and_then(|meta| meta.epoch).filter(|tag| tag.ended.is_none()) {
-            open.push((name, tag));
+        if let Some(meta) = meta
+            && let Some(tag) = meta.epoch.clone().filter(|tag| tag.ended.is_none())
+        {
+            open.push((meta, tag));
         }
     }
     Ok(open)
+}
+
+/// The names of those of an epoch's sessions whose turns can be read: its
+/// operator may have deleted one while the swarm was off.
+fn readable<'a>(open: impl IntoIterator<Item = &'a (SessionMeta, EpochTag)>) -> Vec<String> {
+    open.into_iter().filter(|(meta, _)| meta.state != SessionState::Deleted).map(|(meta, _)| meta.name.clone()).collect()
+}
+
+/// The sessions the epoch had here before `session` whose turns can be
+/// read, in order. The names alone do not say it: another epoch whose id
+/// begins the same may have had the first of them.
+async fn earlier_sessions(store: &SessionStore, place: &Place, session: &str) -> Result<Vec<String>, String> {
+    let open = open_sessions_of(store, place).await?;
+    Ok(readable(open.iter().take_while(|(meta, _)| meta.name != session)))
 }
 
 /// The session of `place`'s epoch that its turns are saved in now, and
@@ -574,11 +590,12 @@ impl Mover {
             self.hub.set_paused_here(true);
             return Ok(());
         }
+        let before = earlier_sessions(&store, place, &session).await?;
         if active.as_deref() == Some(session.as_str()) {
             if tag.as_ref().is_some_and(|tag| tag.role != place.role) {
                 let _ = store.retag_epoch(&session, |tag| tag.role = place.role).await;
             }
-            self.hub.set_seat(Some(Seat { epoch: place.epoch.clone(), session }));
+            self.hub.set_seat(Some(Seat { epoch: place.epoch.clone(), session, before }));
             return Ok(());
         }
         // The session is extended by the provider it began under, and by
@@ -627,7 +644,7 @@ impl Mover {
         }
         self.sessions.write().await.active_session = Some(session.clone());
         crate::activity::emit(crate::activity::Event::SessionAttached { name: session.clone() });
-        self.hub.set_seat(Some(Seat { epoch: place.epoch.clone(), session: session.clone() }));
+        self.hub.set_seat(Some(Seat { epoch: place.epoch.clone(), session: session.clone(), before }));
         self.hub.set_open(Some(place.epoch.clone()));
         info!(target: "sessions", session = %session, epoch = %place.epoch, "the consoles are in the epoch's session");
         let status = self.status_line(Some(&session)).await;
@@ -1791,8 +1808,13 @@ impl Runner {
             let mgr = self.mover.sessions.read().await;
             (mgr.store(), mgr.active_session.clone())
         };
-        let session = match newest_session(&store, place).await {
-            Ok((session, true)) => session,
+        let found = async {
+            let (session, exists) = newest_session(&store, place).await?;
+            let before = earlier_sessions(&store, place, &session).await?;
+            Ok::<_, String>((Seat { epoch: place.epoch.clone(), session, before }, exists))
+        };
+        let seat = match found.await {
+            Ok((seat, true)) => seat,
             // No turn of the epoch ran here: there is no session to tell it in.
             Ok((_, false)) => {
                 hub.close_refused_told(which);
@@ -1803,7 +1825,7 @@ impl Runner {
                 return Next::At(look_again);
             }
         };
-        if active.as_deref() != Some(session.as_str()) {
+        if active.as_deref() != Some(seat.session.as_str()) {
             return Next::At(look_again);
         }
         // A console that was asked something is answered first.
@@ -1815,7 +1837,7 @@ impl Runner {
         }
         let Some(pass) = self.mover.gate.try_enter_unqueued(Holder::Swarm) else { return Next::Wait };
         // Looked at before the gate was this turn's: is it still so?
-        if hub.close_refused().map(|(told, _)| told) != Some(which) || self.mover.sessions.read().await.active_session.as_deref() != Some(session.as_str()) {
+        if hub.close_refused().map(|(told, _)| told) != Some(which) || self.mover.sessions.read().await.active_session.as_deref() != Some(seat.session.as_str()) {
             return Next::Again;
         }
         let cfg = match crate::config::load_config(&self.mover.db).await {
@@ -1828,7 +1850,6 @@ impl Runner {
         if !hub.take_turn(std::time::Instant::now()) {
             return Next::Again;
         }
-        let seat = Seat { epoch: place.epoch.clone(), session };
         self.run_one(place, &seat, Work::CloseRefused { which, why }, &cfg).await;
         drop(pass);
         Next::Again
@@ -1930,14 +1951,19 @@ impl Runner {
     /// service last said; the hub keeps the frame the block shows for the
     /// turn (`Hub::turn_told`). `None`: the service says nothing of the
     /// epoch.
-    fn told(&self, place: &Place, session: &str, work: &Work, read_only: bool) -> Option<(String, String, String, Shows)> {
+    fn told(&self, place: &Place, seat: &Seat, work: &Work, read_only: bool) -> Option<(String, String, String, Shows)> {
         // What the saved blocks of the turns in the session this one runs in
         // show the model, which reads every turn as it was sent
         // (`brain::Message::sent`): the frame is shown whole where its
         // version moved since, and the messages no block listed. Read before
         // the view: the hub's lock is held while it is read.
+        let session = seat.session.as_str();
         let shown = self.mover.hub.shown(session);
         let since_last = !shown.session.is_empty();
+        // The sessions before this one are named where nothing of this one
+        // is known to be shown: by its first block, whichever that is, and
+        // by the first after the brain started again.
+        let sessions_before = if since_last { String::new() } else { texts::sessions_before(&seat.before) };
         let (told, frame) = self.mover.hub.with_view(|view| {
             let epoch = view.epoch.as_ref()?;
             let version = view.frame.version;
@@ -1955,7 +1981,7 @@ impl Runner {
                     let (beside_later, beside) = (*later, beside.as_slice());
                     let it = Listed::of_arrival(view, arrival);
                     let body_max = rules::rule(&view.frame, &arrival.kind).map_or(embra_swarm::wire::ENVELOPE_MAX, |rule| rule.max_bytes);
-                    let block = texts::work_block(&texts::Work { epoch: &place.epoch, goal: &epoch.goal, sender_leads: arrival.from == epoch.leader, msg: it.msg(), read_only, frame: &frame, beside, beside_later, recent: &before, earlier, body_max, since_last });
+                    let block = texts::work_block(&texts::Work { epoch: &place.epoch, goal: &epoch.goal, sender_leads: arrival.from == epoch.leader, msg: it.msg(), read_only, frame: &frame, before: &sessions_before, beside, beside_later, recent: &before, earlier, body_max, since_last });
                     (block, texts::work_row(&it.msg()), key_of(work, &epoch.goal), showing(listed))
                 }
                 Work::Reports { batch, waiting } => {
@@ -1963,7 +1989,7 @@ impl Runner {
                     let arrived: Vec<texts::Msg> = arrived.iter().map(Listed::msg).collect();
                     let open = open_tasks(view);
                     let open: Vec<texts::OpenTask> = open.iter().map(|(id, to, state)| texts::OpenTask { id: *id, to, state }).collect();
-                    let block = texts::reports_block(&texts::Reports { epoch: &place.epoch, goal: &epoch.goal, frame: &frame, open: &open, arrived: &arrived, waiting: *waiting });
+                    let block = texts::reports_block(&texts::Reports { epoch: &place.epoch, goal: &epoch.goal, frame: &frame, before: &sessions_before, open: &open, arrived: &arrived, waiting: *waiting });
                     (block, texts::reports_row(&arrived), key_of(work, &epoch.goal), showing(batch.iter().map(|arrival| arrival.id).collect()))
                 }
                 Work::Lead { term } => {
@@ -1988,7 +2014,7 @@ impl Runner {
                     let (before, _) = recent(view, &[]);
                     let before: Vec<texts::Msg> = before.iter().map(Listed::msg).collect();
                     let listed: Vec<MsgId> = if took_over { before.iter().map(|msg| msg.id).collect() } else { Vec::new() };
-                    let block = texts::lead_block(&texts::Lead { epoch: &place.epoch, goal: &epoch.goal, frame: &frame, members: &members, took_over, open: &open, recent: &before });
+                    let block = texts::lead_block(&texts::Lead { epoch: &place.epoch, goal: &epoch.goal, frame: &frame, before: &sessions_before, members: &members, took_over, open: &open, recent: &before });
                     (block, texts::lead_row(&place.epoch, took_over), key_of(work, &epoch.goal), showing(listed))
                 }
                 Work::CloseRefused { why, .. } => {
@@ -1999,7 +2025,7 @@ impl Runner {
                         .map(|row| (row.name.clone(), if row.link() == wire::MemberLink::Up { "up" } else { "not heard" }))
                         .collect();
                     let members: Vec<(&str, &str)> = members.iter().map(|(name, state)| (name.as_str(), *state)).collect();
-                    let block = texts::close_refused_block(&texts::CloseRefused { epoch: &place.epoch, goal: &epoch.goal, why, paused: view.phase == wire::Phase::Paused, members: &members });
+                    let block = texts::close_refused_block(&texts::CloseRefused { epoch: &place.epoch, goal: &epoch.goal, before: &sessions_before, why, paused: view.phase == wire::Phase::Paused, members: &members });
                     // It shows no frame.
                     (block, texts::close_refused_row(&place.epoch), key_of(work, &epoch.goal), Shows { session: session.to_string(), frame: None, listed: Vec::new() })
                 }
@@ -2032,7 +2058,7 @@ impl Runner {
         let (report, said, untold) = match another_soul {
             Some(why) => (None, Some(why), None),
             None => {
-                let Some((block, row, key, shows)) = self.told(place, &seat.session, &work, read_only) else { return };
+                let Some((block, row, key, shows)) = self.told(place, seat, &work, read_only) else { return };
                 let job = Job::new(block, SwarmTurn { read_only, closing: false }, attempt <= 1).keyed(key).telling(matches!(work, Work::Task { .. })).showing(shows);
                 // While the turn runs, an answer its intelligence sends
                 // itself without naming what it answers is taken to
@@ -2335,8 +2361,9 @@ impl Runner {
             }
         };
         // No turn of the epoch ran here, or its end was seen to before.
-        let Some((session, tag)) = open.last().cloned() else { return };
-        let sessions: Vec<String> = open.into_iter().map(|(name, _)| name).collect();
+        let Some(((newest, tag), earlier)) = open.split_last() else { return };
+        let (session, tag, before) = (newest.name.clone(), tag.clone(), readable(earlier));
+        let sessions: Vec<String> = open.into_iter().map(|(meta, _)| meta.name).collect();
 
         let ended = hub.with_view(|view| {
             let epoch = view.epoch.as_ref()?;
@@ -2384,7 +2411,7 @@ impl Runner {
             );
         }
         if in_its_session && !other_soul {
-            let job = Job::new(texts::end_block(&place.epoch, how, &reason, &goal), SwarmTurn { read_only: read_only(&cfg), closing: true }, false).keyed(goal.clone());
+            let job = Job::new(texts::end_block(&place.epoch, how, &reason, &goal, &before), SwarmTurn { read_only: read_only(&cfg), closing: true }, false).keyed(goal.clone());
             let failed = self.turn(&job, texts::end_row(&place.epoch, how, &goal, &reason), &cfg).await;
             // The turn's report is taken once: a second read finds none, and
             // a turn that sent an error and saved its row read as unsaved.
@@ -2527,7 +2554,8 @@ impl Runner {
         let _ = store.detach(&seat.session).await;
         self.mover.sessions.write().await.active_session = Some(next.clone());
         crate::activity::emit(crate::activity::Event::SessionAttached { name: next.clone() });
-        self.mover.hub.set_seat(Some(Seat { epoch: place.epoch.clone(), session: next.clone() }));
+        let before = seat.before.iter().chain([&seat.session]).cloned().collect();
+        self.mover.hub.set_seat(Some(Seat { epoch: place.epoch.clone(), session: next.clone(), before }));
         self.made = Some((next.clone(), (self.probe)().filter(|probe| probe.configured).map(|probe| probe.model)));
         info!(target: "sessions", session = %next, epoch = %place.epoch, "the epoch goes on in a new session");
         let status = self.mover.status_line(Some(&next)).await;
@@ -2833,9 +2861,11 @@ mod tests {
         /// disk, and nothing the brain before it kept in memory.
         async fn started_again(&self, hub: Arc<Hub>, link: Arc<FakeLink>) -> Brain {
             let (server, mem, db) = MemDb::start().await;
-            for collection in ["config.system", "sessions.main.meta", "sessions.main.history", &format!("sessions.{SESSION}.meta"), &format!("sessions.{SESSION}.history")] {
-                for doc in self.mem.docs(collection) {
-                    mem.put(collection, doc);
+            let of_the_epoch = (1..=3).map(|n| Place { epoch: EPOCH.into(), role: Role::Member }.session_no(n));
+            let sessions = std::iter::once("main".to_string()).chain(of_the_epoch).flat_map(|name| [format!("sessions.{name}.meta"), format!("sessions.{name}.history")]);
+            for collection in std::iter::once("config.system".to_string()).chain(sessions) {
+                for doc in self.mem.docs(&collection) {
+                    mem.put(&collection, doc);
                 }
             }
             let db = Arc::new(db);
@@ -2943,7 +2973,7 @@ mod tests {
         brain.settle().await;
 
         assert_eq!(brain.active().await.as_deref(), Some(SESSION));
-        assert_eq!(brain.hub.seat(), Some(Seat { epoch: EPOCH.into(), session: SESSION.into() }));
+        assert_eq!(brain.hub.seat(), Some(Seat { epoch: EPOCH.into(), session: SESSION.into(), before: Vec::new() }));
         assert_eq!(brain.tag().await, Some(EpochTag { id: EPOCH.into(), role: Role::Member, came_from: Some("main".into()), ended: None, paused: false, led: None }));
         assert_eq!((brain.state(SESSION).await, brain.state("main").await), (SessionState::Active, SessionState::Detached));
         let begun = format!(
@@ -4148,6 +4178,150 @@ mod tests {
         assert_eq!(brain.hub.shown(&format!("{SESSION}-2")), crate::swarm::hub::Shown::default(), "nor does the session the epoch goes on in next");
     }
 
+    /// Where a text the model is sent says that turns of this epoch are out
+    /// of its view, and in which sessions they are: the sentence up to the
+    /// names' end, each time it stands there.
+    fn sessions_named_in(told: &str) -> Vec<&str> {
+        const HEAD: &str = "This is not the epoch's first session on this instance, and your turns before it are not in your view. Those that can be read are in ";
+        told.match_indices(HEAD).map(|(at, _)| told[at + HEAD.len()..].split_once(". ").expect("the sentence ends").0).collect()
+    }
+
+    /// A new session of the epoch shows the model none of the turns before
+    /// it, so its first block names the sessions that hold them, in order.
+    /// The next block does not: the first stays in the model's view. The
+    /// epoch's first session has none to name, a brain that starts again
+    /// names them once more, and the closing turn names them whatever a
+    /// block before it said, since what was done there is to be kept too.
+    /// The consoles were told at every move; the intelligence never was, and
+    /// did not know that it had worked before.
+    #[tokio::test]
+    async fn the_first_block_of_a_new_session_and_the_closing_turn_name_the_sessions_before() {
+        let (brain, model) = Brain::scripted(1).await;
+        let mut runner = brain.runner();
+        let session = |n: u32| Place { epoch: EPOCH.into(), role: Role::Member }.session_no(n);
+        let (first, second, third) = (session(1), session(2), session(3));
+        let found = wire::watch_event::Change::Entry(crate::swarm::view::test_support::entry(2, 10, "finding", &[0], None, "The cold shelf has no index."));
+        brain.hub.told(crate::swarm::hub::test_support::event(20, found.clone()));
+        // One task in the epoch's first session, two in its second, one in its third.
+        for (seq, moved_first, named) in [
+            (4, false, None),
+            (5, true, Some(format!("session '{first}'"))),
+            (6, false, None),
+            (7, true, Some(format!("the sessions '{first}' and '{second}', in this order"))),
+        ] {
+            if moved_first {
+                assert!(!brain.swarm("roll now").await.refused);
+                assert_eq!(runner.step().await, Next::Again);
+                // The epoch is paused before any turn ran there, and goes on:
+                // the consoles stayed, and the brain takes its seat again.
+                let mut paused = running(1);
+                paused.phase = wire::Phase::Paused as i32;
+                for snapshot in [paused, running(1)] {
+                    brain.hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(snapshot)) });
+                    brain.settle().await;
+                }
+                brain.hub.told(crate::swarm::hub::test_support::event(20, found.clone()));
+            }
+            brain.hub.told(delivery(0, seq, "atlas", "task", &[1], None, &format!("Map wing {seq}.")));
+            model.script.then(says("Mapped."));
+            assert_eq!(runner.step().await, Next::Again);
+            let told = last_of(model.asked().await.last().unwrap(), "user");
+            assert!(told.contains(&format!("Map wing {seq}.")), "{told}");
+            assert_eq!(sessions_named_in(&told), named.iter().map(String::as_str).collect::<Vec<_>>(), "the block of task {seq}: {told}");
+            if named.is_some() {
+                let at = |part: &str| told.find(part).unwrap_or_else(|| panic!("{part}: {told}"));
+                assert!(at("</swarm_frame>") < at("not in your view") && at("not in your view") < at("Recent messages, newest first") && at("not in your view") < at("The request:"), "{told}");
+            }
+        }
+        assert_eq!(brain.active().await, Some(third.clone()));
+
+        // The brain starts again in the third, and holds nothing of what a
+        // block showed. Then once more, after its operator deleted the
+        // second while the swarm was off: there is nothing to read in it.
+        let both = format!("the sessions '{first}' and '{second}', in this order");
+        let mut last = brain;
+        for (seq, deleted, before, named) in [(8, false, vec![first.clone(), second.clone()], both), (9, true, vec![first.clone()], format!("session '{first}'"))] {
+            let (hub, link) = hub_in_epoch(1);
+            last = last.started_again(hub, link).await;
+            if deleted {
+                let of_second = format!("sessions.{second}.meta");
+                let id = last.mem.docs(&of_second)[0]["_id"].as_str().unwrap().to_string();
+                last.db.patch_document(&of_second, &id, &json!({"state": "Deleted"})).await.unwrap();
+            }
+            last.settle().await;
+            assert_eq!(last.hub.seat(), Some(Seat { epoch: EPOCH.into(), session: third.clone(), before }));
+            let mut runner = last.runner();
+            last.hub.told(delivery(0, seq, "atlas", "task", &[1], None, &format!("Map wing {seq}.")));
+            model.script.then(says("Mapped."));
+            assert_eq!(runner.step().await, Next::Again);
+            let told = last_of(model.asked().await.last().unwrap(), "user");
+            assert!(told.contains(&format!("Map wing {seq}.")), "{told}");
+            assert_eq!(sessions_named_in(&told), [named.as_str()], "{told}");
+        }
+
+        let mut runner = last.runner();
+        last.hub.told(over(1, wire::Outcome::Satisfied, "the map is whole"));
+        last.settle().await;
+        model.script.then(says("Kept."));
+        assert_eq!(runner.step().await, Next::Again);
+        let told = last_of(model.asked().await.last().unwrap(), "user");
+        assert!(told.contains("<swarm_epoch_end "), "{told}");
+        assert_eq!(sessions_named_in(&told), [format!("session '{first}'")], "the closing turn: {told}");
+    }
+
+    /// On the leader the operator's own turn may be the first of a new
+    /// session: the line that says where the epoch stands names the sessions
+    /// before it, until a block of a swarm turn has. A refused end that is
+    /// told first in a session names them as well.
+    #[tokio::test]
+    async fn the_leaders_first_turn_in_a_new_session_names_the_sessions_before_whoever_starts_it() {
+        const WHY: &str = "The epoch's end was not written: the ledger of cirrus was not gathered in time.";
+        let (brain, model) = Brain::scripted(0).await;
+        let mut runner = brain.runner();
+        model.script.then(says("I asked each member for its part."));
+        assert_eq!(runner.step().await, Next::Again);
+        assert!(sessions_named_in(&last_of(model.asked().await.last().unwrap(), "user")).is_empty(), "the epoch's first session has none before it");
+        assert!(!brain.swarm("roll now").await.refused);
+        assert_eq!(runner.step().await, Next::Again);
+        let before = format!("session '{SESSION}'");
+        let asked = |text: &'static str| {
+            let ctx = brain.ctx();
+            async move { answered(&ctx, message(text)).await }
+        };
+
+        model.script.then(says("The first round is done."));
+        asked("where do we stand?").await;
+        let told = last_of(model.asked().await.last().unwrap(), "user");
+        assert!(told.contains("<swarm_epoch id=") && told.ends_with("where do we stand?"), "{told}");
+        assert_eq!(sessions_named_in(&told), [before.as_str()], "the operator's own turn: {told}");
+
+        brain.hub.told(delivery(1, 2, "boreas", "report", &[0], Some((0, 3)), "K7 has two gaps."));
+        model.script.then(says("One list is in."));
+        assert_eq!(runner.step().await, Next::Again);
+        let told = last_of(model.asked().await.last().unwrap(), "user");
+        assert!(told.contains("<swarm_reports ") && told.find("</swarm_frame>").unwrap() < told.find("not in your view").expect("named"), "{told}");
+        assert_eq!(sessions_named_in(&told), [before.as_str()], "{told}");
+
+        model.script.then(says("Still one."));
+        asked("and now?").await;
+        let told = last_of(model.asked().await.last().unwrap(), "user");
+        assert!(told.contains("<swarm_epoch id=") && sessions_named_in(&told).is_empty(), "a block of this session named them: {told}");
+
+        // The next session's first turn tells a refused end.
+        assert!(!brain.swarm("roll now").await.refused);
+        assert_eq!(runner.step().await, Next::Again);
+        let mut stopped = running(0);
+        (stopped.seq, stopped.phase) = (20, wire::Phase::Paused as i32);
+        stopped.epoch.as_mut().unwrap().ledger = Some(wire::LedgerInfo { stand: wire::LedgerStand::Paused as i32, refused: WHY.to_string(), ..Default::default() });
+        brain.hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(stopped)) });
+        brain.settle().await;
+        model.script.then(says("I leave it paused."));
+        assert_eq!(runner.step().await, Next::Again);
+        let told = last_of(model.asked().await.last().unwrap(), "user");
+        assert!(told.contains("<swarm_close_refused "), "{told}");
+        assert_eq!(sessions_named_in(&told), [format!("the sessions '{SESSION}' and '{SESSION}-2', in this order")], "{told}");
+    }
+
     /// What arrived for a member beside its work is taken with the turn
     /// that shows it: its block lists it, apart from the epoch's recent
     /// messages. An answer to a question of this instance's own was taken
@@ -4910,7 +5084,7 @@ mod tests {
 
         let second = format!("{SESSION}-2");
         assert_eq!(brain.active().await.as_deref(), Some(second.as_str()));
-        assert_eq!(brain.hub.seat(), Some(Seat { epoch: EPOCH.into(), session: second.clone() }));
+        assert_eq!(brain.hub.seat(), Some(Seat { epoch: EPOCH.into(), session: second.clone(), before: vec![SESSION.to_string()] }));
         let store = brain.sessions.read().await.store();
         let tag = store.get_meta(&second).await.unwrap().unwrap().epoch;
         assert_eq!(tag, brain.tag().await, "the new session says of the epoch what the one before said");
@@ -4954,7 +5128,7 @@ mod tests {
         assert_eq!(runner.step().await, Next::Again, "the session holds 2 turns: the epoch goes on in a new one first");
         let second = format!("{SESSION}-2");
         assert_eq!(brain.active().await.as_deref(), Some(second.as_str()));
-        assert_eq!(brain.hub.seat(), Some(Seat { epoch: EPOCH.into(), session: second.clone() }));
+        assert_eq!(brain.hub.seat(), Some(Seat { epoch: EPOCH.into(), session: second.clone(), before: vec![SESSION.to_string()] }));
         let told = console.through("info:").await;
         assert_eq!(told[..2], [format!("reset:{second}"), format!("length:0 {second}")]);
         assert_eq!(told[3], format!("info:The session of epoch {EPOCH} reached the size set here, 2 turns (/swarm roll): the epoch goes on in session '{second}'. Its turns so far are in '{SESSION}'."));
@@ -5027,7 +5201,7 @@ mod tests {
         assert_eq!(runner.step().await, Next::Again, "the last request took 82% of the window: the epoch goes on in a new session first");
         let second = format!("{SESSION}-2");
         assert_eq!(brain.active().await.as_deref(), Some(second.as_str()));
-        assert_eq!(brain.hub.seat(), Some(Seat { epoch: EPOCH.into(), session: second.clone() }));
+        assert_eq!(brain.hub.seat(), Some(Seat { epoch: EPOCH.into(), session: second.clone(), before: vec![SESSION.to_string()] }));
         let told = console.through("info:").await;
         assert_eq!(told[..2], [format!("reset:{second}"), format!("length:0 {second}")]);
         assert_eq!(
@@ -5779,7 +5953,7 @@ mod tests {
         assert_eq!(runner.step().await, Next::Again, "no work waits: the move is made all the same");
         let second = format!("{SESSION}-2");
         assert_eq!(brain.active().await.as_deref(), Some(second.as_str()));
-        assert_eq!(brain.hub.seat(), Some(Seat { epoch: EPOCH.into(), session: second.clone() }));
+        assert_eq!(brain.hub.seat(), Some(Seat { epoch: EPOCH.into(), session: second.clone(), before: vec![SESSION.to_string()] }));
         let told = console.through("info:").await;
         assert_eq!(told[..2], [format!("reset:{second}"), format!("length:0 {second}")]);
         assert_eq!(told[3], format!("info:The session of epoch {EPOCH} is moved on as asked here (/swarm roll now): the epoch goes on in session '{second}'. Its turns so far are in '{SESSION}'."));
@@ -7173,18 +7347,27 @@ mod tests {
         let mut runner = brain.runner();
         let store = brain.sessions.read().await.store();
         let second = format!("{SESSION}-2");
-        for (reason, session, outcome, how) in [("the map is whole", SESSION, wire::Outcome::Satisfied, "satisfied"), ("the map is lost", second.as_str(), wire::Outcome::Broken, "broken")] {
+        for (seq, reason, session, outcome, how) in [(4, "the map is whole", SESSION, wire::Outcome::Satisfied, "satisfied"), (5, "the map is lost", second.as_str(), wire::Outcome::Broken, "broken")] {
             brain.hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(running(1))) });
             brain.settle().await;
             assert_eq!(brain.active().await.as_deref(), Some(session));
             assert!(brain.saved(session).await.is_empty(), "nothing of an earlier epoch is in it");
             assert_eq!(runner.step().await, Next::Wait);
+            // Its turns are told of no session before it: the first one is
+            // the other epoch's, whatever its name says.
+            brain.hub.told(delivery(0, seq, "atlas", "task", &[1], None, TASK));
+            model.script.then(says("Mapped."));
+            assert_eq!(runner.step().await, Next::Again);
             brain.hub.told(over(1, outcome, reason));
             brain.settle().await;
             model.script.then(says("Nothing to keep."));
             assert_eq!(runner.step().await, Next::Again);
+            for told in model.asked().await.iter().map(|call| last_of(call, "user")) {
+                assert!(sessions_named_in(&told).is_empty(), "{told}");
+            }
             let saved = brain.saved(session).await;
-            assert!(saved[0].1.contains(reason), "its closing turn: {saved:?}");
+            assert_eq!((saved.len(), saved[0].1.contains(TASK)), (4, true), "its work's turn, then its closing one: {saved:?}");
+            assert!(saved[2].1.contains(reason), "its closing turn: {saved:?}");
             let tag = store.get_meta(session).await.unwrap().unwrap().epoch.unwrap();
             assert_eq!((tag.ended.as_deref(), tag.came_from.as_deref()), (Some(how), Some("main")), "{session}");
             assert_eq!(brain.active().await.as_deref(), Some("main"));

@@ -1067,7 +1067,8 @@ async fn run_request(
             }
             let mut after: Vec<String> = Vec::new();
             // The operator's own turn on the leader, in the session of the
-            // epoch it leads: where the epoch stands, in one line.
+            // epoch it leads: where the epoch stands, and where the turns
+            // before this session are (`Hub::leader_header`).
             if job.is_none()
                 && swarm.seat().is_some_and(|seat| seat.session == session_name)
                 && let Some(header) = swarm.leader_header()
