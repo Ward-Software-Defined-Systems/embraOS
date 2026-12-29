@@ -27,6 +27,10 @@ Behavior changes an existing client could observe, most significant first.
   alone and the reported count is the documents actually changed at
   commit. A storage error mid-way answers 5xx with the earlier chunks
   applied; nothing is ever half-applied within a chunk.
+- **A number is read back as the one that was stored.** The JSON reader's
+  exact mode is on. Without it some numbers of many digits, most of them
+  very small or very large, came back as their neighbour, and a replicated
+  change with one verified nowhere but at its origin.
 - **Ids and names with a path separator or a control character are
   refused.** A collection name, document id or index name that is empty,
   `.`, `..`, contains `/` or `\`, or carries a control character is
@@ -141,7 +145,8 @@ Behavior changes an existing client could observe, most significant first.
     the stream is followed no further, and of the second the change's
     number, hash and signature are kept) or `outside` (the collection waits
     for a seal that does not name the change); a gap or a change that does
-    not verify stops the batch.
+    not verify stops the batch. A change's document id is held to the rule
+    of a client's `_id`.
   - **A place for 1,024 streams** (`streams_max` in the status): a change of
     a further stream is `unadmitted`, but for the one a peer says is its own
     and the ones a waiting seal names. A page that tells of more than twice
@@ -164,7 +169,13 @@ Behavior changes an existing client could observe, most significant first.
     written through the port. A try that lost its connection says why the
     connection ended, where the connection said so (a peer's alert, where
     the peer does not take the puller's certificate), not only that the
-    connection is gone.
+    connection is gone. A journal whose reading stops is read again after a
+    longer pause each time, as a peer that does not answer is; a page that
+    is not in its journal's order is refused, and a peer that answers at once
+    with nothing new, again and again, is asked on after a pause. The port
+    takes five seconds for a handshake and four certificates beside a
+    caller's own, and closes a connection that takes nothing more of an
+    answer for 30 seconds.
   - **Append-only collections** (`"append_only": true` when a collection is
     enabled): every change is a new document of its own stream, whose id
     begins with the stream's name; a replace, a partial update and a delete

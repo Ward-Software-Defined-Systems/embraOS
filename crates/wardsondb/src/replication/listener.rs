@@ -17,7 +17,10 @@
 //! through this port.
 
 use std::convert::Infallible;
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -30,6 +33,7 @@ use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::pki_types::{CertificateDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
@@ -45,10 +49,16 @@ use super::peers::{Identity, Shown, known_by, provider};
 /// The longest an answer without a change is held back.
 pub const WAIT_MAX_SECS: u64 = 30;
 /// How long a caller has for its handshake, and for a request's head.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long an answer that is written may make no progress: a caller that
+/// asks and does not read keeps its page and its place no longer.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// The most connections the port holds at once.
 const CONNECTIONS_MAX: usize = 256;
+/// The most certificates a caller shows beside its own. What it shows is
+/// looked at under every peer's anchor before it proved that it holds a key.
+const INTERMEDIATES_MAX: usize = 4;
 /// How long a connection is taken for the peers it was known as before
 /// its certificate is looked at again: one that ran out meanwhile is
 /// served no longer than this.
@@ -78,17 +88,18 @@ impl ClientCertVerifier for Callers {
         intermediates: &[CertificateDer<'_>],
         now: UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
-        let known = self.state.storage.replication.peers().iter().any(|peer| {
-            known_by(
-                &peer.anchor,
-                end_entity,
-                intermediates,
-                Shown::ByAReader,
-                now,
-                self.algorithms.all,
-            )
-            .is_ok()
-        });
+        let known = intermediates.len() <= INTERMEDIATES_MAX
+            && self.state.storage.replication.peers().iter().any(|peer| {
+                known_by(
+                    &peer.anchor,
+                    end_entity,
+                    intermediates,
+                    Shown::ByAReader,
+                    now,
+                    self.algorithms.all,
+                )
+                .is_ok()
+            });
         if known {
             Ok(ClientCertVerified::assertion())
         } else {
@@ -408,6 +419,108 @@ async fn answer(state: Arc<AppState>, caller: Arc<Caller>, request: Request<Inco
     }
 }
 
+/// One connection of the port, until it ends or is given up: `answer` says
+/// what is answered to a request on it.
+async fn served<IO, A>(io: IO, answer: impl Fn(Request<Incoming>) -> A)
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+    A: Future<Output = Answer>,
+{
+    let service = hyper::service::service_fn(|request| {
+        let answer = answer(request);
+        async move { Ok::<_, Infallible>(answer.await) }
+    });
+    let _ = hyper::server::conn::http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEAD_TIMEOUT)
+        .serve_connection(TokioIo::new(Written::over(io, WRITE_TIMEOUT)), service)
+        .await;
+}
+
+/// A connection whose writes are given up once its other end took nothing
+/// for `within`.
+struct Written<S> {
+    io: S,
+    within: Duration,
+    /// When the write that waits now is given up.
+    late: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S> Written<S> {
+    fn over(io: S, within: Duration) -> Self {
+        Written {
+            io,
+            within,
+            late: None,
+        }
+    }
+
+    /// What a write came to: one that waits is an error once it is late,
+    /// and one that got on starts the time anew.
+    fn timed<R>(
+        &mut self,
+        cx: &mut Context<'_>,
+        wrote: Poll<io::Result<R>>,
+    ) -> Poll<io::Result<R>> {
+        if wrote.is_ready() {
+            self.late = None;
+            return wrote;
+        }
+        let within = self.within;
+        let late = self
+            .late
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(within)));
+        match late.as_mut().poll(cx) {
+            Poll::Ready(()) => Poll::Ready(Err(io::ErrorKind::TimedOut.into())),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Written<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Written<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let wrote = Pin::new(&mut self.io).poll_write(cx, buf);
+        self.timed(cx, wrote)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let wrote = Pin::new(&mut self.io).poll_write_vectored(cx, bufs);
+        self.timed(cx, wrote)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let flushed = Pin::new(&mut self.io).poll_flush(cx);
+        self.timed(cx, flushed)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let shut = Pin::new(&mut self.io).poll_shutdown(cx);
+        self.timed(cx, shut)
+    }
+}
+
 /// Serve the replication port on `listener`, showing `identity`: the task
 /// runs until it is aborted.
 pub fn serve(
@@ -471,15 +584,10 @@ pub fn serve(
                     algorithms,
                     known_as: Mutex::new(None),
                 });
-                let service = hyper::service::service_fn(move |request: Request<Incoming>| {
-                    let (state, caller) = (state.clone(), caller.clone());
-                    async move { Ok::<_, Infallible>(answer(state, caller, request).await) }
-                });
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .timer(TokioTimer::new())
-                    .header_read_timeout(HEAD_TIMEOUT)
-                    .serve_connection(TokioIo::new(tls), service)
-                    .await;
+                served(tls, move |request| {
+                    answer(state.clone(), caller.clone(), request)
+                })
+                .await;
             });
         }
     }))
@@ -487,7 +595,85 @@ pub fn serve(
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
     use super::*;
+
+    /// A caller that asks and does not read its answer keeps the page, and
+    /// one of the port's places, for as long as a write may stand and no
+    /// longer. One that takes a little at a time is written to the end,
+    /// however long that is: each write that gets on has the whole time.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_that_nobody_takes_is_given_up() {
+        let page = vec![7u8; 64 << 10];
+        let (mut caller, port) = tokio::io::duplex(1 << 10);
+        let mut port = Written::over(port, WRITE_TIMEOUT);
+        let begun = tokio::time::Instant::now();
+        let given_up = port.write_all(&page).await.unwrap_err();
+        assert_eq!(given_up.kind(), io::ErrorKind::TimedOut);
+        assert!(begun.elapsed() >= WRITE_TIMEOUT);
+        let mut taken = vec![0u8; 1 << 10];
+        caller.read_exact(&mut taken).await.unwrap();
+
+        let (mut caller, port) = tokio::io::duplex(1 << 10);
+        let mut port = Written::over(port, WRITE_TIMEOUT);
+        let reads = tokio::spawn(async move {
+            let mut taken = Vec::new();
+            loop {
+                tokio::time::sleep(WRITE_TIMEOUT * 2 / 3).await;
+                let mut some = [0u8; 1 << 10];
+                match caller.read(&mut some).await.unwrap() {
+                    0 => return taken,
+                    count => taken.extend_from_slice(&some[..count]),
+                }
+            }
+        });
+        let begun = tokio::time::Instant::now();
+        port.write_all(&page).await.unwrap();
+        port.shutdown().await.unwrap();
+        assert!(begun.elapsed() > WRITE_TIMEOUT * 10);
+        drop(port);
+        assert_eq!(reads.await.unwrap(), page);
+    }
+
+    /// A caller that asks and takes nothing of what is answered is let go,
+    /// and its place with it. One that says nothing at all is, too.
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_that_takes_nothing_of_its_answer_is_let_go() {
+        for (says, after) in [
+            (
+                &b"GET / HTTP/1.1
+host: replication
+
+"[..],
+                WRITE_TIMEOUT,
+            ),
+            (b"", HEAD_TIMEOUT),
+        ] {
+            let (mut caller, port) = tokio::io::duplex(1 << 10);
+            caller.write_all(says).await.unwrap();
+            let large = |_| async { Response::new(Full::new(Bytes::from(vec![7u8; 1 << 20]))) };
+            let begun = tokio::time::Instant::now();
+            let ended = tokio::time::timeout(HEAD_TIMEOUT * 10, served(port, large)).await;
+            assert!(
+                ended.is_ok() && begun.elapsed() >= after,
+                "{:?}",
+                begun.elapsed()
+            );
+        }
+    }
+
+    /// An answer's head and body are handed to the connection together, as
+    /// they are without the bound: they are not copied into one first.
+    #[tokio::test]
+    async fn a_bounded_write_takes_several_parts_at_once() {
+        let (_caller, port) = tokio::io::duplex(1 << 10);
+        assert!(port.is_write_vectored());
+        let mut port = Written::over(port, WRITE_TIMEOUT);
+        assert!(port.is_write_vectored());
+        let parts = [io::IoSlice::new(b"head"), io::IoSlice::new(b"body")];
+        assert_eq!(port.write_vectored(&parts).await.unwrap(), 8);
+    }
 
     #[test]
     fn a_segment_is_encoded_and_read_back() {

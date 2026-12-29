@@ -316,6 +316,31 @@ mod parity_tests {
         let soul: serde_json::Value = serde_json::from_str(PARITY_SOUL).unwrap();
         assert_eq!(compute_soul_hash(&soul).unwrap(), PARITY_HASH);
     }
+
+    /// A sealed value with numbers that are not whole. A graph is sealed with
+    /// its texts alone; a flat soul, which an older instance may have, with
+    /// whatever it was written with.
+    const NUMBERS_SOUL: &str = r#"{"format":"graph.v1","name":"Numbers","nodes":[{"id":"self","type":"self","text":"t","weight":0.85,"since":1784505600.125}],"edges":[{"src":"self","dst":"self","relation":"holds","weight":0.1,"decay":1e-7,"span":123456789012.5,"far":1e22}]}"#;
+    const NUMBERS_HASH: &str = "70ec34146d6adb9583394532ef5dd3532f6a91b983bb9a3f8d39a7b502b35d0a";
+
+    /// The hash is worked out at every boot from what was read, so a number
+    /// has to read as the one that was sealed. The JSON library reads every
+    /// number exactly where the database is built with the program that
+    /// uses it, as in the image, and a few very long ones as their neighbour
+    /// where it is not, as in a build of this crate alone. The hash is one
+    /// and the same in both.
+    #[test]
+    fn a_soul_with_numbers_has_one_hash_whichever_way_they_are_read() {
+        let soul: serde_json::Value = serde_json::from_str(NUMBERS_SOUL).unwrap();
+        assert_eq!(compute_soul_hash(&soul).unwrap(), NUMBERS_HASH);
+        let again: serde_json::Value = serde_json::from_str(&serde_json::to_string(&soul).unwrap()).unwrap();
+        assert_eq!(compute_soul_hash(&again).unwrap(), NUMBERS_HASH);
+        for n in 0..100_000u32 {
+            let text = format!("0.{n:05}");
+            let read: f64 = serde_json::from_str(&text).unwrap();
+            assert_eq!(read.to_bits(), text.parse::<f64>().unwrap().to_bits(), "{text}");
+        }
+    }
 }
 
 #[cfg(test)]

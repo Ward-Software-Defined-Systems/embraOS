@@ -1559,7 +1559,7 @@ Replicas reach each other by themselves: each serves its journals on a **replica
 | `forked` | The change does not continue the history of its stream that is held here (its origin wrote two histories): the stream is followed no further, and the change's number, its hash and its signature are kept as evidence |
 | `outside` | The collection waits for a seal here, and the change is not one the seal names: nothing was written |
 
-A change that is not its stream's next one (a gap) stops the batch it came in, and so does a change that does not verify, one whose document id does not read, one whose document does not carry its id or its version, and one whose document is over 16 MB; what came before it in the batch is committed.
+A change that is not its stream's next one (a gap) stops the batch it came in, and so does a change that does not verify, one whose document id is none this database takes from a client, one whose document does not carry its id or its version, and one whose document is over 16 MB; what came before it in the batch is committed.
 
 ### Append-only collections
 
@@ -1762,7 +1762,7 @@ A **peer** is another database this one replicates with. It is known by a certif
 
 A peer's status carries the SHA-256 of its anchor certificate in hex (not the PEM the `PUT` takes), its addresses and, for each collection, how far its journal is read (`checkpoint`) and what the reading met (`link`): when and where the peer last answered, why the last try failed and when, the peer's own stream, its journal's id and last place, each stream's head as the peer tells it, the label it is frozen under, its seal, and how often its journal was read from the start again.
 
-**The replication port** speaks TLS 1.3. A caller that shows no certificate a peer is known by does not get past the handshake. A peer is served one thing, the journal of a collection it was given:
+**The replication port** speaks TLS 1.3. A caller that shows no certificate a peer is known by does not get past the handshake, which takes five seconds and five certificates at most, and a connection that takes nothing more of an answer for 30 seconds is closed. A peer is served one thing, the journal of a collection it was given:
 
 ```
 GET /v1/{collection}/changes?after=<place>&limit=<n>&wait=<seconds>&journal_id=<id>
@@ -1770,7 +1770,7 @@ GET /v1/{collection}/changes?after=<place>&limit=<n>&wait=<seconds>&journal_id=<
 
 which answers the page of [`GET /{collection}/replication/changes`](#get-collectionreplicationchanges--read-the-journal), bare. A query whose `after`, `limit`, `wait` or `journal_id` does not read is `400` ("the query does not read"), for any collection, before the caller is looked at; a journal that could not be read is `500`. Any other collection, one that is not replicated, one that is not there and any other path are `404`: a caller is not told what else there is. Nothing is written through this port. A peer that is removed, or given a collection no more, is answered `404` at once, on the connection it has.
 
-**A puller** runs for each peer and collection with `pull`, while the database has a certificate to show (`--replication-cert`, or `--replication-client-cert`). It asks for what comes after the place it read to, waits at the peer for more, and applies what it reads under the peer's name. A peer that does not answer is tried again, each time after a longer pause (doubled up to 30 seconds, each wait between three quarters and one and a quarter of it), at each of its addresses. A try that lost its connection says why the connection ended, where the connection said so. A peer that does not take the certificate the puller shows refuses it once the puller's side of the handshake is done, and the peer's alert (`received fatal alert: AccessDenied`) is the try's reason whether its request was on the connection by then, waited for it or came after; a request whose write failed first says that instead. A journal with another id than the one that was read, or one that ends before the place it was read to, is read from its start.
+**A puller** runs for each peer and collection with `pull`, while the database has a certificate to show (`--replication-cert`, or `--replication-client-cert`). It asks for what comes after the place it read to, waits at the peer for more, and applies what it reads under the peer's name. A peer that does not answer is tried again, each time after a longer pause (doubled up to 30 seconds, each wait between three quarters and one and a quarter of it), at each of its addresses, and a journal whose reading stops (a change that does not verify, a gap, a page that is not in its journal's order) is read again the same way until some of it is taken. A try that lost its connection says why the connection ended, where the connection said so. A peer that does not take the certificate the puller shows refuses it once the puller's side of the handshake is done, and the peer's alert (`received fatal alert: AccessDenied`) is the try's reason whether its request was on the connection by then, waited for it or came after; a request whose write failed first says that instead. A journal with another id than the one that was read, or one that ends before the place it was read to, is read from its start.
 
 ### GET /_replication — Overview
 

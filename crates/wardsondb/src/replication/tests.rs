@@ -611,12 +611,23 @@ fn a_gap_stops_a_second_history_ends_its_stream_and_a_forged_change_is_not_taken
             draft(json!({"_id": "q", "_origin": key.origin().to_hex(), "_oseq": 4})),
         );
         let no_segment = put_of(&key, 4, three.hash, "a/b", None, json!({}));
+        // Ids a client of this database could not give. The longest is over
+        // what an engine takes for a key.
+        let of_id = |id: &str| put_of(&key, 4, three.hash, id, None, json!({}));
+        let (long, longer, inner) = (
+            of_id(&"i".repeat(513)),
+            of_id(&"i".repeat(70_000)),
+            of_id("_schema"),
+        );
         for (bad, why) in [
             (altered, "hash"),
             (resigned, "signature"),
             (no_version, "does not carry the change's version"),
             (another_id, "does not carry the change's id"),
             (no_segment, "path separator"),
+            (long, "maximum length"),
+            (longer, "maximum length"),
+            (inner, "underscore"),
         ] {
             let applied = b
                 .apply_changes(C, Some("s"), vec![offered(4, &bad), offered(5, &four)])
@@ -1345,6 +1356,37 @@ fn a_seals_statement_is_held_to_its_size() {
     assert!(a.replication_status(C).unwrap().sealed.is_none());
     a.seal_replication(C, heads, json!("w".repeat(STATEMENT_MAX - 2)))
         .unwrap();
+}
+
+/// A reader that waits is woken by something it can be told: a page that
+/// brought nothing new moves this replica's own place in that journal alone.
+#[test]
+fn a_reader_is_woken_by_what_there_is_to_read() {
+    for engine in engines() {
+        let (_tmp, b) = replica(engine);
+        let key = StreamKey::generate().unwrap();
+        let one = put_of(&key, 1, Hash::NONE, "one", None, json!({}));
+        b.apply_changes(C, Some("peer"), vec![offered(1, &one)])
+            .unwrap();
+        let mut waits = b.replicated(C).unwrap().moved.subscribe();
+        waits.borrow_and_update();
+        let again = b
+            .apply_changes(C, Some("peer"), vec![offered(4, &one)])
+            .unwrap();
+        assert_eq!(
+            (again.outcomes, again.checkpoint),
+            (vec![Outcome::Same], Some(4))
+        );
+        b.sync().unwrap();
+        assert!(!waits.has_changed().unwrap());
+        let two = put_of(&key, 2, one.hash, "two", None, json!({}));
+        b.apply_changes(C, Some("peer"), vec![offered(5, &two)])
+            .unwrap();
+        assert!(waits.has_changed().unwrap());
+        waits.borrow_and_update();
+        b.freeze_replication(C, "a pause").unwrap();
+        assert!(waits.has_changed().unwrap());
+    }
 }
 
 /// A database that is opened again holds its journal, its streams' heads

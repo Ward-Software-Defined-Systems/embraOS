@@ -430,6 +430,52 @@ hex_in_json!(Signature, SIG_LEN, "a signature");
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A change is verified by the hash of what its reader parsed: every
+    /// number has to be read back as the one that was printed. Without the
+    /// JSON library's exact reading some of the smallest and the largest
+    /// come back as their neighbour, and a change with one verified nowhere
+    /// but at its origin.
+    #[test]
+    fn a_change_with_any_number_verifies_after_it_was_read_back() {
+        let key = StreamKey::generate().unwrap();
+        let mut numbers = vec![
+            1.2e-21,
+            f64::MIN_POSITIVE,
+            f64::MAX,
+            5e-324,
+            0.1,
+            1e23,
+            -0.0,
+        ];
+        // Doubles of every size, by their bits.
+        let mut bits = 0x9e37_79b9_7f4a_7c15u64;
+        while numbers.len() < 20_000 {
+            bits = bits
+                .wrapping_mul(0x5851_f42d_4c95_7f2d)
+                .wrapping_add(0x1405_7b7e_f767_814f);
+            let number = f64::from_bits(bits ^ (bits >> 31));
+            if number.is_finite() {
+                numbers.push(number);
+            }
+        }
+        for number in &numbers {
+            let text = serde_json::to_string(number).unwrap();
+            let back: f64 = serde_json::from_str(&text).unwrap();
+            assert_eq!(back.to_bits(), number.to_bits(), "{text}");
+        }
+        let draft = Draft {
+            oseq: 1,
+            prev: Hash::NONE,
+            op: Op::Put,
+            id: "a".into(),
+            base: None,
+            doc: Some(serde_json::json!({ "numbers": numbers })),
+        };
+        let change = Change::signed("ledger", &key, draft);
+        let read: Change = serde_json::from_slice(&serde_json::to_vec(&change).unwrap()).unwrap();
+        assert_eq!(read.verify("ledger"), Ok(()));
+    }
     use serde_json::json;
 
     fn put(key: &StreamKey, oseq: u64, prev: Hash, id: &str, doc: Value) -> Change {

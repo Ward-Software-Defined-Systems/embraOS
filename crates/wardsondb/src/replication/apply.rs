@@ -18,7 +18,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::engine::backend::{PartitionId, StorageBackend};
-use crate::engine::document::segment_fault;
+use crate::engine::document::{id_fault, segment_fault};
 use crate::engine::storage::Storage;
 use crate::error::AppError;
 
@@ -128,7 +128,7 @@ enum Effect {
 /// carrying its own id and the change's version. The document's bytes come
 /// back for the batch.
 fn storable(change: &Change) -> Result<Option<Vec<u8>>, String> {
-    if let Some(why) = segment_fault(&change.id) {
+    if let Some(why) = id_fault(&change.id) {
         return Err(format!("the change's document id {why}"));
     }
     let Some(doc) = &change.doc else {

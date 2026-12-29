@@ -77,6 +77,25 @@ impl Issuer {
         }
     }
 
+    /// A certificate for both uses, good from `from` to `to` alone.
+    fn issue_dated(&self, from: (i32, u8, u8), to: (i32, u8, u8)) -> Papers {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(vec!["replica.invalid".to_string()]).unwrap();
+        params.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        params.not_before = rcgen::date_time_ymd(from.0, from.1, from.2);
+        params.not_after = rcgen::date_time_ymd(to.0, to.1, to.2);
+        let certificate = params
+            .signed_by(&key, &self.certificate, &self.key)
+            .unwrap();
+        Papers {
+            certificate: certificate.pem(),
+            key: key.serialize_pem(),
+        }
+    }
+
     fn issue_for_both(&self) -> Papers {
         self.issue(vec![
             ExtendedKeyUsagePurpose::ServerAuth,
@@ -664,6 +683,228 @@ async fn a_certificate_issued_under_the_anchor_is_the_peer() {
             .then_some(())
     })
     .await;
+}
+
+/// What a caller shows is looked at before it proved that it holds a key:
+/// a few certificates beside its own are, and more of them are not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caller_that_shows_more_certificates_than_a_chain_has_is_refused() {
+    let (issuer_a, issuer_b, another) = (Issuer::new(), Issuer::new(), Issuer::new());
+    let a = replica("fjall", &issuer_a.issue_for_both())
+        .await
+        .with_collection(C, json!({}))
+        .await;
+    a.insert(C, json!({"_id": "one"})).await;
+    let shown = |beside: usize| {
+        let leaf = issuer_b.issue_for_both();
+        Papers {
+            certificate: format!("{}{}", leaf.certificate, another.pem().repeat(beside)),
+            key: leaf.key,
+        }
+    };
+    let few = replica("fjall", &shown(4))
+        .await
+        .with_collection(C, json!({}))
+        .await;
+    a.knows("b", &issuer_b.pem(), &few, both()).await;
+    few.knows("a", &issuer_a.pem(), &a, both()).await;
+    until_equal("a chain of four is a caller's", &a, &few, C).await;
+    let many = replica("fjall", &shown(5))
+        .await
+        .with_collection(C, json!({}))
+        .await;
+    many.knows("a", &issuer_a.pem(), &a, both()).await;
+    until_refused("one of five is not", &many, "a", C, "AccessDenied", None).await;
+    assert!(many.docs(C).is_empty());
+}
+
+/// A journal whose reading stops at the same change is read again after a
+/// longer pause each time, as a peer that does not answer is. It was read
+/// again four times a second for good, with a handshake and a whole page
+/// each time, and one that says another id at every answer without any
+/// pause. A page of what was read already is no page, and an answer without
+/// a change that was not held back is asked for again after a pause, once a
+/// few of them came in a row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_journal_whose_reading_stops_is_read_again_ever_more_slowly() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    // A port that answers every request with the page `says` gives, and
+    // notes when it was asked.
+    async fn port_that_says(
+        papers: &Papers,
+        says: impl Fn(usize) -> Value + Send + Sync + 'static,
+    ) -> (SocketAddr, Arc<std::sync::Mutex<Vec<Instant>>>) {
+        use rustls::pki_types::pem::PemObject as _;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let certificate = CertificateDer::from_pem_slice(papers.certificate.as_bytes()).unwrap();
+        let key = PrivateKeyDer::from_pem_slice(papers.key.as_bytes()).unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let noted = asked.clone();
+        let says = Arc::new(says);
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let (acceptor, noted, says) = (acceptor.clone(), noted.clone(), says.clone());
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut request = Vec::new();
+                    let mut buffer = [0u8; 4096];
+                    while let Ok(count @ 1..) = tls.read(&mut buffer).await {
+                        request.extend_from_slice(&buffer[..count]);
+                        if !request.ends_with(b"\r\n\r\n") {
+                            continue;
+                        }
+                        request.clear();
+                        let nth = {
+                            let mut noted = noted.lock().unwrap();
+                            noted.push(Instant::now());
+                            noted.len()
+                        };
+                        let body = says(nth).to_string();
+                        let head =
+                            format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len());
+                        let _ = tls.write_all(format!("{head}{body}").as_bytes()).await;
+                        let _ = tls.flush().await;
+                    }
+                });
+            }
+        });
+        (address, asked)
+    }
+    let page = |changes: Value, journal: usize| {
+        json!({
+            "changes": changes, "head": 7, "journal_id": format!("{journal:032x}"),
+            "origin": "11".repeat(32), "streams": [],
+        })
+    };
+    // A change nobody signed, at every read; and another journal at each.
+    let unsigned = json!([{"lseq": 1, "change": {
+        "origin": "11".repeat(32), "oseq": 1, "prev": "00".repeat(32), "op": "put", "id": "x", "base": null,
+        "doc": {"_id": "x"}, "hash": "22".repeat(32), "sig": "33".repeat(64),
+    }}]);
+    let mut read_already = unsigned.clone();
+    read_already[0]["lseq"] = json!(0);
+    let papers = self_signed();
+    let stops = port_that_says(&papers, move |_| page(unsigned.clone(), 1)).await;
+    let backwards = port_that_says(&papers, move |_| page(read_already.clone(), 1)).await;
+    let empty = port_that_says(&papers, move |_| page(json!([]), 1)).await;
+    let another = port_that_says(&papers, move |nth| page(json!([]), nth)).await;
+    // The third is asked twice in a row each time: a journal's first answer
+    // names it, and the next one names another.
+    for (what, (address, asked), nth, why) in [
+        (
+            "a change that does not verify",
+            stops,
+            6,
+            Some("the reading stopped"),
+        ),
+        (
+            "a page of what was read",
+            backwards,
+            6,
+            Some("not in its journal's order"),
+        ),
+        (
+            "another journal at every answer",
+            another,
+            9,
+            Some("another one than was read"),
+        ),
+        ("no change, at every answer at once", empty, 24, None),
+    ] {
+        let reader = replica("fjall", &self_signed())
+            .await
+            .with_collection(C, json!({}))
+            .await;
+        let answer = Client::new()
+            .put(format!("{}/_replication/peers/p", reader.api))
+            .json(&json!({"anchor": papers.certificate, "addresses": [address.to_string()], "collections": {C: {"pull": true}}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), StatusCode::OK);
+        until(what, || async {
+            (asked.lock().unwrap().len() >= nth).then_some(())
+        })
+        .await;
+        let asked = asked.lock().unwrap().clone();
+        let Some(why) = why else {
+            // No fault, and a pause after a few that brought nothing.
+            let pauses = |some: &[Instant]| {
+                some.windows(2)
+                    .any(|two| two[1] - two[0] >= Duration::from_millis(250))
+            };
+            assert!(asked.windows(11).all(pauses), "{what}: {asked:?}");
+            continue;
+        };
+        // Three quarters of the pause at the least: a quarter of a second, doubled each time.
+        let last = asked[nth - 1] - asked[nth - 2];
+        assert!(
+            last >= Duration::from_millis(1_500),
+            "{what}: {last:?} before the last of {nth}"
+        );
+        // The answer that was asked for last is read as this looks.
+        until(why, || async {
+            let link = reader.link("p", C).await["link"].clone();
+            link["error"]
+                .as_str()
+                .filter(|said| said.contains(why))
+                .map(|_| ())
+        })
+        .await;
+    }
+}
+
+/// A certificate that ended, or that has not begun, is no peer's, though the
+/// peer's own issuer signed it: the port refuses the caller that shows it,
+/// and a puller the port that does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_certificate_out_of_its_dates_is_no_peers() {
+    for (from, to) in [((2020, 1, 1), (2021, 1, 1)), ((2099, 1, 1), (2100, 1, 1))] {
+        let (issuer_a, issuer_b) = (Issuer::new(), Issuer::new());
+        let a = replica("fjall", &issuer_a.issue_for_both())
+            .await
+            .with_collection(C, json!({}))
+            .await;
+        let b = replica("fjall", &issuer_b.issue_dated(from, to))
+            .await
+            .with_collection(C, json!({}))
+            .await;
+        a.knows("b", &issuer_b.pem(), &b, both()).await;
+        b.knows("a", &issuer_a.pem(), &a, both()).await;
+        a.insert(C, json!({"_id": "one"})).await;
+        b.insert(C, json!({"_id": "two"})).await;
+        until_refused(
+            "the port takes no such caller",
+            &b,
+            "a",
+            C,
+            "AccessDenied",
+            None,
+        )
+        .await;
+        until_refused(
+            "the puller takes no such port",
+            &a,
+            "b",
+            C,
+            "certificate",
+            None,
+        )
+        .await;
+        assert_eq!((a.docs(C).len(), b.docs(C).len()), (1, 1), "{from:?}");
+    }
 }
 
 /// A database whose port shows a certificate for a port alone and whose

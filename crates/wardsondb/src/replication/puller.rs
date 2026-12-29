@@ -11,7 +11,8 @@
 //! its start: every change that is held here already is `same`.
 //!
 //! A peer that does not answer is tried again, each time after a longer
-//! pause, at each of its addresses in their order.
+//! pause, at each of its addresses in their order; and so is a journal
+//! whose reading stops, for as long as none of it is taken.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -35,7 +36,7 @@ use crate::error::AppError;
 use crate::server::AppState;
 
 use super::STREAMS_MAX;
-use super::apply::Read;
+use super::apply::{Outcome, Read};
 use super::change::JournalId;
 use super::hex;
 use super::journal::{PAGE_CHANGES, Page};
@@ -57,9 +58,10 @@ const LOOK_AGAIN: Duration = Duration::from_secs(2);
 /// How long a connection's task is waited for once a request was lost
 /// with the connection: it has ended by then, or ends now.
 const ENDED_WITHIN: Duration = Duration::from_secs(2);
-/// The largest answer that is read: a page's changes and one document
-/// more than a page's bytes.
-const ANSWER_MAX: usize = 64 * 1024 * 1024;
+/// The largest answer that is read: a page's changes, which are one of the
+/// largest document at the most where they are over a page's bytes, and
+/// what a page says of its peer.
+const ANSWER_MAX: usize = 32 * 1024 * 1024;
 
 /// The verifier of a peer's replication port: the certificate that peer
 /// is known by.
@@ -337,6 +339,86 @@ fn page_of(body: &[u8]) -> Result<Page, String> {
     Ok(page)
 }
 
+/// Why a page is none of what comes after `after` in a journal: each of its
+/// changes stands after the one before it. A page of what was read already
+/// would take the reading back, and be read again for good.
+fn order_fault(page: &Page, after: u64) -> Option<String> {
+    let mut last = after;
+    for offered in &page.changes {
+        if offered.lseq <= last {
+            return Some(format!(
+                "the peer's page is not in its journal's order: place {} follows {last}",
+                offered.lseq
+            ));
+        }
+        last = offered.lseq;
+    }
+    None
+}
+
+/// How many answers in a row that brought nothing, and came at once, are
+/// asked on from without a pause. A replica reads its own changes back from
+/// each peer that took them, one by one while it writes.
+const IDLE_MAX: u32 = 8;
+
+/// How fast a peer's journal is asked for: the pause before the next try,
+/// twice as long after each one that came to nothing.
+struct Pace {
+    pause: Duration,
+    /// The journal was another one since it was last read on.
+    another: bool,
+    /// How many answers in a row brought nothing and came at once.
+    idle: u32,
+}
+
+impl Pace {
+    fn first() -> Self {
+        Pace {
+            pause: PAUSE_FIRST,
+            another: false,
+            idle: 0,
+        }
+    }
+
+    /// A journal that was read before was read further, or to its end.
+    fn read_on(&mut self) {
+        self.pause = PAUSE_FIRST;
+        self.another = false;
+    }
+
+    /// An answer was taken, after `took`. A peer holds back one without
+    /// anything new until something moved there. Whether the next is asked
+    /// for after a pause: one in a row of those that were not held back.
+    fn is_idle(&mut self, outcomes: &[Outcome], took: Duration) -> bool {
+        let brought = outcomes.len() >= PAGE_CHANGES
+            || outcomes
+                .iter()
+                .any(|outcome| matches!(outcome, Outcome::Applied | Outcome::Conflict));
+        self.idle = if brought || took >= PAUSE_FIRST {
+            0
+        } else {
+            self.idle.saturating_add(1)
+        };
+        self.idle > IDLE_MAX
+    }
+
+    /// The peer's journal is another one than was read. A database that was
+    /// brought back from a copy is read after the first pause, however long
+    /// its peer was away; one whose journal is another at every answer is
+    /// read no faster than a peer that does not answer.
+    fn another_journal(&mut self) {
+        if !std::mem::replace(&mut self.another, true) {
+            self.pause = PAUSE_FIRST;
+        }
+    }
+
+    fn before_the_next_try(&mut self) -> Duration {
+        let now = self.pause;
+        self.pause = (now * 2).min(PAUSE_MAX);
+        now
+    }
+}
+
 /// Where the reading of a peer's journal stands here.
 enum Standing {
     /// The collection is not replicated here, or it is sealed: nothing is
@@ -387,7 +469,7 @@ async fn read_on(
     connector: &TlsConnector,
     peer: &Arc<Peer>,
     collection: &str,
-    pause: &mut Duration,
+    pace: &mut Pace,
 ) -> Result<Infallible, String> {
     loop {
         // Nothing is dialled for a collection that is not read here: one
@@ -398,13 +480,14 @@ async fn read_on(
         let (mut sender, address) = reach(connector, peer).await?;
         // For as long as it is read here; the connection is let go after.
         while let Standing::At(after, journal_id) = standing(state, collection, &peer.name).await? {
+            let asked = tokio::time::Instant::now();
             let page = ask(&mut sender, collection, after, journal_id).await?;
-            *pause = PAUSE_FIRST;
+            let took = asked.elapsed();
+            let was_read = journal_id != JournalId::NONE;
             // Another journal than the one that was read, or one that ends
             // before the place it was read to: the database behind the
             // port was brought back from a copy, or is another one.
-            let another = (journal_id != JournalId::NONE && page.journal_id != journal_id)
-                || page.head < after;
+            let another = (was_read && page.journal_id != journal_id) || page.head < after;
             peer.note(collection, |link| {
                 link.reached_at = Some(chrono::Utc::now().to_rfc3339());
                 link.address = Some(address.clone());
@@ -425,7 +508,14 @@ async fn read_on(
                 blocking(move || state_of.storage.reset_pull(&collection_name, &name))
                     .await
                     .map_err(|e| e.to_string())?;
-                continue;
+                pace.another_journal();
+                return Err(
+                    "the peer's journal is another one than was read, and is read from its start"
+                        .to_string(),
+                );
+            }
+            if let Some(why) = order_fault(&page, after) {
+                return Err(why);
             }
             let (journal_id, head, own) = (page.journal_id, page.head, Some(page.origin));
             let changes = page.changes;
@@ -445,6 +535,17 @@ async fn read_on(
             .await;
             match applied {
                 Ok(applied) => {
+                    // A journal that was read before is read further, or to
+                    // its end: the reading got on. A change that stops it at
+                    // the same place is met after a longer pause each time,
+                    // and so is a journal that is another one each time.
+                    let further = applied.checkpoint.is_some_and(|to| to > after);
+                    if was_read && (applied.stopped.is_none() || further) {
+                        pace.read_on();
+                    }
+                    if applied.stopped.is_none() && pace.is_idle(&applied.outcomes, took) {
+                        tokio::time::sleep(PAUSE_FIRST).await;
+                    }
                     if let Some(stopped) = applied.stopped {
                         return Err(format!("the reading stopped: {}", stopped.why));
                     }
@@ -476,16 +577,15 @@ async fn pull(state: Arc<AppState>, identity: Arc<Identity>, peer: Arc<Peer>, co
             return;
         }
     };
-    let mut pause = PAUSE_FIRST;
+    let mut pace = Pace::first();
     loop {
-        let why = match read_on(&state, &connector, &peer, &collection, &mut pause).await {
+        let why = match read_on(&state, &connector, &peer, &collection, &mut pace).await {
             Ok(never) => match never {},
             Err(why) => why,
         };
         tracing::debug!(peer = %peer.name, collection, why, "A peer's journal is not read now");
         peer.note_error(&collection, why);
-        tokio::time::sleep(about(pause)).await;
-        pause = (pause * 2).min(PAUSE_MAX);
+        tokio::time::sleep(about(pace.before_the_next_try())).await;
     }
 }
 
@@ -679,6 +779,111 @@ mod tests {
                 "{kept}"
             );
             assert_eq!(kept == why, whole);
+        }
+    }
+
+    /// The pause before a peer is tried again is twice as long each time
+    /// until its journal is read on. A journal that is another one is read
+    /// after the first pause the first time, however long its peer was
+    /// tried in vain before.
+    #[test]
+    fn the_pause_grows_until_a_journal_is_read_on() {
+        let mut pace = Pace::first();
+        let tried: Vec<_> = (0..9).map(|_| pace.before_the_next_try()).collect();
+        assert_eq!(tried[..3], [PAUSE_FIRST, PAUSE_FIRST * 2, PAUSE_FIRST * 4]);
+        assert_eq!(tried[7..], [PAUSE_MAX; 2]);
+        for times in [1, 2, 4, 8] {
+            pace.another_journal();
+            assert_eq!(pace.before_the_next_try(), PAUSE_FIRST * times);
+        }
+        pace.read_on();
+        assert_eq!(pace.before_the_next_try(), PAUSE_FIRST);
+        pace.another_journal();
+        assert_eq!(pace.before_the_next_try(), PAUSE_FIRST);
+    }
+
+    /// A peer that answers at once and brings nothing, again and again, is
+    /// asked on after a pause: with no change, with one that is held here
+    /// already at ever higher places, or with ones this replica takes none
+    /// of. A few in a row are what a replica that writes reads back of its
+    /// own, and a full page of those is a journal that is read again.
+    #[test]
+    fn a_peer_that_brings_nothing_at_once_is_asked_on_after_a_pause() {
+        let quick = Duration::from_millis(3);
+        for nothing in [
+            &[][..],
+            &[Outcome::Same],
+            &[Outcome::Unadmitted, Outcome::Outside, Outcome::Forked],
+        ] {
+            let mut pace = Pace::first();
+            for _ in 0..IDLE_MAX {
+                assert!(!pace.is_idle(nothing, quick), "{nothing:?}");
+                pace.read_on();
+            }
+            assert!(
+                pace.is_idle(nothing, quick) && pace.is_idle(nothing, quick),
+                "{nothing:?}"
+            );
+            // One that was held back, something new, or a full page.
+            for (outcomes, took) in [
+                (nothing.to_vec(), PAUSE_FIRST),
+                (vec![Outcome::Same, Outcome::Applied], quick),
+                (vec![Outcome::Conflict], quick),
+                (vec![Outcome::Same; PAGE_CHANGES], quick),
+            ] {
+                assert!(!pace.is_idle(&outcomes, took) && !pace.is_idle(nothing, quick));
+                for _ in 0..IDLE_MAX {
+                    pace.is_idle(nothing, quick);
+                }
+                assert!(pace.is_idle(nothing, quick));
+            }
+        }
+    }
+
+    /// A page's places stand after the one it was asked for, each after the
+    /// one before it: one that goes back would be read again for good.
+    #[test]
+    fn a_page_goes_on_from_the_place_it_was_asked_after() {
+        let key = super::super::change::StreamKey::generate().unwrap();
+        let page = |places: &[u64]| {
+            let offered = |lseq: &u64| super::super::journal::Offered {
+                lseq: *lseq,
+                change: super::super::change::Change::signed(
+                    "ledger",
+                    &key,
+                    super::super::change::Draft {
+                        oseq: 1,
+                        prev: super::super::change::Hash::NONE,
+                        op: super::super::change::Op::Put,
+                        id: "a".into(),
+                        base: None,
+                        doc: Some(serde_json::json!({})),
+                    },
+                ),
+            };
+            Page {
+                changes: places.iter().map(offered).collect(),
+                head: 9,
+                journal_id: JournalId([1; 16]),
+                origin: key.origin(),
+                streams: Vec::new(),
+                frozen: None,
+                sealed: None,
+            }
+        };
+        for (places, after, goes_on) in [
+            (&[][..], 4, true),
+            (&[5, 6, 9][..], 4, true),
+            (&[4][..], 4, false),
+            (&[1][..], 4, false),
+            (&[5, 5][..], 4, false),
+            (&[6, 5][..], 4, false),
+        ] {
+            assert_eq!(
+                order_fault(&page(places), after).is_none(),
+                goes_on,
+                "{places:?}"
+            );
         }
     }
 

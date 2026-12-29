@@ -55,25 +55,27 @@ fn validate_custom_id(value: &Value) -> Result<String, AppError> {
             ));
         }
     };
-    if s.len() > MAX_CUSTOM_ID_LENGTH {
-        return Err(AppError::InvalidDocument(
-            "_id exceeds maximum length of 512 bytes".into(),
-        ));
-    }
-    if s.starts_with('_') {
-        return Err(AppError::InvalidDocument(
-            "_id must not start with underscore".into(),
-        ));
-    }
-    if s.contains('\x00') {
-        return Err(AppError::InvalidDocument(
-            "_id contains invalid characters".into(),
-        ));
-    }
-    if let Some(why) = segment_fault(s) {
+    if let Some(why) = id_fault(s) {
         return Err(AppError::InvalidDocument(format!("_id {why}")));
     }
     Ok(s.clone())
+}
+
+/// Why a text is no document's id, when it is none. A client's `_id` and a
+/// change of another replica are held to this one rule: an engine holds a
+/// key's length to a bound of its own, and one of them stops the process
+/// where a key is longer.
+pub(crate) fn id_fault(id: &str) -> Option<&'static str> {
+    if id.len() > MAX_CUSTOM_ID_LENGTH {
+        return Some("exceeds maximum length of 512 bytes");
+    }
+    if id.starts_with('_') {
+        return Some("must not start with underscore");
+    }
+    if id.contains('\x00') {
+        return Some("contains invalid characters");
+    }
+    segment_fault(id)
 }
 
 /// A generated id: a UUIDv7, after the stream's name in an append-only

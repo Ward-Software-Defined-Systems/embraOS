@@ -420,7 +420,7 @@ impl Replicated {
     /// A sync that covers every commit up to the journal's place `lseq`
     /// returned: the heads those commits made are on the disk.
     pub(crate) fn settle(&self, lseq: u64) {
-        self.synced.fetch_max(lseq, Ordering::AcqRel);
+        let before = self.synced.fetch_max(lseq, Ordering::AcqRel);
         let mut held = self.held.lock();
         while held
             .pending
@@ -434,7 +434,10 @@ impl Replicated {
             }
         }
         drop(held);
-        self.note_moved();
+        // A commit that moved a checkpoint alone has nothing for a reader.
+        if before < lseq {
+            self.note_moved();
+        }
     }
 
     /// Everything the journal holds is on the disk, and `state` is what it
