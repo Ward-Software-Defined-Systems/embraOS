@@ -29,7 +29,8 @@
 # volume.
 #
 # Needs: Docker (OrbStack or Docker Desktop), and for the bundle rustup with
-# the wasm32-unknown-unknown target and trunk (`cargo install trunk --locked`).
+# the wasm32-unknown-unknown target and trunk at the version
+# scripts/lib/build-paths.sh names (`cargo install trunk --locked --version ...`).
 #
 # Written for macOS's /bin/bash 3.2, and it sources scripts/lib/build-paths.sh
 # alone.
@@ -63,13 +64,7 @@ build_in_linux_container() {
         # directories.
         export_builder_path_remaps "$root"
         echo "=== Step 0.5: Build embra-web frontend (Trunk → WASM), on this host ==="
-        if ! command -v trunk >/dev/null 2>&1; then
-            echo "ERROR: trunk not found (needed for the embra-web frontend)" >&2
-            echo "  Install it with:" >&2
-            echo "    rustup target add wasm32-unknown-unknown" >&2
-            echo "    cargo install trunk --locked" >&2
-            exit 1
-        fi
+        require_trunk
         rustup target add wasm32-unknown-unknown
         # --locked: the frontend has a lockfile of its own
         # (crates/embra-web-ui/Cargo.lock).

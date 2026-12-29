@@ -65,7 +65,7 @@ a `linux/arm64` Docker container, which the script starts itself (`scripts/lib/m
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source ~/.cargo/env
 rustup target add wasm32-unknown-unknown         # embra-web frontend (Step 0.5)
-cargo install trunk --locked                     # Step 0.5 aborts if trunk is missing
+cargo install trunk --locked --version 0.21.14   # Step 0.5 takes this version alone
 ```
 
 ```bash
@@ -315,8 +315,8 @@ runs itself again in Docker's `linux/arm64` container, which takes the bundle as
 
 - **Step 0.5 — embra-web frontend (Trunk → WASM).** Builds `crates/embra-web-ui` with
   Trunk so `embra-web` can embed `dist/` via `rust-embed`. wasm32 output is
-  host-arch-agnostic — identical on x86_64 and aarch64 hosts. Aborts if `trunk` is
-  missing. Runs only when not `--buildroot-only`.
+  host-arch-agnostic — identical on x86_64 and aarch64 hosts. Aborts unless `trunk` is
+  there at the pinned version. Runs only when not `--buildroot-only`.
 - **Step 0.7 — Buildroot's tree and toolchain.** Linux-only. Clones Buildroot (into an
   existing-but-empty `buildroot-src` too — the named-volume mountpoint case), ensures it
   is at the pinned commit with no other file in it (`take_buildroot`), removes an
@@ -621,16 +621,17 @@ a rebuild is silently discarded.
 
 ### Troubleshooting — Step 0.5 / Step 3.5
 
-#### `trunk: command not found` / wasm32 target missing
+#### `ERROR: the embra-web frontend is packed with trunk …` / wasm32 target missing
 
-**Symptom:** Step 0.5 aborts with `ERROR: trunk not found`, or `trunk build` fails on a
-missing `wasm32-unknown-unknown` target.
+**Symptom:** Step 0.5 aborts because `trunk` is missing or is another version than the one
+the build is pinned to (`scripts/lib/build-paths.sh`), or `trunk build` fails on a missing
+`wasm32-unknown-unknown` target.
 
 **Fix:**
 
 ```bash
 rustup target add wasm32-unknown-unknown
-cargo install trunk --locked
+cargo install trunk --locked --version 0.21.14
 ```
 
 `trunk` and the wasm32 target are host-side only (wasm32 output is arch-agnostic — the

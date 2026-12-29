@@ -599,6 +599,55 @@ fn an_images_partitions_are_mounted_as_data_and_a_restore_is_of_roots_files() {
     }
 }
 
+/// What goes into an image is named by the repository: the program that packs
+/// the web console's bundle at one version, here and in CI, and the embedding
+/// model's two files by their hashes, in the build's stage and in the root
+/// filesystem. A download directory from the environment, whose kernel
+/// nothing would check, stops the build.
+#[test]
+fn an_images_inputs_are_the_repositorys() {
+    let host = Host::new("inputs-of-an-image");
+    let text = |path: &str| std::fs::read_to_string(repo().join(path)).unwrap();
+    let value = |text: &str, name: &str| text.lines().find_map(|l| l.trim().strip_prefix(name)).map(|v| v.trim_matches(|c| c == '"' || c == ' ').to_string()).unwrap_or_else(|| panic!("no {name}"));
+    let paths = text("scripts/lib/build-paths.sh");
+    let pin = value(&paths, "TRUNK_VERSION_PIN=");
+    assert_eq!(value(&text(".gitlab-ci.yml"), "TRUNK_VERSION:"), pin, "CI packs the bundle with the same trunk");
+    let lib = repo().join("scripts/lib/build-paths.sh");
+    let trunk = || host.bash(&["-c", "set -euo pipefail; source \"$1\"; require_trunk; echo goes on", "--", lib.to_str().unwrap()]);
+    host.program("trunk", &format!("echo 'trunk {pin}'"));
+    assert_eq!(trunk(), (true, "goes on\n".to_string()));
+    for other in ["trunk 0.21.1", "trunk 0.21.140", ""] {
+        host.program("trunk", &format!("echo '{other}'"));
+        let (ok, said) = trunk();
+        assert!(!ok && said.contains(&format!("cargo install trunk --locked --version {pin}")), "{other}: {said}");
+    }
+    for script in ["scripts/build-image.sh", "scripts/lib/mac-container.sh"] {
+        let script = text(script);
+        assert!(script.find("require_trunk\n").unwrap() < script.find("trunk build --release --locked)").unwrap());
+    }
+
+    // The model's two files, each by its hash.
+    let common = repo().join("scripts/lib/image-common.sh");
+    let model = |dir: &str| host.bash(&["-c", &format!("set -euo pipefail; source \"$1\"; EMBED_ONNX_SHA=$(printf one | sha256sum | cut -d' ' -f1); EMBED_TOKENIZER_SHA=$(printf two | sha256sum | cut -d' ' -f1); embedding_model_is_the_pinned '{dir}' && echo is || echo 'is not'"), "--", common.to_str().unwrap()]).1;
+    let dir = host.path("model");
+    host.write("model/model.onnx", b"one");
+    assert_eq!(model(&dir).trim(), "is not");
+    host.write("model/tokenizer.json", b"two");
+    assert_eq!(model(&dir).trim(), "is");
+    host.write("model/tokenizer.json", b"another");
+    assert_eq!(model(&dir).trim(), "is not");
+    let build = text("scripts/build-image.sh");
+    assert!(build.contains("if embedding_model_is_the_pinned \"$EMBED_STAGE\"; then") && !build.contains("/config.json\" \"$EMBED_BASE"));
+    assert!(text("scripts/lib/image-common.sh").contains("embedding_model_is_the_pinned \"$EMBED_TARGET\" || reject_image "));
+
+    // The kernel's tarball is checked where the scripts put it.
+    let refused = &build[build.find("if [ -n \"${BR2_DL_DIR:-}\" ]; then").expect("the environment's download directory")..];
+    assert!(refused[..refused.find("\nfi\n").unwrap()].contains("exit 1"));
+    for sdk in text(".gitlab-ci.yml").split("- key: \"bootlin-").skip(1) {
+        assert!(sdk.starts_with("$BOOTLIN_SHA\""), "a kept compiler is the one of the hash: {}", &sdk[..40]);
+    }
+}
+
 /// A copy that fails ends the run with its name, and a key an earlier run
 /// left in STATE's folder is named.
 #[test]

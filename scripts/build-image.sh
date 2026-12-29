@@ -158,6 +158,16 @@ fi
 JOBS="${JOBS:-$(nproc)}"
 export CARGO_BUILD_JOBS="$JOBS"
 
+# Buildroot takes its download directory from this variable where it is set.
+# It checks no hash for a kernel of a version of one's own, and the scripts
+# check the pinned one's tarball in Buildroot's own dl/ (stage_kernel_tarball):
+# one from another directory would be built unread.
+if [ -n "${BR2_DL_DIR:-}" ]; then
+    echo "ERROR: BR2_DL_DIR is set ($BR2_DL_DIR), and Buildroot would take the kernel's tarball from there without a check." >&2
+    echo "       Run the build without it: env -u BR2_DL_DIR $0 ..." >&2
+    exit 1
+fi
+
 # The pins and the post-Buildroot checks (#43).
 # shellcheck source=scripts/lib/image-common.sh
 source "$(cd "$(dirname "$0")" && pwd)/lib/image-common.sh"
@@ -233,13 +243,7 @@ if [ "$BUILDROOT_ONLY" = false ]; then
         }
     else
         echo "=== Step 0.5: Build embra-web frontend (Trunk → WASM) ==="
-        if ! command -v trunk &>/dev/null; then
-            echo "ERROR: trunk not found (needed for the embra-web frontend)" >&2
-            echo "  Install it with:" >&2
-            echo "    rustup target add wasm32-unknown-unknown" >&2
-            echo "    cargo install trunk --locked" >&2
-            exit 1
-        fi
+        require_trunk
         rustup target add wasm32-unknown-unknown
         # --locked: the frontend has a lockfile of its own
         # (crates/embra-web-ui/Cargo.lock). When it no longer matches its
@@ -429,8 +433,10 @@ EMBED_STAGE="$PWD/vendor/embedding-model"
 # never committed, and a changed upstream file fails the build instead of
 # silently shipping different weights.
 
-if [ -s "$EMBED_STAGE/model.onnx" ] && [ -s "$EMBED_STAGE/tokenizer.json" ] && \
-   echo "$EMBED_ONNX_SHA  $EMBED_STAGE/model.onnx" | sha256sum -c --status - 2>/dev/null; then
+if embedding_model_is_the_pinned "$EMBED_STAGE"; then
+    # The directory goes into the image whole, and these two files are the
+    # model: an earlier build staged a third, which no hash held.
+    find "$EMBED_STAGE" -mindepth 1 ! -name model.onnx ! -name tokenizer.json -delete
     echo "embedding model already staged ($EMBED_MODEL_NAME) — skipping"
 else
     EMBED_BASE="${EMBED_BASE:-https://huggingface.co}/${EMBED_MODEL_REPO}/resolve/main"
@@ -440,9 +446,6 @@ else
         || { echo "ERROR: download of model.onnx failed" >&2; rm -rf "$EMBED_TMP"; exit 1; }
     curl -fSL --retry 3 -o "$EMBED_TMP/tokenizer.json" "$EMBED_BASE/tokenizer.json" \
         || { echo "ERROR: download of tokenizer.json failed" >&2; rm -rf "$EMBED_TMP"; exit 1; }
-    # config.json is not read at runtime; it is staged so an operator can see
-    # what the baked model actually is without consulting this script.
-    curl -fSL --retry 3 -o "$EMBED_TMP/config.json" "$EMBED_BASE/config.json" || true
     echo "$EMBED_ONNX_SHA  $EMBED_TMP/model.onnx" | sha256sum -c --status - \
         || { echo "ERROR: sha256 mismatch for model.onnx (upstream changed — verify before repinning)" >&2; rm -rf "$EMBED_TMP"; exit 1; }
     echo "$EMBED_TOKENIZER_SHA  $EMBED_TMP/tokenizer.json" | sha256sum -c --status - \

@@ -2573,7 +2573,9 @@ mod tests {
             std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
         };
         stand_in("docker", "echo docker >> \"$CALLS\"; for a in \"$@\"; do printf '[%s]\\n' \"$a\"; done > \"$CALLS.docker\"");
-        stand_in("trunk", "mkdir -p dist && printf '<html>%s</html>\\n' \"${BUNDLE_SAYS:-bundle}\" > dist/index.html && echo \"trunk $*\" >> \"$CALLS\"");
+        let pinned = std::fs::read_to_string(repo.join("scripts/lib/build-paths.sh")).unwrap();
+        let pinned = pinned.lines().find_map(|l| l.strip_prefix("TRUNK_VERSION_PIN=\"")).and_then(|l| l.strip_suffix('"')).expect("trunk's pin").to_string();
+        stand_in("trunk", &(format!("[ \"$1\" != --version ] || {{ echo 'trunk {pinned}'; exit 0; }}\n") + "mkdir -p dist && printf '<html>%s</html>\\n' \"${BUNDLE_SAYS:-bundle}\" > dist/index.html && echo \"trunk $*\" >> \"$CALLS\""));
         stand_in("rustup", "echo \"rustup $*\" >> \"$CALLS\"");
         let on_a_mac = |yes: bool| {
             if yes {
@@ -2799,9 +2801,10 @@ mod tests {
             ("HOME", "the container's own"),
             ("RUSTFLAGS", "the host's compiler flags are no part of the image's build"),
             ("CARGO_ENCODED_RUSTFLAGS", "the build sets it in the container"),
+            ("BR2_DL_DIR", "the build stops where it is set: the kernel's tarball would come from there unread"),
         ];
         let mut read_knobs = BTreeSet::new();
-        for file in ["scripts/build-image.sh", "scripts/create_initramfs.sh", "scripts/lib/image-common.sh", "scripts/lib/build-paths.sh", "scripts/lib/imported-cas.sh", "scripts/lib/disk-layout.sh", "scripts/lib/mac-container.sh"] {
+        for file in ["scripts/build-image.sh", "scripts/create_initramfs.sh", "scripts/lib/image-common.sh", "scripts/lib/buildroot-tree.sh", "scripts/lib/build-paths.sh", "scripts/lib/imported-cas.sh", "scripts/lib/disk-layout.sh", "scripts/lib/mac-container.sh"] {
             let text = read(file);
             for (at, _) in text.match_indices("${") {
                 let name: String = text[at + 2..].chars().take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_').collect();

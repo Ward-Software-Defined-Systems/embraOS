@@ -58,7 +58,7 @@ console's bundle (Step 0.5) is built on the Mac; the rest of the build runs in a
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source ~/.cargo/env
 rustup target add wasm32-unknown-unknown        # embra-web frontend (Step 0.5)
-cargo install trunk --locked                    # Step 0.5 aborts if trunk is missing
+cargo install trunk --locked --version 0.21.14  # Step 0.5 takes this version alone
 which -a cargo                                  # only ~/.cargo/bin/cargo: see the note below
 ```
 

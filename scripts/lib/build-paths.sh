@@ -334,6 +334,25 @@ kernel_banner_builder() {
     printf '%s@%s\n' "$by" "$host"
 }
 
+# The program that packs the web console's bundle, at one version: the bundle
+# is compiled into an image, and trunk brings the version of wasm-opt it was
+# released with. CI's TRUNK_VERSION is the same (guard
+# an_images_inputs_are_the_repositorys, embra-boot).
+TRUNK_VERSION_PIN="0.21.14"
+
+# require_trunk: trunk is there at that version, or the build stops before it
+# compiled anything.
+require_trunk() {
+    local have
+    have="$(trunk --version 2>/dev/null || true)"
+    [ "$have" != "trunk $TRUNK_VERSION_PIN" ] || return 0
+    echo "ERROR: the embra-web frontend is packed with trunk $TRUNK_VERSION_PIN; this host has ${have:-none}" >&2
+    echo "  Install it with:" >&2
+    echo "    rustup target add wasm32-unknown-unknown" >&2
+    echo "    cargo install trunk --locked --version $TRUNK_VERSION_PIN" >&2
+    exit 1
+}
+
 # Run by itself: one function and its arguments.
 if [ "${BASH_SOURCE[0]}" = "$0" ] && [ $# -ge 1 ]; then
     set -euo pipefail

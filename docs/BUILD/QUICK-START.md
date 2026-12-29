@@ -55,9 +55,9 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source ~/.cargo/env
 
 # embra-web frontend (Leptos/WASM) — build-image.sh Step 0.5 builds it
-# with Trunk and aborts if trunk is missing.
+# with Trunk at this version, as CI does, and aborts with any other.
 rustup target add wasm32-unknown-unknown
-cargo install trunk --locked          # CI pins Trunk 0.21.14 — add --version 0.21.14 to match
+cargo install trunk --locked --version 0.21.14
 ```
 
 ```bash

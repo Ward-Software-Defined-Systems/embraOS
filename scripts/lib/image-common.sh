@@ -116,6 +116,13 @@ EMBED_TOKENIZER_SHA="d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9
 # environment is refused by the image script before anything is compiled.
 EMBED_MODEL_NAME_PIN="bge-small-en-v1.5"
 
+# embedding_model_is_the_pinned <directory>: 0 when it holds the model's two
+# files, each by its pinned hash.
+embedding_model_is_the_pinned() {
+    [ -s "$1/model.onnx" ] && [ -s "$1/tokenizer.json" ] || return 1
+    printf '%s  %s\n' "$EMBED_ONNX_SHA" "$1/model.onnx" "$EMBED_TOKENIZER_SHA" "$1/tokenizer.json" | sha256sum -c --status - 2>/dev/null
+}
+
 # verify_toolchain_tarball <tarball name without .tar.xz> <directory it was
 # downloaded to>: the expected hash is the pin in the repository, never a
 # checksum fetched beside the download (#33).
@@ -1229,7 +1236,8 @@ assert_rootfs_invariants() {
             reject_image
         fi
     done
-    echo "embedding model present in rootfs: $EMBED_TARGET"
+    embedding_model_is_the_pinned "$EMBED_TARGET" || reject_image "the embedding model in the rootfs is not the pinned one (EMBED_ONNX_SHA, EMBED_TOKENIZER_SHA): $EMBED_TARGET"
+    echo "embedding model present in rootfs, both files by their hashes: $EMBED_TARGET"
 
     # Same check for the in-OS toolchain. The brain compares /opt/rust/RUST_VERSION
     # with the toolchain each Guardian tool was built by, so the rootfs must carry

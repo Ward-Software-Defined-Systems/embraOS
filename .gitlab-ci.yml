@@ -234,7 +234,7 @@ glibc-cross:
   timeout: 60m
   needs: [frontend]
   variables:
-    # Bump the sha256 AND the cache key together, deliberately. Bootlin
+    # The cache of the unpacked SDK goes by the sha256. Bootlin
     # publishes <name>.sha256 beside each tarball; the pin is that file's
     # value, and the download matched it when the pin was taken.
     BOOTLIN_SDK: "x86-64--glibc--stable-2025.08-1"
@@ -251,7 +251,9 @@ glibc-cross:
         prefix: "glibc-target-$RUST_TOOLCHAIN"
       paths: [target/]
       when: always
-    - key: "bootlin-x86-64-glibc-stable-2025.08-1"
+    # By the hash the download is checked against: a kept compiler is the one
+    # that hash names.
+    - key: "bootlin-$BOOTLIN_SHA"
       paths: [.bootlin/]
       when: always
   script:
@@ -336,7 +338,7 @@ glibc-cross-aarch64:
   timeout: 90m
   needs: [frontend]
   variables:
-    # Bump the sha256 AND the cache key together, deliberately; the pin is
+    # The cache of the unpacked SDK goes by the sha256; the pin is
     # the value of Bootlin's <name>.sha256, which the download matched.
     BOOTLIN_SDK: "aarch64--glibc--stable-2025.08-1"
     BOOTLIN_SHA: "dfb47eee874eef9e8a7fc042eee4e0a183f444b6bcde6a82fef8f009918389c9"
@@ -350,7 +352,7 @@ glibc-cross-aarch64:
         prefix: "glibc-aarch64-target-$RUST_TOOLCHAIN"
       paths: [target/]
       when: always
-    - key: "bootlin-aarch64-glibc-stable-2025.08-1"
+    - key: "bootlin-$BOOTLIN_SHA"
       paths: [.bootlin/]
       when: always
   script:
