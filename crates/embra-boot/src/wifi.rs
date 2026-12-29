@@ -306,17 +306,28 @@ pub fn ssid_from_txt(text: &str) -> Vec<u8> {
     out
 }
 
-/// A name for a line an operator reads: the text when it is printable
-/// UTF-8, else its bytes in hex after `hex:`. Never a control character.
+/// A name for a line an operator reads: the text where it names the network
+/// typed as it stands, else its bytes in hex after `hex:`.
 pub fn ssid_shown(ssid: &[u8]) -> String {
     match std::str::from_utf8(ssid) {
-        Ok(text) if !text.is_empty() && !text.chars().any(|c| c.is_control()) => text.to_string(),
+        Ok(text) if can_be_typed(text) => text.to_string(),
         _ => format!("hex:{}", hex(ssid)),
     }
 }
 
+/// Whether a name is one an operator can see whole and type. The command
+/// trims it, reads `hex:` at its beginning as the form for bytes
+/// ([`ssid_typed`]) and the words of its three options as those. Of the
+/// spaces a name may hold the keyboard's alone is typed: another looks the
+/// same and is another network's name.
+fn can_be_typed(text: &str) -> bool {
+    let unseen = |c: char| c != ' ' && (c.is_whitespace() || c.is_control() || matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'));
+    let option = |word: &str| matches!(word, "--key" | "--open" | "--hidden");
+    !text.is_empty() && text.trim() == text && !text.starts_with("hex:") && !text.split(' ').any(option) && !text.chars().any(unseen)
+}
+
 /// A name as an operator types one: the text itself, or `hex:<bytes>` as
-/// [`ssid_shown`] writes a name that is no text.
+/// [`ssid_shown`] writes a name that cannot be typed as it stands.
 pub fn ssid_typed(text: &str) -> Option<Vec<u8>> {
     let ssid = match text.strip_prefix("hex:") {
         Some(digits) => unhex(digits)?,
@@ -640,6 +651,13 @@ mod tests {
         assert_eq!(ssid_typed("hex:zz"), None);
         assert_eq!(ssid_typed(""), None);
         assert_eq!(ssid_typed(&"x".repeat(33)), None);
+        // One that begins like the form for bytes, has a space at an end, a
+        // word like an option's or a character nobody sees is shown by its
+        // bytes (typed at the command: `whatever_a_network_is_called_the_name_shown_for_it_joins_it`).
+        for (name, shown) in [(&b"hex:4142"[..], "hex:6865783a34313432"), (b"Home ", "hex:486f6d6520"), (b"a --open", "hex:61202d2d6f70656e"), ("Home\u{200b}".as_bytes(), "hex:486f6d65e2808b"), (b"a--b - c", "a--b - c")] {
+            assert_eq!(ssid_shown(name), shown);
+            assert_eq!(ssid_typed(shown).as_deref(), Some(name), "{shown}");
+        }
     }
 
     #[test]

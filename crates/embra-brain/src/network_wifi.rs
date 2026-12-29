@@ -80,7 +80,7 @@ fn name_of(text: &str) -> Result<Vec<u8>, String> {
     if name.is_empty() {
         return Err("no network is named".to_string());
     }
-    wifi::ssid_typed(name).ok_or_else(|| "a network's name is 1 to 32 bytes, typed as it is shown (hex:<bytes> for a name that is no text)".to_string())
+    wifi::ssid_typed(name).ok_or_else(|| "a network's name is 1 to 32 bytes, typed as /network wifi shows it (hex:<bytes>, each byte as two hexadecimal digits, for one that cannot be typed)".to_string())
 }
 
 /// `join <name> [--hidden] --key <passphrase>` or `join <name> [--hidden]
@@ -557,6 +557,30 @@ mod tests {
 
     fn net(name: &str, key: Option<&str>, hidden: bool) -> WifiNetwork {
         WifiNetwork { ssid: name.as_bytes().to_vec(), key: key.map(str::to_string), hidden }
+    }
+
+    /// The name `/network wifi` shows for a network in range is one an
+    /// operator can type, or have a console copy: it joins that network and
+    /// takes that network away, and no other.
+    #[test]
+    fn whatever_a_network_is_called_the_name_shown_for_it_joins_it() {
+        // Each with whether it is shown as it is, or by its bytes.
+        let names: [(&[u8], bool); 21] = [
+            (b"Home Net", true), ("café".as_bytes(), true), (b"a - b", true), (b"a--b", true), (b"Home  Net", true), (b"Home --5G", true), (b"Cafe -- Guest", true), (&[b'x'; 32], true),
+            (b"hex:4142", false), (b"hex:", false), (b"hex:not hex", false), (b" hex:41", false), (b"Home ", false), (b" ", false), (&[0xff, 0x00], false),
+            ("\u{a0}Home".as_bytes(), false), ("Home\u{a0}Net".as_bytes(), false), (b"Guest --open", false), (b"My --key Net", false), (b"--hidden", false), ("Home\u{200b}".as_bytes(), false),
+        ];
+        for (name, as_it_is) in names {
+            let shown = wifi::ssid_shown(name);
+            assert_eq!(shown.as_bytes() == name, as_it_is, "{shown}");
+            let joined = |options: &str| match parse(&format!("join {shown} {options}")) {
+                Action::Join(n) => (n.ssid, n.key, n.hidden),
+                other => panic!("{shown}: {other:?}"),
+            };
+            assert_eq!(joined("--open"), (name.to_vec(), None, false), "{shown}");
+            assert_eq!(joined("--hidden --key a pass --open phrase"), (name.to_vec(), Some("a pass --open phrase".to_string()), true), "{shown}");
+            assert_eq!(parse(&format!("forget {shown}")), Action::Forget(name.to_vec()), "{shown}");
+        }
     }
 
     #[test]
