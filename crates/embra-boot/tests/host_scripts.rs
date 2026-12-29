@@ -648,6 +648,59 @@ fn an_images_inputs_are_the_repositorys() {
     }
 }
 
+/// A download that is not what the repository names is not built: the
+/// kernel's tarball, which Buildroot checks against nothing, and a tarball
+/// of the toolchain in the image.
+#[test]
+fn a_tarball_that_is_not_its_pins_stops_the_build() {
+    let host = Host::new("tarballs");
+    let common = repo().join("scripts/lib/image-common.sh");
+    let run = |code: &str| host.bash(&["-c", &format!("set -euo pipefail; source \"$1\"; LINUX_KERNEL_VERSION=9.9.9; KERNEL_PINS=pins; TOOLCHAIN_PINS=pins; {code}; echo goes on"), "--", common.to_str().unwrap()]);
+    host.program("curl", "for last; do :; done; echo 'curl was asked' >&2; exit 22");
+    let sum = |text: &str| {
+        let file = host.write("sum", text.as_bytes());
+        host.bash(&["-c", &format!("sha256sum '{file}' | cut -d' ' -f1")]).1.trim().to_string()
+    };
+    host.write("pins", format!("{}  linux-9.9.9.tar.xz\n{}  rustc-1.0.tar.xz\n", sum("the kernel"), sum("the compiler")).as_bytes());
+    let kernel = host.write("br/dl/linux/linux-9.9.9.tar.xz", b"the kernel");
+    assert_eq!(run("stage_kernel_tarball br >/dev/null"), (true, "goes on\n".to_string()));
+    host.write("br/dl/linux/linux-9.9.9.tar.xz", b"another kernel");
+    let (ok, said) = run("stage_kernel_tarball br");
+    assert!(!ok && said.contains("does not match its pin"), "{said}");
+    assert!(!Path::new(&kernel).exists(), "and it is not left for the next build to find");
+    let (ok, said) = run("stage_kernel_tarball br");
+    assert!(!ok && said.contains("curl was asked") && said.contains("download of linux-9.9.9.tar.xz failed"), "{said}");
+    host.write("rustc-1.0.tar.xz", b"the compiler");
+    assert!(run("verify_toolchain_tarball rustc-1.0 .").0);
+    host.write("rustc-1.0.tar.xz", b"another compiler");
+    let (ok, said) = run("verify_toolchain_tarball rustc-1.0 .");
+    assert!(!ok && said.contains("does not match its pin"), "{said}");
+    let (ok, said) = run("verify_toolchain_tarball rustc-2.0 .");
+    assert!(!ok && said.contains("no pinned sha256"), "{said}");
+}
+
+/// The files of a root filesystem that run as their owner are the three
+/// known ones, and a fourth stops the build with its name.
+#[test]
+fn an_image_with_another_set_uid_file_is_refused() {
+    let host = Host::new("setuid");
+    let common = repo().join("scripts/lib/image-common.sh");
+    let known = "-rwsr-xr-x 0/0 764504 2026-12-28 12:01 squashfs-root/bin/busybox\n-rwxr-xr-x 0/0 1 2026-12-28 12:01 squashfs-root/usr/bin/git\n-rwsr-x--- 0/101 63544 2026-12-28 12:01 squashfs-root/usr/libexec/dbus-daemon-launch-helper\n-rws--x--x 0/0 506120 2026-12-28 12:01 squashfs-root/usr/libexec/ssh-keysign\ndrwxrwxrwt 0/0 3 2026-12-20 09:37 squashfs-root/tmp\n";
+    let refused_for = |listing: &str| {
+        host.write("listing", listing.as_bytes());
+        host.program("unsquashfs", &format!("cat '{}'", host.path("listing")));
+        host.bash(&["-c", "set -euo pipefail; source \"$1\"; BUILDROOT_DIR=br; assert_set_uid_files unsquashfs rootfs.squashfs; echo goes on", "--", common.to_str().unwrap()])
+    };
+    let (ok, said) = refused_for(known);
+    assert!(ok && said.contains("goes on"), "{said}");
+    for more in ["-rwsr-xr-x 0/0 9 2026-12-28 12:01 squashfs-root/usr/bin/new one\n", "-rwxr-sr-x 0/5 9 2026-12-28 12:01 squashfs-root/usr/bin/new one\n"] {
+        let (ok, said) = refused_for(&format!("{known}{more}"));
+        assert!(!ok && said.contains("/usr/bin/new one"), "{said}");
+    }
+    let (ok, said) = refused_for("");
+    assert!(!ok, "a listing that could not be read says nothing: {said}");
+}
+
 /// A copy that fails ends the run with its name, and a key an earlier run
 /// left in STATE's folder is named.
 #[test]

@@ -58,8 +58,10 @@ pub fn verify(bytes: &[u8], sig_b64: &str, keys: &[[u8; 32]]) -> Result<Manifest
     if m.format != FORMAT {
         return Err(format!("the manifest is a {} document, not {FORMAT}", m.format));
     }
-    if m.rootfs.sha256.len() != 64 || !m.rootfs.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err("the manifest's rootfs sha256 is not 64 hex characters".into());
+    // In small letters, as the digest of what was written is: the two are
+    // compared as text, once the slot's former release is gone.
+    if m.rootfs.sha256.len() != 64 || !m.rootfs.sha256.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err("the manifest's rootfs sha256 is not 64 hex characters in small letters".into());
     }
     let _ = index;
     Ok(m)
@@ -177,6 +179,17 @@ mod tests {
         assert!(err.contains("none of the 1 installed key"));
         let err = verify(&bytes, &sig, &[]).unwrap_err();
         assert!(err.contains("no release signing key"));
+    }
+
+    /// The hash of the slot image is compared as text with what was read
+    /// back, which is written in small letters: one in capitals would match
+    /// nothing, after the slot was written over.
+    #[test]
+    fn a_hash_in_capitals_is_refused_before_anything_is_written() {
+        let (kp, public) = key_pair();
+        let bytes = sample("0.24.0-phase2", "abc", "x86_64", "fjall").replace(&"ab".repeat(32), &"AB".repeat(32)).into_bytes();
+        let err = verify(&bytes, &sign_b64(&kp, &bytes), &[public]).unwrap_err();
+        assert!(err.contains("64 hex characters"), "{err}");
     }
 
     #[test]

@@ -211,6 +211,23 @@ fn tried(authority: &Certificate, key: &KeyPair) -> Result<()> {
     Ok(())
 }
 
+/// Whether the certificate on disk is the key's beside it: what the key
+/// signs verifies under it. A directory put together from two (one file
+/// restored beside another machine's) would have the services handed one
+/// authority and their certificates signed by another, and none would take
+/// the other.
+fn is_the_keys(cert_pem: &[u8], set: &CaSet, key: Option<&KeyPair>) -> bool {
+    use embra_common::tls::{Authority, Identity, TRUST_SERVICE, name_of, verify_service};
+    let Some(key) = key else { return false };
+    let verified = || -> Result<()> {
+        let subject = Subject { common_name: TRUST_SERVICE, dns: &[name_of(TRUST_SERVICE)], ips: &[], server: true, client: true };
+        let minted = signed(&ca_params(set).self_signed(key)?, key, &subject, Validity::Always)?;
+        verify_service(&Authority::from_pem(cert_pem)?, &Identity::from_pem(&minted.cert_pem, &minted.key_pem)?, TRUST_SERVICE)?;
+        Ok(())
+    };
+    verified().is_ok()
+}
+
 /// A certificate trustd minted, with what the caller needs to know of it.
 pub struct Minted {
     pub cert_pem: Vec<u8>,
@@ -316,6 +333,10 @@ impl PKIManager {
         // was made for that name (digits alone, under which nothing
         // verifies).
         match CaSet::read(&self.pki_dir) {
+            Some(set) if !is_the_keys(&cert_pem, &set, self.ca_key.as_ref()) => {
+                warn!("{} is not the certificate of the key beside it: issued again from the key", cert_path.display());
+                self.reissue(set)?;
+            }
             Some(set) => {
                 self.set = set;
                 self.ca_cert_pem_bytes = Some(cert_pem);
@@ -932,6 +953,31 @@ mod tests {
             assert!(verifies(&browser, &foreign, site, UnixTime::now()).is_err(), "{site}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A directory put together from two machines': the certificate beside the
+    /// key is another key's. It is issued again from the key, once, with the
+    /// names its record holds.
+    #[test]
+    fn a_certificate_that_is_not_the_keys_is_issued_again_from_the_key() {
+        let (dir, other) = (temp_pki("pair"), temp_pki("pair-other"));
+        for at in [&dir, &other] {
+            PKIManager::new(at.clone()).init(Some("orrery"), false).expect("a fresh CA");
+        }
+        let (key, anothers) = (std::fs::read(dir.join("ca.key")).unwrap(), std::fs::read(other.join("ca.crt")).unwrap());
+        std::fs::write(dir.join("ca.crt"), &anothers).unwrap();
+        let mut pki = PKIManager::new(dir.clone());
+        pki.init(Some("orrery"), false).expect("the CA loads");
+        a_service_verifies(&pki).expect("a service's certificate verifies under the one the clients are handed");
+        let made = std::fs::read(dir.join("ca.crt")).unwrap();
+        assert_ne!(made, anothers);
+        assert_eq!(std::fs::read(dir.join("ca.key")).unwrap(), key, "the key is the authority, and stays");
+        assert_eq!(pki.set(), &CaSet::Private { hostname: Some("orrery".into()), local: None }, "with the names the record holds");
+        PKIManager::new(dir.clone()).init(Some("orrery"), false).expect("the next start");
+        assert_eq!(std::fs::read(dir.join("ca.crt")).unwrap(), made, "a pair is left alone");
+        for at in [&dir, &other] {
+            let _ = std::fs::remove_dir_all(at);
+        }
     }
 
     /// An authority under which a service's certificate does not verify

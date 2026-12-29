@@ -576,6 +576,30 @@ pub(crate) async fn wait(hub: Option<&Hub>, args: SwarmAwaitArgs) -> Result<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the intelligence's five tools may ask of the swarm service beside
+    /// the messages they send and the entries they read, as a list: a frame it
+    /// signs, an epoch it declares over as its leader, a record of the ledger
+    /// and two questions of it. An end by the operator's
+    /// word, a removal, an invitation, a grant and the like are the
+    /// operator's commands, and an arm for one here fails this test.
+    #[test]
+    fn the_tools_ask_the_service_for_five_things_and_no_other() {
+        let source = include_str!("swarm.rs");
+        let tools = &source[..source.find("\n#[cfg(test)]\nmod tests {").expect("the tests' module")];
+        let named = |prefix: &str| {
+            let mut found: Vec<&str> = tools.split(prefix).skip(1).map(|rest| rest.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap()).collect();
+            found.sort_unstable();
+            found.dedup();
+            found
+        };
+        assert_eq!(named("control_request::Control::"), ["Declare", "Ratify"]);
+        assert_eq!(named("ledger_ask::Ask::"), ["Append", "Query", "Status"]);
+        // Nor by another name for either.
+        for other in ["use wire::control_request", "use wire::ledger_ask", "LedgerShare", "control_request::*", "ledger_ask::*"] {
+            assert!(!tools.contains(other), "{other}");
+        }
+    }
     use crate::swarm::hub::test_support::{FakeLink, delivery, event, hub_in_epoch};
     use crate::swarm::view::test_support::entry;
     use wire::watch_event::Change;

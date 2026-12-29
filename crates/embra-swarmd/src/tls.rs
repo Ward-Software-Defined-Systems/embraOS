@@ -372,6 +372,19 @@ pub(crate) mod test_support {
             self.cert.der().as_ref().to_vec()
         }
 
+        /// A CA whose certificate this one signed.
+        pub(crate) fn under(&self, name: &str) -> Self {
+            let key = KeyPair::generate().unwrap();
+            let mut params = CertificateParams::default();
+            let mut subject = DistinguishedName::new();
+            subject.push(DnType::CommonName, format!("{name} CA"));
+            params.distinguished_name = subject;
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign, KeyUsagePurpose::DigitalSignature];
+            let cert = params.signed_by(&key, &self.cert, &self.key).unwrap();
+            Self { pem: cert.pem(), cert, key }
+        }
+
         /// A certificate of this CA with these usages: both for the swarm
         /// service, a server's alone for the web console.
         pub(crate) fn leaf(&self, usages: &[ExtendedKeyUsagePurpose]) -> Leaf {
@@ -533,6 +546,51 @@ mod tests {
         let idle = tls_of(Ca::new("Idle").peer());
         let (_, taken) = link(&first, &idle, Some(1)).await;
         assert!(taken.unwrap_err().to_string().contains("is in no epoch"));
+    }
+
+    /// A caller that shows no certificate has no link, a member's or a
+    /// candidate's.
+    #[tokio::test]
+    async fn a_caller_without_a_certificate_has_no_link() {
+        let (embra, aspen) = (Ca::new("Embra"), Ca::new("Aspen"));
+        let first = tls_of(embra.peer());
+        first.set_members(&[(1, aspen.der())]);
+        for (alpn, whom) in [(ALPN_MEMBER, Whom::Pinned(vec![Pin::of(&embra.der()).unwrap()])), (ALPN_PAIR, Whom::Candidate)] {
+            let mut config = ClientConfig::builder_with_provider(first.provider.clone())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(first.verifier(whom))
+                .with_no_client_auth();
+            config.alpn_protocols = vec![alpn.to_vec()];
+            let (a, b) = tokio::io::duplex(64 << 10);
+            let call = async {
+                use tokio::io::AsyncReadExt as _;
+                let mut stream = tokio_rustls::TlsConnector::from(Arc::new(config)).connect(ServerName::IpAddress(ELSEWHERE.into()), a).await?;
+                stream.read_u8().await
+            };
+            let (called, taken) = tokio::join!(call, first.accept(b, now_secs()));
+            assert!(taken.is_err(), "{}", String::from_utf8_lossy(alpn));
+            assert!(called.is_err(), "and the caller is told by the end of the connection");
+        }
+    }
+
+    /// A member is the key of its CA, and what that key signed itself: a
+    /// certificate under another that the member's CA signed is refused on a
+    /// member's link, with the one between them shown or not.
+    #[tokio::test]
+    async fn a_certificate_under_one_the_members_ca_signed_is_no_members() {
+        let (embra, aspen) = (Ca::new("Embra"), Ca::new("Aspen"));
+        let first = tls_of(embra.peer());
+        first.set_members(&[(1, aspen.der())]);
+        let between = aspen.under("Between");
+        let (cert, key) = between.leaf_pems(&[ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth]);
+        for shown in [&between.pem, &aspen.pem] {
+            let second = tls_of(Leaf::new(cert.as_bytes(), key.as_bytes(), shown.as_bytes()).unwrap());
+            second.set_members(&[(0, embra.der())]);
+            assert!(link(&second, &first, Some(0)).await.1.is_err(), "as the calling end");
+            assert!(link(&first, &second, Some(1)).await.0.is_err(), "as the answering end");
+        }
     }
 
     /// The web console's certificate is signed by the same CA key as the

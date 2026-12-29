@@ -1398,6 +1398,31 @@ assert_rootfs_invariants() {
         reject_image
     }
     echo "rootfs.squashfs: $sq_size bytes of a $slot_bytes-byte slot, xz"
+    assert_set_uid_files "$BUILDROOT_DIR/output/host/bin/unsquashfs" "$sq"
+}
+
+# The files of the image that run as their owner, whoever starts them: they are
+# root's for the programs that run without privileges (the readers of a
+# document, the swarm service). BusyBox, for the applets that need it, ssh's
+# helper for host keys, and D-Bus's launcher, which a group alone may start.
+SET_UID_FILES="bin/busybox usr/libexec/dbus-daemon-launch-helper usr/libexec/ssh-keysign"
+
+# assert_set_uid_files <unsquashfs> <squashfs>: those and no other, read from
+# the image itself: Buildroot gives the files their modes as it packs them.
+assert_set_uid_files() {
+    local unsquashfs="$1" sq="$2" listing others
+    listing="$("$unsquashfs" -lln "$sq" 2>/dev/null || true)"
+    [ -n "$listing" ] || reject_image "the files of $sq could not be listed"
+    others="$(awk -v known="$SET_UID_FILES" '
+        BEGIN { n = split(known, list, " "); for (i = 1; i <= n; i++) want["squashfs-root/" list[i]] = 1 }
+        $1 ~ /^-(..[sS]|.....[sS])/ {
+            path = $0
+            for (i = 1; i <= 5; i++) sub(/^[^ ]+ +/, "", path)
+            if (!(path in want)) print "         /" substr(path, length("squashfs-root/") + 1)
+        }' <<< "$listing")"
+    [ -z "$others" ] || reject_image "the rootfs carries files that run as their owner or group beside the known ones (SET_UID_FILES):
+$others"
+    echo "set-uid files in the rootfs: the known ones alone (/${SET_UID_FILES// /, /})"
 }
 
 # assert_model_server_gpu_backends <target directory> <triple> <build host's

@@ -84,7 +84,9 @@ async fn send_at(door: Door, state: &AppState, req: Request<Body>) -> (StatusCod
 
 /// Every route of the console's router.
 fn routes() -> Vec<(Method, String)> {
-    routes_of("router", 22)
+    let routes = routes_of("router", 22);
+    assert!(routes.contains(&(Method::PUT, "/api/backups/b1".into())) && routes.contains(&(Method::POST, "/api/login".into())), "a route's second method is a route of its own: {routes:?}");
+    routes
 }
 
 /// The two doors, each with the routes of its router.
@@ -92,10 +94,10 @@ fn doors() -> [(Door, Vec<(Method, String)>); 2] {
     [(Door::Console, routes()), (Door::Swarm, routes_of("swarm_router", 14))]
 }
 
-/// Every route of one of `server.rs`'s two routers with its first method,
-/// read from the source, each parameter given a value: a route added
-/// later, to either door, is classified by the tests below without being
-/// named in them.
+/// Every route of one of `server.rs`'s two routers with each of its
+/// methods, read from the source, each parameter given a value: a route
+/// added later, to either door, or a method added to one, is classified by
+/// the tests below without being named in them.
 pub(crate) fn routes_of(function: &str, at_least: usize) -> Vec<(Method, String)> {
     let source = include_str!("../server.rs");
     let start = source.find(&format!("pub(crate) fn {function}(")).expect("the router's function");
@@ -105,14 +107,33 @@ pub(crate) fn routes_of(function: &str, at_least: usize) -> Vec<(Method, String)
         let piece = piece.trim_start();
         let path = piece.strip_prefix('"').and_then(|p| p.split_once('"')).map(|(p, _)| p).expect("a quoted path");
         let after = piece[path.len() + 2..].trim_start().strip_prefix(',').expect("a comma after the path").trim_start();
-        let method = match after.split('(').next().map(str::trim) {
-            Some("get") => Method::GET,
-            Some("post") => Method::POST,
-            Some("put") => Method::PUT,
-            other => panic!("{path}: a method the test does not know: {other:?}"),
-        };
+        // The methods stand in a chain, `get(..).put(..).layer(..)`: the
+        // names at its own depth.
+        let (mut depth, mut name, mut methods) = (0usize, String::new(), Vec::new());
+        for c in after.chars() {
+            match c {
+                '(' => {
+                    if depth == 0 {
+                        match name.trim().trim_start_matches('.') {
+                            "get" => methods.push(Method::GET),
+                            "post" => methods.push(Method::POST),
+                            "put" => methods.push(Method::PUT),
+                            "layer" => {}
+                            other => panic!("{path}: a method the test does not know: {other:?}"),
+                        }
+                    }
+                    (depth, name) = (depth + 1, String::new());
+                }
+                ')' if depth == 0 => break,
+                ')' => depth -= 1,
+                ',' if depth == 0 => {}
+                c if depth == 0 => name.push(c),
+                _ => {}
+            }
+        }
+        assert!(!methods.is_empty(), "{path}: no method");
         let path = path.replace("{*path}", "notes.txt").replace("{id}", "x1").replace("{name}", "b1");
-        found.push((method, path));
+        found.extend(methods.into_iter().map(|method| (method, path.clone())));
     }
     assert!(found.len() >= at_least, "every route of {function}: {found:?}");
     found
@@ -152,6 +173,22 @@ async fn the_token_is_asked_before_the_session() {
     assert_eq!(send_at(Door::Swarm, &state, req).await.0, StatusCode::FORBIDDEN, "the request's own host is the console's door: another origin");
     let (status, _, body) = send_at(Door::Swarm, &state, request(Method::GET, "/api/status", &format!("embra_token={T}"), Body::empty())).await;
     assert_eq!((status, body.as_str()), (StatusCode::LOCKED, LOCKED));
+}
+
+/// Nothing of either door answers a request without the access token: no
+/// route, the login's own among them, no page and no asset.
+#[tokio::test]
+async fn every_route_of_both_doors_and_every_page_wants_the_token() {
+    let (state, _) = state_with(None);
+    for (door, routes) in doors() {
+        let pages = [door.page().path(), "/", "/index.html", "/favicon.ico", "/nothing/of/that/name"].map(|path| (Method::GET, path.to_string()));
+        for (method, path) in routes.into_iter().chain(pages) {
+            for cookie in ["", "embra_token=another"] {
+                let (status, _, body) = send_at(door, &state, request(method.clone(), &path, cookie, Body::empty())).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{door:?}: {method} {path} with {cookie:?}: {body}");
+            }
+        }
+    }
 }
 
 #[tokio::test]

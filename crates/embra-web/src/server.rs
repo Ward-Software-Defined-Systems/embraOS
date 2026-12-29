@@ -738,6 +738,7 @@ mod tests {
             ("GET /api/media/x1", true, true),
             ("GET /api/files/notes.txt", true, true),
             ("GET /api/backups/b1", true, false),
+            ("PUT /api/backups/b1", true, false),
             ("GET /api/backups/b1/upload-check", true, false),
             ("GET /api/models", true, false),
             ("PUT /api/models/x1", true, false),
@@ -747,6 +748,7 @@ mod tests {
             ("POST /api/lock", true, true),
             ("POST /api/activity", true, true),
             ("GET /api/login", true, true),
+            ("POST /api/login", true, true),
         ];
         let listed = |function: &str| -> BTreeSet<String> { crate::login::tests::routes_of(function, 1).into_iter().map(|(method, path)| format!("{method} {path}")).collect() };
         let of_table = |door: fn(&(&str, bool, bool)) -> bool| -> BTreeSet<String> { TABLE.iter().filter(|row| door(row)).map(|row| row.0.to_string()).collect() };
