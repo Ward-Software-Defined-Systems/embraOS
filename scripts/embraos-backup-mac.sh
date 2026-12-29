@@ -126,7 +126,7 @@ no_colon "$BACKUP_DIR"
 # Volume mounts:
 #   /work         → project root (scripts, and the image when it lives there)
 #   /backups      → host backup directory (persists across container runs)
-#   /mnt/image    → the image's directory, only when it lives outside the project
+#   /mnt/image    → the image, the file alone, only when it lives outside the project
 # Environment:
 #   EMBRAOS_BACKUP_DIR  → /backups (mapped location inside container)
 #   EMBRAOS_ROOT        → /work (project root inside container)
@@ -147,9 +147,10 @@ if [ -n "$IMAGE" ]; then
             IMG_CPATH="/work/${IMG_ABS#"$EMBRAOS_ROOT"/}"
             IMG_NOTE="" ;;
         *)
-            # Image: read-write. Bind its directory and keep the basename.
-            DOCKER_ARGS+=(-v "$(dirname "$IMG_ABS"):/mnt/image")
+            # Image: read-write, the file alone: the container is privileged,
+            # and an image is often kept in a home directory.
             IMG_CPATH="/mnt/image/$(basename "$IMG_ABS")"
+            DOCKER_ARGS+=(-v "$IMG_ABS:$IMG_CPATH")
             IMG_NOTE="   (bind mount, read-write)" ;;
     esac
     INNER_ARGS+=(--image "$IMG_CPATH")

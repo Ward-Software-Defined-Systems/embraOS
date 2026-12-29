@@ -16,6 +16,20 @@ partition_by_name() {
         | awk -v n="$2" '$3 == n { print $1, $2; exit }'
 }
 
+# The options a partition of an image is mounted with on this host, behind its
+# own (loop, offset, sizelimit): what lies on DATA was written by the machine,
+# the workspace by its intelligence, and none of it is a device, a program or
+# a set-uid program here.
+IMAGE_MOUNT_OPTIONS="nosuid,nodev,noexec"
+
+# image_mount_point <parent> <name>: a directory to mount on, under a parent
+# that this script made for itself alone (mktemp -d: 0700). A mounted
+# directory has the mode of the filesystem's own root, which lets everyone in,
+# so it is the parent that keeps the host's other users out.
+image_mount_point() {
+    mkdir -m 0700 -- "$1/$2" && printf '%s\n' "$1/$2"
+}
+
 # partition_is_luks <image> <gpt name>: success when the partition begins
 # with the LUKS magic ("LUKS" 0xba 0xbe): an encrypted STATE or DATA, which
 # a host script neither mounts (it holds no ext4 that a loop mount could

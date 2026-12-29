@@ -1642,7 +1642,7 @@ mod tests {
                  eval \"$(sed -n '/^# --- Backup ---/,/^# --- List ---/p' '{file}')\"\n\
                  BACKUP_DIR=\"$1\"; IMAGE=/nowhere/embraos.img; STATE_PART=state; DATA_PART=data; YELLOW=''; NC=''\n\
                  check_root() {{ :; }}; check_image() {{ :; }}; check_vm_stopped() {{ :; }}; do_list() {{ :; }}\n\
-                 mktemp() {{ echo \"$BACKUP_DIR/../mount-point\"; }}\n\
+                 make_mount_points() {{ MOUNT_STATE=\"$BACKUP_DIR/../mount-point\"; MOUNT_DATA=\"$MOUNT_STATE\"; }}\n\
                  log_info() {{ :; }}; log_warn() {{ echo \"WARNED $*\"; }}; log_error() {{ echo \"REFUSED $*\"; }}\n\
                  log_step() {{ echo \"STEP $*\"; case \"$*\" in 'Restoring from:'*) exit 0 ;; esac; }}\n\
                  mount_partition() {{ echo 'REFUSED the mount'; exit 1; }}\n\

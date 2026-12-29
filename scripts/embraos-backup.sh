@@ -207,10 +207,17 @@ state_excludes() {
     for name in "${STATE_MACHINE_OWN[@]}"; do printf -- '--exclude=/%s\n' "$name"; done
 }
 
+# What is copied, out of an image and into one: files, directories and links.
+# What lies on DATA was written by the machine, the workspace by its
+# intelligence. A device file and a set-uid bit are nothing there (a machine
+# mounts both partitions without either), and in a backup they would be real
+# on this host. A pipe or a socket holds nothing to keep.
+AS_FILES=(-a --no-devices --no-specials --chmod=ug-s)
+
 # <mounted STATE> <a backup's state directory> [rsync option]
 copy_state_out() {
     local excludes; mapfile -t excludes < <(state_excludes)
-    rsync -a ${3:+"$3"} "${excludes[@]}" "$1/" "$2/"
+    rsync "${AS_FILES[@]}" ${3:+"$3"} "${excludes[@]}" "$1/" "$2/"
 }
 
 # <mounted STATE>: everything on it goes but what is the machine's own.
@@ -220,10 +227,18 @@ clear_state() {
     find "$1" -mindepth 1 -maxdepth 1 "${keep[@]}" -exec rm -rf -- {} + 2>/dev/null || true
 }
 
+# Whose a restored file is: root's, as every file of the two is on a machine
+# but the swarm service's, which no backup holds. A backup belongs to who made
+# it, so that its files can be looked at, and their ids are not the machine's.
+# rsync hands a file over as root alone; without root (self-test) it is the
+# caller's.
+RESTORED_TO=()
+if [ "$(id -u)" -eq 0 ]; then RESTORED_TO=(--chown=0:0); fi
+
 # <a backup's state directory> <mounted STATE> [rsync option]
 copy_state_in() {
     local excludes; mapfile -t excludes < <(state_excludes)
-    rsync -a ${3:+"$3"} "${excludes[@]}" "$1/" "$2/"
+    rsync "${AS_FILES[@]}" "${RESTORED_TO[@]}" ${3:+"$3"} "${excludes[@]}" "$1/" "$2/"
 }
 
 # --- What of DATA belongs to the machine and to no backup -----------------
@@ -270,7 +285,7 @@ data_excludes() {
 # <mounted DATA> <a backup's data directory> [rsync option]
 copy_data_out() {
     local excludes; mapfile -t excludes < <(data_excludes)
-    rsync -a ${3:+"$3"} "${excludes[@]}" "$1/" "$2/"
+    rsync "${AS_FILES[@]}" ${3:+"$3"} "${excludes[@]}" "$1/" "$2/"
 }
 
 # <mounted DATA>: everything on it goes but what is the machine's own.
@@ -283,7 +298,7 @@ clear_data() {
 # <a backup's data directory> <mounted DATA> [rsync option]
 copy_data_in() {
     local excludes; mapfile -t excludes < <(data_excludes)
-    rsync -a ${3:+"$3"} "${excludes[@]}" "$1/" "$2/"
+    rsync "${AS_FILES[@]}" "${RESTORED_TO[@]}" ${3:+"$3"} "${excludes[@]}" "$1/" "$2/"
 }
 
 check_root() {
@@ -363,12 +378,18 @@ mount_partition() {
         exit 1
     fi
 
-    mkdir -p "$mount_point"
-
     get_partition_geometry "$part_name"
 
-    mount -o loop,offset=${PART_OFFSET},sizelimit=${PART_SIZE} "$IMAGE" "$mount_point"
+    mount -o "loop,offset=${PART_OFFSET},sizelimit=${PART_SIZE},${IMAGE_MOUNT_OPTIONS}" "$IMAGE" "$mount_point"
     log_info "Mounted partition '${part_name}' → ${mount_point}"
+}
+
+# Two directories to mount STATE and DATA on, MOUNT_STATE and MOUNT_DATA, in
+# one that root alone can enter.
+make_mount_points() {
+    MOUNT_ROOT=$(mktemp -d /tmp/embra-mounts.XXXXXX)
+    MOUNT_STATE=$(image_mount_point "$MOUNT_ROOT" state)
+    MOUNT_DATA=$(image_mount_point "$MOUNT_ROOT" data)
 }
 
 cleanup_mounts() {
@@ -386,6 +407,7 @@ cleanup() {
     # Remove temp mount points
     rmdir "${MOUNT_STATE:-/nonexistent}" 2>/dev/null || true
     rmdir "${MOUNT_DATA:-/nonexistent}" 2>/dev/null || true
+    rmdir "${MOUNT_ROOT:-/nonexistent}" 2>/dev/null || true
 }
 
 trap cleanup EXIT
@@ -436,8 +458,7 @@ do_backup() {
 
     # Mount partitions first: one that is refused (an encrypted one) or
     # does not mount leaves no directory of a backup behind.
-    MOUNT_STATE=$(mktemp -d /tmp/embra-state.XXXXXX)
-    MOUNT_DATA=$(mktemp -d /tmp/embra-data.XXXXXX)
+    make_mount_points
 
     mount_partition "$STATE_PART" "$MOUNT_STATE"
     mount_partition "$DATA_PART" "$MOUNT_DATA"
@@ -588,8 +609,7 @@ do_restore() {
     fi
 
     # Mount partitions
-    MOUNT_STATE=$(mktemp -d /tmp/embra-state.XXXXXX)
-    MOUNT_DATA=$(mktemp -d /tmp/embra-data.XXXXXX)
+    make_mount_points
 
     mount_partition "$STATE_PART" "$MOUNT_STATE"
     mount_partition "$DATA_PART" "$MOUNT_DATA"
@@ -702,8 +722,7 @@ do_verify() {
 
     log_step "Verifying disk image: $(basename "$IMAGE")"
 
-    MOUNT_STATE=$(mktemp -d /tmp/embra-state.XXXXXX)
-    MOUNT_DATA=$(mktemp -d /tmp/embra-data.XXXXXX)
+    make_mount_points
 
     mount_partition "$STATE_PART" "$MOUNT_STATE"
     mount_partition "$DATA_PART" "$MOUNT_DATA"
@@ -802,12 +821,14 @@ do_self_test() {
     echo hash > "$t/state/soul.sha256"; echo cert > "$t/state/pki/ca.crt"; echo why > "$t/state/halt_reason"
     echo settings > "$t/state/network/settings"; echo deeper > "$t/state/pki/web-console/kept"
     echo token-of-the-backup > "$t/state/web-console/token"; echo 100 > "$t/state/last-known-time"
+    mkfifo "$t/state/pipe"
     copy_state_out "$t/state" "$t/backup/state"
     check "a backup holds the soul's hash, the CA, the halt reason and the network's settings" \
         test -f "$t/backup/state/soul.sha256" -a -f "$t/backup/state/pki/ca.crt" -a -f "$t/backup/state/halt_reason" -a -f "$t/backup/state/network/settings"
     check "a backup does not hold the web console's access token" absent "$t/backup/state/web-console"
     check "a backup does not hold the saved clock" absent "$t/backup/state/last-known-time"
     check "a name of that kind deeper in STATE is no exclusion" holds "$t/backup/state/pki/web-console/kept" deeper
+    check "a backup holds no pipe of STATE" absent "$t/backup/state/pipe"
 
     # A backup of before the rule, which carries both, onto another image.
     mkdir -p "$t/old/state/web-console" "$t/image/web-console" "$t/image/stale/dir"
@@ -842,7 +863,10 @@ do_self_test() {
     echo theirs > "$t/data/workspace/project/backups/dump.sql"; echo list > "$t/data/workspace/notes-on/backups"
     echo snapshot > "$t/data/backups/2026-01-01_manual/backup.tar.gz"; echo weights > "$t/data/models/qwen3.8-27b/model.gguf"
     echo compiled > "$t/data/native-model-cache/mesa/index"; echo ours > "$t/data/workspace/project/native-model-cache/file"
+    echo program > "$t/data/workspace/project/tool"; chmod 6755 "$t/data/workspace/project/tool"; mkfifo "$t/data/workspace/project/pipe"
     copy_data_out "$t/data" "$t/backup/data"
+    check "a backup holds a workspace's program without its set-uid bits" test "$(stat -c %a "$t/backup/data/workspace/project/tool")" = 755
+    check "a backup holds no pipe of a workspace" absent "$t/backup/data/workspace/project/pipe"
     check "a backup holds the database and the workspace" test -f "$t/backup/data/wardsondb/seg" -a -f "$t/backup/data/workspace/notes"
     check "a backup holds no native model" absent "$t/backup/data/models"
     check "a backup holds nothing the model server compiled for the GPU" absent "$t/backup/data/native-model-cache"
@@ -871,11 +895,13 @@ do_self_test() {
     echo charter-of-the-backup > "$t/olddata/swarm/0a0b/charter"; echo charter-of-the-image > "$t/imgdata/swarm/1f2e/charter"
     mkdir -p "$t/olddata/ledger/journal" "$t/imgdata/ledger/journal"
     echo changes-of-the-backup > "$t/olddata/ledger/journal/old"; echo changes-of-the-image > "$t/imgdata/ledger/journal/0"
+    chmod 4755 "$t/olddata/workspace/project/tool"; mkfifo "$t/olddata/workspace/project/pipe"
     clear_data "$t/imgdata"
     check "a restore removes the image's database" absent "$t/imgdata/wardsondb"
     check "a restore removes whatever else DATA held, hidden files too" test ! -e "$t/imgdata/stale" -a ! -e "$t/imgdata/.hidden"
     copy_data_in "$t/olddata" "$t/imgdata"
     check "a restore brings the backup's database and workspace" test -f "$t/imgdata/wardsondb/seg" -a -f "$t/imgdata/workspace/notes" -a ! -e "$t/imgdata/wardsondb/seed"
+    check "a restore copies neither a set-uid bit nor a pipe from an older backup" test "$(stat -c %a "$t/imgdata/workspace/project/tool")" = 755 -a ! -e "$t/imgdata/workspace/project/pipe"
     check "a restore keeps the image's own native model" holds "$t/imgdata/models/qwen3.8-27b/model.gguf" weights-of-the-image
     check "a restore copies no native model from an older backup" absent "$t/imgdata/models/qwen4-35b-a3b"
     check "a restore keeps what the image's model server compiled" holds "$t/imgdata/native-model-cache/mesa/index" compiled-here

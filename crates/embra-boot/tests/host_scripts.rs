@@ -32,7 +32,7 @@ impl Host {
         host.program("pgrep", "exit 1");
         host.program("mountpoint", "exit 1");
         host.program("mkfs.ext4", &host.logged("mkfs.ext4", "\"$@\""));
-        host.program("mount", &host.logged("mount", "\"${@: -1}\""));
+        host.program("mount", &host.logged("mount", "\"$@\" \"in $(stat -c %a \"$(dirname \"${@: -1}\")\")\""));
         // Stands for a parser that takes every certificate: the scripts' own rules are what is read here.
         host.program("openssl", "case \"$*\" in *-subject*) echo 'subject=CN = stand-in';; *-enddate*) echo 'notAfter=then';; *-fingerprint*) echo 'sha256 Fingerprint=AA';; *-text*) echo 'CA:TRUE';; esac");
         host.write("disk.img", &vec![0u8; 64 * 1024]);
@@ -88,7 +88,7 @@ impl Host {
     fn copied(&self) -> Vec<String> {
         fn walk(dir: &Path, under: &Path, found: &mut Vec<String>) {
             for entry in std::fs::read_dir(dir).unwrap().flatten() {
-                if entry.path().is_dir() { walk(&entry.path(), under, found) } else { found.push(entry.path().strip_prefix(under).unwrap().to_str().unwrap().split_once('/').unwrap().1.to_string()) }
+                if entry.path().is_dir() { walk(&entry.path(), under, found) } else { found.push(entry.path().strip_prefix(under).unwrap().iter().skip(2).collect::<PathBuf>().to_str().unwrap().to_string()) }
             }
         }
         let mut found = Vec::new();
@@ -539,6 +539,64 @@ fn a_release_is_signed_from_images_that_were_read() {
     let step = &script[script.find("\necho \"=== Step 5: Copy outputs ===\"\n").expect("Step 5")..];
     let removed = step.find("\nrm -f output/images/embraos.img output/images/rootfs.squashfs output/images/embraos.iso ").expect("the older files go first");
     assert!(removed < step.find("\ncp ").unwrap());
+}
+
+/// What lies on an image's partitions was written by the machine, its
+/// workspace by the intelligence: on the host it is no program, no set-uid
+/// program and no device, and no other user of the host reaches it while it
+/// is mounted, by either script. A restore gives the machine files of root's,
+/// whoever the backup belongs to. The checks each script brings pass.
+#[test]
+fn an_images_partitions_are_mounted_as_data_and_a_restore_is_of_roots_files() {
+    let host = Host::new("mounts");
+    let mounted_as_data = |asked: &str| {
+        let mounts: Vec<&str> = asked.lines().filter(|l| l.starts_with("mount ")).collect();
+        assert_eq!(mounts.len(), 2, "STATE and DATA: {asked}");
+        for line in mounts {
+            let options = line.split(" -o ").nth(1).and_then(|o| o.split(' ').next()).unwrap_or_default();
+            for option in ["loop", "nosuid", "nodev", "noexec"] {
+                assert!(options.split(',').any(|o| o == option), "{option}: {line}");
+            }
+            assert!(options.contains("offset=") && options.contains("sizelimit="), "{line}");
+            assert!(line.ends_with(" in 700"), "the directory above the mount point is this run's alone: {line}");
+        }
+    };
+    let (ok, said, asked) = host.seed(&[]);
+    assert!(ok, "{said}");
+    mounted_as_data(&asked);
+
+    // A restore, as root by a stand-in's word, on a backup of another user's.
+    host.program("id", "echo 0");
+    host.program("rsync", &host.logged("rsync", "\"$@\""));
+    for file in ["backups/2026-01-01_000000/state/soul.sha256", "backups/2026-01-01_000000/data/wardsondb/seg"] {
+        host.write(file, b"x");
+    }
+    host.write("backups/2026-01-01_000000/backup.json", b"{}");
+    let script = repo().join("scripts/embraos-backup.sh");
+    let (disk, backups) = (host.path("disk.img"), host.path("backups"));
+    let run = |command: &str| {
+        let _ = std::fs::remove_file(host.root.join("asked"));
+        let line = format!("export EMBRAOS_BACKUP_DIR='{backups}'; unset SUDO_USER; echo y | bash '{}' --image '{disk}' {command}", script.display());
+        let (ok, said) = host.bash(&["-c", &line]);
+        assert!(ok, "{command}: {said}");
+        std::fs::read_to_string(host.root.join("asked")).unwrap_or_default()
+    };
+    let asked = run("restore");
+    mounted_as_data(&asked);
+    let copies: Vec<&str> = asked.lines().filter(|l| l.starts_with("rsync ")).collect();
+    assert_eq!(copies.len(), 2, "{asked}");
+    assert!(copies.iter().all(|l| l.contains(" --chown=0:0 ")), "{asked}");
+    let asked = run("backup");
+    mounted_as_data(&asked);
+    assert!(!asked.contains("--chown"), "a backup keeps the ids it finds: {asked}");
+    mounted_as_data(&run("verify"));
+
+    // Their own checks, which nothing ran but by hand.
+    for (script, argument, word) in [("embraos-backup.sh", "self-test", "self-test: PASS"), ("release-update.sh", "--self-test", "self-test: a throwaway key signs")] {
+        let out = Command::new("bash").arg(repo().join("scripts").join(script)).arg(argument).env("TMPDIR", host.path("tmp")).env("EMBRAOS_BACKUP_DIR", &backups).env_remove("SUDO_USER").output().unwrap();
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && said.contains(word), "{script} {argument}: {said}");
+    }
 }
 
 /// A copy that fails ends the run with its name, and a key an earlier run

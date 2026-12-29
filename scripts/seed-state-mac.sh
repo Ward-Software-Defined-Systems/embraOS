@@ -258,7 +258,8 @@ add_file() {   # add_file <flag> <hostpath> <mountname>
    →  ${cpath}${note}"
 }
 
-# Image: read-write. Bind its directory and keep the basename.
+# Image: read-write, the file alone: the container is privileged, and an image
+# is often kept in a home directory.
 IMG_ABS=$(abspath_file "$IMAGE")
 no_colon "$IMG_ABS"
 [ -f "$IMG_ABS" ] || die "image not found: $IMG_ABS"
@@ -266,8 +267,8 @@ if under_root "$IMG_ABS"; then
     IMG_CPATH="/work/${IMG_ABS#"$EMBRAOS_ROOT"/}"
     IMG_NOTE=""
 else
-    DOCKER_ARGS+=(-v "$(dirname "$IMG_ABS"):/mnt/image")
     IMG_CPATH="/mnt/image/$(basename "$IMG_ABS")"
+    DOCKER_ARGS+=(-v "$IMG_ABS:$IMG_CPATH")
     IMG_NOTE="   (bind mount, read-write)"
 fi
 SEED_ARGS+=(--image "$IMG_CPATH")

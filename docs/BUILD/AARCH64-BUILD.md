@@ -511,7 +511,7 @@ Same interface as the original — all commands work identically:
 ```
 
 `--image <path>` (or `EMBRAOS_IMAGE`) targets an image anywhere on the host: the
-wrapper resolves it host-side and bind-mounts its directory into the container
+wrapper resolves it host-side and bind-mounts the file alone into the container
 (read-write, since `restore` writes the image), then hands the container path to
 the inner script.
 
@@ -523,7 +523,7 @@ The wrapper spins up a privileged `ubuntu:24.04` container with two volume mount
 |---|---|---|
 | `/work` | Project root | Disk image + scripts (read/write) |
 | `/backups` | `~/embraOS_BACKUPS` | Backup storage (persists across runs) |
-| `/mnt/image` | Image's directory | Only when `--image`/`EMBRAOS_IMAGE` points outside the project root (read-write — `restore` writes the image) |
+| `/mnt/image/<name>` | The image, the file alone | Only when `--image`/`EMBRAOS_IMAGE` points outside the project root (read-write — `restore` writes the image) |
 
 `--privileged` gives the container loop device access for `mount -o loop`. The container
 installs `rsync` and `python3`, then runs the original `embraos-backup.sh`
@@ -583,7 +583,7 @@ release signing key of your own, is bound into the container as one read-only fi
 | Container path | Host path | Purpose |
 |---|---|---|
 | `/work` | Project root | Disk image + scripts (read/write) |
-| `/mnt/image` | Image's directory | Only when the image lives outside the project root |
+| `/mnt/image/<name>` | The image, the file alone | Only when it lives outside the project root |
 | `/mnt/{phase0,import,seed,ca}` | The matching `--*-dir` | Only for directories outside the project root (read-only) |
 | `/mnt/update-key.pem` | The `--update-key` file | Only for a file outside the project root (read-only) |
 

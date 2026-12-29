@@ -256,7 +256,7 @@ backfilled (see `docs/BUILD/QUICK-START.md`).
 > Backups live in `~/embraOS_BACKUPS/` (override `EMBRAOS_BACKUP_DIR`) and are
 > interchangeable with Ubuntu and Apple-Silicon backups. `--image <path>` (or
 > `EMBRAOS_IMAGE`) targets an image outside the project — the wrapper bind-mounts
-> its directory into the container.
+> the file into the container.
 
 > **Pre-seeding STATE/DATA:** same constraint, same shape — `seed-state-mac.sh`
 > runs `seed-state.sh` inside a privileged Docker container (also arch-agnostic).

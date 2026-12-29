@@ -223,7 +223,7 @@ mount_partition() {   # mount_partition <gpt name> <mount point>
         || die "partition '${part_name}' is encrypted (LUKS2): it is not mounted from the host; nothing was changed"
     get_partition_geometry "$part_name"
     # mount(8) allocates the loop device itself with autoclear, so umount detaches it.
-    $SUDO mount -o loop,offset=${PART_OFFSET},sizelimit=${PART_SIZE} "$IMAGE" "$mount_point"
+    $SUDO mount -o "loop,offset=${PART_OFFSET},sizelimit=${PART_SIZE},${IMAGE_MOUNT_OPTIONS}" "$IMAGE" "$mount_point"
     echo "Mounted partition '${part_name}' → ${mount_point} (offset=${PART_OFFSET} size=${PART_SIZE})"
 }
 
@@ -307,12 +307,13 @@ cleanup() {
             $SUDO umount "$mp" || true
         fi
     done
-    rmdir "${MOUNT_STATE:-/nonexistent}" "${MOUNT_DATA:-/nonexistent}" 2>/dev/null || true
+    rmdir "${MOUNT_STATE:-/nonexistent}" "${MOUNT_DATA:-/nonexistent}" "${MOUNT_ROOT:-/nonexistent}" 2>/dev/null || true
 }
 trap cleanup EXIT
 
-MOUNT_STATE=$(mktemp -d)
-MOUNT_DATA=$(mktemp -d)
+MOUNT_ROOT=$(mktemp -d)
+MOUNT_STATE=$(image_mount_point "$MOUNT_ROOT" state)
+MOUNT_DATA=$(image_mount_point "$MOUNT_ROOT" data)
 
 mount_partition "$STATE_PART" "$MOUNT_STATE"
 mount_partition "$DATA_PART" "$MOUNT_DATA"

@@ -195,8 +195,9 @@ test:
   script:
     # dist landed where rust-embed looks (guards artifact-layout changes)
     - test -f crates/embra-web-ui/dist/index.html
-    # protoc for tonic-build, libclang for bindgen
-    - apt-get update && apt-get install -y --no-install-recommends protobuf-compiler libclang-dev
+    # protoc for tonic-build, libclang for bindgen, and rsync for the backup
+    # script's own checks, which a test of embra-boot's runs
+    - apt-get update && apt-get install -y --no-install-recommends protobuf-compiler libclang-dev rsync
     - rustup component add clippy
     - cargo test --workspace --locked
     # Lint ratchet: the whole workspace at zero warnings, tests included.
