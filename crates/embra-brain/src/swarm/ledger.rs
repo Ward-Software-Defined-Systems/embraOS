@@ -13,6 +13,7 @@ use embra_tools_core::swarm as page;
 use serde_json::{Value, json};
 
 use super::hub::Link;
+use super::texts;
 use super::view::View;
 
 /// How much of a record's body a list shows, in characters; a record read
@@ -161,11 +162,12 @@ fn by(record: &wire::LedgerRecord, view: Option<&View>) -> String {
 /// and the count of the members come from it. `whole`: the body whole,
 /// else cut at [`BODY_LISTED`] with the cut said.
 ///
-/// Every part is another instance's text, shown as one is (`page::shown`):
-/// on its line or lines, without a character that cannot be seen or that
-/// turns the reading direction, within its bound.
+/// Every part is another instance's text, shown as one is
+/// (`texts::readable`): on its line or lines, without a character that
+/// cannot be seen or that turns the reading direction, without control
+/// markup of a chat format, and then within its bound.
 pub(crate) fn record_json(record: &wire::LedgerRecord, view: Option<&View>, whole: bool) -> Value {
-    let line = |text: &str, max: usize| page::shown(text, max).text;
+    let line = |text: &str, max: usize| texts::readable(text, max, false).text;
     let mut row = json!({
         "id": line(&record.id, ID_SHOWN),
         "kind": line(&record.kind, KIND_SHOWN),
@@ -181,7 +183,7 @@ pub(crate) fn record_json(record: &wire::LedgerRecord, view: Option<&View>, whol
         row["refs"] = record.refs.iter().take(REFS_SHOWN).map(|named| json!(line(named, ID_SHOWN))).collect();
     }
     if !record.body.is_empty() {
-        let shown = page::shown_block(&record.body, if whole { BODY_WHOLE } else { BODY_LISTED });
+        let shown = texts::readable(&record.body, if whole { BODY_WHOLE } else { BODY_LISTED }, true);
         row["body"] = json!(shown.text);
         if shown.cut {
             row["body_cut"] = json!(match whole {

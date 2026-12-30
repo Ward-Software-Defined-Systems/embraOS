@@ -1427,6 +1427,36 @@ mod tests {
         world.send(1, frame::FINDING, &[], b"text").unwrap();
     }
 
+    /// A leader's state entry reads in effect at the leader as soon as it is
+    /// on its disk, and is settled once a majority holds it. One it wrote
+    /// while it was cut off is settled nowhere when the lead passed
+    /// meanwhile, not at the leader that wrote it either; one the next
+    /// leader's claim names is, in the term it was written in.
+    #[test]
+    fn an_entry_that_no_majority_held_is_settled_nowhere_once_the_lead_passed() {
+        let mut world = settled_world(14, 3);
+        let pause = world.with(0, |member, wall, outs| member.pause(wall, true, outs)).unwrap();
+        assert!(!world.member(0).is_settled(1, pause.seq), "nobody else has it");
+        world.run(3_000);
+        world.with(0, |member, wall, outs| member.pause(wall, false, outs)).unwrap();
+        world.run(3_000);
+        assert!((0..3).all(|node| world.member(node).is_settled(1, pause.seq)));
+
+        world.isolate(0);
+        let lost = world.with(0, |member, wall, outs| member.pause(wall, true, outs)).unwrap();
+        world.run(2_000);
+        assert_eq!(world.verdict(0, lost), Some(None), "in effect, by its author's own log");
+        assert!(!world.member(0).is_settled(1, lost.seq));
+        assert!(world.run_until(40_000, |world| world.member(1).leads()), "the others take over");
+        assert!(!world.member(0).is_settled(1, lost.seq));
+        world.heal_all();
+        assert!(world.run_until(10_000, |world| world.agree() && world.leader() == Some(1)));
+        world.run(3_000);
+        for node in 0..3 {
+            assert_eq!([pause, lost].map(|at| world.member(node).is_settled(1, at.seq)), [true, false], "machine {node}");
+        }
+    }
+
     /// What a start takes up of what was settled counts in the term it
     /// was kept in, and in no other: the mark is a place in that term's
     /// leader's log. A machine whose store holds the first leader's mark
@@ -2878,6 +2908,31 @@ mod tests {
         let task = world.send(0, frame::TASK, &[1], b"without the third").unwrap();
         world.run(500);
         assert!(world.was_handed(1, task), "the others go on");
+    }
+
+    /// Nobody takes an entry of a log with two histories, and its machine
+    /// writes none: a leader's neither, which would write a removal of its
+    /// own accord when a member says that it leaves.
+    #[test]
+    fn a_leader_whose_log_has_two_histories_writes_no_removal() {
+        let mut world = settled_world(46, 3);
+        for n in 0..3 {
+            world.send(0, frame::FINDING, &[], format!("finding {n}").as_bytes()).unwrap();
+        }
+        world.run(1_000);
+        world.crash(0, true);
+        let held = world.nodes[0].disk[0].len();
+        world.nodes[0].disk[0].truncate(held - 1);
+        world.isolate(0);
+        world.start(0);
+        world.run(5_000);
+        world.heal_all();
+        assert!(world.run_until(10_000, |world| (0..3).all(|node| world.member(node).is_forked(0))), "every member finds the two histories");
+        assert!(world.member(0).leads());
+        let head = world.member(0).heads()[0];
+        world.with(2, |member, wall, outs| member.leave(wall, "done here", outs)).unwrap();
+        world.run(3_000);
+        assert_eq!(world.member(0).heads()[0], head, "it wrote nothing more");
     }
 
     /// A member that took a machine's other history finds the two as well:

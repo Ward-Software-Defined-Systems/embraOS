@@ -23,7 +23,7 @@ use tokio::sync::{Notify, watch};
 use super::budget::HourlyBudget;
 use super::charter::sha256_of;
 use super::clearance::Checked;
-use super::texts::End;
+use super::texts::{self, End};
 use super::view::{Asked, View};
 use super::{MsgId, Off, Pause, Place, Role, Standing, frame, kinds, standing_of};
 use embra_tools_core::swarm as page;
@@ -129,6 +129,9 @@ const KEPT_MAX: usize = 64;
 /// What `swarm_status` shows of one message at most, in characters; the
 /// whole text is read by its id.
 pub(crate) const LISTED_SHOWN: usize = 2048;
+/// How much of a kind: the frame's rules bound the kinds it declares, and an
+/// entry that is refused may name any other.
+const KIND_SHOWN: usize = 64;
 /// One message read whole: what a tool result holds of it at most.
 pub(crate) const WHOLE_SHOWN: usize = 256 << 10;
 
@@ -1441,10 +1444,10 @@ pub(crate) fn said_at(wall_ms: u64) -> Option<String> {
 /// not in effect, when it is not.
 fn listed(view: &View, entry: &wire::WireEntry) -> Value {
     let at = entry.at.as_ref().map(MsgId::of);
-    let text = page::shown_block(&String::from_utf8_lossy(&entry.preview), LISTED_SHOWN);
+    let text = texts::readable(&String::from_utf8_lossy(&entry.preview), LISTED_SHOWN, true);
     let mut row = json!({
         "id": at.map(|id| id.to_string()),
-        "kind": entry.kind,
+        "kind": texts::shown(&entry.kind, KIND_SHOWN),
         "from": at.map(|id| view.name_of(id.author)),
         "to": view.to_of(&entry.to),
         "body": text.text,
@@ -1463,7 +1466,7 @@ fn listed(view: &View, entry: &wire::WireEntry) -> Value {
         });
     }
     if !entry.refused.is_empty() {
-        row["not_in_effect"] = json!(page::shown(&entry.refused, page::REASON_MAX).text);
+        row["not_in_effect"] = json!(texts::shown(&entry.refused, page::REASON_MAX));
     }
     if let Some(id) = at {
         row["held_by"] = json!(view.held_by(id));
@@ -1542,7 +1545,7 @@ fn state_words(view: &View, standing: &Standing) -> String {
                     wire::Outcome::Voided => "ended: voided by an operator",
                     wire::Outcome::Unspecified => "ended",
                 };
-                if epoch.reason.is_empty() { how.to_string() } else { format!("{how} ({})", page::shown(&epoch.reason, 400).text) }
+                if epoch.reason.is_empty() { how.to_string() } else { format!("{how} ({})", texts::shown(&epoch.reason, 400)) }
             }
             None => "ended".to_string(),
         },
@@ -1725,10 +1728,10 @@ pub(crate) fn whole(view: &View, read: &wire::ReadEntry) -> Option<Value> {
     // which says what the version changed, while that row is kept.
     let said = || view.entry(id).filter(|_| body.kind == rules::RATIFY).map(|entry| String::from_utf8_lossy(&entry.preview).into_owned());
     let payload = if record { said().unwrap_or_else(|| rules::record_said(&body.kind, &body.payload, None, |member| view.name_of(member))) } else { String::from_utf8_lossy(&body.payload).into_owned() };
-    let text = page::shown_block(&payload, WHOLE_SHOWN);
+    let text = texts::readable(&payload, WHOLE_SHOWN, true);
     let mut row = json!({
         "id": id.to_string(),
-        "kind": body.kind,
+        "kind": texts::shown(&body.kind, KIND_SHOWN),
         "from": view.name_of(body.author),
         "to": view.to_of(&body.to),
         "body": text.text,
@@ -2793,6 +2796,13 @@ mod tests {
         let read = wire::ReadEntry { body: Some(body), ..Default::default() };
         let shown = hub.with_view(|view| whole(view, &read)).flatten().unwrap();
         assert_eq!(shown["body"].as_str(), Some("frame version 1: terms K7; kinds none"), "the frame it set, not its bytes");
+        // An entry that is refused may name any word as its kind.
+        let mut odd = entry(1, 9, &"k".repeat(5_000), &[], None, "x");
+        odd.refused = "the frame declares no such kind".into();
+        hub.told(event(14, Change::Entry(odd)));
+        let listed = hub.status(Some("messages"), 20, Instant::now()).unwrap().unwrap();
+        let kinds: Vec<usize> = listed["messages"].as_array().unwrap().iter().map(|row| row["kind"].as_str().unwrap().chars().count()).collect();
+        assert_eq!(kinds, [4, 65], "a kind is a word, cut like one");
         // Read whole, a version of the frame is that frame, meanings and all.
         assert_eq!(shown["frame"], json!({"version": 1, "terms": [{"term": "K7", "meaning": "m", "by": "atlas"}], "kinds": []}));
     }

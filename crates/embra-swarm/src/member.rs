@@ -825,6 +825,19 @@ impl Member {
         (self.state.term(), if self.state.leader() == self.me { self.settled } else { self.settled_seen })
     }
 
+    /// Whether entry `seq` of the log of `term`'s leader is in effect for
+    /// good: a majority holds it in its own term, or the claim that ended
+    /// that term, which a majority holds too, names it. An entry of a
+    /// leader's is judged in effect as soon as it is on this disk, and one
+    /// that no majority held is not when the lead passes.
+    pub fn is_settled(&self, term: u64, seq: u64) -> bool {
+        let (now, mark) = self.settled_known();
+        if term == now {
+            return seq <= mark;
+        }
+        mark >= self.state.term_from() && self.state.fence(term).is_some_and(|fence| seq <= fence)
+    }
+
     /// A start takes up what the store kept of [`Self::settled_known`],
     /// and what it says takes effect at once. What is settled stays
     /// settled, and a machine learns it from pulses alone: without this a
@@ -2372,7 +2385,7 @@ impl Member {
     /// before is settled and something of this term is. So the members
     /// before and after a removal that was not settled share a majority.
     fn remove_when_due(&mut self, wall_ms: u64, out: &mut Vec<Out>) {
-        if !self.leads() || self.leader_held || !self.wrote_key {
+        if !self.leads() || self.leader_held || !self.wrote_key || self.forked[self.me] {
             return;
         }
         if self.settled < self.state.term_from() || self.pending_of_mine(frame::REMOVE) {
@@ -2419,7 +2432,8 @@ impl Member {
         if !self.wrote_key {
             return;
         }
-        let leads = self.leads() && !self.leader_held;
+        // Nobody takes an entry of a log with two histories.
+        let leads = self.leads() && !self.leader_held && !self.forked[self.me];
         if leads && self.state.rekey_owed() {
             // A removal that is written and not settled is waited for: the
             // key goes to the members that remain after it.

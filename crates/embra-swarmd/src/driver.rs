@@ -38,7 +38,7 @@ use crate::config::Config;
 use crate::epoch_log::{EpochLog, Level};
 use crate::ledger;
 use crate::link::{self, LinkCmd, LinkEvent};
-use crate::store::Store;
+use crate::store::{Store, StoreError};
 use crate::tls::{Leaf, Peer, Tls};
 use crate::{bus, trust};
 
@@ -334,82 +334,138 @@ const DATA_IS_FULL: &str = "DATA is full: the swarm stores no more entries until
 /// author's next entry was written in its place, the service said it held
 /// both, and every later start read the log only as far as the hole. What
 /// waits is the epoch's, and ends with it.
+///
+/// Every other write is tried again in the same way ([`Unwritten`]): the
+/// node hands it over once and takes it for kept, and how an epoch ended
+/// is said by nobody a second time.
 fn store_thread(mut store: Store, cmds: std::sync::mpsc::Receiver<StoreCmd>, inputs: mpsc::Sender<Input>, again: Duration) {
     use std::sync::mpsc::RecvTimeoutError;
-    let mut waiting: std::collections::VecDeque<(usize, u64, Envelope)> = std::collections::VecDeque::new();
-    // Why nothing is written, as it was last said.
-    let mut held: Option<String> = None;
+    let mut unwritten = Unwritten::default();
     loop {
-        let cmd = if waiting.is_empty() {
+        if unwritten.is_empty() {
             let Ok(cmd) = cmds.recv() else { return };
-            Some(cmd)
+            unwritten.take(cmd);
         } else {
             match cmds.recv_timeout(again) {
-                Ok(cmd) => Some(cmd),
-                Err(RecvTimeoutError::Timeout) => None,
+                Ok(cmd) => unwritten.take(cmd),
+                Err(RecvTimeoutError::Timeout) => {}
                 // The service ends: what waits is tried once more and not
-                // waited for. It was never said to be held.
+                // waited for. No entry of it was ever said to be held.
                 Err(RecvTimeoutError::Disconnected) => {
-                    write_what_waits(&mut store, &mut waiting, &mut held, &inputs);
+                    unwritten.write(&mut store, &inputs);
                     return;
                 }
             }
-        };
-        let done = match cmd {
-            None => Ok(()),
-            Some(StoreCmd::Append { author, seq, envelope }) => {
-                waiting.push_back((author, seq, envelope));
-                Ok(())
-            }
-            Some(StoreCmd::Seal(sealed)) => {
-                waiting.clear();
-                store.seal(&sealed)
-            }
-            Some(StoreCmd::SealAgain { sealed, from }) => {
-                waiting.clear();
-                store.seal_again(&sealed, from)
-            }
-            Some(StoreCmd::Whole) => store.whole(),
-            Some(StoreCmd::Keep(pending)) => store.keep(pending.as_ref()),
-            Some(StoreCmd::Acked(at)) => store.acked(at),
-            Some(StoreCmd::Reach(reach)) => store.reach(&reach),
-            Some(StoreCmd::Settled { term, mark }) => store.settled(term, mark),
-            Some(StoreCmd::End(statement)) => store.end(&statement),
-            Some(StoreCmd::Close) => {
-                waiting.clear();
-                store.close()
-            }
-        };
-        if let Err(e) = done {
-            let _ = inputs.blocking_send(Input::StoreFailed(e.to_string()));
         }
-        write_what_waits(&mut store, &mut waiting, &mut held, &inputs);
+        unwritten.write(&mut store, &inputs);
     }
 }
 
-/// Writes the entries that wait, the oldest first, as far as they can be
-/// written, and says each that is on the disk. The first that cannot be
-/// written stays at the front with every entry behind it, and why is said
-/// once; `StoreWrites` follows when nothing waits any more.
-fn write_what_waits(store: &mut Store, waiting: &mut std::collections::VecDeque<(usize, u64, Envelope)>, held: &mut Option<String>, inputs: &mpsc::Sender<Input>) {
-    while let Some((author, seq, envelope)) = waiting.front() {
-        let fault = if store.has_room() { store.append(*author, *seq, envelope).err().map(|e| e.to_string()) } else { Some(DATA_IS_FULL.to_string()) };
-        match fault {
-            None => {
-                let _ = inputs.blocking_send(Input::Persisted { author: *author, seq: *seq });
-                waiting.pop_front();
-            }
-            Some(why) => {
-                if held.as_deref() != Some(why.as_str()) {
-                    let _ = inputs.blocking_send(Input::StoreFailed(why.clone()));
-                    *held = Some(why);
-                }
-                return;
+/// What the store was handed and is not on the disk yet.
+#[derive(Default)]
+struct Unwritten {
+    /// The writes that are no entries, in their order. Of a file that is
+    /// written whole the last is kept alone.
+    files: std::collections::VecDeque<StoreCmd>,
+    /// The entries: a member, the entry's number and the entry.
+    entries: std::collections::VecDeque<(usize, u64, Envelope)>,
+    /// Why something waits, as it was last said.
+    said: Option<String>,
+}
+
+impl StoreCmd {
+    /// Whether this is where an epoch's files begin or end: what waits of
+    /// the one before it has no place any more, and nothing of this one is
+    /// written before it.
+    fn is_an_epochs_edge(&self) -> bool {
+        matches!(self, StoreCmd::Seal(_) | StoreCmd::SealAgain { .. } | StoreCmd::Close)
+    }
+
+    fn run(&self, store: &mut Store) -> Result<(), StoreError> {
+        match self {
+            StoreCmd::Append { author, seq, envelope } => store.append(*author, *seq, envelope),
+            StoreCmd::Seal(sealed) => store.seal(sealed),
+            StoreCmd::SealAgain { sealed, from } => store.seal_again(sealed, *from),
+            StoreCmd::Whole => store.whole(),
+            StoreCmd::Keep(pending) => store.keep(pending.as_ref()),
+            StoreCmd::Acked(at) => store.acked(*at),
+            StoreCmd::Reach(reach) => store.reach(reach),
+            StoreCmd::Settled { term, mark } => store.settled(*term, *mark),
+            StoreCmd::End(statement) => store.end(statement),
+            StoreCmd::Close => store.close(),
+        }
+    }
+}
+
+impl Unwritten {
+    fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.entries.is_empty()
+    }
+
+    fn take(&mut self, cmd: StoreCmd) {
+        if cmd.is_an_epochs_edge() {
+            self.entries.clear();
+            // What is kept of an epoch that is being formed is no epoch's.
+            self.files.retain(|file| matches!(file, StoreCmd::Keep(_)));
+        }
+        match cmd {
+            StoreCmd::Append { author, seq, envelope } => self.entries.push_back((author, seq, envelope)),
+            // Records of one file, each of its own.
+            StoreCmd::Acked(_) => self.files.push_back(cmd),
+            _ => {
+                let kind = std::mem::discriminant(&cmd);
+                self.files.retain(|file| std::mem::discriminant(file) != kind);
+                self.files.push_back(cmd);
             }
         }
     }
-    if held.take().is_some() {
-        let _ = inputs.blocking_send(Input::StoreWrites);
+
+    /// Writes what waits, as far as it can be written, and says each entry
+    /// that is on the disk. The first entry that cannot be written stays at
+    /// the front with every entry behind it. Why something waits is said
+    /// once; `StoreWrites` follows when nothing waits any more.
+    fn write(&mut self, store: &mut Store, inputs: &mpsc::Sender<Input>) {
+        let mut fault = None;
+        let mut edge_waits = false;
+        for cmd in std::mem::take(&mut self.files) {
+            if edge_waits {
+                self.files.push_back(cmd);
+                continue;
+            }
+            match cmd.run(store) {
+                Ok(()) => {}
+                Err(StoreError::Io(e)) => {
+                    fault.get_or_insert(StoreError::Io(e).to_string());
+                    edge_waits = cmd.is_an_epochs_edge();
+                    self.files.push_back(cmd);
+                }
+                // No later try changes this one.
+                Err(e) => self.say(e.to_string(), inputs),
+            }
+        }
+        while let Some((author, seq, envelope)) = self.entries.front().filter(|_| !edge_waits) {
+            let refused = if store.has_room() { store.append(*author, *seq, envelope).err().map(|e| e.to_string()) } else { Some(DATA_IS_FULL.to_string()) };
+            if let Some(why) = refused {
+                fault = Some(why);
+                break;
+            }
+            let _ = inputs.blocking_send(Input::Persisted { author: *author, seq: *seq });
+            self.entries.pop_front();
+        }
+        match fault {
+            Some(why) => self.say(why, inputs),
+            None if self.is_empty() && self.said.take().is_some() => {
+                let _ = inputs.blocking_send(Input::StoreWrites);
+            }
+            None => {}
+        }
+    }
+
+    fn say(&mut self, why: String, inputs: &mpsc::Sender<Input>) {
+        if self.said.as_deref() != Some(why.as_str()) {
+            let _ = inputs.blocking_send(Input::StoreFailed(why.clone()));
+            self.said = Some(why);
+        }
     }
 }
 
@@ -455,6 +511,9 @@ struct Driver {
     #[expect(clippy::type_complexity, reason = "the epoch's id, its members and their places, as they were last told")]
     ledger_told: Option<Option<(Vec<u8>, u32, Vec<Vec<Endpoint>>)>>,
     ledger_looked: Instant,
+    /// Entries of this machine's own log that the ledger records once they
+    /// are settled ([`Driver::mirror_what_is_settled`]).
+    unsettled: Vec<ledger::Mirrored>,
     /// Why sealed ledgers' statements were refused: each reason is said once.
     ledger_refused: Vec<String>,
 }
@@ -575,6 +634,11 @@ impl Driver {
             Ok((mut node, outs)) => {
                 node.hand_back_after(self.config.handed_back_after_ms);
                 if let Some(hello) = &self.hello {
+                    // Of a stored epoch the node is what its charter says,
+                    // until that is put away.
+                    if let Some((instance, soul)) = who_the_brain_is(hello) {
+                        node.brain_is(instance, soul);
+                    }
                     node.known(hello.known.iter().map(|known| Known { name: known.name.clone(), ca_certificate: known.ca_certificate.clone() }).collect());
                 }
                 self.node = Some(node);
@@ -666,6 +730,7 @@ impl Driver {
     /// brain had, and was never handed over.
     fn another_epoch(&mut self) {
         self.ledger_refused.clear();
+        self.unsettled.clear();
         if let Some(brain) = &mut self.brain {
             brain.handed.clear();
             brain.told_left = [0; 2];
@@ -743,6 +808,7 @@ impl Driver {
                 }
             }
         }
+        self.mirror_what_is_settled();
     }
 
     fn store(&mut self, cmd: StoreCmd) {
@@ -784,7 +850,9 @@ impl Driver {
 
     /// An entry of this machine's own log that took effect and changed the
     /// epoch (a version of the frame, a removal, a term) is a record of
-    /// the ledger too.
+    /// the ledger too, once it is settled: a leader that is cut off reads
+    /// its own entry in effect, and where the lead passes meanwhile it
+    /// never was.
     fn mirror(&mut self, event: &WatchEvent) {
         if self.ledger.is_none() {
             return;
@@ -794,7 +862,19 @@ impl Driver {
         let mine = row.at.as_ref().is_some_and(|at| at.author as usize == me);
         if mine && !row.work && row.refused.is_empty() && [embra_swarm::frame::RATIFY, embra_swarm::frame::REMOVE, embra_swarm::frame::CLAIM].contains(&row.kind.as_str()) {
             let entry = ledger::Mirrored { seq: row.at.as_ref().map_or(0, |at| at.seq), kind: row.kind.clone(), term: row.term, at_ms: row.at_ms, said: String::from_utf8_lossy(&row.preview).into_owned() };
-            self.tell_the_ledger(ledger::Cmd::Mirror(vec![entry]));
+            self.unsettled.retain(|held| held.seq != entry.seq);
+            self.unsettled.push(entry);
+        }
+    }
+
+    /// Hands the ledger what is settled by now, in the log's order. What a
+    /// majority never held stays out of it, and goes with the epoch.
+    fn mirror_what_is_settled(&mut self) {
+        let Some(member) = self.node.as_ref().and_then(Node::member).filter(|_| !self.unsettled.is_empty()) else { return };
+        let (settled, waits): (Vec<_>, Vec<_>) = std::mem::take(&mut self.unsettled).into_iter().partition(|entry| member.is_settled(entry.term, entry.seq));
+        self.unsettled = waits;
+        if !settled.is_empty() {
+            self.tell_the_ledger(ledger::Cmd::Mirror(settled));
         }
     }
 
@@ -1503,6 +1583,7 @@ pub async fn run(sources: Sources) -> anyhow::Result<()> {
         epoch_log: EpochLog::default(),
         ledger,
         ledger_told: None,
+        unsettled: Vec::new(),
         ledger_looked: Instant::now(),
         ledger_refused: Vec::new(),
     };
@@ -1630,6 +1711,51 @@ mod tests {
         thread.join().unwrap();
         let (_, stored) = Store::open(&dir).expect("the store opens again");
         assert_eq!(stored.logs, [vec![entry(1), entry(2)], vec![entry(3)]], "each log whole and in its order");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Every write is tried again until it is on the disk, a whole file by
+    /// what it was last to hold: the node hands it over once. An epoch that
+    /// was over ran again at the next start where DATA was full at its end.
+    /// And what is said of the store is over once nothing waits.
+    #[tokio::test]
+    async fn a_file_that_cannot_be_written_is_written_once_it_can_be() {
+        use embra_swarm::proto::{Charter, Member};
+        let dir = std::env::temp_dir().join(format!("embra-swarmd-store-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (store, _) = Store::open(&dir).expect("a store in a new directory");
+        let members = (0..2).map(|n| Member { instance: format!("m{n}"), ..Member::default() }).collect();
+        let charter = Charter { epoch_id: vec![9; 16], name: "atlas".into(), members, ..Charter::default() };
+        let epoch = dir.join("09".repeat(16));
+        // Where a directory is to be stands a file: nothing can be written there.
+        std::fs::write(&epoch, "").unwrap();
+        let (cmds, queue) = std::sync::mpsc::channel();
+        let (inputs, mut arriving) = mpsc::channel(64);
+        let thread = std::thread::spawn(move || store_thread(store, queue, inputs, Duration::from_millis(5)));
+        let entry = Envelope { body: vec![1; 40], signature: vec![1; 64] };
+        cmds.send(StoreCmd::Seal(SealedCharter { charter: charter.encode_to_vec(), acceptances: Vec::new(), set: None })).unwrap();
+        cmds.send(StoreCmd::Append { author: 0, seq: 1, envelope: entry.clone() }).unwrap();
+        cmds.send(StoreCmd::Settled { term: 1, mark: 1 }).unwrap();
+        let mut next = async || tokio::time::timeout(Duration::from_secs(60), arriving.recv()).await.expect("the store says it").expect("the thread runs");
+        assert!(matches!(next().await, Input::StoreFailed(_)), "the epoch has no directory");
+        std::fs::remove_file(&epoch).unwrap();
+        assert!(matches!(next().await, Input::Persisted { author: 0, seq: 1 }), "the epoch first, then its entries");
+        assert!(matches!(next().await, Input::StoreWrites));
+
+        // Now a file of the epoch's: twice, and the last stands.
+        std::fs::remove_file(epoch.join("settled")).unwrap();
+        std::fs::create_dir_all(epoch.join("settled").join("in-the-way")).unwrap();
+        cmds.send(StoreCmd::Settled { term: 1, mark: 5 }).unwrap();
+        assert!(matches!(next().await, Input::StoreFailed(_)));
+        cmds.send(StoreCmd::Settled { term: 1, mark: 7 }).unwrap();
+        cmds.send(StoreCmd::Acked(EntryRef { author: 0, seq: 1 })).unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        std::fs::remove_dir_all(epoch.join("settled")).unwrap();
+        assert!(matches!(next().await, Input::StoreWrites), "said once, and once more when nothing waits");
+        drop(cmds);
+        thread.join().unwrap();
+        let (_, stored) = Store::open(&dir).expect("the store opens again");
+        assert_eq!((stored.settled, stored.acked, stored.logs), (Some((1, 7)), vec![EntryRef { author: 0, seq: 1 }], vec![vec![entry], vec![]]));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2020,7 +2146,7 @@ mod tests {
         assert_eq!(who_the_brain_is(&hello("", 32)), None);
         let source = include_str!("driver.rs");
         let told = ["node.brain_is", "(instance, soul);"].concat();
-        assert_eq!(source.matches(&told).count(), 2, "at a brain's attach and at a greeting that follows it");
+        assert_eq!(source.matches(&told).count(), 3, "at a brain's attach, at a greeting that follows it, and by the node's start, which can come after both");
     }
 
     fn link_local(last: u16, card: u32) -> Endpoint {
