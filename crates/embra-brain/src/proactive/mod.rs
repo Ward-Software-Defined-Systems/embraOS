@@ -30,9 +30,8 @@ impl Priority {
 }
 
 /// What a reminder or a cron job set with `act=true` asks for when it
-/// fires: a turn of the intelligence's own, run by the Converse stream
-/// that holds the notification receiver (`grpc_service`), in its active
-/// session.
+/// fires: a turn of the intelligence's own, run by one console's stream
+/// (`grpc_service::notices`) in the active session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActTrigger {
     pub kind: TriggerKind,
@@ -63,9 +62,9 @@ impl TriggerKind {
 pub const TRIGGER_REMINDER_PREFIX: &str = "[Reminder fired]";
 pub const TRIGGER_CRON_PREFIX: &str = "[embraCRON acted]";
 
-/// What the proactive loops hand to the Converse stream. It carries no
-/// id, timestamp or delivery flag: a notification is shown once, when the
-/// stream drains the channel, and nothing looks it up afterwards. What
+/// What the proactive loops have the consoles say. It carries no id,
+/// timestamp or delivery flag: a notification is shown once, on every
+/// console that is attached then, and nothing looks it up afterwards. What
 /// must not repeat is decided before it is built (`health::transition_events`).
 /// `act` is set when the reminder or job that fired asked for a turn.
 #[derive(Debug, Clone)]
@@ -307,8 +306,8 @@ pub fn start_proactive_engine(
     rx
 }
 
-/// Non-blocking hand-off to the Converse stream. The channel is bounded
-/// (64) and drained only while an operational stream holds the receiver;
+/// Non-blocking hand-off to the consoles. The channel is bounded (64) and
+/// drained only while a console is attached (`grpc_service::notices`);
 /// a headless boot fills it, and an awaiting `send` would park this loop
 /// — and every check after it — forever. Dropping a notification nobody
 /// is listening to is the right trade. What is dropped is logged with its

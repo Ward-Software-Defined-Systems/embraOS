@@ -2724,7 +2724,7 @@ async fn two_turns_never_run_at_once_and_the_second_reads_what_the_first_saved()
 
 /// A `/stop` typed at a console whose own stream is idle reaches the turn
 /// that another stream runs: a reminder's or a job's on the console that
-/// holds the notifications, another console's. It was answered "nothing to
+/// runs it, another console's. It was answered "nothing to
 /// stop" while that turn ran on. The deadline is one no loaded machine
 /// reaches when the stop is heard.
 #[tokio::test]
@@ -2883,6 +2883,30 @@ async fn a_console_that_asked_is_sent_another_consoles_turn_between_its_two_brac
     );
     assert_eq!(shown[1..n - 1], first[..], "between the two: what the turn's own console was sent, frame for frame");
     assert!(first.iter().any(|f| matches!(f, ResponseType::Tool(_))), "a tool call among them: {first:?}");
+}
+
+/// The turn a reminder asked for shows its row on every console, once: on
+/// the one whose stream runs it, too, where the notice can stand far above by
+/// then.
+#[tokio::test]
+async fn a_reminders_turn_shows_its_row_on_every_console() {
+    let rig = Rig::new().await;
+    let (second, events) = rig.another_console();
+    second.mirror.set_all(true);
+    let (sink, mut frames) = mpsc::channel(256);
+    let _shown = mirror::Shown::start(second.mirror.clone(), events, sink);
+    rig.then(says("Take the bread out."));
+
+    let trigger = crate::sessions::TriggerTurn { kind: crate::proactive::TriggerKind::Reminder, headline: "the oven".into(), body: "the oven".into() };
+    let own = rig.trigger(trigger, "[Reminder fired] the oven").await;
+    let shown = shown_to_the_end(&mut frames).await;
+
+    let row = |frame: &ResponseType| matches!(frame, ResponseType::System(m) if m.msg_type == SystemMessageType::MirrorBegin as i32 && m.content == "[user] [Reminder fired] the oven");
+    for frames in [&own, &shown] {
+        assert_eq!((row(&frames[0]), frames.iter().filter(|frame| row(frame)).count()), (true, 1), "first, and once: {frames:?}");
+        assert_eq!(dones(frames), ["Take the bread out."]);
+    }
+    assert_eq!(rig.saved()[0].1, "[Reminder fired] the oven");
 }
 
 /// A saved turn says how many messages the history holds now, to its own

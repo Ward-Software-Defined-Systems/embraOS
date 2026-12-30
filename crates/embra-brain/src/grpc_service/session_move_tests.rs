@@ -14,33 +14,33 @@ use std::time::Duration;
 
 /// A wait of a test's, which ends on code that never comes to it too. No
 /// loaded machine needs that long when it does.
-async fn within<F: Future>(wait: F) -> F::Output {
+pub(super) async fn within<F: Future>(wait: F) -> F::Output {
     tokio::time::timeout(Duration::from_secs(120), wait).await.expect("it comes to an end")
 }
 
 /// A brain on a database of its own and in no epoch, its soul not sealed
 /// (so `/switch` starts no briefing): session `main` holds an exchange and
 /// is the active one, and `research` holds another.
-struct Brain {
+pub(super) struct Brain {
     _server: wiremock::MockServer,
     mem: MemDb,
     db: Arc<WardsonDbClient>,
     sessions: Arc<RwLock<SessionManager>>,
-    bus: Arc<MirrorBus>,
-    turns: Turns,
+    pub(super) bus: Arc<MirrorBus>,
+    pub(super) turns: Turns,
     /// Every console's questions, as the service keeps them.
     asked: questions::Asked,
 }
 
 /// One console: its stream of the service, and what the bus sends it.
-struct Console {
-    ctx: Arc<ServiceCtx>,
+pub(super) struct Console {
+    pub(super) ctx: Arc<ServiceCtx>,
     shown: mpsc::Receiver<Result<ConversationResponse, Status>>,
     _reads: mirror::Shown,
 }
 
 impl Brain {
-    async fn new() -> Brain {
+    pub(super) async fn new() -> Brain {
         let (server, mem, db) = MemDb::start().await;
         mem.put(
             "config.system",
@@ -62,7 +62,7 @@ impl Brain {
 
     /// A console attached to this brain: its stream reads the bus from its
     /// start, as `converse` has it do.
-    fn console(&self) -> Console {
+    pub(super) fn console(&self) -> Console {
         let outlet = Arc::new(self.bus.outlet());
         let (tx, shown) = mpsc::channel(256);
         let reads = mirror::Shown::start(outlet.clone(), self.bus.subscribe(), tx);
@@ -111,7 +111,7 @@ impl Brain {
     }
 }
 
-fn word(frame: ConversationResponse) -> String {
+pub(super) fn word(frame: ConversationResponse) -> String {
     match frame.response_type {
         Some(conversation_response::ResponseType::System(system)) => {
             let kind = match SystemMessageType::try_from(system.msg_type) {
@@ -121,6 +121,7 @@ fn word(frame: ConversationResponse) -> String {
                 Ok(SystemMessageType::Info) => "info",
                 Ok(SystemMessageType::Warning) => "warning",
                 Ok(SystemMessageType::Error) => "error",
+                Ok(SystemMessageType::Notification) => "notification",
                 _ => "system",
             };
             format!("{kind}:{}", system.content)
@@ -147,11 +148,11 @@ async fn answered(ctx: &ServiceCtx, request: conversation_request::RequestType) 
     .await
 }
 
-fn typed(command: &str, args: &str) -> conversation_request::RequestType {
+pub(super) fn typed(command: &str, args: &str) -> conversation_request::RequestType {
     conversation_request::RequestType::SlashCommand(SlashCommand { command: command.to_string(), args: args.to_string() })
 }
 
-fn attach(session: &str) -> conversation_request::RequestType {
+pub(super) fn attach(session: &str) -> conversation_request::RequestType {
     conversation_request::RequestType::SessionAttach(SessionAttach { session_name: session.to_string(), mirror: true })
 }
 

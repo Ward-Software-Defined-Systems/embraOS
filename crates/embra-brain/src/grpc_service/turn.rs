@@ -443,7 +443,7 @@ async fn run_request(
                 Some(_) => mirror.open_for_all(tx, &msg.content),
                 None => mirror.open(tx, &msg.content),
             };
-            let tx = tee.sender();
+            let (own_sink, tx) = (tx, tee.sender());
 
             // Load config — api_key is the boot key embrad handed the brain (EMBRA_API_KEY) or a development host's env, not WardSONDB.
             // A turn runs on the stored configuration or not at all: the
@@ -724,6 +724,12 @@ async fn run_request(
                     "not run: the session is an epoch's, and its work goes on"
                 );
                 return Ok(());
+            }
+            // The turn a reminder or a job asked for runs. Its notice can
+            // stand far above by now (`notices`), and its reply needs the
+            // row on this console too; nothing went through the tee yet.
+            if pending_trigger.is_some() {
+                mirror.own_row(own_sink, &msg.content).await;
             }
             // A message of the operator's own goes on from where the session
             // is: a turn that was cut before it is no longer the one to
@@ -2423,6 +2429,7 @@ async fn run_request(
                 )),
             })).await;
             drop(whole);
+            mirror.set_attached();
 
             if let (Some(asked), Some(seat)) = (&turned_from, &seat) {
                 send_system(

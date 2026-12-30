@@ -957,11 +957,10 @@ impl Stop {
 }
 
 impl Chat {
-    /// A conversation's state, and its socket in `seat`: opened once the
-    /// view that calls this is on the page, kept open across reconnects,
-    /// and closed when that view is gone.
-    fn start(seat: Seat) -> Chat {
-        let chat = Chat {
+    /// A conversation of which nothing is known yet, on a page that writes
+    /// or only reads.
+    fn new(writes: bool) -> Chat {
+        Chat {
             messages: RwSignal::new(Vec::new()),
             streaming: RwSignal::new(String::new()),
             connected: RwSignal::new(false),
@@ -971,8 +970,7 @@ impl Chat {
             input: RwSignal::new(String::new()),
             reasoning: RwSignal::new(String::new()),
             current_setup: RwSignal::new(None::<SetupData>),
-            // A reading seat never writes, and is told of no role.
-            writes: RwSignal::new(!seat.reading),
+            writes: RwSignal::new(writes),
             held: RwSignal::new(None::<Held>),
             takeover_open: RwSignal::new(false),
             pending: RwSignal::new(Vec::<PendingAttachment>::new()),
@@ -980,7 +978,15 @@ impl Chat {
             outbound: RwSignal::new(None::<mpsc::UnboundedSender<ClientMsg>>),
             catchup: StoredValue::new(Catchup::default()),
             mode: StoredValue::new(String::new()),
-        };
+        }
+    }
+
+    /// A conversation's state, and its socket in `seat`: opened once the
+    /// view that calls this is on the page, kept open across reconnects,
+    /// and closed when that view is gone.
+    fn start(seat: Seat) -> Chat {
+        // A reading seat never writes, and is told of no role.
+        let chat = Chat::new(!seat.reading);
         let stopped = Arc::new(AtomicBool::new(false));
         let (wake, woken) = mpsc::unbounded::<()>();
         let mut stop = Some(Stop { stopped: stopped.clone(), woken });
@@ -1279,8 +1285,8 @@ pub fn ChatApp() -> impl IntoView {
                                                         provider,
                                                     );
                                                     // Highlight the row that matches the current
-                                                    // session_name (set when the brain emits a
-                                                    // SystemMessage containing "session=X"). Empty
+                                                    // session_name (set by the frame that heads a
+                                                    // replay of the session's history). Empty
                                                     // session_name → no highlight on any row.
                                                     let current = session_name.get_untracked();
                                                     let row_class = if !current.is_empty() && current == s.name {
@@ -1806,23 +1812,18 @@ fn handle_server_msg(srv: ServerMsg, chat: Chat) {
         }
         ServerMsg::System { content, kind } => {
             // Reconnection briefings can be long — keep them but render
-            // visually muted.
+            // visually muted. No text of a system row names the session:
+            // the reset frame does, and a job's report or a command's
+            // answer can hold a line of a log that names another one.
             //
-            // Mode-change messages sometimes embed the session name
-            // ("session=foo"); pick it out for the topbar if we can.
-            for tok in content.split_whitespace() {
-                if let Some(rest) = tok.strip_prefix("session=") {
-                    session_name.set(rest.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_').to_string());
-                }
-            }
             // Errors terminate the turn just like Done; clear reasoning
             // so a stale shard doesn't outlive its turn.
             if kind == "error" {
                 reasoning.set(String::new());
             }
             // Defensive: skip a System frame with no visible text so it
-            // can't render as a stray empty bubble. Session extraction and
-            // the reasoning clear above still ran.
+            // can't render as a stray empty bubble. The reasoning clear
+            // above still ran.
             if content.trim().is_empty() {
                 return;
             }
@@ -2727,6 +2728,28 @@ mod state_word_tests {
         for kind in ["info", "reconnection", "reset", ""] {
             assert_eq!(system_kind_word(kind, "anything"), "", "{kind}");
         }
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::*;
+
+    /// The page's title is the session that the frame before a replay
+    /// names. A notice is a row and no more, whatever it says: a job can
+    /// report lines of the brain's log, which name a session of their own.
+    #[test]
+    fn the_title_is_the_session_a_replay_names_and_nothing_a_row_says() {
+        let owner = Owner::new();
+        owner.set();
+        let chat = Chat::new(true);
+        let system = |kind: &str, content: &str| handle_server_msg(ServerMsg::System { content: content.into(), kind: kind.into() }, chat);
+        system("reset", "main");
+        let report = "[NOTICE] embraCRON: dispatch:end session=research tool=recall";
+        system("notification", report);
+        assert_eq!(chat.session_name.get_untracked(), "main");
+        let drawn = chat.messages.get_untracked();
+        assert!(matches!(drawn.last().map(|row| &**row), Some(Bubble::System { content, kind }) if content == report && kind == "notification"));
     }
 }
 

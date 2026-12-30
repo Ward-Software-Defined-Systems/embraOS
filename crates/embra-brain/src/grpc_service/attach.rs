@@ -32,8 +32,8 @@ pub(super) fn resume_briefing_idle_ok(
     (idle >= RESUME_BRIEFING_MIN_IDLE_SECS, idle)
 }
 
-/// Most trigger turns (`proactive::ActTrigger`) one stream runs in an
-/// hour; past it a trigger is shown and logged, not run.
+/// Most trigger turns (`proactive::ActTrigger`) the brain runs in an hour;
+/// past it a trigger is shown and logged, not run.
 pub(crate) const ACT_TURNS_PER_HOUR_MAX: usize = 12;
 
 pub(super) const ACT_BUDGET_WINDOW: std::time::Duration = std::time::Duration::from_secs(3600);
@@ -42,8 +42,8 @@ pub(super) const ACT_BUDGET_WINDOW: std::time::Duration = std::time::Duration::f
 /// model-facing wrapper carries the whole capped result.
 pub(super) const TRIGGER_PERSIST_MAX: usize = 1024;
 
-/// The sliding count behind `ACT_TURNS_PER_HOUR_MAX`, one per Converse
-/// task (only the stream holding the notification receiver runs triggers).
+/// The sliding count behind `ACT_TURNS_PER_HOUR_MAX`. There is one, with the
+/// triggers that ask for the turns (`notices::Triggers`).
 pub(crate) struct ActBudget {
     pub(super) stamps: std::collections::VecDeque<std::time::Instant>,
 }
@@ -90,8 +90,8 @@ pub(crate) fn trigger_turn_text(act: &crate::proactive::ActTrigger) -> String {
 /// Why a trigger turn cannot run now, or `None` when it can: the soul is
 /// sealed, a session is active, no turn is running on any stream, no
 /// setup, restore or delete flow is waiting for an answer at any console
-/// (the trigger runs on the stream that holds the notifications, and the
-/// question may be another console's), the work of no epoch goes on here
+/// (the trigger runs on one console's stream, and the question may be
+/// another's), the work of no epoch goes on here
 /// (the turn would be saved into the epoch's session, among the swarm's),
 /// and the hourly cap has room.
 pub(super) async fn trigger_refusal(ctx: &ServiceCtx, budget: &mut ActBudget) -> Option<String> {

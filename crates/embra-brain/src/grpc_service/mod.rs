@@ -10,6 +10,7 @@ pub(crate) mod login;
 mod mirror;
 mod native;
 mod network;
+mod notices;
 mod provider_setup;
 mod questions;
 mod slash;
@@ -106,7 +107,9 @@ pub struct BrainGrpcService {
     session_manager: Arc<RwLock<SessionManager>>,
     config_tz: String,
     api_key: String,
-    proactive_rx: Arc<Mutex<mpsc::Receiver<Notification>>>,
+    /// The line the consoles' streams stand in for the turns that a
+    /// reminder or a job asks for (`notices`).
+    triggers: notices::Line,
     start_time: std::time::Instant,
     /// True while a tool-iteration loop is in flight. `/provider`
     /// switches block on this and queue via `pending_provider`. Wired
@@ -174,12 +177,17 @@ impl BrainGrpcService {
         // already-sealed never enters those loops, so the seed is moot there.
         let (stage_tx, _) = watch::channel(OperatingMode::Setup as i32);
 
+        let mirror = MirrorBus::new();
+        let triggers = notices::Line::new();
+        let (handed_over, bus, line) = (Arc::new(Mutex::new(proactive_rx)), mirror.clone(), triggers.clone());
+        crate::proactive::supervise("notices", move || notices::say(handed_over.clone(), bus.clone(), line.clone()));
+
         Self {
             db,
             session_manager,
             config_tz,
             api_key,
-            proactive_rx: Arc::new(Mutex::new(proactive_rx)),
+            triggers,
             start_time: std::time::Instant::now(),
             in_turn: Arc::new(AtomicBool::new(false)),
             pending_provider: Arc::new(Mutex::new(None)),
@@ -187,7 +195,7 @@ impl BrainGrpcService {
             onboarding_stage: Arc::new(stage_tx),
             stop_generation: Arc::new(watch::channel(0u64).0),
             turn_gate: TurnGate::new(),
-            mirror: MirrorBus::new(),
+            mirror,
             swarm: crate::swarm::hub::hub().unwrap_or_else(crate::swarm::hub::Hub::new),
         }
     }
@@ -258,7 +266,7 @@ impl BrainService for BrainGrpcService {
         let session_mgr = self.session_manager.clone();
         let config_tz = self.config_tz.clone();
         let api_key = self.api_key.clone();
-        let proactive_rx = self.proactive_rx.clone();
+        let triggers = self.triggers.clone();
         let in_turn = self.in_turn.clone();
         let pending_provider = self.pending_provider.clone();
         // This console's questions: its stream's own slots, on the
@@ -434,94 +442,7 @@ impl BrainService for BrainGrpcService {
 
             answer_the_attach_passed_by(&setup_commands, &tx, &ctx, &config_tz, &api_key, &stop_rx).await;
 
-            // Try to get proactive notifications (only one Converse stream gets them)
-            let mut proactive = proactive_rx.try_lock().ok();
-            let mut act_budget = ActBudget::new();
-
-            // Stage 3: Main conversation loop (Operational mode)
-            loop {
-                tokio::select! {
-                    msg = incoming.next() => {
-                        match msg {
-                            Some(Ok(req)) => {
-                                console_request(req, &tx, &ctx, &config_tz, &api_key, &stop_rx).await;
-                            }
-                            Some(Err(e)) => {
-                                warn!("Stream error: {}", e);
-                                break;
-                            }
-                            None => {
-                                // The client closed its side (the console
-                                // exiting, a browser tab gone); on record at
-                                // info since Embra #21.
-                                info!("Client stream ended: the client closed its side of the conversation");
-                                break;
-                            }
-                        }
-                    }
-                    // Forward proactive notifications if we hold the lock
-                    notif = async {
-                        if let Some(ref mut rx) = proactive {
-                            rx.recv().await
-                        } else {
-                            std::future::pending().await
-                        }
-                    } => {
-                        if let Some(notif) = notif {
-                            activity::emit(activity::Event::Notification {
-                                priority: notif.priority_label().to_string(),
-                            });
-                            let _ = tx.send(Ok(ConversationResponse {
-                                response_type: Some(conversation_response::ResponseType::System(
-                                    SystemMessage {
-                                        content: format!("[{}] {}", notif.priority_label(), notif.message),
-                                        msg_type: SystemMessageType::Notification as i32,
-                                    }
-                                )),
-                            })).await;
-                            // A reminder or job that asked for a turn gets
-                            // one here, between turns, on the stream that
-                            // holds the receiver, the trigger handed to the
-                            // turn itself (`Handed::Trigger`): a message
-                            // another console sent meanwhile is no trigger.
-                            // A refused trigger is still the notice above,
-                            // plus the reason.
-                            if let Some(act) = notif.act {
-                                let refusal = trigger_refusal(&ctx, &mut act_budget).await;
-                                match refusal {
-                                    Some(why) => {
-                                        warn!(target: "proactive", kind = act.kind.as_str(), "trigger turn not run: {}", why);
-                                        let _ = tx.send(Ok(ConversationResponse {
-                                            response_type: Some(conversation_response::ResponseType::System(
-                                                SystemMessage {
-                                                    content: format!("[trigger not run] {}", why),
-                                                    msg_type: SystemMessageType::Info as i32,
-                                                }
-                                            )),
-                                        })).await;
-                                    }
-                                    None => {
-                                        info!(target: "proactive", kind = act.kind.as_str(), "trigger turn starting");
-                                        let content = trigger_turn_text(&act);
-                                        let trigger = crate::sessions::TriggerTurn { kind: act.kind, headline: act.headline, body: act.body };
-                                        if let Err(e) = trigger_turn(trigger, content, &tx, &ctx, &config_tz, &api_key, &stop_rx).await {
-                                            error!("Error handling trigger turn: {}", e);
-                                            let _ = tx.send(Ok(ConversationResponse {
-                                                response_type: Some(conversation_response::ResponseType::System(
-                                                    SystemMessage {
-                                                        content: format!("Error: {}", e),
-                                                        msg_type: SystemMessageType::Error as i32,
-                                                    }
-                                                )),
-                                            })).await;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            in_a_session(incoming, triggers.place(), &tx, &ctx, &config_tz, &api_key, &stop_rx).await;
         });
 
         let output_stream = ReceiverStream::new(rx);
@@ -1068,6 +989,44 @@ struct ServiceCtx {
     /// Where the swarm stands on this instance (embraOS-Epoch-Swarm): the
     /// brain's one hub, the same on every stream.
     swarm: Arc<crate::swarm::hub::Hub>,
+}
+
+/// A console in a session, until it closes its side: its requests one after
+/// the other, and between them the turns that a reminder or a job asked for,
+/// while this stream is the one that runs them (`notices`).
+async fn in_a_session(
+    mut incoming: impl Stream<Item = Result<ConversationRequest, Status>> + Unpin,
+    mut triggers: notices::Place,
+    tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
+    ctx: &ServiceCtx,
+    config_tz: &str,
+    api_key: &str,
+    stop_rx: &watch::Receiver<u64>,
+) {
+    loop {
+        tokio::select! {
+            request = incoming.next() => match request {
+                Some(Ok(request)) => {
+                    console_request(request, tx, ctx, config_tz, api_key, stop_rx).await;
+                    // An attach says it itself, ahead of the briefing it
+                    // may bring; one that was refused, or a client that
+                    // sends none, is said here.
+                    ctx.mirror.set_attached();
+                }
+                Some(Err(e)) => {
+                    warn!("Stream error: {}", e);
+                    return;
+                }
+                None => {
+                    // The client closed its side (the console exiting, a
+                    // browser tab gone); on record at info since Embra #21.
+                    info!("Client stream ended: the client closed its side of the conversation");
+                    return;
+                }
+            },
+            act = triggers.next(), if ctx.mirror.is_attached() => triggers.run(act, tx, ctx, config_tz, api_key, stop_rx).await,
+        }
+    }
 }
 
 /// One request a console sent, in the operational loop.

@@ -341,7 +341,7 @@ pub(super) async fn handle_slash_command(
             // running: the Converse loop is parked during one, which is why
             // a console's stop is the out-of-band StopTurn call. Another
             // stream's turn may run all the same (a reminder's or a job's on
-            // the console that holds the notifications, another console's),
+            // the console whose stream runs it, another console's),
             // and then the stop is for that one.
             if raise_stop(in_turn, &ctx.turns.stop) {
                 send_msg(tx, "Stopping the turn that is running.".to_string()).await;

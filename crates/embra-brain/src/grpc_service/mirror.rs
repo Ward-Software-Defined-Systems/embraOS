@@ -19,16 +19,17 @@
 //! epoch began, was paused or was taken up again here; a console's
 //! `/switch`, `/new` or `/close`, or a call of the API, changed the one
 //! session the brain has), and a line of the brain's own
-//! ([`BusEvent::Notice`]). Every stream is sent those, whatever it asked at
-//! its attach, but the console whose command made the move, which was
-//! answered on its own stream ([`Moved::told`]).
+//! ([`BusEvent::Notice`]), a reminder's and a job's among them (`notices`).
+//! Every stream is sent those, whatever it asked at its attach, but the
+//! console whose command made the move, which was answered on its own stream
+//! ([`Moved::told`]).
 
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use embra_common::proto::brain::{ConversationResponse, ModeTransition, OperatingMode, SystemMessage, SystemMessageType, conversation_response};
-use tokio::sync::{Mutex, MutexGuard, broadcast, mpsc};
+use tokio::sync::{Mutex, MutexGuard, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tonic::Status;
 
@@ -51,7 +52,7 @@ pub(super) struct StreamId(u64);
 pub(super) enum Origin {
     /// A console's stream: an operator's message, the turn a command
     /// starts, a briefing, a reminder's or a job's turn on the stream that
-    /// holds the notifications.
+    /// runs it (`notices`).
     Console(StreamId),
     /// Nobody's: a swarm turn, which the brain started itself (`swarm.rs`).
     Swarm,
@@ -107,6 +108,8 @@ pub(super) struct MirrorBus {
     events: broadcast::Sender<BusEvent>,
     /// The streams that asked to be shown every turn.
     asking: AtomicUsize,
+    /// How many consoles are attached ([`Outlet::set_attached`]).
+    attached: watch::Sender<usize>,
     /// The turn that is on the bus now, while one is. The gate lets one
     /// turn run at a time, so there is at most one.
     live: StdMutex<Option<Origin>>,
@@ -120,6 +123,7 @@ impl MirrorBus {
         Arc::new(Self {
             events: broadcast::channel(BUS_FRAMES).0,
             asking: AtomicUsize::new(0),
+            attached: watch::channel(0).0,
             live: StdMutex::new(None),
             next_stream: AtomicU64::new(1),
             moves: AtomicU64::new(0),
@@ -132,6 +136,7 @@ impl MirrorBus {
             bus: self.clone(),
             stream: StreamId(self.next_stream.fetch_add(1, Ordering::SeqCst)),
             asked: AtomicBool::new(false),
+            attached: AtomicBool::new(false),
             forwarding: StdMutex::new(None),
             replay: Mutex::new(0),
         }
@@ -142,6 +147,11 @@ impl MirrorBus {
     /// turn that starts after its attach.
     pub(super) fn subscribe(&self) -> broadcast::Receiver<BusEvent> {
         self.events.subscribe()
+    }
+
+    /// How many consoles are attached, as it changes.
+    pub(super) fn attached(&self) -> watch::Receiver<usize> {
+        self.attached.subscribe()
     }
 
     /// Nobody listening is no failure: the event is for whoever does.
@@ -176,6 +186,8 @@ pub(super) struct Outlet {
     stream: StreamId,
     /// Whether this stream asked, at its attach, to be shown every turn.
     asked: AtomicBool,
+    /// Whether this stream's console is attached.
+    attached: AtomicBool,
     /// The task that empties this stream's tee, for [`Outlet::drain`].
     forwarding: StdMutex<Option<JoinHandle<()>>>,
     /// Held while this stream's console is sent a session. In it, the last
@@ -220,6 +232,19 @@ impl Outlet {
         }
     }
 
+    /// This stream's console is attached: its first request was answered,
+    /// an attach with the session it is in. What it is shown from here on
+    /// stays on its screen; before, the replay would clear it.
+    pub(super) fn set_attached(&self) {
+        if !self.attached.swap(true, Ordering::SeqCst) {
+            self.bus.attached.send_modify(|consoles| *consoles += 1);
+        }
+    }
+
+    pub(super) fn is_attached(&self) -> bool {
+        self.attached.load(Ordering::SeqCst)
+    }
+
     pub(super) fn wants_all(&self) -> bool {
         self.asked.load(Ordering::SeqCst)
     }
@@ -242,6 +267,13 @@ impl Outlet {
             return Tee::Direct(sink.clone());
         }
         self.tee(Origin::Console(self.stream), sink, row)
+    }
+
+    /// The row of a turn that this stream runs and its console did not type,
+    /// on that console: the others are sent it with the turn. Sent before
+    /// the turn's first frame.
+    pub(super) async fn own_row(&self, sink: &Sink, row: &str) {
+        let _ = sink.send(Ok(system(SystemMessageType::MirrorBegin, format!("[user] {row}")))).await;
     }
 
     /// The sink of a swarm turn, which no console started: every console is
@@ -311,6 +343,14 @@ impl Outlet {
         self.bus.moved(moved);
     }
 
+    /// One line on this stream's console, behind a replay that runs there:
+    /// among its rows the line would read as one of them, and what a console
+    /// showed before a replay is cleared. `false`: the console is gone.
+    async fn line(&self, sink: &Sink, kind: SystemMessageType, text: String) -> bool {
+        let _whole = self.replay.lock().await;
+        sink.send(Ok(system(kind, text))).await.is_ok()
+    }
+
     /// What lies under the row of the turn this stream runs, for the
     /// consoles shown the turn: the cards of the operator's attachments,
     /// which a replay sends under the row too. The turn's own console
@@ -356,8 +396,12 @@ impl Outlet {
 
 impl Drop for Outlet {
     fn drop(&mut self) {
-        // A stream that ends no longer asks.
+        // A stream that ends no longer asks, and is no console that is
+        // attached.
         self.set_all(false);
+        if *self.attached.get_mut() {
+            self.bus.attached.send_modify(|consoles| *consoles -= 1);
+        }
     }
 }
 
@@ -433,7 +477,12 @@ pub(super) async fn show(outlet: Arc<Outlet>, mut events: broadcast::Receiver<Bu
                 }
                 continue;
             }
-            BusEvent::Notice { kind, text } => system(kind, text),
+            BusEvent::Notice { kind, text } => {
+                if !outlet.line(&sink, kind, text).await {
+                    return;
+                }
+                continue;
+            }
             turn => {
                 if !turn.origin().is_some_and(|origin| forwards(origin, outlet.stream, outlet.wants_all())) {
                     continue;
@@ -538,6 +587,31 @@ mod tests {
         assert!(matches!(first.open(&sink, "hello"), Tee::Direct(_)), "it alone asks, and the turn is its own");
         assert_eq!(on_the_bus(&mut events), [] as [&str; 0]);
         assert_eq!(bus.live(), None);
+    }
+
+    /// A line for every console waits until a console has its replay, and
+    /// stands behind it.
+    #[tokio::test]
+    async fn a_line_for_every_console_stands_behind_a_replay_and_not_among_its_rows() {
+        let bus = MirrorBus::new();
+        let outlet = Arc::new(bus.outlet());
+        let (sink, mut frames) = mpsc::channel(8);
+        let _shown = Shown::start(outlet.clone(), bus.subscribe(), sink.clone());
+
+        let whole = outlet.replaying().await;
+        sink.send(Ok(token("row one"))).await.unwrap();
+        bus.notice(SystemMessageType::Notification, "the oven".into());
+        // The stream's reader runs whenever this task lets it.
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        sink.send(Ok(token("row two"))).await.unwrap();
+        drop(whole);
+        let mut words = Vec::new();
+        for _ in 0..3 {
+            words.push(word(&frames.recv().await.unwrap().unwrap()));
+        }
+        assert_eq!(words, ["token:row one", "token:row two", "system:the oven"]);
     }
 
     /// While another stream asks, a turn's frames go onto the bus and into
