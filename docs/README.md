@@ -14,7 +14,7 @@ The operating manual for embraOS. The project landing page is [../README.md](../
 
 - [BUILD/QUICK-START.md](BUILD/QUICK-START.md) — Build the QEMU image from source (Ubuntu 24.04 / 26.04), the build pipeline (Buildroot's toolchain first, then the Rust programs linked with it), the Config Wizard, and operational notes (build overrides, terminal size, image search order, clean first boot, port forwarding, backup & restore).
 - [BUILD/AARCH64-BUILD.md](BUILD/AARCH64-BUILD.md) — Apple Silicon hosts: the aarch64 image with `build-image-aarch64.sh`, which on a Mac hands the build to a Linux container with named volumes, HVF-accelerated QEMU, the Mac backup and seeding wrappers.
-- [BUILD/INTEL-MAC-BUILD.md](BUILD/INTEL-MAC-BUILD.md) — Intel Mac hosts: the x86_64 image with `build-image.sh`, through the same container, HVF-accelerated QEMU, the Mac backup wrapper.
+- [BUILD/INTEL-MAC-BUILD.md](BUILD/INTEL-MAC-BUILD.md) — Intel Mac hosts: the x86_64 image with `build-image.sh`, through the same container, HVF-accelerated QEMU, the Mac backup and seeding wrappers.
 
 ## Operations — `OPERATIONS/`
 
@@ -29,7 +29,7 @@ The operating manual for embraOS. The project landing page is [../README.md](../
 ## Local models — `LOCAL-MODELS/`
 
 - [LOCAL-MODELS/RECOMMENDED-LOCAL-MODELS.md](LOCAL-MODELS/RECOMMENDED-LOCAL-MODELS.md) — Vetted models and server configuration for the Ollama / LM Studio backends.
-- [LOCAL-MODELS/NEMOTRON-VS-QWEN3.8-BENCHMARK.md](LOCAL-MODELS/NEMOTRON-VS-QWEN3.8-BENCHMARK.md) — A long-context benchmark on the Mac Studio: Nemotron 3.5 Super against Qwen3.8 27B, and Qwen3.8 at 4, 8 and 16 bits on Ollama and LM Studio.
+- [LOCAL-MODELS/NEMOTRON-VS-QWEN3.8-BENCHMARK.md](LOCAL-MODELS/NEMOTRON-VS-QWEN3.8-BENCHMARK.md) — A long-context benchmark: Nemotron 3.5 Super against Qwen3.8 27B, and Qwen3.8 at 4, 8 and 16 bits on Ollama and at 8 and 16 bits on LM Studio.
 - [LOCAL-MODELS/LOCAL_MODEL_SETTINGS/](LOCAL-MODELS/LOCAL_MODEL_SETTINGS/) — Importable server-side presets for the local backends: the LM Studio preset for Qwen3.8 27B.
 
 ## The two graphs — `MULTI-GRAPH/`

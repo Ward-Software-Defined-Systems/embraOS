@@ -60,7 +60,7 @@ A driver in the image is built into the kernel unless its row says module. The m
 | Arm Cortex-A | aarch64 | Validated | Cortex-A76 |
 | Apple Silicon, under a hypervisor | aarch64 | Validated | under HVF, Parallels and Fusion |
 
-- **Frequency.** A core that is awake runs at the top of its range (the `performance` policy). x86_64: Validated under `intel_pstate`, with and without hardware P-states, and under AMD's driver. aarch64: In the image, for a machine one of five frequency drivers serves (the Raspberry Pi's, ACPI's CPPC, Allwinner's, NXP's for the i.MX 8M and MediaTek's).
+- **Frequency.** A core that is awake runs at the top of its range (the `performance` policy). x86_64: Validated under `intel_pstate`, with and without hardware P-states, and under AMD's driver. aarch64: In the image, for a machine the kernel has a frequency driver for: the ones arm64's base configuration builds in (operating points from the device tree, SCMI, SCPI and those of single chip families) and five more (the Raspberry Pi's, ACPI's CPPC, Allwinner's, NXP's for the i.MX 8M and the hardware engine of MediaTek's chips).
 - **Idle states.** x86_64: Validated through `intel_idle`, on processors it has a table for and on processors it takes the firmware's states for.
 - **Microcode.** x86_64: Validated, Intel's and AMD's, loaded before the kernel starts its drivers.
 

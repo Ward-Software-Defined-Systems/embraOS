@@ -164,14 +164,13 @@ Ask in plain language; these are the inputs Embra sends:
   the header naming each tile's coordinates; `part=2, 3, …` shows the next
   group. An image over 64 megapixels is refused before decode. A capture
   4,385 px tall is shown whole and stays readable (1.7×); one 8,000 px
-  tall comes back as four tiles, readable down to the reference markers. A `fullPage`
+  tall comes back as four tiles. A `fullPage`
   capture shows only what has loaded: lazy-loaded pictures below the fold
   come out as empty frames and scroll-triggered fades as blank cards. The
   top-level `"scrollPage": true` together with
   `"gotoOptions": {"waitUntil": "networkidle0"}` scrolls the page and
-  waits before the capture; on a long article every lazy-loaded picture
-  is then present. Text is still read
-  through `/content`; the viewport or a top-level `selector` suit a single
+  waits before the capture, so that lazy-loaded pictures come in first. Text
+  is still read through `/content`; the viewport or a top-level `selector` suits a single
   picture.
 - **A PDF** (`/pdf`):
   `{"url":"https://browser.example.lan/pdf","method":"POST","json":{"url":"https://example.com/","options":{"printBackground":true,"format":"A4"}},"save_to":"files/example.pdf"}`,
@@ -233,9 +232,9 @@ of one `guardian_call` to `websocket`. `<id>` is what `open` answered,
 
 - One `http_request` has a 10 s budget; `"timeout_ms": 45000` raises it, up
   to 60 s. Browserless's own `TIMEOUT` is 60 s in the compose.
-- A page as text is cut at 64 KiB; a saved file at 12 MiB. A save is a 2xx
-  only, whole or nothing, never over an existing file, never under `MEDIA/`
-  or `.guardian/`.
+- A page as text is cut at 64 KiB; a body over 12 MiB is not saved. A save
+  is a 2xx only, whole or nothing, never over an existing file, never under
+  `MEDIA/`, `.guardian/`, a `.git` directory, `.ssh` or `.config/git`.
 - The guard checks the service host and injects the bearer there. The URLs
   the browser then visits (a `Page.navigate` of a DevTools session among
   them), and the ESM imports a `/function` script pulls over HTTP, are

@@ -64,7 +64,7 @@
       "description": "End-to-end flow from trust to merge request against a self-hosted GitLab instance.",
       "steps": [
         "Confirm the server's CA is trusted: its certificate must have been in /embra/state/ca-certificates/ or in the image's /usr/share/embra/ca-certificates/ at the last boot — file_read lists both directories, and system_logs (filter 'certificate(s) from') shows how many the brain loaded.",
-        "Confirm auth: /git-token should list the host; if not, ask the operator for a personal access token with the 'api' scope and store it with /git-token <host> <token>.",
+        "Confirm auth with the operator, whose command /git-token is: without arguments it lists the hosts that have a token. If the host is missing, ask the operator to type /git-token <host> <token> at a console, with a personal access token of the 'api' scope, and never to send the token in a message.",
         "git_clone https://<host>/<group>/<repo>.git into the workspace.",
         "Branch, edit, commit, and git_push with the normal git tools — the stored token authenticates automatically.",
         "Open the merge request with gl_mr_create (host, group/repo project path, title, source_branch, target_branch); track it later with gl_mrs."
@@ -83,12 +83,12 @@
       "steps": [
         "Read the exact error: 'unable to get local issuer certificate' is TLS trust; HTTP 401/403 is the token; 'Could not resolve host' is DNS.",
         "TLS: file_read lists /embra/state/ca-certificates/ and /usr/share/embra/ca-certificates/, and system_logs (filter 'certificate(s) from') shows what the brain loaded at this boot — a server whose CA file is in neither directory is not trusted. Putting it there is an operator action (/ca import on the running machine, seed-state.sh --ca-dir on a raw disk image with the machine stopped, or an image built with the file in Imported_CAs/), and for the git tools a reboot follows.",
-        "Auth: /git-token to list configured hosts; if the host is missing or the token expired, ask the operator to re-store it (gl_* tools additionally need the 'api' scope).",
+        "Auth: ask the operator to look at the configured hosts with /git-token; if the host is missing or the token expired, the operator stores it again with the same command (the gl_* tools need the 'api' scope as well), never in a message.",
         "DNS: the hostname must resolve inside the OS — another machine's /etc/hosts does not apply; an IP URL works only when the certificate has an IP subject-alternative-name.",
         "Report the identified cause to the operator — a CA is added by the operator's /ca import and by no tool, and a reboot is the operator's /reboot now."
       ],
       "outcomes": {
-        "success": "The failing layer is identified and either fixed in-session (token) or reported precisely (CA seed, reboot, DNS).",
+        "success": "The failing layer is identified and reported precisely (token, CA, reboot, DNS).",
         "failure": "The error does not match any signature — capture the full tool error and the embrad log tail for the operator."
       },
       "tags": ["git", "diagnostics", "tls", "auth"]

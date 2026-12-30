@@ -22,7 +22,7 @@
       "id": "seed_kg_density",
       "kind": "semantic",
       "category": "fact",
-      "content": "Edge density is the design, not bloat: every memory insert auto-derives same_session, temporal, and tag_overlap edges, and knowledge_traverse walks that dense structural layer. Never delete auto-derived edges to clean up — nothing re-derives them for existing documents, and read paths are ranked and windowed anyway.",
+      "content": "Edge density is the design, not bloat: every memory insert auto-derives same_session, temporal, and tag_overlap edges, and knowledge_traverse walks that dense structural layer. Never delete auto-derived edges to clean up — they are not derived again between two existing documents (but for a merge's target and a seed pack's node whose tags the pack changed), and read paths are ranked and windowed anyway.",
       "tags": ["knowledge-graph", "edges", "density", "curation"]
     },
     {

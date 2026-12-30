@@ -118,7 +118,10 @@ conversationally" is the default); invalid files are reported with every
 violation listed. Picking a candidate shows a summary (name, counts, node-
 type histogram, the self node's text) and an explicit confirm —
 **"No — choose again"** is the pre-selected safe option; the seal is
-irreversible. On confirmation: canonicalize → seal → project → operator
+irreversible. At the selector a reply that names none of the options goes
+on conversationally, and a console that attaches again before the identity
+phase ends is offered the import again; at the confirm any reply but a yes
+returns to the selector. On confirmation: canonicalize → seal → project → operator
 profile graph-ified → display name synced to config → Learning jumps to
 Phase 4 (toolset) and completes normally. Phase 5 (Confirmation) uses an
 import-aware prompt: the sealed graph renders as grouped prose in place of
@@ -173,14 +176,16 @@ encrypted: a LUKS2 partition is not mounted from the host.
    starts at sector 34, which `losetup --partscan` mishandles):
    ```bash
    read -r start sectors < <(partx -g -o START,SECTORS,NAME embraos.img | awk '$3 == "data" { print $1, $2 }')
-   sudo mount -o loop,offset=$((start * 512)),sizelimit=$((sectors * 512)) \
+   sudo mount -o loop,nosuid,nodev,noexec,offset=$((start * 512)),sizelimit=$((sectors * 512)) \
         embraos.img /mnt/embra-data
    ```
    DATA is the partition named `data` (the fifth on the Phase 2 layout, the
    fourth on a Phase 1 image). On macOS, do this inside a privileged container —
    `./scripts/seed-state-mac.sh` shows the pattern.
-4. Run the vendored server against it:
-   `cargo run -p wardsondb -- --data-dir <mount>/wardsondb --bind 127.0.0.1 --port 8099 --storage-engine <fjall|rocksdb>`
+4. Run the vendored server against it. The files on DATA are root's, so it is
+   built first and started with `sudo`:
+   `cargo build -p wardsondb`, then
+   `sudo ./target/debug/wardsondb --data-dir <mount>/wardsondb --bind 127.0.0.1 --port 8099 --storage-engine <fjall|rocksdb> --log-file /tmp/wardsondb-ceremony.log`
    — `--bind 127.0.0.1` keeps the copy off the network (the server's default
    is every interface, and this run has no key);
    `--storage-engine` is REQUIRED (no default) and must match the

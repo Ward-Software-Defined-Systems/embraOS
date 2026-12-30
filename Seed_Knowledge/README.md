@@ -28,9 +28,8 @@ image (`post_build.sh` → `/usr/share/embra/seed-knowledge/`). This README
 is host-side documentation and is not baked. Every `*.knowledge.json` here is
 baked, tracked by git or not: a pack of your own belongs in STATE (below),
 and `scripts/release-update.sh` signs no release whose image carries a pack
-the tagged commit does not hold (it reads the image with `unsquashfs`; on a
-host without one it signs under `--allow-imported-cas` alone, and then says
-that the packs were not compared).
+the tagged commit does not hold (it reads the image with `unsquashfs`, and
+signs nothing on a host without one).
 
 ## Where packs load from
 

@@ -91,7 +91,7 @@ renders them faithfully. The two committed examples are deliberate contrasts:
 | Nodes / edges | 100 / 354 | 100 / 349 |
 | Node types | 13 (trait, value, soul_line, behavior, principle, anti_pattern, …) | 13, eleven of them its own (belief, craft_virtue, drive, failure_mode, horizon, …); `self` and `entity` are shared |
 | Relations | 10 | 54 |
-| Topology | Hub-and-spoke from the self node | Mesh + ring motifs |
+| Topology | Densely cross-wired; the self node touches 23 of the 354 edges | Mesh + ring motifs |
 
 Where a relation you need matches one of the knowledge graph's brain-created
 edge types — `enables`, `refines`, `contradicts`, `depends_on`, `related_to`

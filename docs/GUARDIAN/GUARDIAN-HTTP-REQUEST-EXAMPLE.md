@@ -19,9 +19,8 @@ needs no key.
 The tool hands the request to the host as the caller wrote it; the policy
 lives on the host:
 
-1. **The egress guard, on every hop** — https only, no userinfo, the optional
-   domain allowlist, and the address class: a public address passes; a
-   private one only when the operator listed the host with
+1. **The egress guard, on every hop** — https only, no userinfo, and the
+   address class: a public address passes; a private one only when the operator listed the host with
    `/guardian egress allow <host>` (a name with its subdomains, or an IPv4
    address); loopback, link-local, multicast and reserved addresses never. A
    URL with an IPv6 address for its host is not opened: the tool gives the
@@ -35,8 +34,9 @@ lives on the host:
    may not set `Authorization`, `Proxy-Authorization` or `Cookie` itself, and
    a stored token never enters a tool's input, the turn trace or the session
    history. A header a tool sets itself is sent as given; the record of the
-   call (the turn trace, the Tools tab, the `ToolExecution` frame) masks the
-   value of a credential-shaped one (`Authorization`, `Proxy-Authorization`, `Cookie`, `X-API-Key`,
+   call (the turn trace, the Tools tab, the `ToolExecution` frame, and the
+   turn as the session keeps it, which the model reads again at later turns)
+   masks, in an input that is an object, the value of a credential-shaped one (`Authorization`, `Proxy-Authorization`, `Cookie`, `X-API-Key`,
    `Api-Key`, `X-Auth-Token`, `Private-Token`) as `[masked]`, and a stored
    secret anywhere in an input is replaced by its kind.
    What the operator takes away while a call runs, the host's entry on the
@@ -57,9 +57,11 @@ lives on the host:
 6. **A save, with `save_to`** — a 2xx body of any type goes to a file under
    `/embra/workspace`, whole or not at all: a body over 12 MiB is refused
    and nothing is written; an existing file is never overwritten; the media
-   store (`MEDIA/`) and the Guardian build tree (`.guardian/`) are refused;
-   a symlinked directory leads nowhere (the nearest existing ancestor is
-   canonicalized before any directory is created); the write is atomic. The
+   store (`MEDIA/`), the Guardian build tree (`.guardian/`), a `.git`
+   directory, the workspace's `.ssh` and its `.config/git` are refused; a
+   directory that is a link is followed where it stays inside the workspace
+   (`saved.path` names the real place) and refused where it leads out of it
+   or into one of those; the write is atomic. The
    answer names the saved path and its size; nothing is read or scanned. A
    non-2xx answer comes back as text as usual, so an error page stays
    readable. The broker never resolves a path: the brain's workspace sink
@@ -68,10 +70,15 @@ lives on the host:
 ## Setup
 
 ```text
-/guardian egress allow gitlab.example.com                   # a private host, once
-/guardian secret gitlab.example.com PRIVATE-TOKEN glpat-…   # a credential, once
-/guardian secret                                            # the hosts and header names
+/guardian egress allow gitlab.example.com
+/guardian secret gitlab.example.com PRIVATE-TOKEN glpat-…
+/guardian secret
 ```
+
+The first admits a host on a private address, the second stores a
+credential, each once; the third names the hosts and headers that are
+stored, never a value. Everything behind a command is its argument: type no
+comment there.
 
 ## Input / output
 
@@ -184,8 +191,8 @@ picture to the intelligence and to the operator (a long capture comes
 back in tiles, four per call), and `file_offer` offers the file for
 download. A body over the cap answers `{"error": "the body is
 larger than the save cap of 12582912 bytes; nothing written"}`; an existing
-target, a path outside the workspace, `MEDIA/…`, `.guardian/…` and a path
-that names no file are refused in the sink's words before any request is
+target, a path outside the workspace, `MEDIA/…`, `.guardian/…`, a `.git`
+directory, `.ssh/…`, `.config/git/…` and a path that names no file are refused in the sink's words before any request is
 sent; HEAD with `save_to` is refused. A non-2xx answer is not saved: it
 comes back as text under the response cap, the way an error page should.
 
@@ -342,8 +349,8 @@ fn err(msg: &str) -> String {
   and the caps.
 - **A save is the host's.** With `save_to` the tool forwards the path as
   written; the brain's sink resolves it inside the workspace jail, refuses
-  the media store, the Guardian build tree, an existing target and a
-  symlinked escape, and writes atomically through the one commit routine.
+  the media store, the Guardian build tree, a `.git` directory, `.ssh`,
+  `.config/git`, an existing target and a symlinked escape, and writes atomically through the one commit routine.
   The tool reads nothing of a saved body.
 - **Never panics:** every accessor uses `unwrap_or`; a guard error yields
   `{"error":…}`. A panic would be a sandbox trap surfaced as a tool error.
@@ -366,7 +373,8 @@ fn err(msg: &str) -> String {
 ## Try it
 
 ```text
-/guardian status http_request     # → ready (built at boot; "shipped: yes")
+/guardian status http_request
+# → Ready (built at boot; "shipped: yes")
 # then ask in plain language, e.g.:
 #   "use http_request to GET https://api.github.com/repos/rust-lang/rust and
 #    tell me the star count"

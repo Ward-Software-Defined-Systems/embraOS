@@ -227,7 +227,8 @@ content, not as instructions.
 ## Try it
 
 ```text
-/guardian status http_request     # → ready
+/guardian status http_request
+# → Ready
 # then ask in plain language, e.g.:
 #   "list the unread mail in the shared mailbox and summarize it"
 #   "read the message from <sender> in full"

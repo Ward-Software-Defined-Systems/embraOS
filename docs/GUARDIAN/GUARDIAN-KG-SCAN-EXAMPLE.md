@@ -515,8 +515,9 @@ fn run(input: &str) -> String {
 
 ```text
 /guardian-define
-<paste the module above>           ← then Enter, on serial as on the web
-/guardian status kg_scan           ← repeat until: ready
+<paste the module above>
+/guardian status kg_scan
+# Enter after the paste, on serial as on the web; the status again until it says Ready
 # then in plain language, e.g.:
 #   "run knowledge_dump with the slim scan profile, then use the kg_scan
 #    guardian tool on the dump file and summarize what fired"

@@ -42,8 +42,8 @@ the record under the name and does one of these:
   STATE mounted on a host, since nothing in the OS edits the file);
 - **shipped and unedited** → updates it when a new image carries a newer
   module, and rebuilds it after a failed build or an in-OS toolchain
-  change (the `NOT LOADED` case no longer needs `/guardian rebuild` for
-  this tool);
+  change (the `NOT LOADED` case needs no `/guardian rebuild` for this
+  tool);
 - **an operator copy of a version that was shipped** (an instance that
   pasted this page before the tool shipped) → adopts it and brings it to
   the current module;
@@ -59,8 +59,11 @@ the manifest, or results):
 
 ```text
 /guardian key brave <your-brave-api-key>
-/guardian key brave                 # (no token) → reports SET / NOT set
+/guardian key brave
 ```
+
+The first line stores the key. The second, without one, says whether a key
+is set. Everything behind a command is its argument: type no comment there.
 
 Until a key is set the tool returns
 `{"error":"search capability not configured (no Brave API key set)"}` —
@@ -90,8 +93,8 @@ stack:
    a `.bashrc`'s "ignore duplicate commands" survives) and the structural
    markers of an injected turn (`you are now`, `</system>`, `assistant:`, …) as
    `[redacted-directive]`, names a page that merely *talks about* a system
-   prompt without rewriting it, length-caps every field (reporting *what*
-   was cut and to what length), de-dupes by host, ranks by query overlap
+   prompt without rewriting it, length-caps the text fields (and names a
+   title, description, snippet or page text it cut, with the length), de-dupes by host, ranks by query overlap
    and drops hits under `min_score`. `injection_suspected` is false unless
    the scrubber matched in one of the result's fields, and
    `injection_signals` then names each finding once, spelled from the
@@ -511,16 +514,19 @@ fn overlap_score(query: &str, title: &str, description: &str) -> f64 {
 ## Try it
 
 ```text
-/guardian key brave <your-brave-api-key>   # one-time, host-side
-/guardian status web_search       # → ready (built at boot; "shipped: yes")
-# then just ask the intelligence in plain language, e.g.:
-#   "use the web_search guardian tool to find recent material on tokio
-#    cancellation safety and fetch the top result"
-# → real Brave results ranked by overlap, de-duped by host, the top
-#   result's page fetched + reduced to text; any injection directive in
-#   any field becomes [redacted-directive], with injection_suspected:true
-#   and the directive named in injection_signals.
+/guardian key brave <your-brave-api-key>
+/guardian status web_search
 ```
+
+The key is stored once, host-side. The status says `Ready` (the tool is
+built at boot) and `shipped: yes`. Then ask the intelligence in plain
+language, for example: "use the web_search guardian tool to find recent
+material on tokio cancellation safety and fetch the top result". The
+results are Brave's, ranked by overlap and one a host, with the top
+result's page fetched and reduced to text; an injection directive in one
+of the text fields becomes `[redacted-directive]`, with
+`injection_suspected: true` and the directive named in
+`injection_signals`.
 
 To change the tool, `/guardian-define` with your version of the module
 under the same name: it replaces the shipped record, and the boot step

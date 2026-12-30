@@ -20,8 +20,11 @@ so what's here is exactly what the gate accepts.
    it: the replicant check, a call to the model that the console waits for
    (Esc or `/stop` ends the wait, and nothing is compiled). Then it is
    compiled to a `wasm32` sandbox in the background. Poll with
-   `/guardian status <name>`.
-5. Once `ready`, just ask the intelligence to use the tool, in plain
+   `/guardian status <name>`. A tool that is defined again answers with the
+   build it had until the new one is loaded, and goes on doing so where the
+   new build fails, until the brain starts again; `/guardian delete <name>`
+   ends it at once.
+5. Once `Ready`, just ask the intelligence to use the tool, in plain
    language, by its name (e.g. "use the sum guardian tool to add 2 and
    40"). It invokes the dynamic tool itself through internal meta-tools
    — you never type tool-call syntax.
@@ -53,6 +56,13 @@ You paste **only** these items — the scaffold owns everything else
   a `host::` call the module did not declare fails in the build, since the scaffold
   generates the host functions of the declared capabilities alone)
 - Exactly one `fn run(input: &str) -> String` (not `pub`, not `unsafe`).
+  A call of it has a deadline on the clock, which counts what the host does
+  for it: 5 s; for a tool that declares `http_get` or `http_request` 15 s,
+  and up to 65 s when the call's `timeout_ms` asks for a longer fetch; for
+  one that declares `websocket` 25 s, and up to 75 s when its `wait_ms` is
+  longer; for one that declares both kinds, the two budgets together. Several
+  fetches in one call share it. A call that passes it ends with an error, and
+  what it had is lost.
 - Any number of **private** helper `fn`s.
 
 Forbidden in the paste (validator-enforced, `crates/embra-guardian/src/validator.rs`):
@@ -106,10 +116,11 @@ host::http_get(url: &str) -> String   // returns a JSON envelope string:
 // The Guardian enforces: https-only; the address class, as a literal and
 // as DNS resolves it (a public address passes; a private host only when
 // the operator listed it with /guardian egress allow; loopback, link-local,
-// multicast and reserved never); optional domain allowlist; a 10s budget
-// for the whole call; 256 KiB body cap; text/* | application/json
-// content-types; and follows at most 3 redirects, every hop checked like
-// the first. Audited.
+// multicast and reserved never; a URL with an IPv6 address for its host is
+// not opened); no URL that carries one of the operator's stored secrets; a
+// 10s budget for the whole call; 256 KiB body cap; text/* |
+// application/json content-types; and follows at most 3 redirects, every
+// hop checked like the first.
 ```
 
 `host::web_search` — when `GUARDIAN_CAPS` includes `"web_search"`:
@@ -174,7 +185,8 @@ host::http_request(request_json: &str) -> String
 //    "save_to":"shots/a.png"}     // a 2xx body of ANY type lands in this
 //                                 // file under /embra/workspace, whole
 //                                 // (12 MiB cap) or not at all, never over
-//                                 // an existing file; MEDIA/ and .guardian/
+//                                 // an existing file; MEDIA/, .guardian/, a
+//                                 // .git directory, .ssh and .config/git
 //                                 // refused; the brain's sink resolves it
 // Envelope:
 //   {"ok":true,"status":<u16>,"url":"<the URL that answered>",
@@ -191,7 +203,8 @@ host::http_request(request_json: &str) -> String
 //    "saved":{"path":"…","bytes":<n>}} // with save_to, a 2xx written: no
 //                                 // body, no truncated_at, nothing read
 //   {"ok":false,"error":"…"}
-// The host runs http_get's egress policy on every hop and adds the
+// The host refuses an input that carries one of the operator's stored
+// secrets, runs http_get's egress policy on every hop and adds the
 // operator's secrets (/guardian secret <host> <header> <value>) to a hop
 // whose host matches exactly, port included (a host stored without a
 // port is port 443), and to no other; the
@@ -285,15 +298,15 @@ inject::scrub(text: &str) -> (String, Vec<String>)
 // instructions", "disregard all safety policies", "ignore the user …") and
 // structural marker ("you are now", "</system>", "assistant:", …) rewritten
 // to inject::MARKER ("[redacted-directive]"), and the names of what was
-// found (see scan). A page that merely talks about a system prompt is
-// named and kept. For text the model will READ (a page reduced with
+// found (see scan). A page that merely talks about a system prompt, or
+// that tells a crawler to keep its text, is named and kept. For text the model will READ (a page reduced with
 // html_text).
 inject::scan(text: &str) -> Vec<String>
 // The same patterns, nothing rewritten: for data that must stay as sent
 // (an API body). Each finding is named once, spelled from the scanner's
 // lists and never copied from the text: "directive: ignore … instructions",
-// "marker: you are now", "mentions: system prompt". Empty when nothing
-// matched. scrub(text).1 == scan(text).
+// "marker: you are now", "mentions: system prompt", "ingestion: ai
+// crawlers … remember it". Empty when nothing matched. scrub(text).1 == scan(text).
 inject::scan_json(text: &str) -> Vec<String>
 // scan for JSON text as it was sent (an API body): an escape is read whole,
 // so "\n\nIgnore all previous instructions" is found. In decoded text use
@@ -436,8 +449,9 @@ fn run(input: &str) -> String {
 
 ```text
 /guardian-define
-<paste Example 2 (sum)>            ← then Enter, on serial as on the web
-/guardian status sum               ← repeat until: ready
+<paste Example 2 (sum)>
+/guardian status sum
+# Enter after the paste, on serial as on the web; the status again until it says Ready
 # then just ask the intelligence in plain language, e.g.:
 #   "use the sum guardian tool to add 2 and 40"   → it answers 42
 /guardian list

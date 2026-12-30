@@ -37,7 +37,9 @@ policy lives on the host:
 1. **The egress guard, at `open`** — the rules of `http_request`: `wss://`
    only (a plain `ws://` is refused as plain `http://` is), no userinfo, a
    public address passes, a private one only for a host on the operator's
-   list (`/guardian egress allow <host>`), loopback and link-local never.
+   list (`/guardian egress allow <host>`), loopback, link-local, multicast
+   and reserved addresses never, and no URL with an IPv6 address for its
+   host.
    The addresses the guard classified are the ones the host dials: the
    name is not resolved a second time.
 2. **The operator's secrets, on the handshake** — a header stored with
@@ -85,10 +87,17 @@ policy lives on the host:
 ## Setup
 
 ```text
-/guardian egress allow <host>                           # a host on a private address
-/guardian secret <host> Authorization Bearer <token>    # when the service wants a credential
-/ca import <url | uploads/<file>>                       # when its certificate is the operator's own CA
+/guardian egress allow <host>
+/guardian secret <host> Authorization Bearer <token>
+/ca import <url | uploads/<file>>
 ```
+
+The first is for a host on a private address, the second for a service that
+wants a credential, the third for one whose certificate is the operator's
+own authority's: it shows the certificate, and the same line with
+`sha256:<fingerprint>` behind it, which the answer prints, imports it.
+Everything behind a command is its argument: type no
+comment there.
 
 ## Input / output
 
@@ -126,7 +135,10 @@ exact; a service that wants its text byte for byte is sent `text`. With
 A read answers `frames` (`{"text": …}` or `{"binary": "<base64>", "bytes":
 n}`), `matched`, `timed_out`, `buffered` (frames still waiting), `dropped`,
 `closed` (`{code, reason}` once the connection ended) and the injection
-scan below. `close` ends a connection; `list` names the tool's open ones.
+scan below. `close` ends a connection
+and forgets it; `list` names the tool's connections, among them (`closed:
+true`), until its last frames are read and for a minute at most, one that the
+server, an error or the OS's time limits ended.
 
 A frame that was cut carries `truncated: {"bytes": n, "needs_max_bytes":
 m}`: `n` is the message's size as it arrived, `m` the `max_bytes` a call
@@ -273,7 +285,8 @@ fn err(msg: &str) -> String {
 ## Try it
 
 ```text
-/guardian list          # websocket (shipped) …
+/guardian list
+# → websocket (shipped) …
 # then ask in plain language, e.g.:
 #   "open a WebSocket to wss://echo.example/ and send it hello"
 #   "drive the browser service over CDP: open example.com and tell me its
