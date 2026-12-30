@@ -1073,13 +1073,6 @@ fn node_fate(entry_id: &str, node: Option<&serde_json::Value>, entries: Result<&
     }
 }
 
-/// The cascade over `memory.edges` for an entry, and for its node when the
-/// node goes too: one scan for both documents.
-///
-/// Cold path: `$or` forces a WardSONDB full scan — acceptable for an
-/// operator-invoked one-off. NEVER copy this shape into a `query()` hot
-/// path; hot paths arm-split for the indexes (knowledge/traversal.rs,
-/// 2026-07-04).
 /// One delete per edge, by id: what the record holds, and nothing it does
 /// not. The count is of the deletes that succeeded.
 async fn delete_edges(db: &WardsonDbClient, edges: &[serde_json::Value]) -> u64 {

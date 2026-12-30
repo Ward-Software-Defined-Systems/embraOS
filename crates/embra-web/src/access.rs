@@ -18,8 +18,8 @@
 //! console it reached (`origin_allowed`, 403 otherwise) (#5).
 //!
 //! On the host, without embrad, embra-web mints its own token and prints
-//! the URL once to its stdout; in the OS the token is never logged — the
-//! boot banner is the one place it is shown.
+//! the URL once to its stdout; in the OS the token is never logged: the boot
+//! banner shows it, and `/api/console-url` to the machine's own browser.
 
 use std::io::Read;
 

@@ -32,7 +32,7 @@ extern "C" {
     pub fn upload_files(files: &web_sys::FileList);
 
     /// Whether this page may pick a backup to upload: not the display
-    /// console's (it has no file picker, and says so in the terminal), and
+    /// console's (it has no file picker, and says so on the page), and
     /// not while an upload runs.
     #[wasm_bindgen(js_name = embraBackupUploadAllowed)]
     pub fn backup_upload_allowed() -> bool;

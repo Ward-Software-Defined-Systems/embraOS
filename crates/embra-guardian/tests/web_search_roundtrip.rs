@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! cargo run -p embra-guardian --example gen_fixture <dir> crates/embra-guardian/src/shipped/web_search.rs
-//! cargo build --release --offline --target wasm32-unknown-unknown --manifest-path <dir>/tools/web_search/Cargo.toml
+//! cargo build --release --offline --target wasm32-unknown-unknown --manifest-path <dir>/tools/web_search/Cargo.toml --target-dir <dir>/target
 //! cp <dir>/target/wasm32-unknown-unknown/release/web_search.wasm crates/embra-guardian/tests/fixtures/
 //! ```
 //!

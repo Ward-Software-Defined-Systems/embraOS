@@ -6,7 +6,7 @@
 //! steps were in memory, and are gone. So the first turn after a cut one
 //! carries a block at the head of its model-facing text: that the turn was
 //! cut, and which of its tool calls had finished, read from
-//! `tools.turn_trace`. Nothing is persisted, and the block is said once:
+//! `tools.turn_trace`. The turn keeps it as it was sent, and it is said once:
 //! it follows from the last entry of the stored history, which the turn
 //! that carries it replaces as the last.
 //!

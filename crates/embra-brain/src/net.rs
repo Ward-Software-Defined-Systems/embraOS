@@ -17,9 +17,10 @@
 //! or `EMBRA_CA_DIR` alone when set), so a host behind the operator's own
 //! certificate authority — a self-hosted GitLab, the provider gateway over
 //! HTTPS — verifies. The directories are read at the first client built and
-//! again at a reload ([`RootStore::reload`]); the two long-lived clients are
+//! again at a reload ([`RootStore::reload`]); the long-lived clients are
 //! built anew when the reading moved ([`SharedClient`]). The database client
-//! is built apart: loopback, plain HTTP, no roots.
+//! is built apart: loopback, over the services' own TLS
+//! (`embra_common::tls`), with none of these roots.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -205,7 +206,7 @@ static PROCESS_ROOTS: RootStore = RootStore::new();
 
 /// The process's store. The `/ca` command reloads it after it wrote or
 /// removed a certificate: every client built from then on trusts what the
-/// directories hold, the two long-lived ones included, and a request in
+/// directories hold, the long-lived ones included, and a request in
 /// flight keeps the client it was sent with.
 pub(crate) fn process_roots() -> &'static RootStore {
     &PROCESS_ROOTS

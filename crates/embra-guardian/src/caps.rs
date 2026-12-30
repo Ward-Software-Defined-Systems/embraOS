@@ -3,8 +3,8 @@
 //! ambient authority; every capability is added here, "at the guard
 //! level", and gated by per-tool grants + an egress policy.
 //!
-//! Two capabilities: [`guarded_http_get`] and [`guarded_web_search`]. The
-//! raw transport is behind [`HttpTransport`] and the search backend behind
+//! Four capabilities: [`guarded_http_get`], [`guarded_web_search`],
+//! [`guarded_http_request`] and `ws::guarded_websocket`. The raw transport is behind [`HttpTransport`] and the search backend behind
 //! [`SearchProvider`], so embra-guardian stays decoupled and each guard is
 //! unit-tested with a mock (no live network in CI). The fetch guard runs
 //! *before* the transport: scheme, SSRF/RFC1918 (literal + DNS-resolved),
@@ -196,8 +196,8 @@ pub struct Capabilities {
     pub http: Option<Arc<dyn HttpTransport>>,
     pub http_policy: EgressPolicy,
     /// The operator's per-host credentials, injected by the request
-    /// guard on a hop whose host matches. Empty for a tool without
-    /// `http_request`.
+    /// guard on a hop whose host matches. Empty for a tool with neither
+    /// `http_request` nor `websocket`.
     pub secrets: Vec<SecretHeader>,
     /// `web_search` provider (Brave-backed in v1). `None` ⇒ the host
     /// method returns a structured "not configured" envelope. The

@@ -488,10 +488,8 @@ fn cut_note(checked: usize, total: usize) -> String {
 
 // ── SSH Remote Admin (EXPERIMENTAL) ──
 
-/// Every ssh the tools run: the child is killed with its future
-/// (`tools::subprocess`), so a timed-out connection does not linger.
-/// Every ssh a tool runs: the child dies with its future (`subprocess`),
-/// and no client configuration file is read (`-F /dev/null`): the one under
+/// Every ssh a tool runs: the child dies with its future (`subprocess`), so
+/// a timed-out connection does not linger, and no client configuration file is read (`-F /dev/null`): the one under
 /// the workspace would be the model's, and a configuration can name a
 /// command for ssh to run. The callers name the key, the known-hosts file
 /// and the host-key policy explicitly. Git's ssh is pinned the same way

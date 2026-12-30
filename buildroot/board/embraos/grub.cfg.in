@@ -1,4 +1,4 @@
-# embraOS GRUB configuration (EFI only). post_image.sh renders
+# embraOS GRUB configuration (EFI only). post_build.sh renders
 # @KERNEL_IMAGE@ (bzImage | Image) and @SERIAL_CONSOLE@ (ttyS0 | ttyAMA0).
 # Every command here is built into the loader (BR2_TARGET_GRUB2_BUILTIN_MODULES_EFI):
 # the ESP carries no module directory. No `serial`/`terminal_*` setup: under

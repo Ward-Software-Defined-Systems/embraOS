@@ -1259,8 +1259,9 @@ impl<D: Db> Worker<D> {
         // before (a start again in an open epoch), and the binding and the
         // charter's record it holds are not written twice. A second write
         // is refused, and the database counts the refusal among its
-        // clients' errors. A node started again hands over no entry that
-        // took effect before, so the entries' records need no such look.
+        // clients' errors. A node started again hands its entries over
+        // before it names its epoch, which empties the queue (`Cmd::Epoch`),
+        // so the entries' records need no such look.
         let held_before = replica.streams.iter().find(|head| head.origin == replica.origin).map_or(0, |head| head.oseq);
         // This machine's stream is said to be its member's.
         if open && !self.bound.contains(&replica.origin) {

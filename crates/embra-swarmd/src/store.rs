@@ -17,6 +17,9 @@
 //!     log/<member>.log          records: a length in four bytes, then the entry; append only
 //!     inbox                     what the brain acknowledged: (member, entry) records
 //!     peers                     where the members were reached
+//!     settled                   how far the term's leader's log is settled: the term and the mark
+//!     end                       the epoch's end as a sealed ledger's statement said it, where no log
+//!                               of this machine says it
 //! ```
 //!
 //! A directory that is neither `current` nor `taking-back` is an epoch that

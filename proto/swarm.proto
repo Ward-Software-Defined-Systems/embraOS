@@ -465,7 +465,7 @@ message DeclinedInvitation {
 // ---------------------------------------------------------------------------
 // The loopback service: what the brain, the web console and embrad ask of
 // the swarm service on 127.0.0.1. Like the OS's other loopback ports it
-// has no authentication of its own. Three groups keep a later rule per
+// takes its callers by their certificates. Three groups keep a later rule per
 // caller simple: the brain's (`Attach`, `Send`, `Read`), the operator's
 // commands, which the brain passes on (`Control`), and the watchers'
 // (`Status`, `Watch`, `HealthCheck`). Of `Control` the intelligence reaches
@@ -916,7 +916,7 @@ message ConfirmCode {
 // sign (AcceptanceBody). The one before this instance can have been taken
 // back, and another come in its place, since the brain read of it: none but
 // the one that was named is answered or noted on. An operator's decline is a
-// `void`: it names none, and declines the invitation that is there when it
+// `withdraw`: it names none, and declines the invitation that is there when it
 // arrives.
 message AnswerCharter {
   bool accept = 1;

@@ -2693,9 +2693,6 @@ pub(super) fn preview_str(s: &str, max: usize) -> String {
     format!("{}…", &s[..end])
 }
 
-/// Extract the plain-text portion of an assistant turn for session
-/// persistence. Concatenates all `Text` blocks; thinking signatures and
-/// tool calls are dropped.
 /// The tool results of one loop iteration with their sizes, for the
 /// continuation failure that carries them: `file_read 1048576 B, git_log
 /// 2048 B (2 results, 1050624 B total)`. A result whose call is not in
@@ -2744,6 +2741,9 @@ pub(super) fn ran_to_its_end(last: &AssistantTurn) -> bool {
     !matches!(last.outcome, TurnOutcome::EarlyStop(_) | TurnOutcome::Pause)
 }
 
+/// Extract the plain-text portion of an assistant turn for session
+/// persistence. Concatenates all `Text` blocks; thinking signatures and
+/// tool calls are dropped.
 pub(super) fn turn_text(turn: &AssistantTurn) -> String {
     turn.content
         .iter()
@@ -3168,12 +3168,6 @@ fn goes_on(turn: &AssistantTurn) -> bool {
     matches!(turn.outcome, TurnOutcome::ToolUse | TurnOutcome::Pause)
 }
 
-/// Whether the turn is a model call that did not finish: one that failed
-/// (the turn loop's own `CallFailed`), one whose stream the server closed
-/// before it said why the model stopped (a parser's `StreamEnded`), or one
-/// whose visible text was the rest of the model's reasoning, in a reply
-/// that called no tool (a parser's `ReasoningSpilled`). Either way the
-/// reply is not known to be whole, and the call can be sent again.
 /// How a turn ended, for the runner of a swarm turn. At the tool iteration
 /// cap the turn's last call is the summary the model was asked for
 /// (`summary`, how that call ended), while the turn the loop holds is the
@@ -3190,6 +3184,12 @@ pub(super) fn ended_as(current: TurnOutcome, summary: Option<TurnOutcome>) -> Tu
     }
 }
 
+/// Whether the turn is a model call that did not finish: one that failed
+/// (the turn loop's own `CallFailed`), one whose stream the server closed
+/// before it said why the model stopped (a parser's `StreamEnded`), or one
+/// whose visible text was the rest of the model's reasoning, in a reply
+/// that called no tool (a parser's `ReasoningSpilled`). Either way the
+/// reply is not known to be whole, and the call can be sent again.
 pub(super) fn is_cut(turn: &AssistantTurn) -> bool {
     matches!(
         turn.outcome,

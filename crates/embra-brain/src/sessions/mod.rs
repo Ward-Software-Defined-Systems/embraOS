@@ -20,9 +20,9 @@ pub(crate) mod steps;
 ///
 /// Set to `CURRENT_SESSION_FORMAT` on every session created post-v7
 /// migration. Sessions written pre-v7 (pre-NATIVE-TOOLS-01) have an
-/// absent or `1` marker — those are frozen read-only. Future bumps
-/// for typed-block persistence or other schema changes increment this
-/// without requiring a new format_version ladder.
+/// absent or `1` marker — those are frozen read-only. It is not raised: a
+/// history below it is read-only, so every session there is would freeze.
+/// A new part of a message or a record is an optional field.
 pub const CURRENT_SESSION_FORMAT: u32 = 2;
 
 #[derive(Debug, thiserror::Error)]

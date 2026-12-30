@@ -509,17 +509,6 @@ fn hot_path_index_specs() -> Vec<(&'static str, serde_json::Value)> {
     ]
 }
 
-
-/// Assert hot-path indexes exist — warn-don't-fail, runs on every boot.
-///
-/// Deliberately NOT a versioned migration: pre-F2 WardSONDB builds
-/// misdetect a single-field create shadowed by a compound index as a
-/// duplicate (409, which `create_index` treats as idempotent success), so a
-/// one-shot migration would record itself applied with the index never
-/// created — and never re-run once a fixed server build arrives.
-/// Re-asserting per boot self-heals across server upgrades; on pre-F2
-/// builds the missing index is harmless (that planner still serves the
-/// lookup from a `source_id`-leading compound).
 /// The collections the plan, task and cron tools write: `plans`, `tasks`
 /// and `crons`.
 pub(crate) const TOOL_COLLECTIONS: [&str; 3] = ["plans", "tasks", "crons"];
@@ -540,6 +529,16 @@ async fn ensure_tool_collections(db: &WardsonDbClient) {
     }
 }
 
+/// Assert hot-path indexes exist — warn-don't-fail, runs on every boot.
+///
+/// Deliberately NOT a versioned migration: pre-F2 WardSONDB builds
+/// misdetect a single-field create shadowed by a compound index as a
+/// duplicate (409, which `create_index` treats as idempotent success), so a
+/// one-shot migration would record itself applied with the index never
+/// created — and never re-run once a fixed server build arrives.
+/// Re-asserting per boot self-heals across server upgrades; on pre-F2
+/// builds the missing index is harmless (that planner still serves the
+/// lookup from a `source_id`-leading compound).
 async fn ensure_hot_path_indexes(db: &WardsonDbClient) {
     for (collection, body) in hot_path_index_specs() {
         let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("?");

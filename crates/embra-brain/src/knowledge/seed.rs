@@ -919,7 +919,7 @@ pub async fn ensure_seed_knowledge(db: &WardsonDbClient) {
     // Migrations run BEFORE main.rs loads the config, so the loader loads
     // its own — best-effort: on a true first boot (no config doc yet) the
     // derive_edges enrichment of fresh nodes is silently skipped;
-    // `edge_exists` dedupes make a later re-derive harmless anyway.
+    // `existing_edges` dedupes and makes a later re-derive harmless anyway.
     let config = crate::config::load_config(db).await.ok();
     // The nodes of every pack, then the edges: an edge may end at a node of
     // another pack, and an edge is written after both of its nodes.

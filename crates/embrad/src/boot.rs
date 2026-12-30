@@ -26,12 +26,11 @@ pub const ENGINE_MARKER: &str = ".engine";
 
 /// Removes an empty engine marker, and says whether it did.
 ///
-/// WardSONDB writes `<data dir>/.engine` on the first boot of a DATA
-/// partition with one `fs::write` and no fsync, so a stop before the page
-/// cache reached the disk (the VM killed within half a minute of its first
-/// boot; the first headless boot test of 2026-11-05 did exactly that) leaves
-/// the file created and empty, and the database refuses to open: "created
-/// with engine '' but 'fjall' was requested". An empty marker guards
+/// A WardSONDB from before it wrote the marker whole wrote
+/// `<data dir>/.engine` on the first boot of a DATA partition with one
+/// `fs::write` and no fsync, so a stop before the page cache reached the
+/// disk left the file created and empty, and the database refuses to open:
+/// "created with engine '' but 'fjall' was requested". An empty marker guards
 /// nothing, so it is removed and the database writes it again. A marker
 /// with content, a missing one and a missing directory are left alone.
 pub fn remove_empty_engine_marker(data_dir: &Path) -> io::Result<bool> {

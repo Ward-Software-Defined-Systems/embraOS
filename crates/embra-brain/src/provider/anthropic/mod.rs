@@ -167,7 +167,7 @@ impl AnthropicProvider {
     /// Override `output_config.effort` (builder-style, chained after
     /// [`Self::with_model`]). The caller validates the value against the
     /// API allowlist (`low|medium|high|xhigh|max`) — see
-    /// `parse_anthropic_effort_choice` in `grpc_service.rs`.
+    /// `parse_effort_choice` in `grpc_service`.
     pub fn with_effort(mut self, effort: String) -> Self {
         self.effort = effort;
         self

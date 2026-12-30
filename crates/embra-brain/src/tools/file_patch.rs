@@ -788,10 +788,8 @@ fn effective_edits(args: &FilePatchArgs) -> Result<Vec<Edit>, String> {
 /// Single-pass JSON-style escape expansion for old_string/new_string.
 ///
 /// Handles `\n`, `\t`, `\\`, and `\uXXXX` (including UTF-16 surrogate
-/// pairs); any other backslash sequence passes through unchanged. This is a
-/// SUPERSET of file_write's `\n`/`\t`/`\\` expansion, added for shakedown
-/// D-5: models that double-escape tool-call strings (the file_write habit)
-/// deliver a literal `—` to the tool, and an expansion layer that
+/// pairs); any other backslash sequence passes through unchanged. Models
+/// that double-escape tool-call strings deliver a literal `—` to the tool, and an expansion layer that
 /// understands `\n` but silently passes `—` writes six junk characters
 /// into the file while reporting success. Single-pass on purpose — a
 /// two-pass expand would wrongly decode the `\u` produced by collapsing a

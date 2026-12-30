@@ -2,9 +2,9 @@
 //! reminders that fired and the cron runs recorded after the session's
 //! watermark (`SessionMeta.events_seen_at`, or `last_active` before the
 //! first stamp). The next operator turn carries them as a block in its
-//! model-facing text, ahead of the operator's words; nothing is
-//! persisted, and the watermark moves to the turn's start once the turn
-//! is saved, so every event is shown once. A resume briefing carries
+//! model-facing text, ahead of the operator's words, and is kept in the
+//! turn as it was sent (`Message::sent`); the watermark moves to the turn's
+//! start once the turn is saved, so every event is shown once. A resume briefing carries
 //! `<while_away>` instead and skips this block.
 
 use chrono::{DateTime, Utc};

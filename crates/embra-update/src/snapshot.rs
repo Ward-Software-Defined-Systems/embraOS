@@ -4,8 +4,8 @@
 //! tests run all of it under a temporary tree.
 //!
 //! What a snapshot holds: STATE whole but a halt's reason, the next-boot
-//! marker, the saved clock and `lost+found`; DATA's database directory whole; DATA's
-//! workspace but the Guardian's build tree (its built artifacts kept: boot
+//! marker, the saved clock, the web console's access token and `lost+found`
+//! (`STATE_EXCLUDED`); DATA's database directory whole; DATA's workspace but the Guardian's build tree (its built artifacts kept: boot
 //! reconcile loads them by hash) and its cargo home. Links stay links;
 //! special files are skipped and named. Entries are `state/…` and
 //! `data/…`, so the archive unpacks under the one parent of both.

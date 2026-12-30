@@ -51,7 +51,7 @@ pub async fn derive_edges(
 ///
 /// `remember` writes an entry and its node together and derives for both at
 /// once. Each derivation would plan the entry↔node pair, and each checks
-/// `edge_exists` before either has written its batch, so the pair's edges
+/// `existing_edges` before either has written its batch, so the pair's edges
 /// would be written twice. The entry's derivation leaves its own node out;
 /// the node's plans the pair, as it does when `knowledge_promote` promotes
 /// an older entry.
@@ -424,7 +424,7 @@ mod tests {
 
 #[cfg(test)]
 mod derivation_tests {
-    //! The caller of `edge_exists`: a check that fails writes no edge (#57).
+    //! The caller of `existing_edges`: a check that fails writes no edge (#57).
     use super::derive_edges;
     use crate::db::WardsonDbClient;
     use wiremock::matchers::{method, path, path_regex};

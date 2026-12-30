@@ -855,7 +855,8 @@ mod tests {
     /// start, nor at the service's start again in an open epoch: the
     /// epoch's collection is made before it is first read, and what a
     /// stream holds (its binding, the charter's record) is not written into
-    /// it again; nor is an entry's, which the node does not hand over again. The database counts every refusal among its
+    /// it again; nor is an entry's, which the node hands over again before it
+    /// names its epoch. The database counts every refusal among its
     /// clients' errors (its `[stats]` line), which the instances read as one
     /// they could not attribute. The binding says when it was written, as
     /// every record the service writes does.

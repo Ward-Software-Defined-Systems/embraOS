@@ -16,10 +16,10 @@ use tracing::{debug, info, warn};
 
 // What the OS mints, for which service and role, is one table
 // (`embra_common::tls::IDENTITIES`): a certificate between the services on
-// loopback names the service under `localhost` and holds at any clock, and
-// the two a browser or another machine verifies (the web console's, the
-// swarm service's links) name this machine (`embra_boot::names::leaf_names`):
-// the RPC fills them in, refuses a listed one the machine does not hold
+// loopback names the service under `localhost` and holds at any clock, the
+// swarm service's links' names `swarm-link.localhost` alone, and the web
+// console's, which a browser verifies, names this machine
+// (`embra_boot::names::leaf_names`): the RPC fills the names in, refuses a listed one the machine does not hold
 // (`main.rs::requested`), and the Root CA's name constraints ([`ca_params`])
 // keep its key from signing for a name or an address outside `localhost`,
 // the machine's name and the private ranges, whoever holds the key.

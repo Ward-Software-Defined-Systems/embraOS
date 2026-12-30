@@ -232,8 +232,8 @@ pub struct StopDetails {
 pub struct AssistantTurn {
     pub content: Vec<Block>,
     pub outcome: TurnOutcome,
-    /// Populated only alongside `TurnOutcome::EarlyStop(Refusal)` — the
-    /// loop driver folds it into the operator-facing refusal notice.
+    /// What the provider said beside an early stop ([`StopDetails`]): the
+    /// loop driver folds it into the operator's notice.
     pub stop_details: Option<StopDetails>,
 }
 

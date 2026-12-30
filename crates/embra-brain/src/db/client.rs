@@ -79,8 +79,7 @@ pub(crate) fn first_doc_query_body() -> serde_json::Value {
 }
 
 /// Body for a most-recent-first windowed fetch. Sort keys are one-per-array-
-/// element (WardSONDB requirement — a multi-key object degrades to
-/// alphabetical priority); `_id` (UUIDv7) breaks sub-second `_created_at`
+/// element (WardSONDB refuses an object with two); `_id` (UUIDv7) breaks sub-second `_created_at`
 /// ties so the window edge is a total order.
 pub(crate) fn recent_query_body(limit: usize, fields: Option<&[&str]>) -> serde_json::Value {
     let mut body = serde_json::json!({

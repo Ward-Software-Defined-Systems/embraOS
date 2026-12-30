@@ -751,7 +751,7 @@ async fn execute_merge_plan(
 
     // Step 5 — auto-edge refresh over the unioned tags, anchored to the
     // target's own session/timestamp (fills tag_overlap for newly-unioned
-    // tags; edge_exists dedupes). The source is left out: it still exists,
+    // tags; `existing_edges` dedupes). The source is left out: it still exists,
     // it shares tags with the target, and step 4 has just dropped the edges
     // between the pair, so the refresh would write them again and step 7
     // would leave them without their node. derive_edges never hard-fails.

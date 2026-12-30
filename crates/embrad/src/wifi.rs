@@ -4,8 +4,9 @@
 //! `net.rs` keeps it: a DHCP client, a record, a route behind every wired
 //! card's. What comes before that is here.
 //!
-//! - **The driver.** The wireless drivers are kernel modules, the only ones
-//!   this image loads (`linux.fragment` says why). Every look, the devices
+//! - **The driver.** The wireless drivers are kernel modules, beside the
+//!   GPU's (`gpu.rs`) the only ones this image loads (`linux.fragment` says
+//!   why). Every look, the devices
 //!   on the buses a Wi-Fi card sits on (PCI, USB, SDIO) are matched against
 //!   `/usr/share/embra/wireless.alias`, the list the build made of the
 //!   wireless drivers' device patterns, and `modprobe` loads what a device
