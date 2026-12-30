@@ -725,6 +725,9 @@ async fn get(db: &WardsonDbClient, param: &str) -> String {
 
     match db.read(collection, id).await {
         Ok(doc) => {
+            if let Some(answer) = sessions::of_no_session(db, collection, &doc).await {
+                return answer;
+            }
             // The configuration holds the operator's credentials; the model
             // gets the document with those fields redacted.
             let doc = if collection == "config.system" && id == "config" {

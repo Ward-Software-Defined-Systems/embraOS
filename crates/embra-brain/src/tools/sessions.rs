@@ -108,6 +108,17 @@ async fn not_a_session(db: &WardsonDbClient, name: &str) -> Option<String> {
     is_removed(db, name).await.then(|| format!("There is no session '{name}': session_list names those there are."))
 }
 
+/// The same for a document read by its place: one of a session's own
+/// collections, or a tool call on the record that all sessions share.
+/// `None` where the document is of no session, or of one there is.
+pub(super) async fn of_no_session(db: &WardsonDbClient, collection: &str, doc: &serde_json::Value) -> Option<String> {
+    let name = match collection {
+        CALLS => doc["session"].as_str()?,
+        own => own.strip_prefix("sessions.")?.rsplit_once('.')?.0,
+    };
+    not_a_session(db, name).await
+}
+
 /// The sessions there are for the intelligence, by name: none the operator
 /// has deleted.
 pub(crate) async fn live_session_names(db: &WardsonDbClient) -> Vec<String> {
@@ -2499,7 +2510,9 @@ mod turn_trace_tests {
         assert_eq!(names(&ask(Some("ops"), 2).await), ["git_status"], "its turn 7");
         assert_eq!(ask(Some("ops"), 1).await, "turn_trace (session='ops', turn_index=8): no entries.", "its turn 8 called no tool");
         assert_eq!(ask(Some("ops"), 10).await, "turn_trace (session='ops'): its newest recorded turn is 9; no turn lies 10 before it.");
-        assert_eq!(ask(Some("elsewhere"), 0).await, "There is no session 'elsewhere': session_list names those there are.");
+        for name in ["elsewhere", "no name of a session's"] {
+            assert_eq!(ask(Some(name), 0).await, format!("There is no session '{name}': session_list names those there are."));
+        }
         // This session, named or not, is counted from the turn it is in.
         assert_eq!(names(&ask(Some("main"), 1).await), ["recall"], "its turn 3");
         assert_eq!(names(&ask(None, 1).await), ["recall"]);
@@ -2512,16 +2525,30 @@ mod turn_trace_tests {
             async move { session_search(db, tool, Some("ops"), true).await }
         };
         assert!(search("tool:").await.contains("ops turn #"), "found while there is such a session");
+        // By its place, whatever names it: a call's record says its id.
+        let place = |collection: &str| {
+            let id = mem.docs(collection).iter().find(|doc| collection != CALLS || doc["session"] == "ops").unwrap()["_id"].as_str().unwrap().to_string();
+            (db.clone(), format!("{collection} {id}"))
+        };
+        let read = |(db, what): (WardsonDbClient, String)| async move { crate::tools::get(&db, &what).await };
+        let (call, history) = (place(CALLS), place("sessions.ops.history"));
+        for at in [&call, &history] {
+            assert!(read(at.clone()).await.contains("_id"), "read while there is such a session");
+        }
         store.soft_delete("ops", "done with it").await.unwrap();
-        for answer in [ask(Some("ops"), 0).await, search("tool:").await] {
+        for answer in [ask(Some("ops"), 0).await, search("tool:").await, read(call.clone()).await, read(history).await] {
             assert!(answer.contains("was deleted by the operator") && answer.contains("/sessions restore ops"), "{answer}");
         }
         for of in ["meta", "history"] {
             mem.clear(&format!("sessions.ops.{of}"));
         }
-        for answer in [ask(Some("ops"), 0).await, search("tool:").await] {
+        for answer in [ask(Some("ops"), 0).await, search("tool:").await, read(call).await] {
             assert_eq!(answer, "There is no session 'ops': session_list names those there are.");
         }
+        let other = mem.docs(CALLS).iter().find(|doc| doc["session"] == "main").unwrap()["_id"].as_str().unwrap().to_string();
+        store.create("main").await.unwrap();
+        mem.put(CALLS, json!({"_id": other, "session": "main", "tool_name": "recall"}));
+        assert!(read((db.clone(), format!("{CALLS} {other}"))).await.contains("recall"), "another session's is read as ever");
         assert_eq!(mem.docs(CALLS).iter().filter(|doc| doc["session"] == "ops").count(), 3, "they are still on record");
     }
 }

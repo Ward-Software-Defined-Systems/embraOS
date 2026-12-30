@@ -16,7 +16,7 @@ use chrono::{DateTime, Utc};
 use serde_json::json;
 
 use crate::db::WardsonDbClient;
-use crate::db::error::is_not_found;
+use crate::db::error::{is_invalid_name, is_not_found};
 
 /// Where the tool calls of every session are on record.
 pub(crate) const CALLS: &str = "tools.turn_trace";
@@ -34,7 +34,7 @@ pub(crate) async fn is_removed(db: &WardsonDbClient, name: &str) -> bool {
         async move {
             match db.query(&collection, &super::deletion_mark_query()).await {
                 Ok(docs) => Some(docs.into_iter().next()),
-                Err(e) if is_not_found(&e) => Some(None),
+                Err(e) if is_not_found(&e) || is_invalid_name(&e) => Some(None),
                 Err(_) => None,
             }
         }
