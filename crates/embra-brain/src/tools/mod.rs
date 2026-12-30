@@ -809,10 +809,10 @@ impl SessionSummaryArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "introspect",
-    description = "Reflect on your own soul and identity documents. Pass focus to narrow the output to a specific soul key (e.g. \"purpose\", \"ethics\", \"constraints\"); omit for a full read."
+    description = "Reflect on your own soul and identity documents and your operator's profile. Omit focus for all of them. focus \"soul\" shows the soul alone, \"identity\" or \"user\" adds that document to it, \"knowledge\" shows the knowledge graph's statistics instead; any other word narrows a flat soul to the keys that match it, and a soul that is an identity graph is shown whole."
 )]
 pub struct IntrospectArgs {
-    /// Optional focus keyword (soul key to read). Empty for full.
+    /// Optional: soul, identity, user or knowledge, or a key of a flat soul. Empty for all.
     #[serde(default)]
     pub focus: String,
 }

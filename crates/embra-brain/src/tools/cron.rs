@@ -388,7 +388,7 @@ pub async fn cron_list(db: &WardsonDbClient, runs: usize, config_tz: &str) -> St
     };
 
     if crons.is_empty() {
-        return "No cron jobs configured. Add one with: cron_add <schedule> | <command>"
+        return "No cron jobs configured. Add one with cron_add (schedule, command)."
             .into();
     }
 

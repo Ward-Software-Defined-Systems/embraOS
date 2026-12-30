@@ -1315,7 +1315,7 @@ async fn git_mv_in(root: &str, path: &str, source: &str, destination: &str) -> S
 #[embra_tool(
     name = "git_clone",
     is_side_effectful = true,
-    description = "Clone a git repository into /embra/workspace/. HTTPS uses the stored GitHub token; SSH is also supported. url is https://, http://, ssh://, git:// or user@host:path; a local path or a file:// URL is refused. subpath may be a bare directory name (`myrepo`), a workspace-relative path (`repos/myrepo`), or an absolute path under the workspace (`/embra/workspace/repos/myrepo`); if omitted, the repo name is derived from the URL."
+    description = "Clone a git repository into /embra/workspace/. HTTPS uses the stored token of the host, GitHub's or one the operator stored with /git-token; SSH is also supported. url is https://, http://, ssh://, git:// or user@host:path; a local path or a file:// URL is refused. subpath may be a bare directory name (`myrepo`), a workspace-relative path (`repos/myrepo`), or an absolute path under the workspace (`/embra/workspace/repos/myrepo`); if omitted, the repo name is derived from the URL."
 )]
 pub struct GitCloneArgs {
     pub url: String,

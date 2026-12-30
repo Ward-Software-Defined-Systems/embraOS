@@ -631,7 +631,7 @@ pub(crate) async fn dir_delete_in(root: &str, raw_path: &str, force: bool) -> St
         Ok(Ok(())) if force => format!("Deleted directory and all contents: {shown}"),
         Ok(Ok(())) => format!("Deleted empty directory: {shown}"),
         Ok(Err(e)) if !force && e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
-            format!("Directory is not empty: {shown}. Use dir_delete {shown} --force to remove with contents.")
+            format!("Directory is not empty: {shown}. Use dir_delete with force=true to remove it with its contents.")
         }
         Ok(Err(e)) => format!("Failed to delete directory {shown}: {e}"),
         Err(e) => format!("Failed to delete directory {shown}: {e}"),
@@ -643,7 +643,7 @@ pub(crate) async fn dir_delete_in(root: &str, raw_path: &str, force: bool) -> St
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "file_read",
-    description = "Read a file or list a directory. A directory listing shows every entry, hidden ones (names starting with a dot) included. A PDF, Word, Excel, PowerPoint or OpenDocument file is read with document_read, an image with image_view. path may be absolute (`/etc`, `/var/log` and the service logs all work; refused by their real path: `/proc`, the operator's STATE partition except its drop-in directories, the database files and the workspace SSH key) or workspace-relative (resolves under /embra/workspace/, matching file_write / mkdir / etc.). Read files WHOLE by default: omit offset and limit — one call returns up to the per-call ceiling (~2 MiB), and a larger file ends with a continuation trailer naming the exact offset to resume from. Pass offset (byte position) and limit (byte count) only when resuming from that trailer or when you deliberately need a specific slice — reading in small chunks wastes turns."
+    description = "Read a file or list a directory. A directory listing shows every entry, hidden ones (names starting with a dot) included. A PDF, Word, Excel, PowerPoint or OpenDocument file is read with document_read, an image with image_view. path may be absolute (`/etc`, `/var/log` and the services' logs work; refused by their real path: `/proc`, the operator's STATE partition except its drop-in directories and four plain files, the databases' files, the backups, the services' keys and tokens, the swarm service's files and its log (system_logs returns the log), the workspace SSH key, the Wi-Fi passphrases and the display console's own files) or workspace-relative (resolves under /embra/workspace/, matching file_write / mkdir / etc.). Read files WHOLE by default: omit offset and limit — one call returns up to the per-call ceiling (~2 MiB), and a larger file ends with a continuation trailer naming the exact offset to resume from. Pass offset (byte position) and limit (byte count) only when resuming from that trailer or when you deliberately need a specific slice — reading in small chunks wastes turns."
 )]
 pub struct FileReadArgs {
     pub path: String,

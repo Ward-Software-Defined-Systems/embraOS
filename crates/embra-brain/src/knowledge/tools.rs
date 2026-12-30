@@ -3887,7 +3887,7 @@ impl KnowledgePromoteArgs {
 #[embra_tool(
     name = "knowledge_link",
     is_side_effectful = true,
-    description = "Create a directed, weighted, typed edge between two knowledge nodes. edge_type: enables | contradicts | refines | depends_on | related_to | supersedes. weight is 0.0-1.0 indicating confidence. Use enables when the source is a prerequisite for the target; contradicts when they conflict; refines when the source is more specific than the target; depends_on when the source requires the target to hold; related_to for same-scope, non-hierarchical association; supersedes when the source replaces the target, which stays as history (both must be semantic or procedural nodes; every read then marks the target superseded and knowledge_audit leaves it out)."
+    description = "Create a directed, weighted, typed edge between two knowledge nodes. edge_type: enables | contradicts | refines | depends_on | related_to | supersedes. weight is above 0.0 and at most 1.0, indicating confidence. Use enables when the source is a prerequisite for the target; contradicts when they conflict; refines when the source is more specific than the target; depends_on when the source requires the target to hold; related_to for same-scope, non-hierarchical association; supersedes when the source replaces the target, which stays as history (both must be semantic or procedural nodes; every read then marks the target superseded and knowledge_audit leaves it out)."
 )]
 pub struct KnowledgeLinkArgs {
     pub source_collection: String,

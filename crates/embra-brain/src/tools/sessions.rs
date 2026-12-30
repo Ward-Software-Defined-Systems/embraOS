@@ -1854,8 +1854,8 @@ pub async fn session_summarize(db: &WardsonDbClient, param: &str) -> String {
          {}\n\n\
          Generate a summary with: (1) multi-paragraph overview, (2) key topics list, \
          (3) key decisions list, (4) important turn numbers.\n\
-         After generating, save with: session_summary_save {} | <your summary JSON>\n\
-         JSON format: {{\"summary\": \"...\", \"key_topics\": [...], \"key_decisions\": [...], \"key_turns\": [...]}}",
+         After generating, save with session_summary_save: name \"{}\", and summary_json, a JSON object.\n\
+         Its format: {{\"summary\": \"...\", \"key_topics\": [...], \"key_decisions\": [...], \"key_turns\": [...]}}",
         name,
         total,
         selected_turns.len(),
@@ -2261,7 +2261,7 @@ impl SessionDeltaArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "memory_scan",
-    description = "Inventory memory entries: counts, tags, age distribution, duplicate candidates. tag (optional) filters to entries with that tag."
+    description = "Inventory memory entries: counts, tags, age distribution, duplicate candidates. tag (optional) filters to entries with a tag that contains it."
 )]
 pub struct MemoryScanArgs {
     #[serde(default)]
