@@ -2745,6 +2745,50 @@ pub(crate) mod test_support {
     /// guard's sweep. Seen as CI job 1794 under the runner's load.
     pub(crate) static CHILDREN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+    /// `code` without what stands between quotation marks: a test that reads
+    /// a source names what it looks for there, and starts nothing.
+    fn without_strings(code: &str) -> String {
+        let (mut out, mut quoted) = (String::new(), false);
+        let mut chars = code.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' if quoted => drop(chars.next()),
+                '"' => quoted = !quoted,
+                _ if !quoted => out.push(c),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Every test of this crate that starts a program, or runs the reaper or
+    /// the loop, holds [`CHILDREN`]. One that did not lost its child to
+    /// another's sweep now and then, and only under load.
+    #[test]
+    fn every_test_that_starts_a_program_or_sweeps_holds_the_children() {
+        let starts = |code: &str| {
+            let made = code.contains("Command::new(") && [".spawn()", ".status()", ".output()"].iter().any(|run| code.contains(run));
+            made || ["Rig::new(", "run_until(", "reap_orphans(", "reap(Vec"].iter().any(|call| code.contains(call))
+        };
+        let (mut held, mut bare) = (0, Vec::new());
+        for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap().flatten() {
+            let text = std::fs::read_to_string(file.path()).expect("a source of this crate");
+            // Each test, from its attribute to the brace that ends it.
+            for test in text.split("\n    #[test]\n").flat_map(|part| part.split("\n    #[tokio::test")).skip(1) {
+                let body = test.split("\n    }\n").next().unwrap_or_default();
+                let code: String = body.lines().filter(|line| !line.trim_start().starts_with("//")).map(|line| format!("{line}\n")).collect();
+                let code = without_strings(&code);
+                match (starts(&code), code.contains("CHILDREN")) {
+                    (true, true) => held += 1,
+                    (true, false) => bare.push(format!("{}: {}", file.file_name().to_string_lossy(), code.lines().find(|line| line.contains("fn ")).unwrap_or_default().trim())),
+                    _ => {}
+                }
+            }
+        }
+        assert!(held > 40, "the tests that start a program were read: {held}");
+        assert!(bare.is_empty(), "each takes `CHILDREN` first:\n{}", bare.join("\n"));
+    }
+
     /// Whether a descriptor is closed at an exec.
     pub(crate) fn closed_at_exec(fd: i32) -> bool {
         // SAFETY: a flag of this process's own descriptor is read.
@@ -3631,6 +3675,7 @@ mod shutdown_during_restart_tests {
     /// and the loop returns well within that when the signal fires.
     #[tokio::test]
     async fn a_shutdown_signal_is_answered_during_a_restart_backoff() {
+        let _children = test_support::CHILDREN.lock().await;
         let mut sup = Supervisor::new();
         sup.services.push(ServiceState {
             def: ServiceDef {
@@ -3669,6 +3714,7 @@ mod shutdown_during_restart_tests {
     /// other, and nothing else tells the two apart.
     #[tokio::test]
     async fn the_loop_hands_back_how_the_signal_asked_for_the_machine_to_be_stopped() {
+        let _children = test_support::CHILDREN.lock().await;
         for asked in [Stop::Restart, Stop::PowerOff] {
             let mut sup = Supervisor::new();
             let stop = crate::reconcile::run_until(&mut sup, async move { ("the test", asked) }, None).await;
@@ -4768,6 +4814,7 @@ mod display_console_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_failure_action_is_one_the_patched_launcher_knows_and_the_image_build_looks_for_it() {
+        let _children = test_support::CHILDREN.blocking_lock();
         use std::process::Command;
         let tree = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
         let action = kiosk_args(1, Profile::Software(Software::NoDriver)).into_iter().find_map(|a| a.strip_prefix("--webprocess-failure=").map(str::to_string)).expect("a failure action");
