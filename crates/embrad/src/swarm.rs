@@ -492,11 +492,14 @@ impl Keeper {
 
     /// mDNS's record under `embra.swarm=0`: held off while its switch is
     /// on, and off otherwise, as for any machine that never switched it on.
+    /// Settings that cannot be read say nothing of the switch: the record
+    /// stays as it is, and at a boot's start it says that it is held off,
+    /// which it is whatever the switch says.
     fn held_off(&self) -> mdns::Status {
-        if net_settings::read(&self.paths.network).unwrap_or_default().0.mdns {
-            mdns_record(mdns::State::Disabled, None, Some(MDNS_SWITCHED_OFF.to_string()))
-        } else {
-            mdns::Status::of(mdns::State::Off)
+        match (net_settings::read(&self.paths.network), &self.published_mdns) {
+            (Ok((network, _)), _) if !network.mdns => mdns::Status::of(mdns::State::Off),
+            (Err(_), Some(said)) => said.clone(),
+            _ => mdns_record(mdns::State::Disabled, None, Some(MDNS_SWITCHED_OFF.to_string())),
         }
     }
 
@@ -1829,6 +1832,14 @@ mod tests {
         Keeper::with_paths(false, rig.paths.clone()).announce();
         assert_eq!(rig.mdns_status(), mdns_record(mdns::State::Disabled, None, Some(MDNS_SWITCHED_OFF.to_string())), "from the first record of the boot on");
         assert_eq!(rig.starts(), 0);
+        // Settings that cannot be read do not say that it is switched off.
+        std::fs::remove_file(&rig.paths.network).unwrap();
+        std::fs::create_dir(&rig.paths.network).unwrap();
+        keeper.tick().await;
+        assert_eq!(rig.mdns_status().state, mdns::State::Disabled, "what was said before holds");
+        Keeper::with_paths(false, rig.paths.clone()).announce();
+        assert_eq!(rig.mdns_status().state, mdns::State::Disabled, "and at a boot it is held off, whatever they say");
+        std::fs::remove_dir(&rig.paths.network).unwrap();
         // mDNS switched off: off, as on any machine that never switched it on.
         rig.network(false, Some("orrery"));
         keeper.tick().await;

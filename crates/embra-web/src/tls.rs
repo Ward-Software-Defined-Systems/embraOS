@@ -99,14 +99,17 @@ fn wall_now() -> i64 {
 /// `.local` while the operator has mDNS on, and the private addresses its
 /// cards hold. What the certificate carries of them is trustd's to say; a
 /// change here is a reason to ask.
-fn this_machine() -> LeafNames {
-    this_machine_with(std::path::Path::new(embra_boot::net_settings::SETTINGS_PATH), std::path::Path::new(names::PKI_DIR))
+fn this_machine() -> std::io::Result<LeafNames> {
+    let settings = embra_boot::net_settings::read(std::path::Path::new(embra_boot::net_settings::SETTINGS_PATH));
+    if let Ok((settings, _)) = &settings {
+        crate::server::MDNS.heard(settings.mdns);
+    }
+    Ok(this_machine_with(&settings?.0, std::path::Path::new(names::PKI_DIR)))
 }
 
 /// [`this_machine`], with the network's settings and the authority's
 /// directory (its key's fingerprint) where a test keeps them.
-fn this_machine_with(settings: &std::path::Path, pki: &std::path::Path) -> LeafNames {
-    let (settings, _) = embra_boot::net_settings::read(settings).unwrap_or_default();
+fn this_machine_with(settings: &embra_boot::net_settings::Settings, pki: &std::path::Path) -> LeafNames {
     let local = settings.mdns.then(|| names::local_name(settings.hostname.as_deref(), names::ca_id(pki).as_deref())).flatten();
     names::leaf_names(&CaSet::Unconstrained, names::hostname().as_deref(), local.as_deref(), &names::addresses())
 }
@@ -114,10 +117,11 @@ fn this_machine_with(settings: &std::path::Path, pki: &std::path::Path) -> LeafN
 /// [`this_machine`], asked on the blocking pool: the list of addresses
 /// waits for the kernel's network lock, which a card's starting driver
 /// holds for seconds, and a look that stood still on one of the runtime's
-/// own threads would hold up the connections that thread serves. `None`
-/// when the look could not be made.
-async fn look_at_this_machine() -> Option<LeafNames> {
-    tokio::task::spawn_blocking(this_machine).await.ok()
+/// own threads would hold up the connections that thread serves. An error
+/// when the look could not be made: settings that cannot be read do not say
+/// that the machine's name went.
+async fn look_at_this_machine() -> anyhow::Result<LeafNames> {
+    tokio::task::spawn_blocking(this_machine).await.context("the look at the machine's names ended")?.context("the network's settings could not be read")
 }
 
 /// Why a new certificate is asked for now, if it is: the names changed,
@@ -219,7 +223,11 @@ async fn ask(client: &mut TrustServiceClient<Channel>, trust: &TrustLink) -> any
 /// to keep it so.
 pub async fn acquire(trust: &TrustLink) -> anyhow::Result<(ServerConfig, Arc<Leaf>, Asked)> {
     let mut client = connect_trust(trust).await?;
-    let view = look_at_this_machine().await.context("the machine's names could not be read")?;
+    // A console without its machine's name is better than none.
+    let view = look_at_this_machine().await.unwrap_or_else(|e| {
+        tracing::warn!("the certificate is asked for without a look at the machine's names: {e:#}");
+        names::leaf_names(&CaSet::Unconstrained, None, None, &[])
+    });
     let (key, expires_at) = ask(&mut client, trust).await?;
     let leaf = Leaf::new(key);
     Ok((server_config(leaf.clone())?, leaf, Asked::at(view, expires_at)))
@@ -234,7 +242,7 @@ pub async fn keep_current(trust: TrustLink, leaf: Arc<Leaf>, mut last: Asked) {
     let mut wait_until: Option<Instant> = None;
     loop {
         tokio::time::sleep(LOOK_EVERY).await;
-        let Some(view) = look_at_this_machine().await else { continue };
+        let Ok(view) = look_at_this_machine().await else { continue };
         let Some(why) = due(&view, wall_now(), last.steady.elapsed(), &last) else { continue };
         if wait_until.is_some_and(|t| Instant::now() < t) {
             continue;
@@ -533,10 +541,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("pki")).unwrap();
         std::fs::write(dir.join("pki").join(names::CA_ID_FILE), "3fa9c2000000000000000000000000000000000000000000000000000000000b\n").unwrap();
-        let settings = dir.join("settings");
-        let off = this_machine_with(&settings, &dir.join("pki"));
-        std::fs::write(&settings, "mdns=on\n").unwrap();
-        let on = this_machine_with(&settings, &dir.join("pki"));
+        let with = |mdns: bool| this_machine_with(&embra_boot::net_settings::Settings { mdns, ..Default::default() }, &dir.join("pki"));
+        let (off, on) = (with(false), with(true));
         assert!(on.dns.iter().any(|name| name == "embraos-3fa9.local") && !off.dns.iter().any(|name| name.ends_with(".local")), "{on:?} {off:?}");
         let wall = 1_800_000_000;
         let last = Asked { view: off.clone(), expires_at: None, steady: Instant::now(), wall };

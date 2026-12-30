@@ -135,7 +135,7 @@ fn main() -> Result<()> {
     // outcome is the record the banner and the brain read. The environment
     // is set by now, so the thread the lookup runs on meets no `set_var`.
     if pid == 1 {
-        let missing = clock::network_missing(network.cards, network.leases.len(), network.any_link);
+        let missing = clock::network_missing(network.cards, network.leases.len(), network.any_link, network.no_link);
         // Whom to ask: the kernel line's server for this boot, else the
         // operator's (`/network time`), else the time servers the leases
         // name and then the default.

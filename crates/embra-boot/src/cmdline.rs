@@ -76,21 +76,16 @@ pub enum KioskMode {
 }
 
 impl KioskMode {
-    /// `native`, or `<width>x<height>` in decimal digits alone and neither
-    /// zero: the two forms GRUB's pattern takes, so both read a line alike.
+    /// `native`, or `<width>x<height>`, each a number of one to five digits
+    /// that begins with none of zero: the two forms GRUB's pattern takes, so
+    /// both read a line alike.
     pub fn parse(value: &str) -> Option<Self> {
         if value == "native" {
             return Some(Self::Native);
         }
         let (w, h) = value.split_once('x')?;
-        let digits = |s: &str| !s.is_empty() && s.len() <= 5 && s.chars().all(|c| c.is_ascii_digit());
-        if !digits(w) || !digits(h) {
-            return None;
-        }
-        match (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?) {
-            (0, _) | (_, 0) => None,
-            (w, h) => Some(Self::Size(w, h)),
-        }
+        let number = |s: &str| (s.len() <= 5 && !s.starts_with('0') && s.chars().all(|c| c.is_ascii_digit())).then(|| s.parse::<u32>().ok()).flatten();
+        Some(Self::Size(number(w)?, number(h)?))
     }
 }
 /// How the display console's page is drawn. The display console leaves
@@ -958,8 +953,26 @@ mod display_console_tests {
         assert_eq!(mode("embra.kioskmode=native embra.kioskmode=1600x900"), Some(KioskMode::Size(1600, 900)));
         // a value that is neither form is skipped, as GRUB's pattern skips it
         assert_eq!(mode("embra.kioskmode=1600x900 embra.kioskmode=big"), Some(KioskMode::Size(1600, 900)));
-        for bad in ["", "1920", "1920x", "x1080", "0x1080", "1920x0", "+1920x1080", "1920x1080-32", "1920X1080", "Native", "123456x1"] {
+        for bad in ["", "1920", "1920x", "x1080", "0x1080", "1920x0", "+1920x1080", "1920x1080-32", "1920X1080", "Native", "123456x1", "01920x1080"] {
             assert_eq!(KioskMode::parse(bad), None, "{bad:?}");
+        }
+    }
+
+    /// GRUB reads the knob too, for the firmware's framebuffer, by a pattern
+    /// of its own: it takes what [`KioskMode::parse`] takes and no more, or
+    /// the last knob of a line is one thing to it and another to embrad.
+    /// Asked of grep, whose extended pattern is the one GRUB compiles.
+    #[test]
+    fn grub_takes_the_video_modes_that_embrad_takes() {
+        let menu = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../buildroot/board/embraos/grub.cfg.in")).expect("the menu");
+        let from = menu.find("embra\\.kioskmode=(").expect("the pattern") + "embra\\.kioskmode=".len();
+        let pattern = &menu[from..from + menu[from..].find(')').expect("its end") + 1];
+        for value in [
+            "native", "1280x800", "1920x1080", "1x1", "99999x99999", "10x20", "", "0x0", "0x1080", "1920x0", "01920x1080", "1920x01080", "123456x1", "1x123456", "1920", "1920x", "x1080", "1920x1080-32",
+            "1920X1080", "Native", "natives", "+1x1", "1x1x1",
+        ] {
+            let taken = std::process::Command::new("sh").args(["-c", "printf '%s\n' \"$1\" | grep -Exq -- \"$2\"", "sh", value, pattern]).status().expect("grep runs").success();
+            assert_eq!(taken, KioskMode::parse(value).is_some(), "{value:?} by {pattern}");
         }
     }
 }

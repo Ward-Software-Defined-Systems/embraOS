@@ -32,13 +32,21 @@ pub fn schema_ahead_refusal(found: i32, mine: u32, version: &str) -> String {
     )
 }
 
+/// The migrations' ledger is there. A look that failed is no absence: the
+/// create then answers that the collection exists.
+async fn ensure_ledger(db: &WardsonDbClient) -> Result<()> {
+    if db.collection_exists("system.migrations").await.unwrap_or(false) {
+        return Ok(());
+    }
+    match db.create_collection("system.migrations").await {
+        Err(e) if !crate::db::error::is_conflict(&e) => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// Run all pending migrations. Each migration is idempotent.
 pub async fn run_migrations(db: &WardsonDbClient) -> Result<()> {
-    // Ensure system.migrations collection exists
-    if !db.collection_exists("system.migrations").await.unwrap_or(false) {
-        db.create_collection("system.migrations").await?;
-    }
-
+    ensure_ledger(db).await?;
     let current_version = get_schema_version(db).await?;
     info!("Current schema version: {}, target: {}", current_version, CURRENT_SCHEMA_VERSION);
 
@@ -736,6 +744,21 @@ mod config_version_tests {
         for answer in [stored(env!("CARGO_PKG_VERSION"), DEPLOYMENT_MODE), ResponseTemplate::new(404)] {
             run_against(answer, None).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod ledger_look_tests {
+    /// The look for the ledger can fail where the ledger is. The create then
+    /// answers that it exists, and the brain starts.
+    #[tokio::test]
+    async fn a_look_for_the_ledger_that_fails_is_no_missing_one() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        super::ensure_ledger(&db).await.expect("a first boot makes it");
+        assert!(mem.has("system.migrations"));
+        mem.fail_calls("system.migrations", 0, 1);
+        super::ensure_ledger(&db).await.expect("it is there");
+        super::ensure_ledger(&db).await.expect("and is found by the next look");
     }
 }
 

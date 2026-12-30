@@ -289,7 +289,7 @@ impl ParserState {
                     Some("max_output_tokens") => TurnOutcome::MaxTokens,
                     Some("content_filter") => TurnOutcome::EarlyStop(EarlyStopReason::Safety),
                     other => {
-                        unnamed = other.and_then(reason_shown);
+                        unnamed = other.and_then(crate::provider::ir::reason_shown);
                         TurnOutcome::EarlyStop(EarlyStopReason::Other)
                     }
                 }
@@ -317,17 +317,6 @@ impl ParserState {
 /// What stands between two parts the model wrote separately: the parts of
 /// a reasoning summary, and the texts of two message items.
 const APART: &str = "\n\n";
-
-/// The most characters of a provider's reason that are shown.
-const REASON_MAX: usize = 80;
-
-/// A provider's reason as it is shown and logged: its printable characters,
-/// [`REASON_MAX`] of them at most; none when nothing is left.
-fn reason_shown(reason: &str) -> Option<String> {
-    let shown: String = reason.chars().filter(|c| !c.is_control()).take(REASON_MAX).collect();
-    let shown = shown.trim().to_string();
-    (!shown.is_empty()).then_some(shown)
-}
 
 /// One finished output item as neutral blocks. A message is its text,
 /// followed by the item itself (opaque) so that it goes back whole within
@@ -675,7 +664,7 @@ mod tests {
             assert!(matches!(&turn.content[0], Block::Text(t) if t == "Partly"));
         }
         let long = "x".repeat(400);
-        assert_eq!(reason_shown(&long).map(|said| said.chars().count()), Some(REASON_MAX), "a reason is a word or a few");
+        assert_eq!(crate::provider::ir::reason_shown(&long).map(|said| said.chars().count()), Some(80), "a reason is a word or a few");
     }
 
     /// A body that ends before the response says it ended is a cut reply:

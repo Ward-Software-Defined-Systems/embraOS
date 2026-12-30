@@ -160,6 +160,7 @@ pub fn stop_reason_to_outcome(reason: StopReason) -> TurnOutcome {
         StopReason::ModelContextWindowExceeded => {
             TurnOutcome::EarlyStop(EarlyStopReason::ContextWindow)
         }
+        StopReason::Other => TurnOutcome::EarlyStop(EarlyStopReason::Other),
     }
 }
 

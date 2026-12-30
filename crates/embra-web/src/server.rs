@@ -16,6 +16,7 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::extract::{ConnectInfo, DefaultBodyLimit};
@@ -144,10 +145,35 @@ fn door_takes(local: SocketAddr, mdns: impl FnOnce() -> bool) -> bool {
     }
 }
 
+/// The operator's mDNS switch. Settings that cannot be read say nothing of
+/// it: what they said last holds.
+pub(crate) struct MdnsSwitch(AtomicBool);
+
+/// This process's: the certificate's look (`tls`) reads the settings at the
+/// start and every few seconds, and says here what stands in them.
+pub(crate) static MDNS: MdnsSwitch = MdnsSwitch::unheard();
+
+impl MdnsSwitch {
+    const fn unheard() -> MdnsSwitch {
+        MdnsSwitch(AtomicBool::new(false))
+    }
+
+    pub(crate) fn heard(&self, on: bool) {
+        self.0.store(on, Ordering::Relaxed);
+    }
+
+    fn now(&self, settings: &std::path::Path) -> bool {
+        if let Ok((settings, _)) = embra_boot::net_settings::read(settings) {
+            self.heard(settings.mdns);
+        }
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 /// [`door_takes`] with the operator's switch as it is now: read from the
 /// network's settings, for a connection to a link-local address alone.
 fn door_takes_now(local: SocketAddr) -> bool {
-    door_takes(local, || embra_boot::net_settings::read(std::path::Path::new(embra_boot::net_settings::SETTINGS_PATH)).unwrap_or_default().0.mdns)
+    door_takes(local, || MDNS.now(std::path::Path::new(embra_boot::net_settings::SETTINGS_PATH)))
 }
 
 /// One of the two doors: a listening socket embrad opened and handed over,
@@ -685,6 +711,19 @@ mod tests {
     /// there is closed before a word of TLS. Over IPv4 every address.
     #[tokio::test]
     async fn over_ipv6_a_door_answers_only_while_mdns_is_on_and_on_the_links_own_address_alone() {
+        // Settings that cannot be read say nothing of the switch.
+        let dir = std::env::temp_dir().join(format!("embra-web-mdns-switch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (settings, unreadable) = (dir.join("network.conf"), dir.join("a-directory"));
+        std::fs::create_dir_all(&unreadable).unwrap();
+        let switch = MdnsSwitch::unheard();
+        assert!(!switch.now(&unreadable), "nothing was heard yet");
+        for on in ["on", "off", "on"] {
+            std::fs::write(&settings, format!("mdns={on}\n")).unwrap();
+            assert_eq!([switch.now(&settings), switch.now(&unreadable)], [on == "on"; 2], "{on}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+
         for (local, off, on) in [
             ("192.0.2.5:3345", true, true),
             ("[::ffff:192.0.2.5]:3345", true, true),

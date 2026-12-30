@@ -869,14 +869,17 @@ async fn step_out(planned: Planned, form: &str, deps: &Deps<'_>) -> Done {
                 return Done::Said(Reply::refusal(format!("The setting could not be written to {} ({e}). Nothing changed.", deps.paths.settings.display())));
             }
             let kernel_line = matches!(hub.standing(), Standing::Off(Off::KernelLine));
-            let mdns = embra_boot::net_settings::read(&deps.paths.network).unwrap_or_default().0.mdns;
+            let mdns = embra_boot::net_settings::read(&deps.paths.network).map(|(network, _)| network.mdns);
             said(match (on, was == Some(switch)) {
                 (true, _) if kernel_line => "embraOS-Epoch-Swarm (experimental) is switched on in the settings, and off on the kernel line for this boot (embra.swarm=0): its service runs from a boot without that knob.",
                 (true, true) => "embraOS-Epoch-Swarm (experimental) is on already: /swarm shows where it stands.",
                 (true, false) => "embraOS-Epoch-Swarm (experimental) is switched on. Its service starts within a few seconds: other embraOS instances on the network can then find this one, and until you open it (/swarm open) or invite them (/swarm form) only a machine it was paired with before under the same name can invite it. /swarm shows where it stands.",
                 (false, true) => "embraOS-Epoch-Swarm (experimental) is off already.",
-                (false, false) if mdns => "embraOS-Epoch-Swarm (experimental) is switched off. Within a few seconds its links and its bus close, and nothing of the swarm listens on the network; its service goes on answering for mDNS, which is on (/network mdns off ends that).",
-                (false, false) => "embraOS-Epoch-Swarm (experimental) is switched off. Its service stops within a few seconds, and nothing of it listens on the network.",
+                (false, false) => match mdns {
+                    Ok(true) => "embraOS-Epoch-Swarm (experimental) is switched off. Within a few seconds its links and its bus close, and nothing of the swarm listens on the network; its service goes on answering for mDNS, which is on (/network mdns off ends that).",
+                    Ok(false) => "embraOS-Epoch-Swarm (experimental) is switched off. Its service stops within a few seconds, and nothing of it listens on the network.",
+                    Err(_) => "embraOS-Epoch-Swarm (experimental) is switched off. Within a few seconds its links and its bus close, and nothing of the swarm listens on the network. The network's settings could not be read (/network says why): where mDNS is on, the service goes on answering for it.",
+                },
             })
         }
         Step::SetBound(bound) => {
@@ -1238,6 +1241,12 @@ mod tests {
         let off = rig.run(&hub, "off").await;
         assert!(off.text.contains("Within a few seconds its links and its bus close") && off.text.contains("its service goes on answering for mDNS"), "{}", off.text);
         assert!(!off.text.contains("Its service stops"), "{}", off.text);
+        // Settings that cannot be read do not say that it is off.
+        std::fs::remove_file(&rig.paths.network).unwrap();
+        std::fs::create_dir(&rig.paths.network).unwrap();
+        rig.run(&hub, "on").await;
+        let off = rig.run(&hub, "off").await;
+        assert!(off.text.ends_with("The network's settings could not be read (/network says why): where mDNS is on, the service goes on answering for it."), "{}", off.text);
 
         hub.set_status(Some(embra_boot::swarm::Status::because(embra_boot::swarm::ServiceState::Disabled, "the kernel line")));
         assert!(rig.run(&hub, "on").await.text.contains("off on the kernel line for this boot (embra.swarm=0)"));

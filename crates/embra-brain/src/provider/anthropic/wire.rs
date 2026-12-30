@@ -113,6 +113,11 @@ pub enum StopReason {
     /// Generation stopped because the conversation plus the reply no
     /// longer fits the model's context window.
     ModelContextWindowExceeded,
+    /// A reason this build does not know. The reply is whole: the model
+    /// said that it stopped. The word itself is the response's
+    /// `stop_details.category`.
+    #[serde(skip)]
+    Other,
     /// No value of the wire: the stream closed with no `message_delta` to
     /// say why the model stopped, so the reply is whatever had arrived.
     /// The parser sets it at the end of such a stream.
