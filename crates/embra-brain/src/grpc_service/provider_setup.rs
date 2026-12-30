@@ -1566,7 +1566,8 @@ pub(super) async fn handle_pending_key_setup(
     let cfg = match stored {
         Ok((cfg, ())) => cfg,
         Err(e) => {
-            send_msg(format!("Failed to persist key: {e}"), SystemMessageType::Error).await;
+            send_msg(format!("Failed to persist key: {e}. Try again on the next message, or use a non-/provider command to abort."), SystemMessageType::Error).await;
+            ask_again().await;
             return;
         }
     };

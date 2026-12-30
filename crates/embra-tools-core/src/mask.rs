@@ -182,6 +182,12 @@ fn mask_with(line: &str, mask: impl FnOnce(&str) -> String) -> String {
     }
 }
 
+/// Whether `line` is a command that takes a secret, with a value in the
+/// secret's place.
+pub fn holds_a_secret(line: &str) -> bool {
+    secret_span(line).is_some()
+}
+
 /// `line` with its secret replaced by four mask characters, spaces of the
 /// value included; a line that is none of the forms, or carries no value yet,
 /// comes back as it is. For an echoed row, where the value's length is
@@ -292,6 +298,7 @@ mod tests {
             ("/update source deploy:sesame@mirror.example", "/update source ••••@mirror.example"),
         ] {
             assert_eq!(mask_secret_argument(line), masked, "{line}");
+            assert!(holds_a_secret(line), "{line}");
         }
     }
 
@@ -317,6 +324,7 @@ mod tests {
         ] {
             assert_eq!(mask_secret_argument(line), line, "{line}");
             assert_eq!(mask_secret_argument_keeping_length(line), line, "{line}");
+            assert!(!holds_a_secret(line), "{line}");
         }
     }
 

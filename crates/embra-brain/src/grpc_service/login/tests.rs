@@ -154,7 +154,7 @@ async fn the_passphrase_is_changed_or_turned_off_only_with_the_current_one() {
     // Off, with a wrong current one: nothing changes.
     flow.command("/login", "off", &tx).await;
     assert!(flow.take(&message("not the one at all"), &tx).await);
-    assert_eq!(drain(&mut rx), [secret(CURRENT_PROMPT), Seen::Said(WRONG.to_string())]);
+    assert_eq!(drain(&mut rx), [secret(CURRENT_PROMPT), Seen::Said(WRONG.to_string()), secret(CURRENT_PROMPT)]);
     assert!(matches!(login.standing(), Standing::Set { .. }));
     // Changed, with the right one: the new one twice, the idle time kept.
     flow.command("/login", "passphrase", &tx).await;
@@ -218,12 +218,12 @@ async fn a_longer_idle_time_asks_for_the_passphrase_and_a_shorter_one_does_not()
         flow.command("/lock", args, &tx).await;
         assert_eq!(drain(&mut rx), [secret(CURRENT_PROMPT)], "{args}");
         assert!(flow.take(&message("not the one"), &tx).await);
-        assert_eq!(drain(&mut rx), [Seen::Said(WRONG.to_string())]);
+        // It is asked for again, under a mask: a second try is no message.
+        assert_eq!(drain(&mut rx), [Seen::Said(WRONG.to_string()), secret(CURRENT_PROMPT)]);
         assert_eq!(login.standing().idle(), Some(Idle::After(before)), "{args}");
         // The right one does.
-        flow.command("/lock", args, &tx).await;
         assert!(flow.take(&message(PASS), &tx).await);
-        assert_eq!(drain(&mut rx), [secret(CURRENT_PROMPT), Seen::Said(format!("The consoles lock {}.", idle_words(wanted)))]);
+        assert_eq!(drain(&mut rx), [Seen::Said(format!("The consoles lock {}.", idle_words(wanted)))]);
         assert_eq!(login.standing().idle(), Some(wanted));
     }
     // From never any number of minutes is shorter, and so is the same again.

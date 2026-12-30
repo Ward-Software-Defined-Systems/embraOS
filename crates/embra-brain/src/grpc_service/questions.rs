@@ -24,7 +24,7 @@ use super::attach::PendingSessionDelete;
 use super::mirror::MirrorBus;
 use super::provider_setup::{KeySetupStep, OpenAiCompatSetupState};
 use super::update::PendingBackupRestore;
-use embra_common::proto::brain::{ConversationRequest, ConversationResponse, SetupEnded, SystemMessage, SystemMessageType, conversation_request, conversation_response};
+use embra_common::proto::brain::{ConversationRequest, ConversationResponse, SetupEnded, SetupPrompt, SystemMessage, SystemMessageType, conversation_request, conversation_response};
 
 type Slot<T> = Arc<Mutex<Option<T>>>;
 type Tx = tokio::sync::mpsc::Sender<Result<ConversationResponse, tonic::Status>>;
@@ -35,6 +35,41 @@ type Tx = tokio::sync::mpsc::Sender<Result<ConversationResponse, tonic::Status>>
 /// command's own words.
 pub(super) async fn say_ended(tx: &Tx) {
     let _ = tx.send(Ok(ConversationResponse { response_type: Some(conversation_response::ResponseType::SetupEnded(SetupEnded {})) })).await;
+}
+
+/// The question a console was sent last and has not answered, noted as the
+/// frames leave for it ([`Self::note`]). A console shows one question. The
+/// stages before a session ask one at a time, and a command typed there can
+/// ask another over it, which takes its options and its mask away: that one
+/// over, the stage's is asked again (`SetupCommands::take`).
+#[derive(Clone, Default)]
+pub(crate) struct LastAsked(Arc<StdMutex<Option<SetupPrompt>>>);
+
+impl LastAsked {
+    fn held(&self) -> std::sync::MutexGuard<'_, Option<SetupPrompt>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn note(&self, frame: &Result<ConversationResponse, tonic::Status>) {
+        if let Ok(ConversationResponse { response_type: Some(conversation_response::ResponseType::Setup(prompt)) }) = frame {
+            *self.held() = Some(prompt.clone());
+        }
+    }
+
+    pub(super) fn standing(&self) -> Option<SetupPrompt> {
+        self.held().clone()
+    }
+
+    pub(super) fn answered(&self) {
+        *self.held() = None;
+    }
+}
+
+/// A command as the brain says it back where it is not run: its name, if it
+/// has the form of one. A client can send a token there, by itself (one that
+/// begins with a slash) or as one word with the command.
+pub(crate) fn said_back(command: &str) -> &str {
+    embra_tools_core::command_word(embra_tools_core::split_command(command.trim()).0).unwrap_or("that command")
 }
 
 /// What a console is told of a secret that no question waited for.

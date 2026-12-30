@@ -31,7 +31,7 @@ mod session_move_tests;
 pub(crate) use attach::*;
 use learning_loop::*;
 pub(crate) use provider_setup::*;
-pub(crate) use questions::{is_a_secret, refuse_a_secret};
+pub(crate) use questions::{is_a_secret, refuse_a_secret, said_back};
 use slash::*;
 pub(crate) use turn::*;
 use mirror::{Moved, MirrorBus, Outlet};
@@ -261,6 +261,8 @@ impl BrainService for BrainGrpcService {
         let mut incoming = request.into_inner();
 
         let (tx, rx) = mpsc::channel::<Result<ConversationResponse, Status>>(100);
+        let last_asked = questions::LastAsked::default();
+        let noted = last_asked.clone();
 
         let db = self.db.clone();
         let session_mgr = self.session_manager.clone();
@@ -309,7 +311,7 @@ impl BrainService for BrainGrpcService {
             // command is answered or told to wait, never dropped: `/backup`
             // and `/reboot` work during the first boot's setup, which is
             // where a machine that was installed again is restored.
-            let setup_commands = SetupCommands::new(&tx, &pending_backup_restore, &ctx.login, &ctx.mirror);
+            let setup_commands = SetupCommands::new(&tx, &pending_backup_restore, &ctx.login, &ctx.mirror, &last_asked);
 
             // Check for first-run: no config in WardSONDB. A read that
             // failed is no first run: the setup is never run over a
@@ -445,7 +447,10 @@ impl BrainService for BrainGrpcService {
             in_a_session(incoming, triggers.place(), &tx, &ctx, &config_tz, &api_key, &stop_rx).await;
         });
 
-        let output_stream = ReceiverStream::new(rx);
+        let output_stream = ReceiverStream::new(rx).map(move |frame| {
+            noted.note(&frame);
+            frame
+        });
         Ok(Response::new(Box::pin(output_stream)))
     }
 

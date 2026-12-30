@@ -999,9 +999,7 @@ pub(super) async fn handle_slash_command(
             }
         }
         _ => {
-            // The command alone: what stands behind it may be a token, and a
-            // client may have sent both as one.
-            send_msg(tx, format!("Unknown command: {}. Type /help for available commands.", embra_tools_core::split_command(command).0)).await;
+            send_msg(tx, format!("Unknown command: {}. Type /help for available commands.", super::said_back(command))).await;
         }
     }
     None

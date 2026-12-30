@@ -4767,7 +4767,7 @@ mod wizard_stage_tests {
             WizardRig {
                 say,
                 said: tokio_stream::wrappers::ReceiverStream::new(said),
-                commands: SetupCommands::new(&tx, &pending, &Arc::new(super::login::Flow::nowhere()), &super::mirror::Outlet::for_a_test()),
+                commands: SetupCommands::new(&tx, &pending, &Arc::new(super::login::Flow::nowhere()), &super::mirror::Outlet::for_a_test(), &Default::default()),
                 stage: Arc::new(watch::channel(OperatingMode::Setup as i32).0),
                 // No database answers here: a stage that reads the stored
                 // configuration finds none.

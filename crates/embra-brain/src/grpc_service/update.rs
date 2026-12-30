@@ -598,7 +598,7 @@ pub(super) fn setup_command(command: &str) -> SetupCommand {
 /// The one line any other command gets before a session. It says nothing of
 /// the command but that it was not run: the word may be one no command has.
 pub(super) fn later_notice(command: &str) -> String {
-    let shown: String = command.trim().chars().take(40).collect();
+    let shown = super::said_back(command);
     format!("Not run: {shown}. Commands are answered once setup is complete (the configuration, then Learning Mode); until then /backup, /ca, /font, /license, /lock, /login, /native, /network, /reboot, /theme and /web-token are.")
 }
 
@@ -639,6 +639,10 @@ pub(crate) struct SetupCommands {
     /// was there to show it, and it is answered once the stream reaches
     /// its session (`attach_passed_by`).
     attached: Arc<std::sync::Mutex<Option<embra_common::proto::brain::SessionAttach>>>,
+    /// What the console was asked last, and the stage's question that a
+    /// command's stands over (`Self::take`).
+    last_asked: super::questions::LastAsked,
+    under: Arc<std::sync::Mutex<Option<embra_common::proto::brain::SetupPrompt>>>,
 }
 
 impl SetupCommands {
@@ -647,6 +651,7 @@ impl SetupCommands {
         pending_restore: &Arc<Mutex<Option<PendingBackupRestore>>>,
         login: &Arc<super::login::Flow>,
         mirror: &Arc<super::mirror::Outlet>,
+        last_asked: &super::questions::LastAsked,
     ) -> Self {
         SetupCommands {
             tx: tx.clone(),
@@ -654,7 +659,14 @@ impl SetupCommands {
             login: Arc::clone(login),
             mirror: Arc::clone(mirror),
             attached: Arc::new(std::sync::Mutex::new(None)),
+            last_asked: last_asked.clone(),
+            under: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    /// Whether a question that a command asked waits for its answer here.
+    async fn asks_over_the_stage(&self) -> bool {
+        self.login.is_open().await || self.pending_restore.lock().await.is_some()
     }
 
     /// The attach the console sent while the setup or Learning Mode ran,
@@ -676,7 +688,31 @@ impl SetupCommands {
     /// answer to the wizard, a line of the learning conversation. `None`:
     /// the frame was taken here, or it is one the stages never read (an
     /// attach, whose ask to be shown every turn is kept).
+    ///
+    /// A question that a command asked here (`/login set`, a restore's
+    /// confirmation) takes the place of the stage's on the console. Once it
+    /// is over the stage's is asked again: it still waits, and a key would
+    /// be typed into it without its mask.
     pub(crate) async fn take(&self, req: ConversationRequest) -> Option<String> {
+        let under = || self.under.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let over = self.asks_over_the_stage().await;
+        if !over {
+            *under() = self.last_asked.standing();
+        }
+        let message = self.sorted(req).await;
+        if message.is_some() {
+            self.last_asked.answered();
+        } else if over && !self.asks_over_the_stage().await {
+            self.last_asked.answered();
+            let stands = under().take();
+            if let Some(prompt) = stands {
+                let _ = self.tx.send(Ok(ConversationResponse { response_type: Some(conversation_response::ResponseType::Setup(prompt)) })).await;
+            }
+        }
+        message
+    }
+
+    async fn sorted(&self, req: ConversationRequest) -> Option<String> {
         // The console login's open question takes its answers first: a
         // passphrase is never the stage's (the wizard would store it as a
         // name, Learning Mode would send it to the model). A command ends
@@ -770,7 +806,7 @@ mod backup_tests {
         let (tx, _rx) = mpsc::channel(16);
         let pending = Arc::new(Mutex::new(None));
         let mirror = super::super::mirror::Outlet::for_a_test();
-        let door = SetupCommands::new(&tx, &pending, &Arc::new(crate::grpc_service::login::Flow::nowhere()), &mirror);
+        let door = SetupCommands::new(&tx, &pending, &Arc::new(crate::grpc_service::login::Flow::nowhere()), &mirror, &Default::default());
         let attach = |asks: bool| ConversationRequest {
             request_type: Some(conversation_request::RequestType::SessionAttach(SessionAttach { session_name: String::new(), mirror: asks })),
         };
@@ -893,7 +929,7 @@ mod backup_tests {
     async fn before_a_session_backup_ca_native_network_reboot_theme_and_web_token_are_answered_and_any_other_command_is_told_to_wait() {
         let (tx, mut rx) = mpsc::channel(16);
         let pending = Arc::new(Mutex::new(None));
-        let door = SetupCommands::new(&tx, &pending, &Arc::new(crate::grpc_service::login::Flow::nowhere()), &crate::grpc_service::mirror::Outlet::for_a_test());
+        let door = SetupCommands::new(&tx, &pending, &Arc::new(crate::grpc_service::login::Flow::nowhere()), &crate::grpc_service::mirror::Outlet::for_a_test(), &Default::default());
 
         assert_eq!(door.take(message("Embra")).await.as_deref(), Some("Embra"), "an answer is the stage's");
         assert!(said(&mut rx).is_empty(), "and nothing is said about it");
@@ -983,7 +1019,7 @@ mod backup_tests {
         // Where STATE is, `/login set` asks for the passphrase, and the
         // answers are the question's and never the stage's.
         let (scratch_login, _root) = crate::login::test_support::scratch("door");
-        let door = SetupCommands::new(&tx, &pending, &Arc::new(crate::grpc_service::login::Flow::of(scratch_login.clone())), &crate::grpc_service::mirror::Outlet::for_a_test());
+        let door = SetupCommands::new(&tx, &pending, &Arc::new(crate::grpc_service::login::Flow::of(scratch_login.clone())), &crate::grpc_service::mirror::Outlet::for_a_test(), &Default::default());
         assert_eq!(door.take(command("/login", "set")).await, None);
         for answer in ["open sesame now", "open sesame now"] {
             assert_eq!(door.take(message(answer)).await, None, "a passphrase is never the stage's");
@@ -999,6 +1035,69 @@ mod backup_tests {
         assert!(said(&mut rx).is_empty());
     }
 
+    /// A question that a command asks during the setup takes the place of
+    /// the setup's on the console, its mask with it. Once it is over, by its
+    /// answers or by another command, the setup's is asked again, masked if
+    /// it was: the setup still waits for it, and the key typed into it would
+    /// stand in clear. A command that asks nothing leaves it as it stands.
+    #[tokio::test]
+    async fn the_setups_question_is_asked_again_once_a_commands_question_over_it_is_over() {
+        use embra_common::proto::brain::{SetupFieldType, SetupPrompt};
+        let (tx, mut rx) = mpsc::channel(64);
+        let pending = Arc::new(Mutex::new(None));
+        let (login, _root) = crate::login::test_support::scratch("over");
+        let last_asked = super::super::questions::LastAsked::default();
+        let door = SetupCommands::new(&tx, &pending, &Arc::new(crate::grpc_service::login::Flow::of(login.clone())), &crate::grpc_service::mirror::Outlet::for_a_test(), &last_asked);
+        // What leaves for the client, as `converse` notes it: each question
+        // by its first word, a secret one in brackets.
+        let mut asked = || {
+            let mut questions = Vec::new();
+            while let Ok(frame) = rx.try_recv() {
+                last_asked.note(&frame);
+                if let Some(conversation_response::ResponseType::Setup(p)) = frame.unwrap().response_type {
+                    let word = p.prompt.split_whitespace().nth(1).unwrap_or_default().to_string();
+                    questions.push(if p.field_type == SetupFieldType::Secret as i32 { format!("[{word}]") } else { word });
+                }
+            }
+            questions
+        };
+        let key = SetupPrompt { field_type: SetupFieldType::Secret as i32, prompt: "Enter your API key:".into(), options: vec![], default_value: String::new() };
+        tx.send(Ok(ConversationResponse { response_type: Some(conversation_response::ResponseType::Setup(key)) })).await.unwrap();
+        assert_eq!(asked(), ["[your]"]);
+
+        assert_eq!(door.take(command("/status", "")).await, None);
+        assert!(asked().is_empty(), "nothing took its place");
+        // Another command ends the question that `/login set` asked.
+        door.take(command("/login", "set")).await;
+        assert_eq!(asked(), ["[console]"]);
+        door.take(command("/status", "")).await;
+        assert_eq!(asked(), ["[your]"], "the key is still asked for, under its mask");
+        // Its answers do: only then is the setup's asked again.
+        door.take(command("/login", "set")).await;
+        door.take(message("open sesame now")).await;
+        assert_eq!(asked(), ["[console]", "[same]"]);
+        door.take(message("open sesame now")).await;
+        assert_eq!(asked(), ["[your]"]);
+        assert!(matches!(login.standing(), embra_boot::console_login::Standing::Set { .. }));
+        // So does a restore's confirmation, typed under the mask it found.
+        // (The slot is filled by hand: the command asks the updater.)
+        door.take(command("/status", "")).await;
+        *pending.lock().await = Some(PendingBackupRestore { name: "2026-11-12_101200_manual".into() });
+        assert_eq!(door.take(message("no")).await, None);
+        assert_eq!(asked(), ["[your]"]);
+
+        // The setup has its answer: nothing is asked again behind it.
+        assert_eq!(door.take(message("a-made-up-key")).await.as_deref(), Some("a-made-up-key"));
+        door.take(command("/login", "off")).await;
+        assert_eq!(asked(), ["[current]"]);
+        door.take(command("/status", "")).await;
+        assert!(asked().is_empty());
+        // Nor the question of the command before.
+        door.take(command("/login", "off")).await;
+        door.take(command("/status", "")).await;
+        assert_eq!(asked(), ["[current]"]);
+    }
+
     /// A restore asked for before a session waits for its confirmation
     /// there: the next message is its answer and never the stage's, and a
     /// command in its place cancels it, as in a session.
@@ -1006,7 +1105,7 @@ mod backup_tests {
     async fn before_a_session_the_next_message_answers_a_pending_restore_and_a_command_cancels_it() {
         let (tx, mut rx) = mpsc::channel(16);
         let pending = Arc::new(Mutex::new(None));
-        let door = SetupCommands::new(&tx, &pending, &Arc::new(crate::grpc_service::login::Flow::nowhere()), &crate::grpc_service::mirror::Outlet::for_a_test());
+        let door = SetupCommands::new(&tx, &pending, &Arc::new(crate::grpc_service::login::Flow::nowhere()), &crate::grpc_service::mirror::Outlet::for_a_test(), &Default::default());
 
         *pending.lock().await = Some(PendingBackupRestore { name: "2026-11-12_101200_manual".into() });
         assert_eq!(door.take(message("Embra")).await, None, "the wizard never gets it as an answer");
@@ -1042,9 +1141,13 @@ mod backup_tests {
         assert_eq!(setup_command("/cas"), SetupCommand::Later);
         assert_eq!(setup_command("/backups"), SetupCommand::Later);
         assert_eq!(setup_command(""), SetupCommand::Later);
-        let long = "/x".repeat(100);
-        let notice = later_notice(&long);
-        assert!(notice.contains(&long[..40]) && !notice.contains(&long[..41]), "a long word is cut at 40 characters");
+        assert!(later_notice("/provider").starts_with("Not run: /provider. "));
+        // What has no command's form is not said back: a token can begin
+        // with a slash, and an older page sends a command and its token on
+        // two lines as one word.
+        for (sent, shown) in [("/Made0Up1Token", "that command"), ("/github-token\nmade-up-value", "/github-token"), ("", "that command")] {
+            assert!(later_notice(sent).starts_with(&format!("Not run: {shown}. ")), "{sent:?}: {}", later_notice(sent));
+        }
     }
 
     /// The stages before a session read the stream in two places: the

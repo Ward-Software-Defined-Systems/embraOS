@@ -523,11 +523,24 @@ impl AppState {
     }
 
     /// The question this console was asked is over: its options, its default
-    /// and its mask go together.
+    /// and its mask go together, and so does what was typed or pasted under
+    /// the mask, which would stand in clear without it.
     pub fn end_question(&mut self) {
         self.selector = None;
         self.setup_default = None;
-        self.secret_prompt = false;
+        if std::mem::take(&mut self.secret_prompt) {
+            self.input_buffer.clear();
+            self.cursor_pos = 0;
+            self.pasted_lines = None;
+        }
+    }
+
+    /// Whether `line` is a command: it begins with a slash. Where a secret
+    /// is asked for, what stands behind the slash has to have the form of a
+    /// command's name as well: a token can begin with one too.
+    pub fn is_a_command(&self, line: &str) -> bool {
+        line.starts_with('/')
+            && (!self.secret_prompt || line == "/" || embra_tools_core::command_word(embra_tools_core::split_command(line).0).is_some())
     }
 
     /// Media band shows when there is an image, the operator hasn't
@@ -583,12 +596,13 @@ impl AppState {
 
     /// The text the input box draws. For a `secret` prompt every character
     /// of the buffer is a mask character (a line break stays one), unless
-    /// the line is a slash command, the way out of a setup step; a
+    /// the line is a slash command, the way out of a setup step
+    /// ([`Self::is_a_command`]); a
     /// credential typed as the argument of one of the secret command forms
     /// is masked by itself. The character count is the buffer's, so the
     /// rows and the cursor the layout derives stay right (#20).
     pub fn input_shown(&self) -> String {
-        if self.secret_prompt && !self.input_buffer.starts_with('/') {
+        if self.secret_prompt && !self.is_a_command(&self.input_buffer) {
             self.input_buffer
                 .chars()
                 .map(|c| if c == '\n' { c } else { embra_tools_core::MASK_CHAR })

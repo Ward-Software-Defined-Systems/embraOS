@@ -355,7 +355,7 @@ pub(crate) const ANSWERED_WHILE_OPEN: [&str; 7] = ["/license", "/help", "/contin
 
 /// What any other command is told while the licence is open.
 pub(crate) fn command_waits(command: &str) -> String {
-    let shown: String = command.trim().chars().take(40).collect();
+    let shown = crate::grpc_service::said_back(command);
     format!(
         "Not run: {shown}. The embraOS license is not accepted on this machine yet: answer the question first (/license shows the full text). {} are answered meanwhile.",
         ANSWERED_WHILE_OPEN.join(", ")
@@ -596,6 +596,6 @@ mod tests {
             command_waits("/provider"),
             "Not run: /provider. The embraOS license is not accepted on this machine yet: answer the question first (/license shows the full text). /license, /help, /continue, /stop, /reboot, /update, /backup are answered meanwhile."
         );
-        assert!(command_waits(&"x".repeat(500)).len() < 320);
+        assert!(command_waits("/Made0Up1Token").starts_with("Not run: that command. "), "a token can begin with a slash");
     }
 }

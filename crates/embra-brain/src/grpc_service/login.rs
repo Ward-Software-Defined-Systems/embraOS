@@ -49,7 +49,7 @@ pub(crate) const CURRENT_PROMPT: &str = "The current console passphrase:";
 
 const DIFFER: &str = "The two passphrases differ: nothing was set. Type it again.";
 const LEFT: &str = "The console login's question is closed: nothing was changed.";
-const WRONG: &str = "That is not the console passphrase: nothing was changed.";
+const WRONG: &str = "That is not the console passphrase: nothing was changed. Type it again; a command ends the question.";
 const KEPT: &str = "The console login was settled at another console meanwhile: it is kept, and nothing was changed here.";
 
 /// Whether this boot's question on a configured machine was asked, at any
@@ -226,9 +226,13 @@ async fn answer(step: Step, text: &str, login: &Login, tx: &Tx) -> Step {
                     Step::Idle
                 }
             },
+            // Asked for again, as every refused secret is: the console masks
+            // the answer to a question and nothing else, and a second try
+            // without one would go to the model.
             Checked::Wrong => {
                 say(tx, WRONG.to_string(), SystemMessageType::Error).await;
-                Step::Idle
+                ask_secret(tx, CURRENT_PROMPT).await;
+                Step::Current { then }
             }
             Checked::NoneSet => {
                 say(tx, format!("Nothing was changed: {}.", summary(&login.standing())), SystemMessageType::Info).await;
@@ -282,6 +286,11 @@ impl Flow {
     #[cfg(test)]
     pub(crate) fn nowhere() -> Flow {
         Flow::of(Login::at("/nonexistent/embra-console-login", "/nonexistent/embra-console-lock"))
+    }
+
+    /// Whether a question waits for its answer on this stream.
+    pub(crate) async fn is_open(&self) -> bool {
+        !matches!(*self.step.lock().await, Step::Idle)
     }
 
     /// A message while a question is open is its answer, and is taken here
