@@ -789,11 +789,12 @@ async fn revise_nodes<'a>(
                             revised += 1;
                             // The vector describes the old text until it is
                             // computed again; the pack's document is the text.
-                            if reembed && let Some(cfg) = config {
-                                crate::embedding::write::embed_node(
-                                    db, cfg, collection, &node.id, &seeded, false,
-                                )
-                                .await;
+                            match config {
+                                Some(cfg) if reembed => {
+                                    crate::embedding::write::embed_node(db, cfg, collection, &node.id, &seeded, false).await;
+                                }
+                                None if reembed => crate::embedding::write::take_off(db, collection, &node.id).await,
+                                _ => {}
                             }
                             // New tags, new tag_overlap edges: the pass a fresh
                             // node gets, as a merge gives its target. Edges of

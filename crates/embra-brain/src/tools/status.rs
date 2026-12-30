@@ -770,6 +770,15 @@ mod status_window_tests {
 
 // ── Self-Awareness Tools ──
 
+/// When a session began, as its record says; none without a record.
+async fn session_began(db: &WardsonDbClient, session: &str) -> anyhow::Result<Option<String>> {
+    match db.query(&format!("sessions.{session}.meta"), &crate::sessions::history_query_body()).await {
+        Ok(docs) => Ok(docs.first().and_then(|doc| doc.get("created_at")).and_then(|v| v.as_str()).map(String::from)),
+        Err(e) if crate::db::error::is_not_found(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 async fn uptime_report(db: &WardsonDbClient, session_name: &str) -> String {
     let uptime = process_uptime_secs();
     let hours = uptime / 3600;
@@ -778,15 +787,9 @@ async fn uptime_report(db: &WardsonDbClient, session_name: &str) -> String {
     // Session age — queried from sessions.{name}.meta.created_at if available.
     // This is independent of process uptime: sessions outlive restarts.
     let session_age_line = {
-        let meta_col = format!("sessions.{}.meta", session_name);
-        let created_at = db
-            .query(&meta_col, &crate::sessions::history_query_body())
-            .await
-            .ok()
-            .and_then(|docs| docs.into_iter().next())
-            .and_then(|doc| doc.get("created_at").and_then(|v| v.as_str()).map(String::from));
-        match created_at {
-            Some(ts) => {
+        match session_began(db, session_name).await {
+            Err(e) => format!("Session age: unknown (the record of session '{session_name}' could not be read: {e})\n"),
+            Ok(Some(ts)) => {
                 if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&ts) {
                     let age = Utc::now().signed_duration_since(dt.with_timezone(&Utc));
                     let age_secs = age.num_seconds().max(0) as u64;
@@ -797,27 +800,23 @@ async fn uptime_report(db: &WardsonDbClient, session_name: &str) -> String {
                     format!("Session age: unknown (session '{}', unparseable timestamp)\n", session_name)
                 }
             }
-            None => format!("Session age: unknown (no meta doc for session '{}')\n", session_name),
+            Ok(None) => format!("Session age: unknown (no meta doc for session '{}')\n", session_name),
         }
     };
 
-    let collections = db.list_collections().await.unwrap_or_default();
-
-    // Count sessions
-    let session_count = collections
-        .iter()
-        .filter(|c| c.starts_with("sessions.") && c.ends_with(".meta"))
-        .count();
-
-    // Count memory entries using count_only
-    let memory_count = db
-        .query_with_options("memory.entries", &serde_json::json!({"count_only": true}))
-        .await
-        .ok()
-        .and_then(|v| v.get("count").and_then(|c| c.as_u64()))
-        .unwrap_or(0) as usize;
-
-    let total_messages = super::sessions::turns_on_record(db).await;
+    // A count that could not be read is no zero.
+    fn count_line(count: anyhow::Result<usize>) -> String {
+        count.map_or_else(|e| format!("unknown (it could not be read: {e})"), |count| count.to_string())
+    }
+    let (collection_count, session_count) = match db.list_collections().await {
+        Ok(collections) => {
+            let sessions = collections.iter().filter(|c| c.starts_with("sessions.") && c.ends_with(".meta")).count();
+            (collections.len().to_string(), sessions.to_string())
+        }
+        Err(e) => (count_line(Err(e)), "unknown".to_string()),
+    };
+    let memory_count = count_line(db.count("memory.entries").await.map(|count| count as usize));
+    let total_messages = count_line(super::sessions::turns_on_record(db).await);
 
     let healthy = db.health().await.unwrap_or(false);
     // The seal as every other status surface prints it (`system_status`,
@@ -847,7 +846,7 @@ async fn uptime_report(db: &WardsonDbClient, session_name: &str) -> String {
         mins,
         session_age_line,
         if healthy { "healthy" } else { "unhealthy" },
-        collections.len(),
+        collection_count,
         session_count,
         total_messages,
         memory_count,
@@ -873,6 +872,31 @@ mod uptime_report_tests {
         let report = uptime_report(&db, "main").await;
         assert!(report.ends_with("Soul: unknown"), "{report}");
         assert!(!report.contains("unsealed"), "{report}");
+    }
+
+    /// A count that could not be read is `unknown`, never a zero, and what
+    /// `changelog` could not read is no "none".
+    #[tokio::test]
+    async fn a_report_says_what_it_could_not_read() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        mem.make("memory.entries");
+        crate::sessions::SessionManager::new(db.clone()).store().create("main").await.unwrap();
+        let report = uptime_report(&db, "main").await;
+        assert!(report.contains("Sessions created: 1\n") && report.contains("Memory entries stored: 0\n") && report.contains("Total messages exchanged: 0\n"), "{report}");
+        assert!(super::changelog(&db, "main").await.contains("No new memory entries."));
+
+        for failing in ["_collections", "memory.entries", "sessions.main.meta"] {
+            mem.fail(failing, true);
+        }
+        let report = uptime_report(&db, "main").await;
+        for line in ["Session age: unknown (the record", "Collections: unknown (it could not", "Sessions created: unknown\n", "Total messages exchanged: unknown (it could not", "Memory entries stored: unknown (it could not"] {
+            assert!(report.contains(line), "{line}: {report}");
+        }
+        let changes = super::changelog(&db, "main").await;
+        for line in ["When it began could not be read", "The memory entries could not be read", "Total sessions: unknown (they could not be listed"] {
+            assert!(changes.contains(line), "{line}: {changes}");
+        }
+        assert!(!changes.contains("No new memory entries"), "{changes}");
     }
 
     /// The second line names the running kernel, `unknown` when the
@@ -938,36 +962,30 @@ mod changelog_tests {
 }
 
 async fn changelog(db: &WardsonDbClient, current_session: &str) -> String {
-    // Find the current session's creation time
-    let meta_col = format!("sessions.{}.meta", current_session);
-    let session_start = db
-        .query(&meta_col, &crate::sessions::history_query_body())
-        .await
-        .ok()
-        .and_then(|docs| docs.into_iter().next())
-        .and_then(|doc| doc.get("created_at").and_then(|v| v.as_str()).map(|s| s.to_string()));
-
     let mut output = String::from("Changes since this session began:\n");
+    let session_start = session_began(db, current_session).await.unwrap_or_else(|e| {
+        output.push_str(&format!("  (When it began could not be read, so older ones count as new here: {e})\n"));
+        None
+    });
 
     // Recent memory entries, newest first. The window and its order are
     // explicit: a body that carries a projection and nothing else is
     // answered with the server's default window, the OLDEST 100 documents,
     // and an instance with more entries than that would never see a new one.
-    let entries = db
-        .fetch_recent_with_fields(
-            "memory.entries",
-            MEMORY_FETCH_WINDOW,
-            Some(&["content", "tags", "created_at"]),
-        )
-        .await
-        .unwrap_or_default();
+    let (entries, entries_unread) = match db.fetch_recent_with_fields("memory.entries", MEMORY_FETCH_WINDOW, Some(&["content", "tags", "created_at"])).await {
+        Ok(entries) => (entries, None),
+        Err(e) if crate::db::error::is_not_found(&e) => (Vec::new(), None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
 
     const DISPLAY_CAP: usize = 5;
 
     let recent_entries = entries_since(&entries, session_start.as_deref());
 
     let total_recent = recent_entries.len();
-    if total_recent == 0 {
+    if let Some(e) = entries_unread {
+        output.push_str(&format!("  The memory entries could not be read: {e}\n"));
+    } else if total_recent == 0 {
         output.push_str("  No new memory entries.\n");
     } else if total_recent <= DISPLAY_CAP {
         output.push_str(&format!("  {} new memory entries:\n", total_recent));
@@ -990,7 +1008,13 @@ async fn changelog(db: &WardsonDbClient, current_session: &str) -> String {
     // has not deleted. Learning sessions are a one-time setup artifact; they
     // are left out of the "operational" count and named beside it, so that
     // the total agrees with the list.
-    let live_sessions = sessions::live_session_names(db).await;
+    let live_sessions = match sessions::live_session_names(db).await {
+        Ok(names) => names,
+        Err(e) => {
+            output.push_str(&format!("  Total sessions: unknown (they could not be listed: {e})\n"));
+            return output;
+        }
+    };
     let learning_count = live_sessions.iter().filter(|name| name.contains("learning")).count();
     let operational_count = live_sessions.len() - learning_count;
     if learning_count > 0 {

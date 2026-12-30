@@ -698,12 +698,15 @@ impl SessionStore {
         // against (Sprint 4: previously left as None, which read_session_provider
         // defaulted to "anthropic" — incorrect for sessions created under
         // a Gemini-configured brain).
-        let (provider, model) = match crate::config::load_config(&self.db).await {
-            Ok(cfg) => {
+        // A record without one counts as Anthropic's for good, so a
+        // configuration that could not be read makes no session.
+        let (provider, model) = match crate::config::config_if_set_up(&self.db).await {
+            Ok(Some(cfg)) => {
                 let (provider, model) = recorded_of(&cfg);
                 (Some(provider), Some(model))
             }
-            Err(_) => (None, None),
+            Ok(None) => (None, None),
+            Err(e) => anyhow::bail!("the configuration could not be read ({e}), and a session is made for the provider it names: try again in a moment"),
         };
 
         let now = Utc::now();
@@ -1763,7 +1766,9 @@ mod append_turn_tests {
     async fn a_session_named_like_an_epochs_is_refused_to_the_operator() {
         let server = MockServer::start().await;
         Mock::given(method("GET")).respond_with(ResponseTemplate::new(404)).mount(&server).await;
-        Mock::given(method("POST")).and(path("/tools.turn_trace/query")).respond_with(data(json!([]))).mount(&server).await;
+        for collection in ["tools.turn_trace", "config.system"] {
+            Mock::given(method("POST")).and(path(format!("/{collection}/query"))).respond_with(data(json!([]))).mount(&server).await;
+        }
         Mock::given(method("POST")).respond_with(data(json!({"_id": "new"}))).mount(&server).await;
         let store = SessionManager::new(WardsonDbClient::from_url(&server.uri())).store();
 
@@ -1845,7 +1850,9 @@ mod append_turn_tests {
             .respond_with(ResponseTemplate::new(404))
             .mount(&server)
             .await;
-        Mock::given(method("POST")).and(path("/tools.turn_trace/query")).respond_with(data(json!([]))).mount(&server).await;
+        for collection in ["tools.turn_trace", "config.system"] {
+            Mock::given(method("POST")).and(path(format!("/{collection}/query"))).respond_with(data(json!([]))).mount(&server).await;
+        }
         Mock::given(method("POST")).respond_with(data(json!({"_id": "new"}))).mount(&server).await;
         Mock::given(method("GET"))
             .and(path("/config.system/docs/config"))

@@ -335,7 +335,7 @@ fn run_preview(result: &str) -> String {
 /// runs when `runs_by_job` has them (newest first, as queried).
 pub(crate) fn render_cron_list(
     crons: &[serde_json::Value],
-    runs_by_job: &std::collections::HashMap<String, Vec<serde_json::Value>>,
+    runs_by_job: &std::collections::HashMap<String, Result<Vec<serde_json::Value>, String>>,
     tz: &str,
 ) -> String {
     let mut output = format!("=== embraCRON Jobs ({}) ===\n", crons.len());
@@ -355,7 +355,10 @@ pub(crate) fn render_cron_list(
             "  [{}] [{}] {} → {}\n    Next: {} | Last: {}\n",
             id, status, schedule, command, next_run, last_run
         ));
-        if let Some(runs) = runs_by_job.get(id) {
+        if let Some(Err(why)) = runs_by_job.get(id) {
+            output.push_str(&format!("    runs: could not be read ({why})\n"));
+        }
+        if let Some(Ok(runs)) = runs_by_job.get(id) {
             if runs.is_empty() {
                 output.push_str("    runs: none recorded\n");
             }
@@ -396,10 +399,10 @@ pub async fn cron_list(db: &WardsonDbClient, runs: usize, config_tz: &str) -> St
     if runs > 0 {
         for doc in &crons {
             if let Some(id) = doc_id(doc) {
-                let found = db
-                    .query(CRON_RUNS, &runs_query_body(id, runs))
-                    .await
-                    .unwrap_or_default();
+                let found = match db.query(CRON_RUNS, &runs_query_body(id, runs)).await {
+                    Err(e) if crate::db::error::is_not_found(&e) => Ok(Vec::new()),
+                    found => found.map_err(|e| e.to_string()),
+                };
                 runs_by_job.insert(id.to_string(), found);
             }
         }
@@ -554,9 +557,19 @@ pub async fn check_crons(db: &WardsonDbClient, config_tz: &str) -> Vec<CronFired
             .and_then(|v| v.as_u64())
             .unwrap_or(300);
 
-        // Execute the command via tool dispatch. Load config for dispatch; fall back
-        // to a minimal in-memory SystemConfig if load fails (e.g., pre-wizard).
-        let cfg = crate::config::load_config(db).await.unwrap_or_else(|_| crate::config::SystemConfig::boot_fallback(String::new(), config_tz.to_string()));
+        // Execute the command via tool dispatch, on the configuration as it
+        // is stored; before the setup, on a minimal one. One that could not
+        // be read is neither: a run on the fallback went past the provider,
+        // the gateway and the stored secrets, and was the job's run. The job
+        // stays due, and the next look tries it.
+        let cfg = match crate::config::config_if_set_up(db).await {
+            Ok(Some(cfg)) => cfg,
+            Ok(None) => crate::config::SystemConfig::boot_fallback(String::new(), config_tz.to_string()),
+            Err(e) => {
+                tracing::warn!(target: "cron", command = %plan.display, "the configuration could not be read: the job waits, and the next look tries it: {e}");
+                continue;
+            }
+        };
         // Direct registry dispatch — no model round-trip. The arguments are
         // the job's own (`cron_dispatch_plan`); a job whose arguments could
         // not be read runs without them and says so, here and in its report.
@@ -644,6 +657,29 @@ pub async fn check_crons(db: &WardsonDbClient, config_tz: &str) -> Vec<CronFired
 #[cfg(test)]
 mod run_record_tests {
     use super::*;
+
+    /// A job that is due while the configuration cannot be read waits: it
+    /// ran on a stand-in with another provider and no stored secret, and was
+    /// on record as run. The next look runs it, on the configuration.
+    #[tokio::test]
+    async fn a_due_job_waits_for_a_configuration_that_reads() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let mut config = serde_json::to_value(crate::config::tests_support::minimal_cfg()).unwrap();
+        config["_id"] = serde_json::json!("config");
+        mem.put("config.system", config);
+        let job = serde_json::json!({"_id": "j1", "schedule": "every 5m", "command": "time", "tool": "time", "enabled": true, "interval_secs": 300, "next_run": "2026-10-08T12:00:00+00:00"});
+        mem.put("crons", job.clone());
+
+        mem.fail("config.system", true);
+        assert!(check_crons(&db, "UTC").await.is_empty());
+        assert_eq!(mem.docs("crons"), [job]);
+        assert!(mem.docs(CRON_RUNS).is_empty());
+
+        mem.fail("config.system", false);
+        assert_eq!(check_crons(&db, "UTC").await.len(), 1);
+        assert_eq!(mem.docs(CRON_RUNS).len(), 1);
+        assert!(mem.docs("crons")[0]["next_run"].as_str().unwrap() > "2026-12-30", "{:?}", mem.docs("crons"));
+    }
 
     #[test]
     fn a_run_document_carries_the_job_its_timing_and_a_capped_result() {
@@ -746,12 +782,12 @@ mod list_tests {
         let mut runs_by_job = std::collections::HashMap::new();
         runs_by_job.insert(
             "0199abcd-0000-7000-8000-000000000000".to_string(),
-            vec![
+            Ok(vec![
                 json!({"started_at": "2026-10-08T12:00:00+00:00", "elapsed_ms": 42, "is_error": false,
                        "result": "uptime 3h\nmemory 177 MB"}),
                 json!({"started_at": "2026-10-08T11:55:00+00:00", "elapsed_ms": 7, "is_error": true,
                        "result": format!("cron dispatch failed: {}", "x".repeat(300))}),
-            ],
+            ]),
         );
         let out = render_cron_list(&[job()], &runs_by_job, "America/Los_Angeles");
         assert!(out.contains("    run 2026-10-08 05:00:00 PDT ok 42ms: uptime 3h memory 177 MB\n"), "{out}");
@@ -761,8 +797,13 @@ mod list_tests {
         assert!(err_line.len() < RUN_PREVIEW_MAX + 60);
         // A job with no recorded runs says so when runs were asked for.
         let mut empty = std::collections::HashMap::new();
-        empty.insert("0199abcd-0000-7000-8000-000000000000".to_string(), Vec::new());
+        let id = || job()["_id"].as_str().unwrap().to_string();
+        empty.insert(id(), Ok(Vec::new()));
         assert!(render_cron_list(&[job()], &empty, "UTC").contains("    runs: none recorded\n"));
+        // And one whose runs could not be read says that, and no "none".
+        empty.insert(id(), Err("busy".to_string()));
+        let out = render_cron_list(&[job()], &empty, "UTC");
+        assert!(out.contains("    runs: could not be read (busy)\n") && !out.contains("none recorded"), "{out}");
     }
 }
 

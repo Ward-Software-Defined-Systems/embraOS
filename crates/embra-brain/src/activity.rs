@@ -512,7 +512,7 @@ async fn take_sample(db: &WardsonDbClient) -> Option<DbSample> {
     sample_recovered();
     if !SEALED.load(Ordering::Relaxed)
         && let Ok(Ok(true)) =
-            tokio::time::timeout(SAMPLE_TIMEOUT, db.collection_exists("soul.invariant")).await
+            tokio::time::timeout(SAMPLE_TIMEOUT, crate::learning::is_soul_sealed(db)).await
     {
         SEALED.store(true, Ordering::Relaxed);
     }

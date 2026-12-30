@@ -161,11 +161,10 @@ pub async fn complete_graph_transition(
 /// forever). Insert-missing-only against BOTH sources of truth:
 /// the sealed graph and, when graph-shaped, `memory.user`.
 ///
-/// Fast path on a healthy boot: one soul read + one user read + three
-/// counts. Heal path: per-node point reads / per-edge existence probes for
-/// the missing set only. Existing docs are never patched (access_count
-/// accrual survives); a tool-deleted identity edge is deliberately
-/// RESTORED here — the sealed doc outranks runtime mutation.
+/// Cost of a healthy boot: one soul read, one user read, the ids of the
+/// projection's nodes and the ends of its edges. Existing docs are never
+/// patched (access_count accrual survives); a tool-deleted identity edge is
+/// deliberately RESTORED here — the sealed doc outranks runtime mutation.
 pub async fn ensure_identity_projection(db: &WardsonDbClient) {
     let Ok(Some(soul)) = crate::learning::load_soul(db).await else {
         return; // no soul (first boot mid-learning) — nothing to reconcile
@@ -196,59 +195,47 @@ async fn reconcile_graph(
 ) {
     let now = chrono::Utc::now().to_rfc3339();
 
-    // Nodes: count fast-path, then per-id point reads only on mismatch.
-    // The node count compares per-origin-source via the node ids
-    // themselves (point reads), not a filtered count — origins share one
-    // collection and ids are namespace-disjoint (user_ prefix reserved).
+    // What is there, and not how much: the collection holds the operator's
+    // nodes beside the sealed graph's, so a count that sufficed hid a node
+    // that was missing, at every boot. What could not be read is not taken
+    // for missing: the next boot looks again.
+    let unread = |what: &str, e: anyhow::Error| warn!(target: "identity_graph", "reconcile[{label}]: the projection's {what} could not be read, and are left as they are this boot: {e}");
+    let ids = json!({"fields": ["_id"], "sort": [{"_id": "asc"}], "limit": crate::db::MEMORY_FETCH_WINDOW});
+    let nodes_held = match db.query(IDENTITY_COLLECTION, &ids).await {
+        Ok(docs) => docs,
+        // Nothing was ever projected: the seal's own projection failed.
+        Err(e) if crate::db::error::is_not_found(&e) => Vec::new(),
+        Err(e) => return unread("nodes", e),
+    };
+    let held: std::collections::HashSet<&str> = nodes_held.iter().filter_map(|doc| doc["_id"].as_str()).collect();
     let mut missing_nodes = 0usize;
-    let total = db.count(IDENTITY_COLLECTION).await.unwrap_or(0);
-    // Cheap sufficiency check: if the collection holds at least as many
-    // docs as this source expects AND a spot read of the first node
-    // succeeds, do the exhaustive walk only when the first probe fails.
-    let needs_walk = match graph.nodes.first() {
-        Some(first) => db.read(IDENTITY_COLLECTION, &first.id).await.is_err(),
-        None => false,
-    } || (total as usize) < graph.nodes.len();
-    if needs_walk {
-        for node in &graph.nodes {
-            if db.read(IDENTITY_COLLECTION, &node.id).await.is_err() {
-                let doc = identity_node_doc(node, node_origin, &now);
-                if db.write(IDENTITY_COLLECTION, &doc).await.is_ok() {
-                    missing_nodes += 1;
-                }
-            }
+    for node in graph.nodes.iter().filter(|node| !held.contains(node.id.as_str())) {
+        // One that is there all the same (a full window) is a conflict.
+        if db.write(IDENTITY_COLLECTION, &identity_node_doc(node, node_origin, &now)).await.is_ok() {
+            missing_nodes += 1;
         }
     }
 
-    // Edges: filtered count fast-path, existence probes on mismatch.
-    let expected_edges = graph.edges.len() as u64;
-    let actual_edges = db
-        .count_filtered("memory.edges", &identity_edge_count_filter(edge_origin))
-        .await
-        .unwrap_or(0);
-
+    let ends = json!({
+        "filter": identity_edge_count_filter(edge_origin),
+        "fields": ["source_id", "target_id", "edge_type"],
+        "sort": [{"_id": "asc"}],
+        "limit": crate::db::MEMORY_FETCH_WINDOW,
+    });
+    let edges_held = match db.query("memory.edges", &ends).await {
+        Ok(docs) => docs,
+        Err(e) if crate::db::error::is_not_found(&e) => Vec::new(),
+        Err(e) => return unread("edges", e),
+    };
+    let held: std::collections::HashSet<[&str; 3]> =
+        edges_held.iter().filter_map(|doc| Some([doc["source_id"].as_str()?, doc["target_id"].as_str()?, doc["edge_type"].as_str()?])).collect();
     let mut missing_edges = 0usize;
-    if actual_edges < expected_edges {
-        for edge in &graph.edges {
-            let probe = json!({
-                "filter": {
-                    "source_id": edge.src,
-                    "target_id": edge.dst,
-                    "edge_type": edge.relation,
-                },
-                "limit": 1,
-            });
-            let exists = db
-                .query("memory.edges", &probe)
-                .await
-                .map(|docs| !docs.is_empty())
-                .unwrap_or(true); // probe failure: don't double-insert
-            if !exists {
-                let doc = identity_edge_doc(edge, edge_origin, &now);
-                if db.write("memory.edges", &doc).await.is_ok() {
-                    missing_edges += 1;
-                }
-            }
+    // An edge has no id of its own to conflict on: with a full window one
+    // that was not seen may be there.
+    let whole = !crate::db::client::window_saturated(edges_held.len(), crate::db::MEMORY_FETCH_WINDOW);
+    for edge in graph.edges.iter().filter(|edge| whole && !held.contains(&[edge.src.as_str(), edge.dst.as_str(), edge.relation.as_str()])) {
+        if db.write("memory.edges", &identity_edge_doc(edge, edge_origin, &now)).await.is_ok() {
+            missing_edges += 1;
         }
     }
 
@@ -257,6 +244,67 @@ async fn reconcile_graph(
             target: "identity_graph",
             "reconcile[{label}]: healed {missing_nodes} nodes, {missing_edges} edges"
         );
+    }
+}
+
+#[cfg(test)]
+mod reconcile_tests {
+    use super::*;
+    use crate::db::mem::MemDb;
+
+    fn sealed() -> Value {
+        json!({
+            "format": "graph.v1", "name": "Aster",
+            "nodes": [
+                {"id": "aster", "type": "self", "text": "Aster."},
+                {"id": "candor", "type": "value", "text": "Candor."},
+                {"id": "light", "type": "purpose", "text": "To keep the light on."},
+            ],
+            "edges": [
+                {"src": "aster", "dst": "candor", "relation": "holds_value"},
+                {"src": "aster", "dst": "light", "relation": "serves"},
+            ],
+        })
+    }
+
+    /// The collection has the operator's nodes beside the sealed graph's. A
+    /// count over both sufficed, and with the first node there a later one
+    /// that was missing stayed missing at every boot. A read that failed
+    /// makes nothing missing.
+    #[tokio::test]
+    async fn a_missing_node_comes_back_however_many_others_there_are() {
+        let (_server, mem, db) = MemDb::start().await;
+        mem.put("soul.invariant", json!({"_id": "soul", "soul": sealed()}));
+        ensure_identity_projection(&db).await;
+        let ids = || {
+            let mut ids: Vec<String> = mem.docs(IDENTITY_COLLECTION).iter().map(|doc| doc["_id"].as_str().unwrap().to_string()).collect();
+            ids.sort();
+            ids
+        };
+        assert!(mem.docs(IDENTITY_COLLECTION).is_empty(), "the stand-in makes no collection for a document");
+        mem.make(IDENTITY_COLLECTION);
+        mem.make("memory.edges");
+        ensure_identity_projection(&db).await;
+        assert_eq!((ids().len(), mem.docs("memory.edges").len()), (3, 2));
+
+        for n in 0..5 {
+            mem.put(IDENTITY_COLLECTION, json!({"_id": format!("user_{n}")}));
+        }
+        db.delete(IDENTITY_COLLECTION, "light").await.unwrap();
+        let edge = mem.docs("memory.edges").into_iter().find(|edge| edge["target_id"] == "light").unwrap();
+        db.delete("memory.edges", edge["_id"].as_str().unwrap()).await.unwrap();
+        for failing in [IDENTITY_COLLECTION, "memory.edges"] {
+            mem.fail_calls(failing, 0, 1);
+        }
+        ensure_identity_projection(&db).await;
+        assert_eq!(ids().len(), 7, "nothing was read, so nothing is missing");
+        ensure_identity_projection(&db).await;
+        assert!(ids().contains(&"light".to_string()));
+        assert_eq!(mem.docs("memory.edges").len(), 1, "the edges' read failed this time");
+        ensure_identity_projection(&db).await;
+        assert_eq!((ids().len(), mem.docs("memory.edges").len()), (8, 2));
+        ensure_identity_projection(&db).await;
+        assert_eq!((ids().len(), mem.docs("memory.edges").len()), (8, 2), "each once");
     }
 }
 

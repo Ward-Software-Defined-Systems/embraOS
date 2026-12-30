@@ -164,6 +164,26 @@ struct Entered {
     shown_waiting: bool,
 }
 
+/// A document that the system prompt is built from beside the soul; `Null`
+/// where there is none. One that could not be read is asked for once more,
+/// and the operator is told when the turn goes without it: the prompt then
+/// lacks a part, and the model does not know that it does.
+async fn part_of_the_prompt(db: &WardsonDbClient, collection: &str, id: &str, what: &str, tx: &mpsc::Sender<Result<ConversationResponse, Status>>) -> serde_json::Value {
+    let mut read = db.read(collection, id).await;
+    if read.as_ref().is_err_and(|e| !crate::db::error::is_not_found(e)) {
+        read = db.read(collection, id).await;
+    }
+    match read {
+        Ok(doc) => doc,
+        Err(e) if crate::db::error::is_not_found(&e) => serde_json::Value::Null,
+        Err(e) => {
+            warn!("{collection}/{id} could not be read for the system prompt: {e}");
+            send_system(tx, format!("{what} could not be read ({e}): this turn goes without it."), SystemMessageType::Warning).await;
+            serde_json::Value::Null
+        }
+    }
+}
+
 /// Where an attach lands.
 struct Landing {
     /// The session every console is in before it.
@@ -180,7 +200,10 @@ impl Landing {
     /// consoles are in, then the one used last, then `main`. While this
     /// instance works in an epoch every attach lands in the epoch's session,
     /// and one that was for another is told so under the replay.
-    async fn of(asked: &str, session_mgr: &RwLock<SessionManager>, swarm: &crate::swarm::hub::Hub) -> Landing {
+    ///
+    /// An error, in words for the console, where which one was used last
+    /// could not be read: `main` in its place would be another session.
+    async fn of(asked: &str, session_mgr: &RwLock<SessionManager>, swarm: &crate::swarm::hub::Hub) -> Result<Landing, String> {
         let (store, before) = {
             let mgr = session_mgr.read().await;
             (mgr.store(), mgr.active_session.clone())
@@ -188,14 +211,17 @@ impl Landing {
         let session = match &before {
             _ if !asked.is_empty() => asked.to_string(),
             Some(active) => active.clone(),
-            None => store.get_most_recent_active().await.ok().flatten().map_or_else(|| "main".to_string(), |recent| recent.name),
+            None => match store.get_most_recent_active().await {
+                Ok(recent) => recent.map_or_else(|| "main".to_string(), |recent| recent.name),
+                Err(e) => return Err(format!("Which session was used last could not be read ({e}), and none is attached. Reload the page to attach again.")),
+            },
         };
         let seat = swarm.seat();
         let (session, turned_from) = match &seat {
             Some(seat) if seat.session != session => (seat.session.clone(), Some(session)),
             _ => (session, None),
         };
-        Landing { before, session, seat, turned_from }
+        Ok(Landing { before, session, seat, turned_from })
     }
 
     fn changes_the_session(&self) -> bool {
@@ -529,11 +555,7 @@ async fn run_request(
                 // Pass the profile as a Value — operational_mode renders
                 // it via brain::render_user_profile. Read-only; the profile
                 // is not sealed, so no hash/trustd interaction.
-                let user_profile = db
-                    .read("memory.user", "user")
-                    .await
-                    .ok()
-                    .unwrap_or(serde_json::Value::Null);
+                let user_profile = part_of_the_prompt(db, "memory.user", "user", "The operator's profile", tx).await;
                 // Part of the system prompt, which is the same on every
                 // turn of a session: what goes in here is fixed for the
                 // session. A clock, a turn count or anything else that
@@ -555,11 +577,7 @@ async fn run_request(
                     // character portrait via brain::render_identity.
                     // Read-only; identity is not sealed, so there is no
                     // hash/trustd interaction.
-                    let identity = db
-                        .read("memory.identity", "identity")
-                        .await
-                        .ok()
-                        .unwrap_or(serde_json::Value::Null);
+                    let identity = part_of_the_prompt(db, "memory.identity", "identity", "The identity document", tx).await;
                     crate::brain::operational_mode(
                         &config_name, &soul, &identity, &user_profile, &session_context,
                     )
@@ -1043,18 +1061,12 @@ async fn run_request(
             let interrupted_block = match (cut, cutoff) {
                 (Some(cut), Some(since)) => {
                     let cut_turn_index = (history.len() / 2).saturating_sub(1);
-                    let (calls, may_be_more) = crate::sessions::interrupted::gather(
-                        db.as_ref(),
-                        &session_name,
-                        cut_turn_index,
-                        since,
-                    )
-                    .await;
-                    Some(crate::sessions::interrupted::render(cut, &calls, may_be_more))
+                    let found = crate::sessions::interrupted::gather(db.as_ref(), &session_name, cut_turn_index, since).await;
+                    Some(crate::sessions::interrupted::render(cut, found.as_ref().map(|(calls, more)| (calls.as_slice(), *more))))
                 }
                 // Without the session's meta there is no telling whose the
                 // calls on record are: the cut is said without them.
-                (Some(cut), None) => Some(crate::sessions::interrupted::render(cut, &[], false)),
+                (Some(cut), None) => Some(crate::sessions::interrupted::render(cut, None)),
                 (None, _) => None,
             };
             let events_block = match cutoff {
@@ -1124,7 +1136,10 @@ async fn run_request(
             if job.is_some() {
                 let read = crate::swarm::cited::RECORDS_READ;
                 for body in [tool_calls::list_query_body(read, "", &session_name), tool_calls::lately_query_body(read, chrono::Utc::now())] {
-                    let newest = db.query("tools.turn_trace", &body).await.unwrap_or_default();
+                    let newest = db.query("tools.turn_trace", &body).await.unwrap_or_else(|e| {
+                        warn!(session = %session_name, "the calls a swarm turn may cite could not be read, and its text is held against none of them: {e}");
+                        Vec::new()
+                    });
                     made_earlier = newest.iter().filter_map(|doc| doc.get("tool_use_id")?.as_str().map(str::to_string)).collect();
                     if !made_earlier.is_empty() {
                         break;
@@ -2303,7 +2318,13 @@ async fn run_request(
             // all while it looked.
             let mut pass = None;
             let (landing, new_session, mut whole, made) = loop {
-                let landing = Landing::of(&attach.session_name, session_mgr, swarm).await;
+                let landing = match Landing::of(&attach.session_name, session_mgr, swarm).await {
+                    Ok(landing) => landing,
+                    Err(why) => {
+                        send_system(tx, why, SystemMessageType::Error).await;
+                        return Ok(());
+                    }
+                };
                 let new_session = match landing.is_new(&store, db).await {
                     Ok(new_session) => new_session,
                     Err(why) => {
@@ -2503,10 +2524,13 @@ async fn run_request(
             // turns are the swarm's.
             let works_in_it = seat.as_ref().is_some_and(|seat| seat.session == session_name);
             if !new_session && is_sealed && history_len > 0 && running.is_none() && !the_license.open() && !works_in_it {
-                let meta = store.get_meta(&session_name).await.ok().flatten();
+                let meta = store.get_meta(&session_name).await;
                 let (idle_ok, idle_secs) = match &meta {
-                    Some(m) => resume_briefing_idle_ok(m.last_active, chrono::Utc::now()),
-                    None => (true, i64::MAX),
+                    Ok(Some(m)) => resume_briefing_idle_ok(m.last_active, chrono::Utc::now()),
+                    Ok(None) => (true, i64::MAX),
+                    // How long it was idle is not known: no briefing in the
+                    // middle of a conversation.
+                    Err(_) => (false, 0),
                 };
                 let fire = idle_ok && {
                     let mut mgr = session_mgr.write().await;
@@ -2524,7 +2548,7 @@ async fn run_request(
                     // Attach does not touch `last_active`, so the meta read
                     // for the idle gate still holds the start of the
                     // absence.
-                    let briefing = crate::sessions::ResumeBriefing { away_since: meta.as_ref().map(|m| m.last_active) };
+                    let briefing = crate::sessions::ResumeBriefing { away_since: meta.ok().flatten().map(|m| m.last_active) };
                     Box::pin(briefing_turn(briefing, tx, ctx, config_tz, api_key, stop_rx)).await?;
                 } else {
                     info!(

@@ -67,6 +67,8 @@ pub enum FailureKind {
 enum Touch {
     Upsert { vector: Vec<f32>, new_document: bool },
     Remove,
+    /// The node stays, without its vector.
+    TakeOff,
 }
 
 /// What a reload fetched from disk, taken by `commit_reload`.
@@ -137,6 +139,25 @@ impl VectorIndex {
         }
     }
 
+    /// The write-through of `take_off`, on the index held: the node is still
+    /// there, so its collection's count stays.
+    fn apply_take_off(&mut self, collection: &str, id: &str) {
+        let key = (collection.to_string(), id.to_string());
+        if self.reloading {
+            self.touched.insert(key.clone(), Touch::TakeOff);
+        }
+        self.vecs.remove(&key);
+    }
+
+    /// A reload that could not read every collection ends as if it had not
+    /// begun: the index has what it had, and the write-throughs since, which
+    /// went into it as well. Kept as loaded, a failed read left a collection
+    /// without a vector until one of its documents came or went.
+    fn abandon_reload(&mut self) {
+        self.touched.clear();
+        self.reloading = false;
+    }
+
     /// Take what the reload fetched, with the write-throughs of its window
     /// on top: a vector embedded meanwhile stays searchable, a node forgotten
     /// meanwhile stays gone, and the counts move with them. A document
@@ -162,6 +183,9 @@ impl VectorIndex {
                             *c = c.saturating_sub(1);
                         }
                     }
+                    Touch::TakeOff => {
+                        vecs.remove(&key);
+                    }
                 }
             }
         }
@@ -181,20 +205,31 @@ async fn index() -> &'static RwLock<VectorIndex> {
 }
 
 /// Current document counts for the embedded collections.
-async fn live_counts(db: &WardsonDbClient) -> HashMap<String, u64> {
+async fn live_counts(db: &WardsonDbClient) -> anyhow::Result<HashMap<String, u64>> {
     let mut out = HashMap::new();
     for coll in EMBEDDED_COLLECTIONS {
-        if let Ok(n) = db.count(coll).await {
-            out.insert(coll.to_string(), n);
+        match db.count(coll).await {
+            Ok(n) => {
+                out.insert(coll.to_string(), n);
+            }
+            Err(e) if crate::db::error::is_not_found(&e) => {}
+            Err(e) => return Err(e.context(format!("counting {coll}"))),
         }
     }
-    out
+    Ok(out)
 }
 
 /// Load, or reload when the corpus changed underneath us. Cheap in the steady
-/// state: two server-side counts, no document transfer.
+/// state: two server-side counts, no document transfer. A read that fails
+/// changes nothing: what is loaded serves on, and the next call tries again.
 pub async fn ensure_current(db: &WardsonDbClient, provider: &dyn EmbeddingProvider) {
-    let counts = live_counts(db).await;
+    let counts = match live_counts(db).await {
+        Ok(counts) => counts,
+        Err(e) => {
+            tracing::warn!(target: "kg::embedding", "whether the vector index is current could not be told, and it stays as it is: {e:#}");
+            return;
+        }
+    };
     {
         let idx = index().await.read().await;
         if idx.loaded && idx.model == provider.model_id() && idx.counts == counts {
@@ -212,13 +247,15 @@ pub async fn ensure_current(db: &WardsonDbClient, provider: &dyn EmbeddingProvid
     let mut unembedded = 0usize;
 
     for coll in EMBEDDED_COLLECTIONS {
-        let docs = db
-            .fetch_recent_with_fields(coll, crate::db::MEMORY_FETCH_WINDOW, Some(&VECTOR_FIELDS))
-            .await
-            .unwrap_or_else(|e| {
-                tracing::warn!(target: "kg::embedding", "vector load of {coll} failed: {e}");
-                Vec::new()
-            });
+        let docs = match db.fetch_recent_with_fields(coll, crate::db::MEMORY_FETCH_WINDOW, Some(&VECTOR_FIELDS)).await {
+            Ok(docs) => docs,
+            Err(e) if crate::db::error::is_not_found(&e) => Vec::new(),
+            Err(e) => {
+                tracing::warn!(target: "kg::embedding", "vector load of {coll} failed, and the index stays as it is: {e}");
+                index().await.write().await.abandon_reload();
+                return;
+            }
+        };
         for doc in &docs {
             let Some(id) = doc.get("_id").and_then(|v| v.as_str()) else { continue };
             let Some(b64) = doc.get("embedding").and_then(|v| v.as_str()) else {
@@ -342,6 +379,12 @@ pub async fn failures() -> EmbeddingFailures {
     index().await.read().await.failures.clone()
 }
 
+/// Drop the vector of a node that is still there: its text moved on and no
+/// vector of the new one could be made.
+pub async fn take_off(collection: &str, id: &str) {
+    index().await.write().await.apply_take_off(collection, id);
+}
+
 /// Drop a vector whose node is gone (merge loser, deletion).
 pub async fn remove(collection: &str, id: &str) {
     index().await.write().await.apply_remove(collection, id);
@@ -413,6 +456,79 @@ mod tests {
         idx.apply_upsert("memory.semantic", "q", vec![0.1], "m", true);
         assert!(idx.touched.is_empty(), "nothing is recorded outside a reload");
         assert_eq!(idx.counts["memory.semantic"], 3);
+    }
+
+    /// A vector taken off during a reload is not brought back by what the
+    /// reload had read, and the node still counts. A reload that ends for a
+    /// failed read leaves the index as it was, with what was written since.
+    #[test]
+    fn a_vector_taken_off_stays_off_and_a_reload_that_failed_changes_nothing() {
+        let key = |id: &str| ("memory.semantic".to_string(), id.to_string());
+        let fetched = || Loaded {
+            vecs: [(key("a"), vec![1.0]), (key("b"), vec![1.0])].into_iter().collect(),
+            model: "m".into(),
+            counts: [("memory.semantic".to_string(), 2u64)].into_iter().collect(),
+        };
+        let mut idx = VectorIndex { loaded: true, model: "m".into(), ..Default::default() };
+        idx.commit_reload(fetched());
+        idx.begin_reload();
+        idx.apply_take_off("memory.semantic", "a");
+        idx.commit_reload(fetched());
+        assert_eq!(idx.vecs.keys().collect::<Vec<_>>(), [&key("b")]);
+        assert_eq!(idx.counts["memory.semantic"], 2);
+
+        idx.begin_reload();
+        idx.apply_upsert("memory.semantic", "z", vec![0.5], "m", true);
+        idx.abandon_reload();
+        assert!(idx.vecs.contains_key(&key("b")) && idx.vecs.contains_key(&key("z")));
+        assert_eq!(idx.counts["memory.semantic"], 3);
+        assert!(idx.loaded && !idx.reloading && idx.touched.is_empty());
+    }
+
+    /// A read that failed was kept as a loaded index without a vector, and
+    /// nothing read again until a count moved: similarity search was without
+    /// that collection until then.
+    #[tokio::test]
+    async fn a_load_that_failed_is_tried_again() {
+        use crate::embedding::{EMBEDDING_DIM, EmbeddingProvider, encode_vector};
+        struct OneVector;
+        #[async_trait::async_trait]
+        impl EmbeddingProvider for OneVector {
+            async fn embed_query(&self, _text: &str) -> Result<Vec<f32>, crate::embedding::EmbeddingError> {
+                Ok(vec![1.0; EMBEDDING_DIM])
+            }
+            async fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, crate::embedding::EmbeddingError> {
+                Ok(vec![vec![1.0; EMBEDDING_DIM]; texts.len()])
+            }
+            fn dimensions(&self) -> usize {
+                EMBEDDING_DIM
+            }
+            fn model_id(&self) -> &str {
+                "one-vector"
+            }
+        }
+        let _guard = INDEX_TEST_LOCK.lock().await;
+        *index().await.write().await = VectorIndex::default();
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        for (collection, id) in [("memory.semantic", "a"), ("memory.procedural", "p")] {
+            mem.put(collection, serde_json::json!({"_id": id, "embedding": encode_vector(&vec![1.0; EMBEDDING_DIM]), "embedding_model": "one-vector"}));
+        }
+        let vectors = async || index().await.read().await.vecs.len();
+        // Counted, and then not read; then not even counted.
+        mem.fail_calls("memory.procedural", 1, 1);
+        ensure_current(&db, &OneVector).await;
+        assert_eq!(vectors().await, 0);
+        mem.fail_calls("memory.semantic", 0, 1);
+        ensure_current(&db, &OneVector).await;
+        assert_eq!(vectors().await, 0);
+        ensure_current(&db, &OneVector).await;
+        assert_eq!(vectors().await, 2, "the next call reads it");
+        // And one that is loaded serves on while a reload fails.
+        mem.put("memory.semantic", serde_json::json!({"_id": "b"}));
+        mem.fail_calls("memory.semantic", 1, 1);
+        ensure_current(&db, &OneVector).await;
+        assert_eq!(vectors().await, 2);
+        *index().await.write().await = VectorIndex::default();
     }
 
     /// `knowledge_unlink_node` and the merge forget the vector of a node they

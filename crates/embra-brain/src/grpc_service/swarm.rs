@@ -734,7 +734,11 @@ impl Mover {
             Vec::new()
         });
         for name in sessions {
-            let Some(tag) = store.get_meta(&name).await.ok().flatten().and_then(|meta| meta.epoch).filter(|tag| tag.ended.is_none()) else { continue };
+            let meta = store.get_meta(&name).await.unwrap_or_else(|e| {
+                warn!("swarm: session '{name}' of the epoch that is put away could not be read, and is not closed: {e}");
+                None
+            });
+            let Some(tag) = meta.and_then(|meta| meta.epoch).filter(|tag| tag.ended.is_none()) else { continue };
             role = tag.role;
             came_from = tag.came_from.or(came_from);
             if let Err(why) = store.retag_epoch(&name, |tag| tag.ended = Some(how.as_str().to_string())).await {
@@ -1419,7 +1423,9 @@ impl Runner {
             return *term;
         }
         let store = self.mover.sessions.read().await.store();
-        let term = store.get_meta(&seat.session).await.ok().flatten().and_then(|meta| meta.epoch).and_then(|tag| tag.led);
+        // A read that failed is no answer to keep: the next look asks again.
+        let meta = store.get_meta(&seat.session).await.ok()?;
+        let term = meta.and_then(|meta| meta.epoch).and_then(|tag| tag.led);
         self.led = Some((seat.session.clone(), term));
         term
     }
@@ -1942,8 +1948,11 @@ impl Runner {
         }
         hub.roll_answered();
         let store = self.mover.sessions.read().await.store();
-        let held = store.get_meta(&seat.session).await.ok().flatten().and_then(|meta| meta.turn_count).unwrap_or(0);
-        if held == 0 {
+        let held = store.get_meta(&seat.session).await.map(|meta| meta.and_then(|meta| meta.turn_count).unwrap_or(0));
+        if let Err(why) = &held {
+            warn!("swarm: how many turns session '{}' has could not be read ({why})", seat.session);
+            self.mover.bus.notice(SystemMessageType::Warning, format!("The epoch did not go on in a new session: its session could not be read ({why}). /swarm roll now asks again."));
+        } else if matches!(held, Ok(0)) {
             self.mover.bus.notice(SystemMessageType::Info, texts::nothing_to_roll(&place.epoch, &seat.session));
         } else if let Err(why) = self.roll_over(place, seat, Rolled::Asked).await {
             warn!("swarm: the epoch does not go on in a new session as asked ({why})");

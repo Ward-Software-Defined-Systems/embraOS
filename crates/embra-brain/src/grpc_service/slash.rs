@@ -703,7 +703,7 @@ pub(super) async fn handle_slash_command(
                                 doc.get("sealed_at").and_then(|v| v.as_str()).unwrap_or("?"),
                                 doc.get("sha256").and_then(|v| v.as_str()).unwrap_or("?"),
                             ),
-                            Err(_) => String::new(),
+                            Err(e) => format!("Sealed identity graph — when it was sealed, and its hash, could not be read ({e})\n\n"),
                         };
                         format!("{header}{}", crate::brain::render_sealed_graph(&soul))
                     } else {
@@ -718,6 +718,7 @@ pub(super) async fn handle_slash_command(
         "/identity" => {
             let output = match db.read("memory.identity", "identity").await {
                 Ok(doc) => serde_json::to_string_pretty(&doc).unwrap_or_default(),
+                Err(e) if !crate::db::error::is_not_found(&e) => format!("The identity could not be read: {e}"),
                 Err(_) => {
                     // Graph mode (imported instances write no identity
                     // doc): identity lives in the sealed graph.
@@ -728,6 +729,7 @@ pub(super) async fn handle_slash_command(
                                 crate::brain::render_sealed_graph(&soul)
                             )
                         }
+                        Err(e) => format!("The identity could not be read: {e}"),
                         _ => "No identity document found.".to_string(),
                     }
                 }
@@ -748,12 +750,12 @@ pub(super) async fn handle_slash_command(
         }
         "/github-token" => {
             if args.is_empty() {
-                let has_token = tools::engineering::resolve_github_token(db).await.is_some();
-                if has_token {
-                    send_msg(tx, "GitHub token is configured. Use /github-token <token> to update it.".to_string()).await;
-                } else {
-                    send_msg(tx, "Usage: /github-token <your-github-token>\nSets GITHUB_TOKEN for GitHub API access (issues, PRs, clone).".to_string()).await;
-                }
+                let line = match tools::engineering::resolve_github_token(db).await {
+                    Ok(Some(_)) => "GitHub token is configured. Use /github-token <token> to update it.".to_string(),
+                    Ok(None) => "Usage: /github-token <your-github-token>\nSets GITHUB_TOKEN for GitHub API access (issues, PRs, clone).".to_string(),
+                    Err(why) => why,
+                };
+                send_msg(tx, line).await;
             } else {
                 let token = args.trim().to_string();
                 if !one_word(&token) {
@@ -784,7 +786,13 @@ pub(super) async fn handle_slash_command(
             let parts: Vec<&str> = args.split_whitespace().collect();
             match parts.as_slice() {
                 [] => {
-                    let tokens = tools::engineering::resolve_git_tokens(db).await;
+                    let tokens = match tools::engineering::resolve_git_tokens(db).await {
+                        Ok(tokens) => tokens,
+                        Err(why) => {
+                            send_msg(tx, why).await;
+                            return None;
+                        }
+                    };
                     if tokens.is_empty() {
                         send_msg(tx, "No per-host git tokens configured.\nUsage: /git-token <host> <token>   (e.g. /git-token gitlab.example.com glpat-...)\n       /git-token <host> remove\nFor github.com use /github-token.".to_string()).await;
                     } else {
@@ -1793,14 +1801,17 @@ pub(super) async fn handle_embeddings_command(
                     let (vectors, m) = crate::embedding::cache::stats(db, provider.as_ref()).await;
                     // The loaded provider's id, not the config field: they can only
                     // drift if config changes after load, and then the index is the truth.
-                    let cov = crate::embedding::backfill::survey(db, provider.model_id()).await;
+                    let survey = crate::embedding::backfill::survey(db, provider.model_id()).await;
+                    let nodes = match &survey {
+                        Ok(cov) => format!("{}/{} embedded", cov.embedded(), cov.total()),
+                        Err(why) => format!("unknown ({why})"),
+                    };
+                    let cov = survey.unwrap_or_default();
                     out.push_str(&format!(
-                        "  loaded:   yes ({} dims)\n  index:    {} vectors in memory{}\n  nodes:    {}/{} embedded",
+                        "  loaded:   yes ({} dims)\n  index:    {} vectors in memory{}\n  nodes:    {nodes}",
                         crate::embedding::EMBEDDING_DIM,
                         vectors,
                         if m.is_empty() { String::new() } else { format!(" [{m}]") },
-                        cov.embedded(),
-                        cov.total(),
                     ));
                     let per: Vec<String> = cov
                         .per_collection
@@ -1865,7 +1876,13 @@ pub(super) async fn handle_embeddings_command(
                 return;
             };
             let model = provider.model_id().to_string();
-            let cov = crate::embedding::backfill::survey(db, &model).await;
+            let cov = match crate::embedding::backfill::survey(db, &model).await {
+                Ok(cov) => cov,
+                Err(why) => {
+                    send(format!("The backfill did not start: {why}"), SystemMessageType::Error).await;
+                    return;
+                }
+            };
             let total = cov.total();
             let needed = if force { total } else { cov.needed() };
             if needed == 0 {

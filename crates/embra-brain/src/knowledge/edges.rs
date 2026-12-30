@@ -96,6 +96,17 @@ async fn derive_edges_inner(
     let mut session_candidates: Vec<Candidate> = Vec::new();
     let mut temporal_candidates: Vec<Candidate> = Vec::new();
     let mut tag_candidates: Vec<Candidate> = Vec::new();
+    // A read that failed leaves its links out, and nothing derives them
+    // later: it is said, once for all of them.
+    let mut unread: Vec<String> = Vec::new();
+    let mut read = |found: Result<Vec<serde_json::Value>>, what: &str, collection: &str| match found {
+        Ok(docs) => docs,
+        Err(e) if crate::db::error::is_not_found(&e) => Vec::new(),
+        Err(e) => {
+            unread.push(format!("{what} in {collection}: {e}"));
+            Vec::new()
+        }
+    };
 
     for collection in &MEMORY_COLLECTIONS {
         // same-session: memory.entries uses "session", others use "source_session"
@@ -105,9 +116,8 @@ async fn derive_edges_inner(
             "sort": [{ "created_at": "desc" }],
             "limit": candidate_limit,
         });
-        if let Ok(docs) = db.query(collection, &session_filter).await {
-            session_candidates.extend(docs.into_iter().filter_map(|d| doc_to_candidate(&d, collection)));
-        }
+        let docs = read(db.query(collection, &session_filter).await, "the session's", collection);
+        session_candidates.extend(docs.into_iter().filter_map(|d| doc_to_candidate(&d, collection)));
 
         // temporal: +/- window
         if let Some(ts) = new_ts {
@@ -118,9 +128,8 @@ async fn derive_edges_inner(
                 "sort": [{ "created_at": "desc" }],
                 "limit": candidate_limit,
             });
-            if let Ok(docs) = db.query(collection, &temporal_filter).await {
-                temporal_candidates.extend(docs.into_iter().filter_map(|d| doc_to_candidate(&d, collection)));
-            }
+            let docs = read(db.query(collection, &temporal_filter).await, "those of the time", collection);
+            temporal_candidates.extend(docs.into_iter().filter_map(|d| doc_to_candidate(&d, collection)));
         }
 
         // tag-overlap: for each tag on the new doc
@@ -131,10 +140,12 @@ async fn derive_edges_inner(
                 "sort": [{ "created_at": "desc" }],
                 "limit": candidate_limit,
             });
-            if let Ok(docs) = db.query(collection, &tag_filter).await {
-                tag_candidates.extend(docs.into_iter().filter_map(|d| doc_to_candidate(&d, collection)));
-            }
+            let docs = read(db.query(collection, &tag_filter).await, "those of a tag", collection);
+            tag_candidates.extend(docs.into_iter().filter_map(|d| doc_to_candidate(&d, collection)));
         }
+    }
+    if !unread.is_empty() {
+        warn!("links of {new_doc_collection}:{new_doc_id} are missing, since what it could be linked to was not read: {}", unread.join("; "));
     }
 
     // Compute edges per type (each type gets independent dedup).

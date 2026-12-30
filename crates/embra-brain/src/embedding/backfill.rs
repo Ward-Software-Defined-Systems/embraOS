@@ -57,17 +57,18 @@ impl Coverage {
 
 /// Truthful coverage, read from disk. Reports what IS embedded; callers that
 /// want to re-embed everything (`--force`) decide that themselves.
-pub async fn survey(db: &WardsonDbClient, model: &str) -> Coverage {
+pub async fn survey(db: &WardsonDbClient, model: &str) -> Result<Coverage, String> {
     let mut cov = Coverage::default();
     for coll in EMBEDDED_COLLECTIONS {
-        let docs = db
-            .fetch_recent_with_fields(coll, crate::db::MEMORY_FETCH_WINDOW, Some(&SURVEY_FIELDS))
-            .await
-            .unwrap_or_default();
+        let docs = match db.fetch_recent_with_fields(coll, crate::db::MEMORY_FETCH_WINDOW, Some(&SURVEY_FIELDS)).await {
+            Ok(docs) => docs,
+            Err(e) if crate::db::error::is_not_found(&e) => Vec::new(),
+            Err(e) => return Err(format!("reading {coll} failed: {e}")),
+        };
         let embedded = docs.iter().filter(|d| is_current(d, model)).count();
         cov.per_collection.push((coll, embedded, docs.len()));
     }
-    cov
+    Ok(cov)
 }
 
 /// A document is current when it carries a vector produced by THIS model.

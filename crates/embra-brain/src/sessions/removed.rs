@@ -300,6 +300,25 @@ mod tests {
         assert_eq!(left(&mem), ["delete", "delete", "question", "question"], "its own stay");
     }
 
+    /// A session carries the provider it was made under, and one without
+    /// counts as Anthropic's: under another provider it could never be
+    /// attached again. None is made while the configuration cannot be read.
+    #[tokio::test]
+    async fn no_session_is_made_for_a_provider_that_could_not_be_read() {
+        let (_server, mem, db) = MemDb::start().await;
+        let mut config = serde_json::to_value(crate::config::tests_support::minimal_cfg()).unwrap();
+        config["_id"] = json!("config");
+        config["api_provider"] = json!("gemini");
+        mem.put("config.system", config);
+        let store = SessionManager::new(db.clone()).store();
+        mem.fail("config.system", true);
+        let why = store.create("new").await.unwrap_err().to_string();
+        assert!(why.contains("the configuration could not be read"), "{why}");
+        assert!(mem.docs("sessions.new.meta").is_empty() && mem.docs("sessions.new.history").is_empty());
+        mem.fail("config.system", false);
+        assert_eq!(store.create("new").await.unwrap().provider.as_deref(), Some("gemini"));
+    }
+
     /// A release up to v0.39.0 gave a removed session's name out again with
     /// its calls on record. The new session keeps its own, the other's go,
     /// and its record says so from then on: it is told apart once. One whose

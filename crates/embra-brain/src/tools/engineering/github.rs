@@ -78,8 +78,9 @@ fn labels_and_assignees(item: &serde_json::Value) -> (Vec<&str>, Vec<&str>) {
 /// Fetch GitHub issues via API.
 pub async fn gh_issues(db: &WardsonDbClient, repo: &str) -> String {
     let token = match resolve_github_token(db).await {
-        Some(t) => t,
-        None => return "GITHUB_TOKEN not set. Use /github-token <token> or set GITHUB_TOKEN env var.".into(),
+        Ok(Some(t)) => t,
+        Ok(None) => return "GITHUB_TOKEN not set. Use /github-token <token> or set GITHUB_TOKEN env var.".into(),
+        Err(why) => return why,
     };
 
     let (issues, more) = match github_get_page(&token, &list_url(repo, "issues"), "issues").await {
@@ -131,21 +132,23 @@ fn issue_list_text(repo: &str, page: &[serde_json::Value], more: bool) -> String
 /// both behind `/repos/<repo>/issues/<number>/comments` — the `/pulls/.../comments`
 /// endpoint returns review comments on the diff, not the conversation tab.
 ///
-/// Returns a list of `{ id, author, created_at, body }` objects. Silently
-/// returns an empty Vec on HTTP error so a missing/gated comment thread does
-/// not fail the parent view call — the absence is obvious in the rendered
-/// response.
-async fn fetch_issue_thread_comments(token: &str, repo: &str, number: u32) -> Vec<serde_json::Value> {
+/// Returns a list of `{ id, author, created_at, body }` objects. A thread
+/// that cannot be read does not fail the parent view, and is a sentence in
+/// the list's place: an empty list would say that nobody has commented.
+async fn fetch_issue_thread_comments(token: &str, repo: &str, number: u32) -> serde_json::Value {
     let url = format!(
         "https://api.github.com/repos/{}/issues/{}/comments?per_page=100",
         repo, number
     );
-    let resp = github_request(reqwest::Method::GET, token, &url).send().await;
-    // Best-effort enrichment: the issue itself was read; a thread that
-    // cannot be fetched or decoded is shown as no comments.
-    let raw: Vec<serde_json::Value> = match resp {
-        Ok(r) if r.status().is_success() => r.json().await.unwrap_or_default(),
-        _ => Vec::new(),
+    thread_comments(github_get(token, &url, "comments").await)
+}
+
+/// The thread as a view shows it, from the server's answer.
+fn thread_comments(answer: Result<serde_json::Value, String>) -> serde_json::Value {
+    let raw = match answer {
+        Ok(serde_json::Value::Array(raw)) => raw,
+        Ok(_) => return serde_json::json!("(could not be read: the server's answer is no list)"),
+        Err(why) => return serde_json::json!(format!("(could not be read: {why})")),
     };
     raw.into_iter()
         .map(|c| {
@@ -162,8 +165,9 @@ async fn fetch_issue_thread_comments(token: &str, repo: &str, number: u32) -> Ve
 /// View a single GitHub issue with its comment thread.
 pub async fn gh_issue_view(db: &WardsonDbClient, repo: &str, number: u32) -> String {
     let token = match resolve_github_token(db).await {
-        Some(t) => t,
-        None => return "GITHUB_TOKEN not set. Use /github-token <token> or set GITHUB_TOKEN env var.".into(),
+        Ok(Some(t)) => t,
+        Ok(None) => return "GITHUB_TOKEN not set. Use /github-token <token> or set GITHUB_TOKEN env var.".into(),
+        Err(why) => return why,
     };
 
     let repo = repo.trim();
@@ -206,8 +210,9 @@ pub async fn gh_issue_view(db: &WardsonDbClient, repo: &str, number: u32) -> Str
 /// Fetch GitHub PRs via API.
 pub async fn gh_prs(db: &WardsonDbClient, repo: &str) -> String {
     let token = match resolve_github_token(db).await {
-        Some(t) => t,
-        None => return "GITHUB_TOKEN not set. Use /github-token <token> or set GITHUB_TOKEN env var.".into(),
+        Ok(Some(t)) => t,
+        Ok(None) => return "GITHUB_TOKEN not set. Use /github-token <token> or set GITHUB_TOKEN env var.".into(),
+        Err(why) => return why,
     };
 
     let (prs, more) = match github_get_page(&token, &list_url(repo, "pulls"), "PRs").await {
@@ -238,8 +243,9 @@ pub async fn gh_prs(db: &WardsonDbClient, repo: &str) -> String {
 /// View a single GitHub pull request with its conversation-thread comments.
 pub async fn gh_pr_view(db: &WardsonDbClient, repo: &str, number: u32) -> String {
     let token = match resolve_github_token(db).await {
-        Some(t) => t,
-        None => return "GITHUB_TOKEN not set. Use /github-token <token> or set GITHUB_TOKEN env var.".into(),
+        Ok(Some(t)) => t,
+        Ok(None) => return "GITHUB_TOKEN not set. Use /github-token <token> or set GITHUB_TOKEN env var.".into(),
+        Err(why) => return why,
     };
 
     let repo = repo.trim();
@@ -278,8 +284,9 @@ pub async fn gh_pr_view(db: &WardsonDbClient, repo: &str, number: u32) -> String
 /// Create a GitHub issue. A body not given is sent empty, as before.
 pub async fn gh_issue_create(db: &WardsonDbClient, repo: &str, title: &str, body: Option<&str>) -> String {
     let token = match resolve_github_token(db).await {
-        Some(t) => t,
-        None => return "GITHUB_TOKEN not set. Use /github-token <token> or set GITHUB_TOKEN env var.".into(),
+        Ok(Some(t)) => t,
+        Ok(None) => return "GITHUB_TOKEN not set. Use /github-token <token> or set GITHUB_TOKEN env var.".into(),
+        Err(why) => return why,
     };
 
     let repo = repo.trim();
@@ -360,8 +367,9 @@ async fn post_github_comment(
 /// Post a comment on a GitHub issue.
 pub async fn gh_issue_comment(db: &WardsonDbClient, repo: &str, number: u32, body: &str) -> String {
     let token = match resolve_github_token(db).await {
-        Some(t) => t,
-        None => return "GITHUB_TOKEN not set. Use /github-token <token> or set GITHUB_TOKEN env var.".into(),
+        Ok(Some(t)) => t,
+        Ok(None) => return "GITHUB_TOKEN not set. Use /github-token <token> or set GITHUB_TOKEN env var.".into(),
+        Err(why) => return why,
     };
     let (repo, body) = (repo.trim(), body.trim());
     match post_github_comment(&token, repo, number, body).await {
@@ -375,8 +383,9 @@ pub async fn gh_issue_comment(db: &WardsonDbClient, repo: &str, number: u32, bod
 /// issue comments. Separate tool for semantic clarity in the catalog.
 pub async fn gh_pr_comment(db: &WardsonDbClient, repo: &str, number: u32, body: &str) -> String {
     let token = match resolve_github_token(db).await {
-        Some(t) => t,
-        None => return "GITHUB_TOKEN not set. Use /github-token <token> or set GITHUB_TOKEN env var.".into(),
+        Ok(Some(t)) => t,
+        Ok(None) => return "GITHUB_TOKEN not set. Use /github-token <token> or set GITHUB_TOKEN env var.".into(),
+        Err(why) => return why,
     };
     let (repo, body) = (repo.trim(), body.trim());
     match post_github_comment(&token, repo, number, body).await {
@@ -418,8 +427,9 @@ struct StateChange {
 async fn patch_issue_or_pr_state(db: &WardsonDbClient, repo: &str, number: u32, change: StateChange) -> String {
     let StateChange { kind, new_state, tool_name, artifact_label, verb } = change;
     let token = match resolve_github_token(db).await {
-        Some(t) => t,
-        None => return "GITHUB_TOKEN not set. Use /github-token <token> or set GITHUB_TOKEN env var.".into(),
+        Ok(Some(t)) => t,
+        Ok(None) => return "GITHUB_TOKEN not set. Use /github-token <token> or set GITHUB_TOKEN env var.".into(),
+        Err(why) => return why,
     };
 
     let repo = repo.trim();
@@ -456,8 +466,9 @@ async fn patch_issue_or_pr_state(db: &WardsonDbClient, repo: &str, number: u32, 
 /// Create a GitHub pull request.
 pub async fn gh_pr_create(db: &WardsonDbClient, repo: &str, title: &str, head: &str, base: &str) -> String {
     let token = match resolve_github_token(db).await {
-        Some(t) => t,
-        None => return "GITHUB_TOKEN not set. Use /github-token <token> or set GITHUB_TOKEN env var.".into(),
+        Ok(Some(t)) => t,
+        Ok(None) => return "GITHUB_TOKEN not set. Use /github-token <token> or set GITHUB_TOKEN env var.".into(),
+        Err(why) => return why,
     };
 
     let repo = repo.trim();
@@ -501,8 +512,9 @@ pub async fn gh_pr_create(db: &WardsonDbClient, repo: &str, title: &str, head: &
 /// `method` is merge / squash / rebase, checked here as it always was.
 pub async fn gh_pr_merge(db: &WardsonDbClient, repo: &str, number: u32, method: &str) -> String {
     let token = match resolve_github_token(db).await {
-        Some(t) => t,
-        None => return "GITHUB_TOKEN not set. Use /github-token <token> or set GITHUB_TOKEN env var.".into(),
+        Ok(Some(t)) => t,
+        Ok(None) => return "GITHUB_TOKEN not set. Use /github-token <token> or set GITHUB_TOKEN env var.".into(),
+        Err(why) => return why,
     };
 
     let repo = repo.trim();
@@ -647,8 +659,9 @@ fn project_numbered(projects: &[serde_json::Value], number: u64) -> Option<&serd
 /// List GitHub projects for a user or org (classic REST API).
 pub async fn gh_project_list(db: &WardsonDbClient, owner: &str) -> String {
     let token = match resolve_github_token(db).await {
-        Some(t) => t,
-        None => return "GITHUB_TOKEN not set. Use /github-token <token> or set GITHUB_TOKEN env var.".into(),
+        Ok(Some(t)) => t,
+        Ok(None) => return "GITHUB_TOKEN not set. Use /github-token <token> or set GITHUB_TOKEN env var.".into(),
+        Err(why) => return why,
     };
 
     let owner = owner.trim();
@@ -668,8 +681,9 @@ pub async fn gh_project_list(db: &WardsonDbClient, owner: &str) -> String {
 /// View a specific GitHub classic project.
 pub async fn gh_project_view(db: &WardsonDbClient, owner: &str, number: u32) -> String {
     let token = match resolve_github_token(db).await {
-        Some(t) => t,
-        None => return "GITHUB_TOKEN not set. Use /github-token <token> or set GITHUB_TOKEN env var.".into(),
+        Ok(Some(t)) => t,
+        Ok(None) => return "GITHUB_TOKEN not set. Use /github-token <token> or set GITHUB_TOKEN env var.".into(),
+        Err(why) => return why,
     };
 
     let owner = owner.trim();
@@ -957,6 +971,19 @@ impl GhProjectViewArgs {
 #[cfg(test)]
 mod native_args_tests {
     use super::*;
+
+    /// A thread that could not be read is a sentence where the comments
+    /// stand, and an empty list is a thread without any.
+    #[test]
+    fn a_comment_thread_that_could_not_be_read_is_no_empty_one() {
+        let read = super::thread_comments(Ok(serde_json::json!([{"id": 7, "user": {"login": "keeper"}, "created_at": "2026-12-01T00:00:00Z", "body": "Not yet."}])));
+        assert_eq!(read, serde_json::json!([{"id": 7, "author": "keeper", "created_at": "2026-12-01T00:00:00Z", "body": "Not yet."}]));
+        assert_eq!(super::thread_comments(Ok(serde_json::json!([]))), serde_json::json!([]));
+        for unread in [Err("GitHub API error 503".to_string()), Ok(serde_json::Value::Null)] {
+            let shown = super::thread_comments(unread);
+            assert!(shown.as_str().is_some_and(|said| said.contains("could not be read")), "{shown}");
+        }
+    }
 
     #[test]
     fn gh_issue_view_args_require_repo_and_number() {

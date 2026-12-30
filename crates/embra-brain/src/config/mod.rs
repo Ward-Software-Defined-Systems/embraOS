@@ -967,6 +967,18 @@ pub async fn load_config(db: &WardsonDbClient) -> Result<SystemConfig> {
     }
 }
 
+/// The stored configuration, or none on a machine that was never set up. A
+/// read that fails is an error, and so is a document this build does not
+/// read: what goes on without it knows none of the operator's stored
+/// secrets, and would let them through, and none of the private hosts.
+pub async fn config_if_set_up(db: &WardsonDbClient) -> Result<Option<SystemConfig>> {
+    match stored_config(db).await? {
+        Stored::Config(config) => Ok(Some(*config)),
+        Stored::Absent => Ok(None),
+        Stored::Unread(why) => Err(anyhow::anyhow!(why)),
+    }
+}
+
 /// What a loaded configuration says of the build it runs under.
 fn refresh_build_facts(config: &mut SystemConfig) {
     // Always resolve timezone abbreviations (PDT → America/Los_Angeles) so chrono-tz can parse

@@ -244,6 +244,37 @@ mod write_link_tests {
         requests.iter().filter(|r| r.method.as_str() == "POST" && r.url.path() == "/memory.edges/docs").count()
     }
 
+    /// A look that failed is no absence: the link was written beside the one
+    /// that was there. An edge and a node that could not be read are said to
+    /// be unread and never "not found".
+    #[tokio::test]
+    async fn what_could_not_be_read_is_not_taken_for_missing() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        for id in ["a", "b"] {
+            mem.put("memory.semantic", json!({"_id": id, "content": id}));
+        }
+        mem.put("memory.edges", json!({"_id": "e1", "source_collection": "memory.semantic", "source_id": "a", "target_collection": "memory.semantic", "target_id": "b", "edge_type": "related_to", "weight": 0.5}));
+        let (a, b) = (("memory.semantic", "a"), ("memory.semantic", "b"));
+        mem.fail_calls("memory.edges", 0, 1);
+        let refused = write_link(&db, a, &EdgeType::RelatedTo, b, 0.5).await.unwrap_err();
+        assert!(refused.contains("could not check whether the edge is there already") && refused.contains("No edge was written"), "{refused}");
+        assert_eq!(mem.docs("memory.edges").len(), 1);
+        assert!(write_link(&db, a, &EdgeType::RelatedTo, b, 0.5).await.unwrap_err().contains("already exists"));
+
+        mem.fail_calls("memory.edges", 0, 1);
+        let out = super::knowledge_unlink_edge("e1", &db).await;
+        assert!(out.contains("could not read the edge e1") && !out.contains("not found"), "{out}");
+        assert_eq!(mem.docs("memory.edges").len(), 1);
+        assert!(super::knowledge_unlink_edge("e2", &db).await.contains("Edge e2 not found"));
+
+        let config = crate::config::tests_support::minimal_cfg();
+        let ask = |id: &str| super::TraverseAsk { start_collection: "memory.semantic".into(), start_id: id.into(), depth: Some(1), edge_types: None, min_weight: None };
+        mem.fail_calls("memory.semantic", 0, 1);
+        let out = super::knowledge_traverse(ask("a"), &db, &config).await;
+        assert!(out.contains("could not read the node memory.semantic:a") && !out.contains("not found"), "{out}");
+        assert!(super::knowledge_traverse(ask("c"), &db, &config).await.contains("Node memory.semantic:c not found"));
+    }
+
     /// The checks of `knowledge_link` hold for the brain's own links too: an
     /// end that is not there and an edge that exists already write nothing.
     #[tokio::test]
@@ -442,13 +473,17 @@ pub(crate) async fn write_link(
         },
         "limit": 1,
     });
-    if let Ok(existing) = db.query("memory.edges", &dup_filter).await
-        && !existing.is_empty()
-    {
-        return Err(format!(
-            "Error: Edge already exists from {}:{} to {}:{} with type {}",
-            src_coll, src_id, tgt_coll, tgt_id, edge_type.as_str()
-        ));
+    match db.query("memory.edges", &dup_filter).await {
+        Ok(existing) if existing.is_empty() => {}
+        Ok(_) => {
+            return Err(format!(
+                "Error: Edge already exists from {}:{} to {}:{} with type {}",
+                src_coll, src_id, tgt_coll, tgt_id, edge_type.as_str()
+            ));
+        }
+        // No edge was ever written.
+        Err(e) if crate::db::error::is_not_found(&e) => {}
+        Err(e) => return Err(format!("Error: could not check whether the edge is there already: {e}. No edge was written.")),
     }
     if declares {
         let reverse = json!({
@@ -589,7 +624,8 @@ pub async fn knowledge_unlink_edge(params: &str, db: &WardsonDbClient) -> String
         let edge_id = trimmed;
         let edge_doc = match db.read("memory.edges", edge_id).await {
             Ok(doc) => doc,
-            Err(_) => return format!("Error: Edge {} not found", edge_id),
+            Err(e) if crate::db::error::is_not_found(&e) => return format!("Error: Edge {} not found", edge_id),
+            Err(e) => return format!("Error: could not read the edge {edge_id}: {e}"),
         };
         let src_coll = edge_doc.get("source_collection").and_then(|v| v.as_str()).unwrap_or("?");
         let src_id = edge_doc.get("source_id").and_then(|v| v.as_str()).unwrap_or("?");
@@ -1380,9 +1416,14 @@ pub async fn knowledge_update(params: &str, db: &WardsonDbClient, config: &Syste
     if changed_fields
         .iter()
         .any(|f| matches!(f.as_str(), "content" | "title" | "description" | "preconditions" | "steps"))
-        && let Ok(updated) = db.read(coll, id).await
     {
-        crate::embedding::write::embed_node(db, config, coll, id, &updated, false).await;
+        match db.read(coll, id).await {
+            Ok(updated) => {
+                crate::embedding::write::embed_node(db, config, coll, id, &updated, false).await;
+            }
+            // Its new text could not be read back: the vector is of the old one.
+            Err(_) => crate::embedding::write::take_off(db, coll, id).await,
+        }
     }
 
     let preview_src = existing
@@ -1427,8 +1468,12 @@ pub async fn knowledge_traverse(ask: TraverseAsk, db: &WardsonDbClient, config: 
     let TraverseAsk { start_collection: start_coll, start_id, depth, edge_types, min_weight } = ask;
 
     // Validate start node exists — distinguishes "not found" from "no edges"
-    if db.read(&start_coll, &start_id).await.is_err() {
-        return format!("Error: Node {}:{} not found", start_coll, start_id);
+    if let Err(e) = db.read(&start_coll, &start_id).await {
+        return if crate::db::error::is_not_found(&e) {
+            format!("Error: Node {}:{} not found", start_coll, start_id)
+        } else {
+            format!("Error: could not read the node {start_coll}:{start_id}: {e}")
+        };
     }
 
     let depth = depth.unwrap_or(config.kg_max_traversal_depth);
@@ -1696,15 +1741,20 @@ fn query_result_line(index: usize, r: &super::types::RankedNode, superseded_note
 /// projection) so density's denominator covers every node kind whose edges
 /// sit in the numerator, and the edge section carries a provenance split
 /// via a `metadata.origin` group (KG review 2026-07-26, A2 + A4).
+///
+/// A figure that could not be read is `unknown` and says why, never a zero:
+/// the model takes a zero at its word.
 pub async fn knowledge_graph_stats(db: &WardsonDbClient) -> String {
     let mut out = String::from("Knowledge Graph Statistics:\n\n");
 
     // Semantic count + category distribution
-    let sem_total = db.count("memory.semantic").await.unwrap_or(0);
-    out.push_str(&format!("memory.semantic: {} nodes\n", sem_total));
-    let cat_counts = group_counts(
-        &db.aggregate("memory.semantic", &group_by_pipeline("category")).await.unwrap_or_default(),
-    );
+    let sem_total = figure(db.count("memory.semantic").await);
+    out.push_str(&format!("memory.semantic: {} nodes\n", shown(&sem_total)));
+    let cat_counts = groups(db, "memory.semantic", "category").await;
+    if let Err(why) = &cat_counts {
+        out.push_str(&format!("  Categories: unknown ({why})\n"));
+    }
+    let cat_counts = cat_counts.unwrap_or_default();
     if !cat_counts.is_empty() {
         let cats: Vec<String> = ["fact", "preference", "decision", "observation", "pattern"]
             .iter()
@@ -1712,29 +1762,23 @@ pub async fn knowledge_graph_stats(db: &WardsonDbClient) -> String {
             .collect();
         out.push_str(&format!("  Categories: {}\n", cats.join(", ")));
     }
-    out.push_str(&edited_nodes_line(db, "memory.semantic", sem_total).await);
+    out.push_str(&edited_nodes_line(db, "memory.semantic", &sem_total).await);
     // Seeded-node counts render only when a pack is loaded — legacy output
     // stays byte-stable.
-    let sem_seeded = db
-        .count_filtered("memory.semantic", &seeded_nodes_filter())
-        .await
-        .unwrap_or(0);
-    if sem_seeded > 0 {
-        out.push_str(&format!("  Seeded (knowledge_seed): {}\n", sem_seeded));
+    let sem_seeded = figure(db.count_filtered("memory.semantic", &seeded_nodes_filter()).await);
+    if sem_seeded != Ok(0) {
+        out.push_str(&format!("  Seeded (knowledge_seed): {}\n", shown(&sem_seeded)));
         out.push_str(&edited_seed_nodes_line(db, "memory.semantic").await);
     }
     out.push('\n');
 
     // Procedural count
-    let proc_total = db.count("memory.procedural").await.unwrap_or(0);
-    out.push_str(&format!("memory.procedural: {} nodes\n", proc_total));
-    out.push_str(&edited_nodes_line(db, "memory.procedural", proc_total).await);
-    let proc_seeded = db
-        .count_filtered("memory.procedural", &seeded_nodes_filter())
-        .await
-        .unwrap_or(0);
-    if proc_seeded > 0 {
-        out.push_str(&format!("  Seeded (knowledge_seed): {}\n", proc_seeded));
+    let proc_total = figure(db.count("memory.procedural").await);
+    out.push_str(&format!("memory.procedural: {} nodes\n", shown(&proc_total)));
+    out.push_str(&edited_nodes_line(db, "memory.procedural", &proc_total).await);
+    let proc_seeded = figure(db.count_filtered("memory.procedural", &seeded_nodes_filter()).await);
+    if proc_seeded != Ok(0) {
+        out.push_str(&format!("  Seeded (knowledge_seed): {}\n", shown(&proc_seeded)));
         out.push_str(&edited_seed_nodes_line(db, "memory.procedural").await);
     }
     out.push('\n');
@@ -1743,52 +1787,53 @@ pub async fn knowledge_graph_stats(db: &WardsonDbClient) -> String {
     // the density denominator covers every node kind whose edges are in the
     // numerator; zero on legacy flat-soul instances (collection exists,
     // projection doesn't run).
-    let ident_total = db
-        .count(crate::identity_graph::IDENTITY_COLLECTION)
-        .await
-        .unwrap_or(0);
-    out.push_str(&format!("identity.graph: {} nodes\n\n", ident_total));
+    let ident_total = figure(db.count(crate::identity_graph::IDENTITY_COLLECTION).await);
+    out.push_str(&format!("identity.graph: {} nodes\n\n", shown(&ident_total)));
 
     // Edge count + type distribution
-    let edge_total = db.count("memory.edges").await.unwrap_or(0);
-    out.push_str(&format!("memory.edges: {} edges\n", edge_total));
-    let etype_counts = group_counts(
-        &db.aggregate("memory.edges", &group_by_pipeline("edge_type")).await.unwrap_or_default(),
-    );
-    if !etype_counts.is_empty() {
+    let edge_total = figure(db.count("memory.edges").await);
+    out.push_str(&format!("memory.edges: {} edges\n", shown(&edge_total)));
+    let etype_counts = groups(db, "memory.edges", "edge_type").await;
+    if let Err(why) = &etype_counts {
+        out.push_str(&format!("  Types: unknown ({why})\n"));
+    }
+    if let Ok(etype_counts) = &etype_counts
+        && !etype_counts.is_empty()
+    {
         let mut pairs: Vec<(String, u64)> =
             etype_counts.iter().map(|(t, c)| (t.clone(), *c)).collect();
         pairs.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         let summary: Vec<String> = pairs.iter().map(|(t, c)| format!("{}={}", t, c)).collect();
         out.push_str(&format!("  Types: {}\n", summary.join(", ")));
     }
-    let origin_counts = group_counts(
-        &db.aggregate("memory.edges", &group_by_pipeline("metadata.origin"))
-            .await
-            .unwrap_or_default(),
-    );
-    out.push_str(&provenance_summary(&etype_counts, &origin_counts, edge_total));
+    // Who wrote the edges is arithmetic over all three: without one of them
+    // the difference would count as the intelligence's own.
+    match (&etype_counts, groups(db, "memory.edges", "metadata.origin").await, &edge_total) {
+        (Ok(etypes), Ok(origins), Ok(total)) => out.push_str(&provenance_summary(etypes, &origins, *total)),
+        (_, Err(why), _) => out.push_str(&format!("  Origins: unknown ({why})\n")),
+        _ => {}
+    }
     out.push('\n');
 
     // Entry promotion stats — promoted counted server-side via the filter
     // form of the is-promoted predicate (live non-null promoted_to pointer).
-    let entries_total = db.count("memory.entries").await.unwrap_or(0);
-    let promoted = db
-        .count_filtered("memory.entries", &promoted_entries_filter())
-        .await
-        .unwrap_or(0);
-    out.push_str(&format!(
-        "memory.entries: {} total, {} promoted, {} unpromoted\n\n",
-        entries_total,
-        promoted,
-        entries_total.saturating_sub(promoted)
-    ));
+    let entries_total = figure(db.count("memory.entries").await);
+    let promoted = figure(db.count_filtered("memory.entries", &promoted_entries_filter()).await);
+    let unpromoted = match (&entries_total, &promoted) {
+        (Ok(total), Ok(promoted)) => total.saturating_sub(*promoted).to_string(),
+        _ => "unknown".to_string(),
+    };
+    out.push_str(&format!("memory.entries: {} total, {} promoted, {} unpromoted\n\n", shown(&entries_total), shown(&promoted), unpromoted));
 
     // Graph density
-    let node_total = sem_total + proc_total + ident_total + entries_total;
-    if node_total > 0 {
-        let density = edge_total as f64 / node_total as f64;
-        out.push_str(&format!("Graph density: {:.1} edges/node\n", density));
+    match (&sem_total, &proc_total, &ident_total, &entries_total, &edge_total) {
+        (Ok(semantic), Ok(procedural), Ok(identity), Ok(entries), Ok(edges)) => {
+            let nodes = semantic + procedural + identity + entries;
+            if nodes > 0 {
+                out.push_str(&format!("Graph density: {:.1} edges/node\n", *edges as f64 / nodes as f64));
+            }
+        }
+        _ => out.push_str("Graph density: unknown (a count above could not be read)\n"),
     }
 
     // Orphan edges (an endpoint that no longer exists), so nobody has to
@@ -1803,6 +1848,28 @@ pub async fn knowledge_graph_stats(db: &WardsonDbClient) -> String {
     out.push_str(&pointerless_line(&find_pointerless_nodes(db).await));
 
     out
+}
+
+/// A count of the report: zero for a collection that is not there, and
+/// words for one that could not be read.
+fn figure(read: anyhow::Result<u64>) -> Result<u64, String> {
+    match read {
+        Err(e) if crate::db::error::is_not_found(&e) => Ok(0),
+        read => read.map_err(|e| format!("it could not be read: {e}")),
+    }
+}
+
+fn shown(figure: &Result<u64, String>) -> String {
+    figure.as_ref().map_or_else(|why| format!("unknown ({why})"), u64::to_string)
+}
+
+/// How many documents of `collection` have each value of `field`.
+async fn groups(db: &WardsonDbClient, collection: &str, field: &str) -> Result<std::collections::HashMap<String, u64>, String> {
+    match db.aggregate(collection, &group_by_pipeline(field)).await {
+        Ok(rows) => Ok(group_counts(&rows)),
+        Err(e) if crate::db::error::is_not_found(&e) => Ok(Default::default()),
+        Err(e) => Err(format!("it could not be read: {e}")),
+    }
 }
 
 /// Orphan edges the stats report counts one by one. Past it the line says
@@ -1864,10 +1931,10 @@ fn seeded_nodes_filter() -> serde_json::Value {
 /// changed pack will never revise. One windowed read; the line says when
 /// the window filled, so a count under it is never taken as exact.
 async fn edited_seed_nodes_line(db: &WardsonDbClient, collection: &str) -> String {
-    let docs = db
-        .query(collection, &super::seed::edited_seed_nodes_query_body())
-        .await
-        .unwrap_or_default();
+    let docs = match db.query(collection, &super::seed::edited_seed_nodes_query_body()).await {
+        Ok(docs) => docs,
+        Err(e) => return format!("  Seed nodes edited here (updated_at past created_at): not read ({e})\n"),
+    };
     let saturated = crate::db::client::window_saturated(docs.len(), super::seed::EDITED_SEED_WINDOW);
     edited_seed_line(&super::seed::edited_seed_ids(&docs), saturated)
 }
@@ -1898,13 +1965,15 @@ fn edited_seed_line(ids: &[String], saturated: bool) -> String {
 /// WardSONDB cannot compare two fields in a filter, so this is one
 /// projected read under `MEMORY_FETCH_WINDOW`. The line says when the
 /// window filled, and a read that failed says so rather than counting none.
-async fn edited_nodes_line(db: &WardsonDbClient, collection: &str, total: u64) -> String {
+async fn edited_nodes_line(db: &WardsonDbClient, collection: &str, total: &Result<u64, String>) -> String {
     match db
         .fetch_recent_with_fields(collection, crate::db::MEMORY_FETCH_WINDOW, Some(&["created_at", "updated_at"]))
         .await
     {
         Ok(docs) => {
             let saturated = crate::db::client::window_saturated(docs.len(), crate::db::MEMORY_FETCH_WINDOW);
+            // A total that could not be read is said above: what was read here stands for it.
+            let total = total.as_ref().map_or(docs.len() as u64, |total| *total);
             edited_nodes_text(edited_in_place(&docs), docs.len(), total, saturated)
         }
         Err(e) => format!("  Edited in place (updated_at past created_at): not read ({e})\n"),
@@ -2083,6 +2152,27 @@ mod windowless_stats_tests {
     };
     use serde_json::json;
     use std::collections::HashMap;
+
+    /// A figure that could not be read is `unknown`, and what is worked out
+    /// of it is too. It read as 0 nodes, and the edges as the intelligence's
+    /// own.
+    #[tokio::test]
+    async fn a_figure_that_could_not_be_read_is_no_zero() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        for collection in ["memory.semantic", "memory.procedural", "memory.entries", "memory.edges", "identity.graph"] {
+            mem.make(collection);
+        }
+        mem.put("memory.semantic", json!({"content": "a", "category": "fact"}));
+        let report = super::knowledge_graph_stats(&db).await;
+        assert!(report.contains("memory.semantic: 1 nodes\n") && report.contains("Graph density: 0.0 edges/node") && !report.contains("unknown"), "{report}");
+        for failing in ["memory.semantic", "memory.procedural", "memory.entries", "memory.edges", "identity.graph"] {
+            mem.fail(failing, true);
+            let report = super::knowledge_graph_stats(&db).await;
+            assert!(report.contains(&format!("{failing}: unknown (it could not be read")), "{failing}: {report}");
+            assert!(report.contains("Graph density: unknown") && !report.contains(&format!("{failing}: 0")), "{failing}: {report}");
+            mem.fail(failing, false);
+        }
+    }
 
     #[test]
     fn edited_seed_line_names_the_ids_or_none() {

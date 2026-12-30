@@ -493,11 +493,18 @@ async fn build_merge_plan(
                     ));
                 }
             }
-            Err(_) => disp.warnings.push(format!(
+            Err(e) if crate::db::error::is_not_found(&e) => disp.warnings.push(format!(
                 "entry {} (derived_from target) not found — its edge still redirects; \
                  knowledge_sweep_orphans territory if it stays missing",
                 entry_id
             )),
+            // One that is there and could not be read would keep its pointer
+            // at the source, which this merge deletes; no sweep finds that.
+            Err(e) => {
+                return Err(format!(
+                    "knowledge_merge failed: entry {entry_id} could not be read ({e}), and whether it points at the source is not known. Nothing was changed; run it again."
+                ));
+            }
         }
     }
 
@@ -825,10 +832,14 @@ async fn execute_merge_plan(
     // body; absorbed tags are not embedded. Re-embed from what is on disk
     // then, and only then. A target that never had a vector is backfill's
     // job, as everywhere else.
-    if merge_moves_the_embeddable_text(plan)
-        && let Ok(merged) = db.read(tgt.0, tgt.1).await
-    {
-        crate::embedding::write::embed_node(db, config, tgt.0, tgt.1, &merged, false).await;
+    if merge_moves_the_embeddable_text(plan) {
+        match db.read(tgt.0, tgt.1).await {
+            Ok(merged) => {
+                crate::embedding::write::embed_node(db, config, tgt.0, tgt.1, &merged, false).await;
+            }
+            // Its new text could not be read back: the vector is of the old one.
+            Err(_) => crate::embedding::write::take_off(db, tgt.0, tgt.1).await,
+        }
     }
 
     render_success(plan, &counters, src, tgt, strategy)
@@ -842,17 +853,23 @@ pub(crate) async fn run_knowledge_merge(
     let (coll, src_id, tgt_id) = validate_merge_args(&args)?;
     let strategy = args.strategy;
 
-    let src_doc = db.read(coll, &src_id).await.map_err(|_| {
+    let unread = |role: &str, id: &str, e: anyhow::Error| format!("knowledge_merge failed: the {role} node {coll}:{id} could not be read ({e}). Nothing was changed.");
+    let src_doc = db.read(coll, &src_id).await.map_err(|e| {
+        if !crate::db::error::is_not_found(&e) {
+            return unread("source", &src_id, e);
+        }
         format!(
             "knowledge_merge rejected: source node {}:{} not found — if a previous merge run \
              reported failure only at the final delete step, the merge already completed",
             coll, src_id
         )
     })?;
-    let tgt_doc = db
-        .read(coll, &tgt_id)
-        .await
-        .map_err(|_| format!("knowledge_merge rejected: target node {}:{} not found", coll, tgt_id))?;
+    let tgt_doc = db.read(coll, &tgt_id).await.map_err(|e| {
+        if !crate::db::error::is_not_found(&e) {
+            return unread("target", &tgt_id, e);
+        }
+        format!("knowledge_merge rejected: target node {}:{} not found", coll, tgt_id)
+    })?;
 
     let plan = build_merge_plan(db, coll, &src_id, &tgt_id, &src_doc, &tgt_doc, strategy).await?;
 
@@ -1289,6 +1306,31 @@ mod late_edge_tests {
             weight: 1.0,
             metadata: serde_json::Value::Null,
             created_at: "2026-10-02T21:43:00Z".to_string(),
+        }
+    }
+
+    /// The merge moves the pointer of every entry that was promoted to the
+    /// source. One it could not read was passed over with a warning, the
+    /// source was deleted, and the entry pointed at a node that is gone,
+    /// which no sweep finds. Nothing is changed then, nor where one of the
+    /// two nodes cannot be read.
+    #[tokio::test]
+    async fn a_merge_that_cannot_read_an_entry_of_the_source_changes_nothing() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let config = crate::config::tests_support::minimal_cfg();
+        for id in ["src", "tgt"] {
+            mem.put(SEM, serde_json::json!({"_id": id, "content": format!("the tide, {id}"), "category": "fact", "tags": [id]}));
+        }
+        mem.put("memory.entries", serde_json::json!({"_id": "e9", "content": "the tide", "promoted_to": {"collection": SEM, "id": "src"}}));
+        mem.put("memory.edges", serde_json::to_value(edge("d1", SRC, ("memory.entries", "e9"), EdgeType::DerivedFrom)).unwrap());
+        let held = || (mem.docs(SEM), mem.docs("memory.entries"), mem.docs("memory.edges"));
+        let before = held();
+        let args = || serde_json::from_value::<KnowledgeMergeArgs>(serde_json::json!({"source_collection": SEM, "source_id": "src", "target_collection": SEM, "target_id": "tgt"})).unwrap();
+        for (failing, skip, named) in [("memory.entries", 0, "entry e9"), (SEM, 0, "the source node"), (SEM, 1, "the target node")] {
+            mem.fail_calls(failing, skip, 1);
+            let why = run_knowledge_merge(&db, &config, args()).await.expect_err("not on a read that failed");
+            assert!(why.contains(named) && why.contains("could not be read") && why.contains("Nothing was changed"), "{why}");
+            assert_eq!(held(), before, "{failing}");
         }
     }
 

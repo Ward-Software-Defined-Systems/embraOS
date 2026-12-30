@@ -935,9 +935,10 @@ impl BrainService for BrainGrpcService {
             Ok(doc) => Ok(Response::new(GetIdentityResponse {
                 identity_json: serde_json::to_string_pretty(&doc).unwrap_or_default(),
             })),
-            Err(_) => Ok(Response::new(GetIdentityResponse {
+            Err(e) if crate::db::error::is_not_found(&e) => Ok(Response::new(GetIdentityResponse {
                 identity_json: String::new(),
             })),
+            Err(e) => Err(Status::internal(format!("Failed to load the identity: {e}"))),
         }
     }
 

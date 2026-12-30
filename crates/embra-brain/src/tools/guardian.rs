@@ -698,6 +698,11 @@ mod tests {
     /// it: the invoke arm then runs on no configuration, public hosts only
     /// and no secrets.
     async fn websocket_call(input: serde_json::Value) -> Result<serde_json::Value, DispatchError> {
+        let (_server, _mem, db) = crate::db::mem::MemDb::start().await;
+        websocket_call_on(&db, input).await
+    }
+
+    async fn websocket_call_on(db: &crate::db::WardsonDbClient, input: serde_json::Value) -> Result<serde_json::Value, DispatchError> {
         let config: crate::config::SystemConfig = serde_json::from_value(serde_json::json!({
             "name": "Embra", "api_key": "k", "timezone": "UTC", "deployment_mode": "phase1",
             "created_at": "", "version": "test", "kg_temporal_window_secs": 1800,
@@ -705,10 +710,9 @@ mod tests {
             "kg_edge_candidate_limit": 50, "api_provider": "anthropic",
         }))
         .unwrap();
-        let db = crate::db::WardsonDbClient::from_url("http://127.0.0.1:1");
         let trace = embra_tools_core::new_turn_trace_handle();
         let ctx = DispatchContext {
-            db: &db,
+            db,
             config: &config,
             session_name: "test",
             config_tz: "UTC",
@@ -740,6 +744,14 @@ mod tests {
             WEBSOCKET_WASM,
         )
         .expect("the module compiles");
+        // The stored secrets and the private hosts stand in the
+        // configuration: without it the call is not made. It was, with
+        // nothing to know a stored secret by.
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        mem.fail("config.system", true);
+        let DispatchError::Handler(why) = websocket_call_on(&db, serde_json::json!({"op": "list"})).await.unwrap_err() else { panic!("a sentence") };
+        assert!(why.contains("the call was not made") && why.contains("could not be read"), "{why}");
+        mem.fail("config.system", false);
         // The table of this tool: empty.
         let listed = websocket_call(serde_json::json!({"op": "list"})).await.unwrap();
         assert_eq!(listed, serde_json::json!({"connections": []}));

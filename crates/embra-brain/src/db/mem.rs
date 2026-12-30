@@ -6,10 +6,10 @@
 //! `_id` is taken is a conflict, as it is to the database), reading, replacing,
 //! patching and deleting a document by its id, a collection's retention, which it keeps
 //! and never acts on, the values a field has, and a query or a delete by
-//! one, whose filter is on top-level fields (equal, or `$gt`, `$gte`,
+//! one, whose filter is on fields by name or path (equal, or `$gt`, `$gte`,
 //! `$lt`, `$lte`, `$ne`, `$in`, with two timestamps compared as the times
 //! they are, and an `$or` of such) and whose answer is in the order of
-//! writing. It sorts nothing
+//! writing, or their number. It sorts nothing
 //! and pages nothing: a test that needs either is a test of the query, and
 //! has a server of its own.
 
@@ -75,8 +75,13 @@ fn wanted(held: Option<&Value>, want: &Value) -> bool {
 fn matches(doc: &Value, filter: &serde_json::Map<String, Value>) -> bool {
     filter.iter().all(|(key, want)| match key.as_str() {
         "$or" => want.as_array().is_some_and(|any| any.iter().filter_map(Value::as_object).any(|one| matches(doc, one))),
-        _ => wanted(doc.get(key), want),
+        _ => wanted(field(doc, key), want),
     })
+}
+
+/// A document's field by its name, or by a path (`metadata.origin`).
+fn field<'a>(doc: &'a Value, name: &str) -> Option<&'a Value> {
+    name.split('.').try_fold(doc, |within, part| within.get(part))
 }
 
 fn absent() -> ResponseTemplate {
@@ -286,7 +291,7 @@ impl Respond for MemDb {
             ("POST", [collection, "distinct"]) => match collections.get(*collection) {
                 Some(docs) => {
                     let mut values: Vec<Value> = Vec::new();
-                    for value in docs.iter().filter_map(|doc| doc.get(body["field"].as_str().unwrap_or_default())) {
+                    for value in docs.iter().filter_map(|doc| field(doc, body["field"].as_str().unwrap_or_default())) {
                         if !values.contains(value) {
                             values.push(value.clone());
                         }
@@ -301,7 +306,8 @@ impl Respond for MemDb {
             ("POST", [collection, "query"]) => match collections.get(*collection) {
                 Some(docs) => {
                     let filter = body["filter"].as_object().cloned().unwrap_or_default();
-                    data(Value::Array(docs.iter().filter(|doc| matches(doc, &filter)).cloned().collect()))
+                    let found: Vec<Value> = docs.iter().filter(|doc| matches(doc, &filter)).cloned().collect();
+                    if body["count_only"] == true { data(json!({"count": found.len()})) } else { data(Value::Array(found)) }
                 }
                 None => absent(),
             },

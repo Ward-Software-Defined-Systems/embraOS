@@ -33,11 +33,14 @@ pub(crate) struct EventsDigest {
     /// A newer embraOS release first seen after the watermark, as the
     /// brain's update check words it (`update_check::seen_since`).
     pub os_update: Option<String>,
+    /// What could not be read. The next turn's block starts after this
+    /// turn, so nothing says it later.
+    pub unread: Vec<&'static str>,
 }
 
 impl EventsDigest {
     fn is_empty(&self) -> bool {
-        self.reminders.is_empty() && self.cron_runs.is_empty() && self.os_update.is_none()
+        self.reminders.is_empty() && self.cron_runs.is_empty() && self.os_update.is_none() && self.unread.is_empty()
     }
 }
 
@@ -106,19 +109,24 @@ pub(crate) fn runs_since(
     runs
 }
 
-/// Read what happened after `since`. A read that fails leaves its section
-/// empty: the turn goes ahead without it.
+/// Read what happened after `since`. A read that fails is named in its
+/// section's place, and the turn goes ahead.
 pub(crate) async fn gather(db: &WardsonDbClient, since: DateTime<Utc>) -> EventsDigest {
     let stamp = since.to_rfc3339();
-    let reminders = db
-        .query("reminders", &reminders_since_body(&stamp))
-        .await
-        .unwrap_or_default();
-    let runs = db
-        .query(crate::tools::cron::CRON_RUNS, &cron_runs_since_body(&stamp))
-        .await
-        .unwrap_or_default();
+    let mut unread = Vec::new();
+    let mut read = |found: anyhow::Result<Vec<serde_json::Value>>, what: &'static str| match found {
+        Ok(docs) => docs,
+        Err(e) if crate::db::error::is_not_found(&e) => Vec::new(),
+        Err(e) => {
+            tracing::warn!(target: "sessions", "{what} could not be read for the turn's events: {e}");
+            unread.push(what);
+            Vec::new()
+        }
+    };
+    let reminders = read(db.query("reminders", &reminders_since_body(&stamp)).await, "the reminders that fired (reminder_list)");
+    let runs = read(db.query(crate::tools::cron::CRON_RUNS, &cron_runs_since_body(&stamp)).await, "the cron runs (cron_list with runs)");
     EventsDigest {
+        unread,
         reminders: reminders_fired(&reminders, since),
         cron_runs: runs_since(&runs, since),
         os_update: crate::update_check::seen_since(since),
@@ -174,6 +182,9 @@ pub(crate) fn render(digest: &EventsDigest, since: DateTime<Utc>, tz: &str) -> O
     if let Some(line) = &digest.os_update {
         section("A newer embraOS release:", vec![line.clone()], 1);
     }
+    if !digest.unread.is_empty() {
+        out.push_str(&format!("Not read, since the database did not answer: {}.\n", digest.unread.join(", ")));
+    }
     out.push_str("</events_since_last_turn>");
     Some(out)
 }
@@ -188,6 +199,18 @@ mod tests {
     }
 
     const SINCE: &str = "2026-10-08T12:00:00Z";
+
+    /// The next block starts after this turn, so what could not be read is
+    /// said in this one: a reminder that fired would be told by nothing else.
+    #[tokio::test]
+    async fn events_that_could_not_be_read_are_named_in_the_block() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        assert!(gather(&db, t(SINCE)).await.is_empty(), "no collection yet is no failure");
+        mem.put(crate::tools::cron::CRON_RUNS, json!({"command": "time", "started_at": "2026-10-08T12:30:00+00:00", "is_error": false, "result": "noon"}));
+        mem.fail("reminders", true);
+        let block = render(&gather(&db, t(SINCE)).await, t(SINCE), "UTC").expect("something to say");
+        assert!(block.contains("- time at") && block.contains("Not read, since the database did not answer: the reminders that fired (reminder_list).\n"), "{block}");
+    }
 
     #[test]
     fn the_reminder_query_asks_for_fires_after_the_watermark_under_a_limit() {
@@ -253,7 +276,7 @@ mod tests {
             cron_runs: (1..=7)
                 .map(|i| (format!("job{i}"), t("2026-10-08T12:10:00Z"), i == 3, format!("result {i}")))
                 .collect(),
-            os_update: None,
+            ..Default::default()
         };
         let block = render(&digest, t(SINCE), "America/Los_Angeles").unwrap();
         assert!(block.starts_with("<events_since_last_turn since=\"2026-10-08 05:00 PDT\">\n"), "{block}");

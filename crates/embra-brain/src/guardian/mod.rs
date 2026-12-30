@@ -207,25 +207,39 @@ async fn upsert(db: &WardsonDbClient, doc: &ToolDoc) -> Result<(), String> {
     }
 }
 
-async fn load_doc(db: &WardsonDbClient, name: &str) -> Option<ToolDoc> {
-    db.read(COLLECTION, name)
-        .await
-        .ok()
-        .and_then(|v| ToolDoc::from_value(&v).ok())
+/// The record of `name`, or none where there is none. A read that failed
+/// and a record that does not read are errors, in words for whoever asked:
+/// taken for "no such tool", one had the shipped module installed over the
+/// operator's own, whose source was lost, and a proposal take a working
+/// tool's name.
+async fn load_doc(db: &WardsonDbClient, name: &str) -> Result<Option<ToolDoc>, String> {
+    let record = match db.read(COLLECTION, name).await {
+        Ok(record) => record,
+        Err(e) if crate::db::error::is_not_found(&e) => return Ok(None),
+        Err(e) => return Err(format!("guardian: the record of '{name}' could not be read ({e})")),
+    };
+    ToolDoc::from_value(&record).map(Some).map_err(|e| format!("guardian: the record of '{name}' does not read ({e})"))
 }
 
 /// Every tool on record, by name. The ids of this collection are the tool
 /// names, so name order is the order an unsorted query returned.
-async fn all_docs(db: &WardsonDbClient) -> Vec<ToolDoc> {
-    let mut docs: Vec<ToolDoc> = db
-        .fetch_collection(COLLECTION)
-        .await
-        .unwrap_or_default()
+async fn all_docs(db: &WardsonDbClient) -> Result<Vec<ToolDoc>, String> {
+    let records = match db.fetch_collection(COLLECTION).await {
+        Ok(records) => records,
+        // No tool was ever defined.
+        Err(e) if crate::db::error::is_not_found(&e) => Vec::new(),
+        Err(e) => return Err(format!("guardian: the tools on record could not be read ({e})")),
+    };
+    let mut docs: Vec<ToolDoc> = records
         .iter()
-        .filter_map(|v| ToolDoc::from_value(v).ok())
+        .filter_map(|record| {
+            ToolDoc::from_value(record)
+                .inspect_err(|e| warn!("guardian: the record of '{}' does not read and is left out: {e}", record["_id"].as_str().unwrap_or("?")))
+                .ok()
+        })
         .collect();
     docs.sort_by(|a, b| a.name.cmp(&b.name));
-    docs
+    Ok(docs)
 }
 
 // ── boot reconcile ──
@@ -245,7 +259,7 @@ pub async fn reconcile_on_boot(db: &WardsonDbClient) -> anyhow::Result<()> {
     // earlier build left on DATA is removed, configuration and all.
     let _ = std::fs::remove_dir_all(base().join("cargo-home"));
 
-    let docs = all_docs(db).await;
+    let docs = all_docs(db).await.map_err(|why| anyhow::anyhow!(why))?;
     let total = docs.len();
     let mut loaded = 0usize;
     for doc in docs {
@@ -335,22 +349,21 @@ pub async fn handle_guardian_slash(
         "reject" => reject(db, rest.trim()).await,
         "list" => list_human(db).await,
         "status" => match load_doc(db, rest.trim()).await {
-            Some(d) => {
+            Err(why) => why,
+            Ok(Some(d)) => {
                 let mut out = status_human(&d, &availability_now(&d));
                 let takes_secrets = |c: &String| {
                     c == embra_guardian::abi::CAP_HTTP_REQUEST || c == embra_guardian::abi::CAP_WEBSOCKET
                 };
                 if d.caps.iter().any(takes_secrets) {
-                    let hosts = crate::config::load_config(db)
-                        .await
-                        .ok()
-                        .and_then(|cfg| cfg.guardian_secrets)
-                        .map(|m| m.keys().cloned().collect::<Vec<_>>())
-                        .unwrap_or_default();
-                    let line = if hosts.is_empty() {
-                        "secrets: none stored (/guardian secret <host> <header> <value>)".to_string()
-                    } else {
-                        format!("secrets: for {} (names only; values never shown)", hosts.join(", "))
+                    let line = match crate::config::config_if_set_up(db).await {
+                        Err(e) => format!("secrets: the configuration could not be read ({e})"),
+                        Ok(cfg) => match cfg.and_then(|cfg| cfg.guardian_secrets).filter(|secrets| !secrets.is_empty()) {
+                            None => "secrets: none stored (/guardian secret <host> <header> <value>)".to_string(),
+                            Some(secrets) => {
+                                format!("secrets: for {} (names only; values never shown)", secrets.keys().cloned().collect::<Vec<_>>().join(", "))
+                            }
+                        },
                     };
                     out = out.replacen("--- build log tail ---", &format!("{line}\n--- build log tail ---"), 1);
                 }
@@ -365,10 +378,11 @@ pub async fn handle_guardian_slash(
                 }
                 out
             }
-            None => format!("guardian: no such tool '{}'", rest.trim()),
+            Ok(None) => format!("guardian: no such tool '{}'", rest.trim()),
         },
         "show" => match load_doc(db, rest.trim()).await {
-            Some(d) => {
+            Err(why) => why,
+            Ok(Some(d)) => {
                 let mut header = String::new();
                 if let Some(r) = &d.replicant {
                     header.push_str(&format!(
@@ -387,7 +401,7 @@ pub async fn handle_guardian_slash(
                 header.push_str(&format!("// source sha256: {}\n", d.source_sha256));
                 format!("{header}// guardian-tool: {}\n{}", d.name, d.source)
             }
-            None => format!("guardian: no such tool '{}'", rest.trim()),
+            Ok(None) => format!("guardian: no such tool '{}'", rest.trim()),
         },
         "delete" => delete(db, rest.trim()).await,
         "rebuild" => rebuild(db, rest, stopped).await,
@@ -1004,7 +1018,10 @@ async fn define(
         &now,
     );
     doc.replicant = record.clone();
-    doc.shipped = carried_shipped(load_doc(db, &module.name).await.as_ref());
+    doc.shipped = match load_doc(db, &module.name).await {
+        Ok(earlier) => carried_shipped(earlier.as_ref()),
+        Err(why) => return format!("{why}: nothing was defined."),
+    };
     if let Err(e) = upsert(db, &doc).await {
         return format!("guardian: could not persist '{}' — {e}", module.name);
     }
@@ -1213,7 +1230,8 @@ pub async fn propose(
 
     // A proposal never clobbers a working (or building) operator tool, and
     // never replaces a pending proposal under the operator.
-    if let Some(existing) = load_doc(db, &module.name).await
+    let existing = load_doc(db, &module.name).await.map_err(|why| DispatchError::Handler(format!("{why}. No proposal recorded — try again.")))?;
+    if let Some(existing) = existing
         && let Some(why) = proposal_is_blocked_by(&existing.status)
     {
         return Err(DispatchError::Handler(format!(
@@ -1312,8 +1330,9 @@ async fn approve(
         return "Usage: /guardian approve <name>".to_string();
     }
     let doc = match load_doc(db, name).await {
-        Some(d) => d,
-        None => return format!("guardian: no such proposal '{name}'."),
+        Ok(Some(d)) => d,
+        Ok(None) => return format!("guardian: no such proposal '{name}'."),
+        Err(why) => return why,
     };
     match doc.status {
         ToolStatus::Ready => return format!("guardian: '{name}' is already built and ready."),
@@ -1407,16 +1426,17 @@ async fn reject(db: &Arc<WardsonDbClient>, name: &str) -> String {
         return "Usage: /guardian reject <name>".to_string();
     }
     match load_doc(db, name).await {
-        Some(d) if d.status == ToolStatus::Proposed => {
+        Err(why) => why,
+        Ok(Some(d)) if d.status == ToolStatus::Proposed => {
             let _ = db.delete(COLLECTION, name).await;
             format!("guardian: proposal '{name}' rejected and removed.")
         }
-        Some(d) => format!(
+        Ok(Some(d)) => format!(
             "guardian: '{name}' is not a pending proposal (status: {}). Use /guardian delete to \
              remove a built tool.",
             format!("{:?}", d.status).to_lowercase()
         ),
-        None => format!("guardian: no such proposal '{name}'."),
+        Ok(None) => format!("guardian: no such proposal '{name}'."),
     }
 }
 
@@ -1597,8 +1617,10 @@ async fn rebuild_named(
                 Try again when it is done."
             .to_string();
     }
-    let Some(doc) = load_doc(db, name).await else {
-        return format!("guardian: no such tool '{name}'.");
+    let doc = match load_doc(db, name).await {
+        Ok(Some(doc)) => doc,
+        Ok(None) => return format!("guardian: no such tool '{name}'."),
+        Err(why) => return why,
     };
     let tv = toolchain_version();
     match rebuild_decision(&doc, &tv, is_loaded(name)) {
@@ -1641,7 +1663,11 @@ async fn rebuild_named(
 async fn rebuild_all(db: &Arc<WardsonDbClient>) -> String {
     let tv = toolchain_version();
     let (mut queue, mut proposals, mut building, mut current) = (Vec::new(), 0usize, 0usize, 0usize);
-    for d in all_docs(db).await {
+    let docs = match all_docs(db).await {
+        Ok(docs) => docs,
+        Err(why) => return format!("{why}: nothing is rebuilt."),
+    };
+    for d in docs {
         match rebuild_decision(&d, &tv, is_loaded(&d.name)) {
             RebuildDecision::Rebuild => queue.push(d.name),
             RebuildDecision::UpToDate => current += 1,
@@ -1695,8 +1721,13 @@ async fn rebuild_all(db: &Arc<WardsonDbClient>) -> String {
 /// One tool of a batch, start to finish. The record is read again here:
 /// the batch may reach it minutes after it was queued.
 async fn rebuild_in_batch(db: &Arc<WardsonDbClient>, name: &str) {
-    let Some(doc) = load_doc(db, name).await else {
-        return;
+    let doc = match load_doc(db, name).await {
+        Ok(Some(doc)) => doc,
+        Ok(None) => return,
+        Err(why) => {
+            error!("{why}: it is not rebuilt");
+            return;
+        }
     };
     if rebuild_decision(&doc, &toolchain_version(), is_loaded(name)) != RebuildDecision::Rebuild {
         return;
@@ -1882,7 +1913,15 @@ async fn ensure_shipped_tool(db: &Arc<WardsonDbClient>, tool: &ShippedTool, decl
         }
     };
     let current = tool.source_sha256();
-    let existing = load_doc(db, tool.name).await;
+    // A record that could not be read is not a missing one: an install would
+    // take the operator's own module of the name with it.
+    let existing = match load_doc(db, tool.name).await {
+        Ok(existing) => existing,
+        Err(why) => {
+            error!("{why}: the shipped tool of the name is left as it is this boot");
+            return;
+        }
+    };
     let decision = shipped_decision(
         existing.as_ref(),
         &current,
@@ -2023,7 +2062,10 @@ fn list_row(d: &ToolDoc, avail: &Availability) -> String {
 }
 
 async fn list_human(db: &WardsonDbClient) -> String {
-    let docs = all_docs(db).await;
+    let docs = match all_docs(db).await {
+        Ok(docs) => docs,
+        Err(why) => return why,
+    };
     if docs.is_empty() {
         return "guardian: no dynamic tools defined.".to_string();
     }
@@ -2086,6 +2128,10 @@ async fn build_and_register(db: Arc<WardsonDbClient>, module: ValidatedModule) {
     }
 }
 
+/// The pause before a record that could not be read is read again for its
+/// build's outcome.
+const OUTCOME_RETRY: std::time::Duration = if cfg!(test) { std::time::Duration::from_millis(5) } else { std::time::Duration::from_secs(2) };
+
 /// Persist a build's outcome: `artifact_sha256` is the hash of the loaded
 /// artifact on success and `None` on a failure, which trusts no artifact.
 async fn mark(
@@ -2100,7 +2146,23 @@ async fn mark(
     // Load-merge so fields not derivable from the module — the replicant
     // verdict and the original created_at — survive proposed→building→
     // ready/failed. Falls back to a fresh doc if none is persisted yet.
-    let mut d = load_doc(db, &m.name).await.unwrap_or_else(|| {
+    // A read that fails is tried again and never taken for no record: that
+    // would write the verdict and the mark of a shipped tool away.
+    let mut tries = 0;
+    let earlier = loop {
+        match load_doc(db, &m.name).await {
+            Ok(earlier) => break earlier,
+            Err(why) if tries == 5 => {
+                error!("{why}: how its build ended is not on record, and the next boot marks it failed");
+                return;
+            }
+            Err(_) => {
+                tries += 1;
+                tokio::time::sleep(OUTCOME_RETRY).await;
+            }
+        }
+    };
+    let mut d = earlier.unwrap_or_else(|| {
         ToolDoc::building(
             &m.name,
             &m.description,
@@ -2141,7 +2203,7 @@ fn stamp_availability(v: &mut Value, d: &ToolDoc, avail: &Availability) {
 
 /// `guardian_list` — machine-readable inventory for the model.
 pub async fn list_for_model(db: &WardsonDbClient) -> Result<String, String> {
-    let docs = all_docs(db).await;
+    let docs = all_docs(db).await?;
     let arr: Vec<Value> = docs
         .iter()
         .map(|d| {
@@ -2179,7 +2241,8 @@ pub async fn guardian_call(
 ) -> Result<String, DispatchError> {
     match action {
         "status" => match load_doc(db, tool).await {
-            Some(d) => {
+            Err(why) => Err(DispatchError::Handler(why)),
+            Ok(Some(d)) => {
                 let mut v = serde_json::json!({
                     "name": d.name,
                     "status": format!("{:?}", d.status).to_lowercase(),
@@ -2191,7 +2254,7 @@ pub async fn guardian_call(
                 stamp_availability(&mut v, &d, &availability_now(&d));
                 Ok(v.to_string())
             }
-            None => Err(DispatchError::Handler(format!(
+            Ok(None) => Err(DispatchError::Handler(format!(
                 "guardian: no such tool '{tool}'"
             ))),
         },
@@ -2206,8 +2269,9 @@ pub async fn guardian_call(
                 Some(t) => t,
                 None => {
                     return Err(DispatchError::Handler(match load_doc(db, tool).await {
-                        Some(d) => not_callable_message(&d, &availability_now(&d)),
-                        None => format!(
+                        Err(why) => format!("{why}, and it is not loaded"),
+                        Ok(Some(d)) => not_callable_message(&d, &availability_now(&d)),
+                        Ok(None) => format!(
                             "guardian: tool '{tool}' is not callable (status: not found). \
                              Use guardian_list to see what exists."
                         ),
@@ -2236,9 +2300,15 @@ pub async fn guardian_call(
                 compiled.caps.iter().any(|c| c == embra_guardian::abi::CAP_WEB_SEARCH);
             let wants_ws = compiled.caps.iter().any(|c| c == embra_guardian::abi::CAP_WEBSOCKET);
             // Before setup there is no config: public hosts only and no
-            // secrets, never a failed call.
+            // secrets, never a failed call. One that could not be read is
+            // another thing: a call without it would carry a stored secret
+            // out, with nothing to know it by.
             let cfg = if wants_http || wants_request || wants_search || wants_ws {
-                crate::config::load_config(db).await.ok()
+                crate::config::config_if_set_up(db).await.map_err(|e| {
+                    DispatchError::Handler(format!(
+                        "guardian: the call was not made. The operator's stored secrets and private hosts are in the configuration, and it could not be read ({e}). Try again in a moment."
+                    ))
+                })?
             } else {
                 None
             };
@@ -2732,6 +2802,49 @@ mod tests {
         );
         d.status = status;
         d
+    }
+
+    /// The boot installs a shipped tool where there is no record of its
+    /// name. A read that failed was taken for that: the operator's own module
+    /// was written over, and its source was on record nowhere else. It is
+    /// left as it is, by the boot, by a proposal of that name and by a
+    /// definition, and no surface says that there is no such tool.
+    #[tokio::test]
+    async fn a_record_that_cannot_be_read_is_not_a_missing_one() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let db = Arc::new(db);
+        let shipped = &embra_guardian::shipped::SHIPPED[0];
+        let mut own = doc(ToolStatus::Ready, "1.98.1");
+        own.name = shipped.name.to_string();
+        own.source = "// the operator's own".to_string();
+        let mut record = own.to_value();
+        record["_id"] = serde_json::json!(shipped.name);
+        mem.put(COLLECTION, record.clone());
+
+        mem.fail_calls(COLLECTION, 0, 1);
+        ensure_shipped_tool(&db, shipped, &[]).await;
+        assert_eq!(mem.refused(), 1);
+        assert_eq!(mem.docs(COLLECTION), [record.clone()]);
+
+        mem.fail(COLLECTION, true);
+        let unread = |answer: String| assert!(answer.contains("could not be read") && !answer.contains("no such") && !answer.contains("not found") && !answer.contains("no dynamic tools"), "{answer}");
+        let never = || std::future::pending::<()>();
+        for command in ["status x", "show x", "approve x", "reject x", "list", "rebuild x", "rebuild all"] {
+            unread(handle_guardian_slash(&command.replace('x', shipped.name), &db, never()).await);
+        }
+        let DispatchError::Handler(why) = guardian_call(&db, "status", shipped.name, Value::Null).await.unwrap_err() else { panic!("a sentence") };
+        unread(why);
+        unread(list_for_model(&db).await.unwrap_err());
+        let cfg = crate::config::tests_support::minimal_cfg();
+        // A module that passes the first gate, under a name no shipped tool has.
+        let module = embra_guardian::GUARDIAN_TEMPLATE;
+        if embra_guardian::validate(module, &reserved_names()).is_ok() {
+            let DispatchError::Handler(why) = propose(&db, &cfg, module).await.unwrap_err() else { panic!("a sentence") };
+            unread(why.clone());
+            assert!(why.contains("No proposal recorded"), "{why}");
+        }
+        mem.fail(COLLECTION, false);
+        assert_eq!(mem.docs(COLLECTION), [record]);
     }
 
     /// What loads at boot is the artifact the record names (#12): the bytes
