@@ -118,6 +118,12 @@ pub struct SessionMeta {
     /// until a turn leaves one, no schema bump.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_request: Option<crate::provider::context::LastRequest>,
+    /// The tool calls on record under this name are this session's alone:
+    /// the record was cleared of an earlier one's when this was made, or a
+    /// look has cleared it since (`removed`). Serde-additive, absent where
+    /// that is not settled, no schema bump.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_calls: bool,
 }
 
 /// The session of an epoch: which epoch, what this instance is in it, and
@@ -674,10 +680,15 @@ impl SessionStore {
         let meta_collection = format!("sessions.{}.meta", name);
         let left = self.left_of(name).await?;
         // What is on record under the name is an earlier session's: the new
-        // one does not begin with it.
-        removed::remove_calls(&self.db, &[name], None)
-            .await
-            .map_err(|e| anyhow::anyhow!("the tool calls of an earlier session '{name}' could not be removed, and the name is not given to a new one with them: {e}"))?;
+        // one does not begin with it. A record that does not answer keeps no
+        // session from being made: the next look clears it (`removed`).
+        let own_calls = match removed::remove_calls(&self.db, &[name], serde_json::json!({})).await {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::warn!(target: "sessions", session = %name, error = %e, "whether an earlier session of this name left tool calls could not be settled: the next look asks again");
+                false
+            }
+        };
         if !left.record {
             self.db.create_collection(&meta_collection).await?;
         }
@@ -716,6 +727,7 @@ impl SessionStore {
             open_turns: Vec::new(),
             epoch,
             last_request: None,
+            own_calls,
         };
 
         let history = SessionHistory::begun(name);

@@ -8,7 +8,8 @@
 //! and never acts on, the values a field has, and a query or a delete by
 //! one, whose filter is on top-level fields (equal, or `$gt`, `$gte`,
 //! `$lt`, `$lte`, `$ne`, `$in`, with two timestamps compared as the times
-//! they are) and whose answer is in the order of writing. It sorts nothing
+//! they are, and an `$or` of such) and whose answer is in the order of
+//! writing. It sorts nothing
 //! and pages nothing: a test that needs either is a test of the query, and
 //! has a server of its own.
 
@@ -66,6 +67,15 @@ fn wanted(held: Option<&Value>, want: &Value) -> bool {
         ("$lt", Some(order)) => order.is_lt(),
         ("$lte", Some(order)) => order.is_le(),
         _ => false,
+    })
+}
+
+/// Whether `doc` is what a filter wants: every field of it, and one of the
+/// filters under an `$or`.
+fn matches(doc: &Value, filter: &serde_json::Map<String, Value>) -> bool {
+    filter.iter().all(|(key, want)| match key.as_str() {
+        "$or" => want.as_array().is_some_and(|any| any.iter().filter_map(Value::as_object).any(|one| matches(doc, one))),
+        _ => wanted(doc.get(key), want),
     })
 }
 
@@ -264,7 +274,7 @@ impl Respond for MemDb {
                 Some(docs) => {
                     let filter = body["filter"].as_object().cloned().unwrap_or_default();
                     let held = docs.len();
-                    docs.retain(|doc| !filter.iter().all(|(key, want)| wanted(doc.get(key), want)));
+                    docs.retain(|doc| !matches(doc, &filter));
                     data(json!({"deleted": held - docs.len()}))
                 }
                 None => absent(),
@@ -287,7 +297,7 @@ impl Respond for MemDb {
             ("POST", [collection, "query"]) => match collections.get(*collection) {
                 Some(docs) => {
                     let filter = body["filter"].as_object().cloned().unwrap_or_default();
-                    data(Value::Array(docs.iter().filter(|doc| filter.iter().all(|(key, want)| wanted(doc.get(key), want))).cloned().collect()))
+                    data(Value::Array(docs.iter().filter(|doc| matches(doc, &filter)).cloned().collect()))
                 }
                 None => absent(),
             },

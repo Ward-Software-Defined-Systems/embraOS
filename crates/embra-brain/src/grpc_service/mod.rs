@@ -201,6 +201,12 @@ impl BrainGrpcService {
         }
     }
 
+    /// Starts the brain's look at the record of the tool calls, for the life
+    /// of the brain (`sessions::removed`).
+    pub async fn clear_after_removed_sessions(&self) {
+        crate::sessions::removed::keep_looking(self.session_manager.read().await.store());
+    }
+
     /// Starts the swarm's two tasks, for the life of the brain: the one
     /// that keeps the brain's consoles in the session its epoch has them in
     /// (`swarm::Mover`), and the one that runs the turns nobody typed

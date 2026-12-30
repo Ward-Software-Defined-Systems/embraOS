@@ -8,7 +8,9 @@
 //! brain removes the calls itself. It takes the names that stand on the
 //! record, looks each one up, and removes the calls of every session that is
 //! there no more, whichever release removed it: at its start, every hour
-//! after it, and before a name is given to a new session.
+//! after it, and before a name is given to a new session. A name that an
+//! earlier release gave out again has the calls of both sessions, and there
+//! the earlier one's go.
 //!
 //! So a call is recorded under the session it ran in and under nothing else:
 //! what stands under another word is gone within the hour.
@@ -16,9 +18,10 @@
 use std::time::Duration;
 
 use anyhow::Result;
-use chrono::{DateTime, Utc};
-use serde_json::json;
+use chrono::Utc;
+use serde_json::{Value, json};
 
+use super::{SESSION_DELETE_RETENTION_DAYS, SessionMeta, SessionStore};
 use crate::db::WardsonDbClient;
 use crate::db::error::{is_invalid_name, is_not_found};
 
@@ -52,15 +55,13 @@ pub(crate) async fn is_removed(db: &WardsonDbClient, name: &str) -> bool {
     matches!(first("meta").await, Some(None)) && first("history").await.is_some_and(|doc| doc.is_none_or(|doc| doc["deleted_at"].is_string()))
 }
 
-/// Removes the tool calls on record under `names`, all of them or those that
-/// started before `before`, and says how many. The delete reads the whole
-/// record once, for however many names, so the index on the session is asked
-/// first whether it has any.
-pub(crate) async fn remove_calls(db: &WardsonDbClient, names: &[&str], before: Option<DateTime<Utc>>) -> Result<u64> {
-    let mut filter = json!({"session": {"$in": names}});
-    if let Some(before) = before {
-        filter["started_at"] = json!({"$lt": before.to_rfc3339()});
-    }
+/// Removes the tool calls on record under `names` for which `which` holds
+/// as well, a filter on their other fields, and says how many. The delete
+/// reads the whole record once, for however many names, so the index on the
+/// session is asked first whether it has any.
+pub(crate) async fn remove_calls(db: &WardsonDbClient, names: &[&str], which: Value) -> Result<u64> {
+    let mut filter = which;
+    filter["session"] = json!({"$in": names});
     match db.query(CALLS, &json!({"filter": filter, "fields": ["_id"], "limit": 1})).await {
         Ok(found) if found.is_empty() => return Ok(0),
         Ok(_) => {}
@@ -70,11 +71,32 @@ pub(crate) async fn remove_calls(db: &WardsonDbClient, names: &[&str], before: O
     db.delete_by_query(CALLS, &filter).await
 }
 
+/// Starts the brain's look at the record, for the life of the brain: now,
+/// and every hour. In the background, since a brain has half a minute to
+/// start and the first look on this release can find months of calls.
+/// `store` is the running service's: a look writes on a session's record,
+/// under the lock that its turns take.
+pub(crate) fn keep_looking(store: SessionStore) {
+    crate::proactive::supervise("removed sessions", move || {
+        let store = store.clone();
+        async move {
+            loop {
+                look(&store).await;
+                tokio::time::sleep(LOOK_EVERY).await;
+            }
+        }
+    });
+}
+
 /// Removes the calls of every session that is there no more. One that cannot
-/// be looked up keeps its calls until a look can tell. A session of such a
-/// name can be made while this goes on, so it takes no call that started
-/// after it did.
-pub(crate) async fn look(db: &WardsonDbClient) {
+/// be looked up keeps its calls until a look can tell.
+///
+/// A session of such a name can be made while this goes on, and its calls
+/// start after the look did: none of those is taken. One that is dated an
+/// hour ahead and more is no such call, but one from under a clock that was
+/// ahead.
+pub(super) async fn look(store: &SessionStore) {
+    let db = &store.db;
     let began = Utc::now();
     let (names, more) = match db.distinct(CALLS, "session", NAMES_MAX).await {
         Ok(found) => found,
@@ -89,18 +111,53 @@ pub(crate) async fn look(db: &WardsonDbClient) {
         tracing::warn!(target: "wardsondb::window", collection = CALLS, limit = NAMES_MAX, "more sessions than this have tool calls on record: those behind them are not looked up");
     }
     let mut gone = Vec::new();
-    for name in names.iter().filter_map(serde_json::Value::as_str) {
+    for name in names.iter().filter_map(Value::as_str) {
         if is_removed(db, name).await {
             gone.push(name);
+        } else if let Ok(Some(meta)) = store.get_meta(name).await
+            && !meta.own_calls
+        {
+            tell_apart(store, &meta).await;
         }
     }
     if gone.is_empty() {
         return;
     }
-    match remove_calls(db, &gone, Some(began)).await {
+    let which = json!({"$or": [
+        {"started_at": {"$lt": began.to_rfc3339()}},
+        {"started_at": {"$gt": (began + chrono::Duration::hours(1)).to_rfc3339()}},
+    ]});
+    match remove_calls(db, &gone, which).await {
         Ok(0) => {}
         Ok(calls) => tracing::info!(target: "sessions", calls, "the tool calls of sessions that are there no more are removed: {}", said(&gone)),
         Err(e) => tracing::warn!(target: "sessions", error = %e, "the tool calls of sessions that are there no more could not be removed, and the next look tries again: {}", said(&gone)),
+    }
+}
+
+/// Removes the calls that an earlier session of the name left under `meta`'s,
+/// and notes on its record that the rest are its own. A release up to
+/// `v0.39.0-phase2` gave a name out again with them on it.
+///
+/// A name is free a week after its session was deleted, so what that session
+/// left is dated a week and more before this one was made
+/// ([`SESSION_DELETE_RETENTION_DAYS`]). A call of its own is only where the
+/// session was made under a clock that was ahead by as much: one that has
+/// not come to the time of its own making yet is left for a later look.
+async fn tell_apart(store: &SessionStore, meta: &SessionMeta) {
+    if meta.last_active < meta.created_at {
+        return;
+    }
+    let before = meta.created_at - chrono::Duration::days(SESSION_DELETE_RETENTION_DAYS as i64);
+    match remove_calls(&store.db, &[&meta.name], json!({"started_at": {"$lt": before.to_rfc3339()}})).await {
+        Ok(calls) => {
+            if calls > 0 {
+                tracing::info!(target: "sessions", session = %meta.name, calls, "the tool calls of an earlier session of this name are removed");
+            }
+            if let Err(e) = store.rewrite_meta(&meta.name, |meta| meta.own_calls = true).await {
+                tracing::warn!(target: "sessions", session = %meta.name, error = %e, "that the tool calls on record are this session's own could not be noted: the next look asks again");
+            }
+        }
+        Err(e) => tracing::warn!(target: "sessions", session = %meta.name, error = %e, "whether an earlier session of this name left tool calls could not be settled: the next look asks again"),
     }
 }
 
@@ -117,15 +174,20 @@ fn said(names: &[&str]) -> String {
 mod tests {
     use super::*;
     use crate::db::mem::MemDb;
-    use crate::sessions::{SessionManager, SessionStore};
+    use crate::sessions::SessionManager;
+
+    /// One call of `session` on record, `back` minutes ago.
+    fn call(mem: &MemDb, session: &str, back: i64) {
+        mem.put(CALLS, json!({"session": session, "tool_name": "file_read", "started_at": (Utc::now() - chrono::Duration::minutes(back)).to_rfc3339()}));
+    }
 
     /// Two calls on record under `session`, the first an hour old.
     fn calls(mem: &MemDb, session: &str) {
-        let now = Utc::now();
-        for (back, tool) in [(60, "file_read"), (1, "git_status")] {
-            mem.put(CALLS, json!({"session": session, "tool_name": tool, "started_at": (now - chrono::Duration::minutes(back)).to_rfc3339()}));
-        }
+        call(mem, session, 60);
+        call(mem, session, 1);
     }
+
+    const DAY: i64 = 24 * 60;
 
     /// The sessions that have calls on record, each named once for each.
     fn left(mem: &MemDb) -> Vec<String> {
@@ -151,6 +213,15 @@ mod tests {
         store
     }
 
+    /// `name`'s record as a release up to v0.39.0 left it, or as it is
+    /// after `change`.
+    fn change_record(mem: &MemDb, name: &str, change: impl FnOnce(&mut serde_json::Map<String, Value>)) {
+        let collection = format!("sessions.{name}.meta");
+        let mut record = mem.docs(&collection).remove(0);
+        change(record.as_object_mut().unwrap());
+        mem.put(&collection, record);
+    }
+
     /// A deleted session keeps its calls as long as it can be restored, and
     /// they go once the database has removed it, with its collections or
     /// without them, as an earlier release left them. No other session's go
@@ -168,7 +239,7 @@ mod tests {
             calls(&mem, name);
         }
         assert_eq!(left(&mem).len(), 18);
-        look(&db).await;
+        look(&store).await;
         assert_eq!(left(&mem).len(), 14, "each of the others can still be restored, or was never deleted");
         assert!(!left(&mem).iter().any(|name| name.starts_with("old")), "of these nothing else was left");
 
@@ -178,12 +249,14 @@ mod tests {
         time_is_over(&mem, "unread");
         mem.fail("sessions.unread.meta", true);
         mem.clear("sessions.bare.meta");
-        // Made while the look goes on, by a new session of the name.
-        mem.put(CALLS, json!({"session": "over", "tool_name": "recall", "started_at": (Utc::now() + chrono::Duration::minutes(1)).to_rfc3339()}));
-        look(&db).await;
+        // Made while the look goes on, by a new session of the name; and one
+        // from when the machine's clock was a month ahead.
+        call(&mem, "over", -1);
+        call(&mem, "over", -30 * DAY);
+        look(&store).await;
         assert_eq!(left(&mem), ["back", "back", "bare", "bare", "deleted", "deleted", "kept", "kept", "over", "unread", "unread"]);
         mem.fail("sessions.unread.meta", false);
-        look(&db).await;
+        look(&store).await;
         assert_eq!(left(&mem), ["back", "back", "bare", "bare", "deleted", "deleted", "kept", "kept", "over"], "seen by the next look");
 
         // A look that cannot read the names, or cannot delete, leaves
@@ -191,43 +264,83 @@ mod tests {
         time_is_over(&mem, "deleted");
         for skip in [0, 2] {
             mem.fail_calls(CALLS, skip, 1);
-            look(&db).await;
+            look(&store).await;
             assert_eq!(left(&mem).len(), 9, "{skip}");
         }
-        look(&db).await;
+        look(&store).await;
         assert_eq!(left(&mem), ["back", "back", "bare", "bare", "kept", "kept", "over"]);
     }
 
     /// The name of a removed session can be given to a new one before a look
-    /// has come by. The new one does not begin with the other's calls, and
-    /// no look that began before it takes its own.
+    /// has come by, and a name of which nothing else is left as well. The
+    /// new one does not begin with the other's calls. A record that does not
+    /// answer keeps no session from being made: it has the other's calls
+    /// until the next look.
     #[tokio::test]
     async fn a_new_session_of_the_name_has_its_own_calls_and_keeps_them() {
         let (_server, mem, db) = MemDb::start().await;
         let store = store_with(&["again"], &db, &mem).await;
         store.soft_delete("again", "done with it").await.unwrap();
         time_is_over(&mem, "again");
-
-        // The delete fails: the name is not given out with the calls on it.
-        mem.fail_calls(CALLS, 1, 1);
-        let why = store.create("again").await.expect_err("its calls are still there").to_string();
-        assert!(why.contains("tool calls") && !store.session_exists("again").await.unwrap(), "{why}");
-        assert_eq!(left(&mem).len(), 2);
-
-        store.create("again").await.expect("and when it is asked for once more");
-        assert!(left(&mem).is_empty());
-
-        // The same for a name of which nothing else is left.
         calls(&mem, "older");
-        store.create("older").await.unwrap();
+        for name in ["again", "older"] {
+            assert!(store.create(name).await.unwrap().own_calls);
+        }
         assert!(left(&mem).is_empty());
 
-        // A look that saw nothing of the session, and gets to its calls when
-        // there is one again.
-        let began = Utc::now() - chrono::Duration::minutes(30);
-        calls(&mem, "again");
-        assert_eq!(remove_calls(&db, &["again"], Some(began)).await.unwrap(), 1, "the one from before it began");
-        assert_eq!(left(&mem).len(), 1);
+        // The question fails, and then the delete behind it.
+        for (name, answered) in [("question", 0), ("delete", 1)] {
+            call(&mem, name, 9 * DAY);
+            mem.fail_calls(CALLS, answered, 1);
+            assert!(!store.create(name).await.expect("the session is made all the same").own_calls);
+            calls(&mem, name);
+        }
+        assert_eq!(left(&mem).len(), 6);
+        look(&store).await;
+        assert_eq!(left(&mem), ["delete", "delete", "question", "question"], "its own stay");
+    }
+
+    /// A release up to v0.39.0 gave a removed session's name out again with
+    /// its calls on record. The new session keeps its own, the other's go,
+    /// and its record says so from then on: it is told apart once. One whose
+    /// last turn is dated before it was made is left alone, since its clock
+    /// was ahead: a call that old can be its own.
+    #[tokio::test]
+    async fn a_name_an_earlier_release_gave_out_again_keeps_the_later_sessions_calls_alone() {
+        let (server, mem, db) = MemDb::start().await;
+        let store = store_with(&["again", "ahead", "alone"], &db, &mem).await;
+        for name in ["again", "ahead", "alone"] {
+            change_record(&mem, name, |record| {
+                assert_eq!(record.remove("own_calls"), Some(json!(true)), "a session of this release has none but its own");
+            });
+        }
+        change_record(&mem, "ahead", |record| {
+            record["created_at"] = json!((Utc::now() + chrono::Duration::days(60)).to_rfc3339());
+        });
+        // Deleted eight days ago at the latest, for the name to be free.
+        for (name, back) in [("again", 8 * DAY), ("again", 40 * DAY), ("ahead", 8 * DAY)] {
+            call(&mem, name, back);
+        }
+        look(&store).await;
+        assert_eq!(left(&mem), ["again", "again", "ahead", "ahead", "ahead", "alone", "alone"]);
+        let told_apart = |name: &str| mem.docs(&format!("sessions.{name}.meta"))[0]["own_calls"] == true;
+        assert_eq!(["again", "ahead", "alone"].map(told_apart), [true, false, true]);
+
+        // A record that cannot be written is asked again, and one that was
+        // told apart is not.
+        change_record(&mem, "alone", |record| {
+            record.remove("own_calls");
+        });
+        mem.fail_writes("sessions.alone.meta", true);
+        look(&store).await;
+        assert!(!told_apart("alone"));
+        mem.fail_writes("sessions.alone.meta", false);
+        look(&store).await;
+        assert!(told_apart("alone"));
+        let before = server.received_requests().await.unwrap().len();
+        look(&store).await;
+        let asked = server.received_requests().await.unwrap();
+        assert_eq!(asked.iter().skip(before).filter(|r| r.url.path().starts_with(&format!("/{CALLS}/"))).count(), 1, "the names, and nothing more");
     }
 
     /// The delete reads the whole record: once for all the sessions a look
@@ -242,11 +355,11 @@ mod tests {
         }
         let before = server.received_requests().await.unwrap().len();
         for _ in 0..3 {
-            look(&db).await;
+            look(&store).await;
         }
         store.create("new").await.unwrap();
         assert_eq!(left(&mem), ["kept", "kept"]);
-        let asked: Vec<(String, serde_json::Value)> = server.received_requests().await.unwrap().iter().skip(before).filter(|r| r.url.path().starts_with(&format!("/{CALLS}/"))).map(|r| (r.url.path().rsplit('/').next().unwrap().to_string(), serde_json::from_slice(&r.body).unwrap())).collect();
+        let asked: Vec<(String, Value)> = server.received_requests().await.unwrap().iter().skip(before).filter(|r| r.url.path().starts_with(&format!("/{CALLS}/"))).map(|r| (r.url.path().rsplit('/').next().unwrap().to_string(), serde_json::from_slice(&r.body).unwrap())).collect();
         let kinds: Vec<&str> = asked.iter().map(|(kind, _)| kind.as_str()).collect();
         assert_eq!(kinds, ["distinct", "query", "_delete_by_query", "distinct", "distinct", "query"], "{asked:?}");
         assert!(asked.iter().filter(|(kind, _)| kind == "distinct").all(|(_, body)| *body == json!({"field": "session", "limit": NAMES_MAX})), "no filter: with one the server reads the documents: {asked:?}");
@@ -254,8 +367,8 @@ mod tests {
 
         // An instance on which no tool ever ran has no record.
         mem.drop_collection(CALLS);
-        look(&db).await;
-        assert_eq!(remove_calls(&db, &["over"], None).await.unwrap(), 0);
+        look(&store).await;
+        assert_eq!(remove_calls(&db, &["over"], json!({})).await.unwrap(), 0);
     }
 
     #[test]

@@ -266,19 +266,6 @@ pub fn start_proactive_engine(
         }
     });
 
-    // The tool calls of sessions that are there no more: at the start, and
-    // every hour after it.
-    let db_removed = db.clone();
-    supervise("removed sessions", move || {
-        let db_removed = db_removed.clone();
-        async move {
-            loop {
-                crate::sessions::removed::look(&db_removed).await;
-                tokio::time::sleep(crate::sessions::removed::LOOK_EVERY).await;
-            }
-        }
-    });
-
     // Cron checks every 15 seconds. The report of a run is handed over
     // without waiting: this loop is what RUNS the jobs, and waiting for room
     // in the channel would stop every job behind the one being reported.
