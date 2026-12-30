@@ -297,9 +297,10 @@ fn session_is_reaped(meta_doc_present: bool, history_doc_present: bool) -> bool 
     !meta_doc_present && !history_doc_present
 }
 
-/// Drop the collection residue of TTL-reaped soft-deleted sessions, and go
-/// through the steps of every deletion whose session is still there once
-/// more, wherever it was cut (`SessionStore::schedule_reaping`). Runs
+/// Drop the collection residue of TTL-reaped soft-deleted sessions with the
+/// tool calls they left on record (`sessions::removed`), and go through the
+/// steps of every deletion whose session is still there once more, wherever
+/// it was cut (`SessionStore::schedule_reaping`). Runs
 /// on every boot beside `ensure_hot_path_indexes`; warn-don't-fail. Costs
 /// one single-doc query per session (only deleted ones pay more). Drop
 /// order is summary → history → meta LAST: the loop keys on `.meta`
@@ -346,6 +347,13 @@ async fn sweep_reaped_sessions(db: &WardsonDbClient) {
         }
         let history_present = doc_present(db, &history_coll).await;
         if !session_is_reaped(meta_present, history_present) {
+            continue;
+        }
+        // Its tool calls first: the collections, empty as they are, say that
+        // there was a session of this name, and the next boot tries again as
+        // long as they stand.
+        if let Err(e) = crate::sessions::removed::remove_calls(db, name, None).await {
+            warn!("Reaped-session sweep: the tool calls of '{}' could not be removed (retrying next boot): {}", name, e);
             continue;
         }
         let summary_coll = format!("sessions.{}.summary", name);
@@ -1025,6 +1033,39 @@ mod reaped_sweep_tests {
         mem.fail_writes("sessions.x.history", false);
         sweep_reaped_sessions(&db).await;
         assert_eq!(due(), [true, true], "the next boot: both");
+    }
+
+    /// The tool calls of a session go before its collections, which are all
+    /// that still says there was a session of the name. Calls that could not
+    /// be removed keep them for the next boot, and the other sessions are
+    /// swept all the same.
+    #[tokio::test]
+    async fn a_reaped_sessions_tool_calls_go_before_its_collections_do() {
+        use crate::sessions::removed::CALLS;
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let store = crate::sessions::SessionManager::new(db.clone()).store();
+        for name in ["first", "kept", "second"] {
+            store.create(name).await.unwrap();
+            mem.put(CALLS, json!({"session": name, "tool_name": "file_read", "started_at": "2026-12-01T10:00:00+00:00"}));
+        }
+        for name in ["first", "second"] {
+            store.soft_delete(name, "done with it").await.unwrap();
+            for of in ["meta", "history"] {
+                mem.clear(&format!("sessions.{name}.{of}"));
+            }
+        }
+        let left = || {
+            let calls: Vec<String> = mem.docs(CALLS).iter().map(|doc| doc["session"].as_str().unwrap().to_string()).collect();
+            let sessions: Vec<&str> = ["first", "kept", "second"].into_iter().filter(|name| mem.has(&format!("sessions.{name}.meta"))).collect();
+            (calls, sessions)
+        };
+
+        // The question is answered, and the delete behind it fails.
+        mem.fail_calls(CALLS, 1, 1);
+        sweep_reaped_sessions(&db).await;
+        assert_eq!(left(), (vec!["first".to_string(), "kept".to_string()], vec!["first", "kept"]));
+        sweep_reaped_sessions(&db).await;
+        assert_eq!(left(), (vec!["kept".to_string()], vec!["kept"]), "the next boot");
     }
 
     /// Every collection's policy goes before the collection, summary first

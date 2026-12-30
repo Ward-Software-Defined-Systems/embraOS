@@ -2,10 +2,10 @@
 //! in memory behind the calls the brain's client makes of the real one.
 //!
 //! It answers what a test of sessions and settings needs: whether a
-//! collection is there, making one, writing (a document whose `_id` is
-//! taken is a conflict, as it is to the database), reading, replacing and
+//! collection is there, making and dropping one, writing (a document whose
+//! `_id` is taken is a conflict, as it is to the database), reading, replacing and
 //! patching a document by its id, a collection's retention, which it keeps
-//! and never acts on, and a query, whose filter is on
+//! and never acts on, and a query or a delete by one, whose filter is on
 //! top-level fields (equal, or `$gt`, `$gte`, `$lt`, `$lte`, `$ne`, with
 //! two timestamps compared as the times they are) and whose answer is in
 //! the order of writing. It sorts nothing and pages nothing: a test that
@@ -252,6 +252,19 @@ impl Respond for MemDb {
             }
             ("DELETE", [collection, "ttl"]) => match self.retentions.lock().unwrap().remove(*collection) {
                 Some(_) => data(json!({})),
+                None => absent(),
+            },
+            ("DELETE", [collection]) => match collections.remove(*collection) {
+                Some(_) => data(json!({})),
+                None => absent(),
+            },
+            ("POST", [collection, "docs", "_delete_by_query"]) => match collections.get_mut(*collection) {
+                Some(docs) => {
+                    let filter = body["filter"].as_object().cloned().unwrap_or_default();
+                    let held = docs.len();
+                    docs.retain(|doc| !filter.iter().all(|(key, want)| wanted(doc.get(key), want)));
+                    data(json!({"deleted": held - docs.len()}))
+                }
                 None => absent(),
             },
             ("POST", [collection, "query"]) => match collections.get(*collection) {

@@ -14,6 +14,7 @@ pub(crate) mod interrupted;
 
 pub(crate) mod model_view;
 pub(crate) mod open_turn;
+pub(crate) mod removed;
 pub(crate) mod steps;
 /// Session document format version.
 ///
@@ -672,6 +673,13 @@ impl SessionStore {
     async fn create_tagged(&self, name: &str, epoch: Option<EpochTag>) -> Result<SessionMeta> {
         let meta_collection = format!("sessions.{}.meta", name);
         let left = self.left_of(name).await?;
+        // What is on record under the name is the removed session's: the
+        // new one does not begin with it.
+        if left.record || left.history.is_some() {
+            removed::remove_calls(&self.db, name, None)
+                .await
+                .map_err(|e| anyhow::anyhow!("the tool calls of an earlier session '{name}' could not be removed, and the name is not given to a new one with them: {e}"))?;
+        }
         if !left.record {
             self.db.create_collection(&meta_collection).await?;
         }

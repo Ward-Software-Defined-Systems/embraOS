@@ -2160,9 +2160,11 @@ async fn run_request(
                                 let (record_sentence, record_warns) =
                                     crate::sessions::delete_record::record_sentence(&record);
                                 // The summary is stamped and reaped with the
-                                // history (`soft_delete`); the memories stay.
+                                // history (`soft_delete`), the tool calls are
+                                // removed after it (`sessions::removed`); the
+                                // memories stay.
                                 let mut note = format!(
-                                    "Session '{}' deleted ({}-day grace period — `/sessions restore {}` to undo). The extracted memories stay in the knowledge graph; the summary goes with the session. {}",
+                                    "Session '{}' deleted ({}-day grace period — `/sessions restore {}` to undo). The extracted memories stay in the knowledge graph; the summary and the record of the tool calls go with the session. {}",
                                     del.name,
                                     crate::sessions::SESSION_DELETE_RETENTION_DAYS,
                                     del.name,

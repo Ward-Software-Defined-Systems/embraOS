@@ -2,6 +2,7 @@ use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 
 use crate::db::WardsonDbClient;
+use crate::sessions::removed::{CALLS, is_removed};
 
 use futures::StreamExt;
 use super::ensure_collection;
@@ -95,22 +96,16 @@ async fn meta_doc(db: &WardsonDbClient, name: &str) -> Option<serde_json::Value>
     db.query(&format!("sessions.{}.meta", name), &history_query_body()).await.ok()?.into_iter().next()
 }
 
-/// Whether nothing is left of a deleted session but its collections. The
-/// database removes its documents once its time is over, one collection at
-/// a time, and the next boot drops what is empty then: the record is gone,
-/// and the history is gone or still marked. A look that fails says nothing.
-async fn session_was_removed(db: &WardsonDbClient, name: &str) -> bool {
-    let first = |of: &str| {
-        let collection = format!("sessions.{name}.{of}");
-        async move {
-            match db.query(&collection, &crate::sessions::deletion_mark_query()).await {
-                Ok(docs) => Some(docs.into_iter().next()),
-                Err(e) if crate::db::error::is_not_found(&e) => Some(None),
-                Err(_) => None,
-            }
-        }
-    };
-    matches!(first("meta").await, Some(None)) && first("history").await.is_some_and(|doc| doc.is_none_or(|doc| doc["deleted_at"].is_string()))
+/// What a tool that reads by a session's name answers where there is no
+/// session of that name for the intelligence: the operator has deleted it,
+/// or nothing is left of it, or there never was one. The calls of a removed
+/// session stay on record until the brain's next look (`sessions::removed`),
+/// so its name alone would still find them.
+async fn not_a_session(db: &WardsonDbClient, name: &str) -> Option<String> {
+    if session_is_deleted(db, name).await {
+        return Some(deleted_session_notice(name));
+    }
+    is_removed(db, name).await.then(|| format!("There is no session '{name}': session_list names those there are."))
 }
 
 /// The sessions there are for the intelligence, by name: none the operator
@@ -125,7 +120,7 @@ pub(crate) async fn live_session_names(db: &WardsonDbClient) -> Vec<String> {
         .map(|name| async move {
             match meta_doc(db, name).await {
                 Some(meta) => meta_says_deleted(&meta),
-                None => session_was_removed(db, name).await,
+                None => is_removed(db, name).await,
             }
         })
         .collect();
@@ -671,7 +666,7 @@ pub async fn session_list(db: &WardsonDbClient) -> String {
             let meta = meta_doc(db, name).await;
             let gone = match &meta {
                 Some(meta) => meta_says_deleted(meta),
-                None => session_was_removed(db, name).await,
+                None => is_removed(db, name).await,
             };
             if gone {
                 return None;
@@ -853,8 +848,8 @@ pub async fn session_search(
 
     let names_to_search = match session {
         Some(s) if !s.is_empty() => {
-            if session_is_deleted(db, s).await {
-                return deleted_session_notice(s);
+            if let Some(answer) = not_a_session(db, s).await {
+                return answer;
             }
             vec![s.to_string()]
         }
@@ -904,7 +899,7 @@ pub async fn session_search(
         // the caller can distinguish it from a content match.
         if include_tool_metadata {
             let trace_docs = db
-                .query("tools.turn_trace", &trace_search_body(name))
+                .query(CALLS, &trace_search_body(name))
                 .await
                 .unwrap_or_default();
             if crate::db::client::window_saturated(trace_docs.len(), TRACE_SEARCH_WINDOW) {
@@ -2408,7 +2403,10 @@ impl TurnTraceArgs {
             // asked of another session's records it named one of its turns
             // only where the two sessions' numbers happened to agree.
             Some(other) if other != ctx.session_name => {
-                let newest = match ctx.db.query("tools.turn_trace", &crate::tool_calls::newest_query_body(&other)).await {
+                if let Some(answer) = not_a_session(ctx.db, &other).await {
+                    return Ok(answer);
+                }
+                let newest = match ctx.db.query(CALLS, &crate::tool_calls::newest_query_body(&other)).await {
                     Ok(docs) => crate::tool_calls::newest_turn(&docs),
                     Err(e) => return Ok(format!("turn_trace query failed (session='{other}'): {e}")),
                 };
@@ -2426,7 +2424,7 @@ impl TurnTraceArgs {
             None => (ctx.session_name.to_string(), ctx.turn_index.saturating_sub(back)),
         };
         let filter = crate::tool_calls::turn_query_body(&sess, target_index, n);
-        let docs = match ctx.db.query("tools.turn_trace", &filter).await {
+        let docs = match ctx.db.query(CALLS, &filter).await {
             Ok(d) => d,
             Err(e) => {
                 return Ok(format!(
@@ -2457,7 +2455,7 @@ mod turn_trace_tests {
     #[tokio::test]
     async fn another_sessions_turns_are_counted_back_from_its_own_newest_turn() {
         let (_server, mem, db) = crate::db::mem::MemDb::start().await;
-        mem.make("tools.turn_trace");
+        mem.make(CALLS);
         for (session, turn, tool, at) in [
             ("ops", 7, "git_status", "2026-12-10T20:00:00+00:00"),
             ("ops", 9, "file_read", "2026-12-10T21:00:00+00:00"),
@@ -2465,8 +2463,10 @@ mod turn_trace_tests {
             ("main", 3, "recall", "2026-12-10T19:00:00+00:00"),
             ("main", 9, "remember", "2026-12-10T22:00:00+00:00"),
         ] {
-            mem.put("tools.turn_trace", json!({"session": session, "turn_index": turn, "name": tool, "started_at": at}));
+            mem.put(CALLS, json!({"session": session, "turn_index": turn, "name": tool, "started_at": at}));
         }
+        let store = crate::sessions::SessionManager::new(db.clone()).store();
+        store.create("ops").await.unwrap();
         let config: crate::config::SystemConfig = serde_json::from_value(json!({
             "name": "Embra", "api_key": "k", "timezone": "UTC", "deployment_mode": "phase1",
             "created_at": "", "version": "test", "embedding_enabled": false
@@ -2499,10 +2499,30 @@ mod turn_trace_tests {
         assert_eq!(names(&ask(Some("ops"), 2).await), ["git_status"], "its turn 7");
         assert_eq!(ask(Some("ops"), 1).await, "turn_trace (session='ops', turn_index=8): no entries.", "its turn 8 called no tool");
         assert_eq!(ask(Some("ops"), 10).await, "turn_trace (session='ops'): its newest recorded turn is 9; no turn lies 10 before it.");
-        assert_eq!(ask(Some("elsewhere"), 0).await, "turn_trace (session='elsewhere'): no entries.");
+        assert_eq!(ask(Some("elsewhere"), 0).await, "There is no session 'elsewhere': session_list names those there are.");
         // This session, named or not, is counted from the turn it is in.
         assert_eq!(names(&ask(Some("main"), 1).await), ["recall"], "its turn 3");
         assert_eq!(names(&ask(None, 1).await), ["recall"]);
+
+        // A deleted session's calls are read by its name no more: not while
+        // it can be restored, and not between the hour the database removed
+        // it and the one its calls are removed in. The search says the same.
+        let search = |tool: &'static str| {
+            let db = &db;
+            async move { session_search(db, tool, Some("ops"), true).await }
+        };
+        assert!(search("tool:").await.contains("ops turn #"), "found while there is such a session");
+        store.soft_delete("ops", "done with it").await.unwrap();
+        for answer in [ask(Some("ops"), 0).await, search("tool:").await] {
+            assert!(answer.contains("was deleted by the operator") && answer.contains("/sessions restore ops"), "{answer}");
+        }
+        for of in ["meta", "history"] {
+            mem.clear(&format!("sessions.ops.{of}"));
+        }
+        for answer in [ask(Some("ops"), 0).await, search("tool:").await] {
+            assert_eq!(answer, "There is no session 'ops': session_list names those there are.");
+        }
+        assert_eq!(mem.docs(CALLS).iter().filter(|doc| doc["session"] == "ops").count(), 3, "they are still on record");
     }
 }
 
