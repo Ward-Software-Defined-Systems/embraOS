@@ -308,9 +308,10 @@ fn the_pairing_code_is_the_pages_largest_text_and_is_spelled_for_a_reader() {
 }
 
 /// The views the display console shows of the conversation (the swarm
-/// page's pane: the timeline's bubbles, a wizard's prompt, the composer)
-/// and every view of the swarm page draw no emoji outside an element of
-/// the class the display hides: its fonts have none, and one drawn there
+/// page's pane: the timeline's bubbles, a wizard's prompt, the composer),
+/// the desktop page's own (`app.rs`: the sidebar with its forms, the
+/// banners) and every view of the swarm page draw no emoji outside an
+/// element of the class the display hides: its fonts have none, and one drawn there
 /// is an empty box. A sign that carries meaning has a word beside it.
 #[test]
 fn the_views_the_display_shows_wrap_every_emoji() {
@@ -344,6 +345,11 @@ fn the_views_the_display_shows_wrap_every_emoji() {
         }
     }
     assert!(read >= 6, "the emoji of the pane's views were read: {read}");
+    let desktop = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../embra-web-ui/src/app.rs")).expect("the desktop page");
+    let views = desktop.split("#[cfg(test)]").next().unwrap_or_default();
+    for line in views.lines().filter(|line| !line.trim_start().starts_with("//") && line.chars().any(emoji) && !line.contains("emoji\"")) {
+        bare.push(format!("app.rs: {}", line.trim()));
+    }
     for (name, source) in sources() {
         for line in code(&source).lines().filter(|line| line.chars().any(emoji)) {
             bare.push(format!("{name}: {}", line.trim()));

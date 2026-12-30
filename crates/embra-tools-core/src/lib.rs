@@ -31,6 +31,17 @@ use std::sync::{Arc, Mutex};
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Largest file the chat takes (an image, a document, a text file), in raw
+/// bytes: the brain's store, the web console's upload route, and its page,
+/// which asks before it sends anything. `embra-term.js` has a copy, which a
+/// test of embra-web's compares.
+pub const MEDIA_UPLOAD_MAX: usize = 12 * 1024 * 1024;
+
+/// Why the chat takes no file of `bytes`, or `None` where it does.
+pub fn upload_too_large(bytes: u64) -> Option<String> {
+    (bytes > MEDIA_UPLOAD_MAX as u64).then(|| format!("the file is {:.1} MiB, and the chat takes up to {} MiB", bytes as f64 / 1_048_576.0, MEDIA_UPLOAD_MAX >> 20))
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DispatchError {
     #[error("unknown tool: {0}")]

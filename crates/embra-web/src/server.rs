@@ -32,7 +32,7 @@ use crate::api_tools::api_tools_list;
 use crate::assets::{static_handler, swarm_static_handler};
 use crate::ca::api_ca_cert;
 use crate::console_url::api_console_url;
-use crate::media::{MEDIA_BODY_LIMIT, api_media_get, api_media_put};
+use crate::media::{api_media_get, api_media_put};
 use crate::files::api_file_get;
 use crate::sessions::api_sessions_list;
 use crate::stop::api_stop;
@@ -253,13 +253,10 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/api/theme", post(crate::theme::api_theme_set))
         .route("/api/font", post(crate::font::api_font_set))
         // Media store door. Registered explicitly — the SPA fallback
-        // below answers any unknown path with index.html/200. The body
-        // limit overrides axum's 2 MiB default so the brain's own size
-        // cap is what an oversize upload hits (with a clear message).
-        .route(
-            "/api/media",
-            put(api_media_put).layer(DefaultBodyLimit::max(MEDIA_BODY_LIMIT)),
-        )
+        // below answers any unknown path with index.html/200. The handler
+        // takes the body as it arrives and counts it itself: an upload over
+        // the limit is read to its end and then refused with the reason.
+        .route("/api/media", put(api_media_put))
         .route("/api/media/{id}", get(api_media_get))
         // A workspace file as a download (`file_offer`, `/download`).
         .route("/api/files/{*path}", get(api_file_get))
@@ -338,10 +335,7 @@ pub(crate) fn swarm_router(state: AppState) -> Router {
         )
         .route("/api/theme", post(crate::theme::api_theme_set))
         .route("/api/font", post(crate::font::api_font_set))
-        .route(
-            "/api/media",
-            put(api_media_put).layer(DefaultBodyLimit::max(MEDIA_BODY_LIMIT)),
-        )
+        .route("/api/media", put(api_media_put))
         .route("/api/media/{id}", get(api_media_get))
         .route("/api/files/{*path}", get(api_file_get))
         .route("/api/console-url", get(api_console_url))

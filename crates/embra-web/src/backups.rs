@@ -204,6 +204,12 @@ const BUSY: &str = "another backup is being uploaded; wait for it to end or canc
 /// broken connection in place of the reason. A browser never waits for the
 /// go-ahead, which is why its page asks `upload-check` first.
 pub(crate) async fn refuse(headers: &HeaderMap, body: Body, status: StatusCode, error: String) -> Response {
+    take_what_is_sent(headers, body).await;
+    json_error(status, error)
+}
+
+/// Reads and drops a body, unless its client waits for the go-ahead.
+pub(crate) async fn take_what_is_sent(headers: &HeaderMap, body: Body) {
     let waits = headers.get(header::EXPECT).and_then(|v| v.to_str().ok()).is_some_and(|v| v.trim().eq_ignore_ascii_case("100-continue"));
     if !waits {
         let mut frames = body.into_data_stream();
@@ -213,7 +219,6 @@ pub(crate) async fn refuse(headers: &HeaderMap, body: Body, status: StatusCode, 
             }
         }
     }
-    json_error(status, error)
 }
 
 #[derive(serde::Deserialize)]

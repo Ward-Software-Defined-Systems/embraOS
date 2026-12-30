@@ -20,29 +20,25 @@
 //!
 //! Trust model: the rest of `/api/*`'s — TLS, and the access token on every
 //! request (`access.rs`; a write passes the Origin rule as well). What this
-//! route adds is a disk-fill / decode vector, bounded by the body limit
-//! here and the brain's size/dimension caps.
+//! route adds is a disk-fill / decode vector, bounded by what is kept of a
+//! body here (`whole_upload`) and the brain's size/dimension caps.
 
 use axum::Json;
-use axum::body::Bytes;
+use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use embra_common::proto::apid::embra_api_client::EmbraApiClient;
 use embra_common::proto::apid::{GetMediaRequest, PutMediaRequest};
 use embra_common::proto::brain;
+use embra_tools_core::{MEDIA_UPLOAD_MAX, upload_too_large};
+use futures_util::StreamExt;
 use prost::Message as ProstMessage;
 use serde_json::{Value, json};
 use tonic::transport::Channel;
 
 use crate::state::AppState;
 
-/// Mirrors the brain's `MEDIA_UPLOAD_MAX` (12 MiB). The router's
-/// `DefaultBodyLimit` is this plus slack so the brain — not axum's
-/// default 2 MiB limit — is what rejects an oversize upload with a clear
-/// message.
-pub const MEDIA_UPLOAD_MAX: usize = 12 * 1024 * 1024;
-pub const MEDIA_BODY_LIMIT: usize = MEDIA_UPLOAD_MAX + 64 * 1024;
 const NAME_MAX: usize = 120;
 
 /// One of the hops that receive image bytes. Each of them raises tonic's
@@ -140,16 +136,38 @@ pub fn file_json(f: &brain::FileRef) -> Value {
     })
 }
 
-pub async fn api_media_put(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    if body.is_empty() {
-        return json_error(StatusCode::BAD_REQUEST, "empty upload".into());
+/// The body of an upload, read to its last byte: an answer that is written
+/// while the client still sends is lost (`backups::refuse`). What goes over
+/// the limit is counted and not kept. An error is the refusal to answer.
+async fn whole_upload(headers: &HeaderMap, body: Body) -> Result<Vec<u8>, (StatusCode, String)> {
+    let declared = header_str(headers, "content-length").parse().unwrap_or(0);
+    if let Some(why) = upload_too_large(declared) {
+        crate::backups::take_what_is_sent(headers, body).await;
+        return Err((StatusCode::PAYLOAD_TOO_LARGE, why));
     }
-    if body.len() > MEDIA_UPLOAD_MAX {
-        return json_error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            format!("the upload is {} bytes; the limit is {} bytes", body.len(), MEDIA_UPLOAD_MAX),
-        );
+    let (mut kept, mut bytes) = (Vec::new(), 0u64);
+    let mut frames = body.into_data_stream();
+    while let Some(frame) = frames.next().await {
+        let frame = frame.map_err(|e| (StatusCode::BAD_REQUEST, format!("the upload broke off: {e}")))?;
+        bytes += frame.len() as u64;
+        if bytes > MEDIA_UPLOAD_MAX as u64 {
+            kept = Vec::new();
+        } else {
+            kept.extend_from_slice(&frame);
+        }
     }
+    match upload_too_large(bytes) {
+        Some(why) => Err((StatusCode::PAYLOAD_TOO_LARGE, why)),
+        None if kept.is_empty() => Err((StatusCode::BAD_REQUEST, "empty upload".into())),
+        None => Ok(kept),
+    }
+}
+
+pub async fn api_media_put(State(st): State<AppState>, headers: HeaderMap, body: Body) -> Response {
+    let data = match whole_upload(&headers, body).await {
+        Ok(data) => data,
+        Err((status, why)) => return json_error(status, why),
+    };
     // Percent-encoded: a header cannot carry a UTF-8 name as it is.
     let name: String = embra_tools_core::percent_decode(header_str(&headers, "x-embra-name"))
         .chars()
@@ -167,7 +185,7 @@ pub async fn api_media_put(State(st): State<AppState>, headers: HeaderMap, body:
             session_name: session,
             name,
             media_type_hint,
-            data: body.to_vec(),
+            data,
         })
         .await;
     match resp {
@@ -366,11 +384,19 @@ mod tests {
     }
 
     #[test]
-    fn body_limit_leaves_room_for_the_brain_to_answer() {
-        // Checked when this test is compiled: a body limit outside the
-        // window stops the build.
-        const { assert!(MEDIA_BODY_LIMIT > MEDIA_UPLOAD_MAX) };
-        const { assert!(MEDIA_BODY_LIMIT < embra_common::GRPC_MAX_MESSAGE_BYTES) };
+    fn the_largest_upload_fits_a_message_to_the_brain() {
+        // Checked when this test is compiled: a limit outside the window
+        // stops the build.
+        const { assert!(MEDIA_UPLOAD_MAX + 64 * 1024 < embra_common::GRPC_MAX_MESSAGE_BYTES) };
+    }
+
+    /// The page asks before it sends, and the terminal's script by a limit
+    /// of its own: a file over it, once sent, is refused after its last byte.
+    #[test]
+    fn the_terminals_script_has_the_uploads_limit() {
+        let script = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../embra-web-ui/assets/embra-term.js")).expect("the script");
+        assert!(script.contains(&format!("const UPLOAD_MAX = {} * 1024 * 1024;", MEDIA_UPLOAD_MAX >> 20)), "the same limit");
+        assert!(script.contains("if (f.size > UPLOAD_MAX) {"), "asked before the file is sent");
     }
 
     /// The attach list lives in three places of the UI: the picker's
@@ -428,6 +454,36 @@ mod door_tests {
         serde_json::from_slice(&bytes).unwrap()
     }
 
+    /// Whatever is sent is read to its end before it is answered, or the
+    /// browser is shown a connection that broke in place of the reason. A
+    /// client that waits for the go-ahead is answered at once.
+    #[tokio::test]
+    async fn an_upload_over_the_limit_is_answered_with_the_reason_after_its_last_byte() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let read = std::sync::Arc::new(AtomicUsize::new(0));
+        let sends = |frames: usize| {
+            let read = read.clone();
+            read.store(0, Ordering::SeqCst);
+            Body::from_stream(futures_util::stream::iter(0..frames).map(move |_| {
+                read.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![0u8; 1024 * 1024]))
+            }))
+        };
+        let named = |headers: &[(&'static str, &str)]| -> HeaderMap {
+            headers.iter().map(|(name, value)| (header::HeaderName::from_static(name), HeaderValue::from_str(value).unwrap())).collect()
+        };
+        for (headers, frames, taken) in [
+            (named(&[]), 20, 20),
+            (named(&[("content-length", "20971520")]), 20, 20),
+            (named(&[("content-length", "20971520"), ("expect", "100-continue")]), 20, 0),
+        ] {
+            let (status, why) = whole_upload(&headers, sends(frames)).await.expect_err("over the limit");
+            assert_eq!((status, read.load(Ordering::SeqCst)), (StatusCode::PAYLOAD_TOO_LARGE, taken), "{headers:?}");
+            assert_eq!(why, "the file is 20.0 MiB, and the chat takes up to 12 MiB");
+        }
+        assert_eq!(whole_upload(&HeaderMap::new(), sends(12)).await.expect("the limit itself").len(), MEDIA_UPLOAD_MAX);
+    }
+
     /// The door's own checks answer before any RPC — an empty or oversize
     /// upload, a malformed id — and a brain that cannot be reached is a 503
     /// with the reason, never a hang or a panic (#54).
@@ -435,15 +491,12 @@ mod door_tests {
     async fn the_media_door_checks_before_the_rpc_and_says_when_the_brain_is_away() {
         let (st, _input) = AppState::stub();
 
-        let resp = api_media_put(State(st.clone()), HeaderMap::new(), Bytes::new()).await;
+        let resp = api_media_put(State(st.clone()), HeaderMap::new(), Body::empty()).await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         assert_eq!(body_json(resp).await["error"], "empty upload");
 
-        let oversize = Bytes::from(vec![0u8; MEDIA_UPLOAD_MAX + 1]);
-        let resp = api_media_put(State(st.clone()), HeaderMap::new(), oversize).await;
+        let resp = api_media_put(State(st.clone()), HeaderMap::new(), Body::from(vec![0u8; MEDIA_UPLOAD_MAX + 1])).await;
         assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        let err = body_json(resp).await["error"].as_str().unwrap().to_string();
-        assert!(err.contains(&MEDIA_UPLOAD_MAX.to_string()), "{err}");
 
         let resp = api_media_get(State(st.clone()), Path("../x".to_string()), HeaderMap::new()).await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -466,7 +519,7 @@ mod door_tests {
         let resp = api_media_get(State(st.clone()), Path("att-20260820T153012Z-1a2b3c4d".to_string()), HeaderMap::new()).await;
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(body_json(resp).await["error"].as_str().is_some_and(|e| !e.is_empty()));
-        let resp = api_media_put(State(st), HeaderMap::new(), Bytes::from_static(b"\x89PNG\r\n")).await;
+        let resp = api_media_put(State(st), HeaderMap::new(), Body::from(&b"\x89PNG\r\n"[..])).await;
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

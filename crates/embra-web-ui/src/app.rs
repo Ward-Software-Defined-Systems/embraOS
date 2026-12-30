@@ -291,7 +291,7 @@ const SPECS: &[Spec] = &[
         join: " ", guided: false,
         fields: &[t("URL / on / off / reset", "http(s)://host:4000 (blank = show)", false)] },
     Spec { cmd: "/attach", title: "Attach an image, a document or a text file",
-        note: "Stage an image, a document or a text file for your next message: an uploaded media id or uploads/ path (📎 / drop / paste does this for you), or any path file_read reaches. Blank = list staged; 'clear' = drop them.",
+        note: "Stage an image, a document or a text file for your next message: an uploaded media id or uploads/ path (the Attach button, a drop or a paste does this for you), or any path file_read reaches. Blank = list staged; 'clear' = drop them.",
         join: " ", guided: false,
         fields: &[t("Id or path", "att-… | uploads/notes.md | /embra/workspace/repos/x/shot.png | list | clear", false)] },
     Spec { cmd: "/download", title: "Download a workspace file",
@@ -1087,7 +1087,7 @@ pub fn App() -> impl IntoView {
                 {move || guide.get().then(|| view! {
                     <div class="banner">
                         <span>
-                            "⮕ Setup started — answer the prompts in the console below \
+                            "→ Setup started — answer the prompts in the console below \
                              (arrow keys + Enter for selectors)."
                         </span>
                         <button class="btn ghost" on:click=move |_| guide.set(false)>

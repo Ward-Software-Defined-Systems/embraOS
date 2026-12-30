@@ -855,6 +855,8 @@
   // browser cannot type (the brain then decides, by the content).
   // Anything else is said so and skipped.
   const ATTACH_EXT = [".md", ".markdown", ".txt", ".csv", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".pdf", ".docx", ".docm", ".dotx", ".dotm", ".xlsx", ".xlsm", ".xltx", ".xltm", ".xlsb", ".xls", ".pptx", ".pptm", ".ppsx", ".ppsm", ".potx", ".potm", ".odt", ".ott", ".ods", ".ots", ".odp", ".otp", ".doc", ".ppt", ".pem", ".crt"];
+  // The largest file the chat takes (`embra_tools_core::MEDIA_UPLOAD_MAX`).
+  const UPLOAD_MAX = 12 * 1024 * 1024;
   function embraAcceptsFile(f) {
     const name = f.name.toLowerCase();
     return f.type.startsWith("image/") || f.type.startsWith("text/") ||
@@ -882,6 +884,10 @@
     for (const f of Array.from(files)) {
       if (!embraAcceptsFile(f)) {
         if (term) term.write("\r\n\x1b[90m[embra-web] attach skipped: " + f.name + " is not an image, a document or a text file\x1b[0m\r\n");
+        continue;
+      }
+      if (f.size > UPLOAD_MAX) {
+        if (term) term.write("\r\n\x1b[90m[embra-web] attach skipped: " + f.name + " is " + (f.size / 1048576).toFixed(1) + " MiB, and the chat takes up to " + (UPLOAD_MAX >> 20) + " MiB\x1b[0m\r\n");
         continue;
       }
       try {

@@ -481,17 +481,11 @@ fn queue_files(
         let Some(file) = files.get(i) else { continue };
         let local_id = next_local_id.get_untracked();
         next_local_id.set(local_id + 1);
-        if !accepts_file(&file) {
-            pending.update(|p| {
-                p.push(PendingAttachment {
-                    local_id,
-                    name: file.name(),
-                    preview: String::new(),
-                    media: None,
-                    file: None,
-                    error: Some("not an image, a document or a text file".into()),
-                })
-            });
+        // Asked before anything is sent: a video would go up whole to be
+        // refused.
+        let refused = if accepts_file(&file) { embra_tools_core::upload_too_large(file.size() as u64) } else { Some("not an image, a document or a text file".into()) };
+        if refused.is_some() {
+            pending.update(|p| p.push(PendingAttachment { local_id, name: file.name(), preview: String::new(), media: None, file: None, error: refused }));
             continue;
         }
         let preview = if file.type_().starts_with("image/") {
