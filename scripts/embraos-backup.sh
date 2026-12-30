@@ -201,10 +201,17 @@ log_step()  { echo -e "${CYAN}[STEP]${NC}  $*"; }
 # back. `self-test` runs the three steps on scratch directories.
 STATE_MACHINE_OWN=(web-console last-known-time)
 
+# The job a session scheduled for the next boot, a restore of one of the OS's
+# own snapshots above all (crates/embra-boot/src/next_boot.rs, MARKER_NAME).
+# It was given to the machine as it stood: no backup carries it, as none of
+# the OS's own does, and a restore neither brings one back nor leaves the
+# image's, which the first boot would run over what was just restored.
+STATE_NEXT_BOOT=next-boot
+
 # rsync's exclusions for those names, at STATE's root and nowhere deeper.
 state_excludes() {
     local name
-    for name in "${STATE_MACHINE_OWN[@]}"; do printf -- '--exclude=/%s\n' "$name"; done
+    for name in "${STATE_MACHINE_OWN[@]}" "$STATE_NEXT_BOOT"; do printf -- '--exclude=/%s\n' "$name"; done
 }
 
 # What is copied, out of an image and into one: files, directories and links.
@@ -220,7 +227,8 @@ copy_state_out() {
     rsync "${AS_FILES[@]}" ${3:+"$3"} "${excludes[@]}" "$1/" "$2/"
 }
 
-# <mounted STATE>: everything on it goes but what is the machine's own.
+# <mounted STATE>: everything on it goes but what is the machine's own, a job
+# for the next boot with it.
 clear_state() {
     local name keep=()
     for name in "${STATE_MACHINE_OWN[@]}"; do keep+=( ! -name "$name" ); done
@@ -332,7 +340,7 @@ check_vm_stopped() {
     # both words goes into a file, not onto a command line.
     if pgrep -f "qemu.*embraos" > /dev/null 2>&1; then
         log_error "QEMU appears to be running with this image"
-        echo "  Stop the VM before backup/restore to avoid data corruption"
+        echo "  Stop the VM first: a backup, a restore and a look at an image it has open would damage it or read half of it"
         echo "  Run: Ctrl-A X in the QEMU console, or kill the QEMU process"
         exit 1
     fi
@@ -368,10 +376,17 @@ get_partition_geometry() {
 }
 
 # Mount a partition from the disk image using calculated offset.
-# Usage: mount_partition <gpt name> <mount_point>
+# Usage: mount_partition <gpt name> <mount_point> [look]
+#
+# With `look` the partition is read and the image is not written: read-only,
+# the loop device too. A filesystem whose VM was ended and not stopped has
+# its last writes in the journal, and a mount replays them, which a read-only
+# device does not allow: it is mounted without its journal then, and what the
+# journal alone holds is not seen.
 mount_partition() {
     local part_name=$1
     local mount_point=$2
+    local how="${3:-}"
 
     if partition_is_luks "$IMAGE" "$part_name"; then
         log_error "partition '${part_name}' is encrypted (LUKS2): it is not mounted from the host, and its backup is the in-OS one (the boot menu's Back up STATE and DATA); nothing was changed"
@@ -380,8 +395,14 @@ mount_partition() {
 
     get_partition_geometry "$part_name"
 
-    mount -o "loop,offset=${PART_OFFSET},sizelimit=${PART_SIZE},${IMAGE_MOUNT_OPTIONS}" "$IMAGE" "$mount_point"
-    log_info "Mounted partition '${part_name}' → ${mount_point}"
+    local options="loop,offset=${PART_OFFSET},sizelimit=${PART_SIZE},${IMAGE_MOUNT_OPTIONS}"
+    if [ "$how" != look ]; then
+        mount -o "$options" "$IMAGE" "$mount_point"
+    elif ! mount -o "${options},ro" "$IMAGE" "$mount_point" 2>/dev/null; then
+        mount -o "${options},ro,noload" "$IMAGE" "$mount_point"
+        log_warn "Partition '${part_name}' was not unmounted (its VM was ended, not stopped): what its journal alone holds is not shown here. The next start writes it out."
+    fi
+    log_info "Mounted partition '${part_name}'${how:+, read-only} → ${mount_point}"
 }
 
 # Two directories to mount STATE and DATA on, MOUNT_STATE and MOUNT_DATA, in
@@ -417,7 +438,7 @@ trap cleanup EXIT
 # <mounted STATE>: a machine whose restore did not finish is no machine to back up. STATE and DATA are partly replaced, and the
 # one whole copy is the OS's own backup on DATA, which a backup of this script leaves out.
 refuse_unfinished_restore() {
-    if grep -qx 'begun=1' "$1/next-boot" 2>/dev/null; then
+    if grep -qx 'begun=1' "$1/$STATE_NEXT_BOOT" 2>/dev/null; then
         log_error "A restore did not finish in this image: STATE and DATA are partly replaced. Start it once; that boot runs the restore again. Nothing was backed up."
         exit 1
     fi
@@ -471,6 +492,9 @@ do_backup() {
     log_step "Backing up STATE partition..."
     copy_state_out "$MOUNT_STATE" "${backup_path}/state" --info=progress2
     log_info "Left out, the machine's own: ${STATE_MACHINE_OWN[*]}"
+    if [ -e "$MOUNT_STATE/$STATE_NEXT_BOOT" ]; then
+        log_info "Left out as well: the job this machine has for its next boot"
+    fi
 
     local state_files=$(find "${backup_path}/state" -type f | wc -l)
     local state_size=$(du -sh "${backup_path}/state" | cut -f1)
@@ -719,13 +743,14 @@ do_list() {
 do_verify() {
     check_root
     check_image
+    check_vm_stopped
 
     log_step "Verifying disk image: $(basename "$IMAGE")"
 
     make_mount_points
 
-    mount_partition "$STATE_PART" "$MOUNT_STATE"
-    mount_partition "$DATA_PART" "$MOUNT_DATA"
+    mount_partition "$STATE_PART" "$MOUNT_STATE" look
+    mount_partition "$DATA_PART" "$MOUNT_DATA" look
 
     local all_ok=true
 
@@ -821,13 +846,16 @@ do_self_test() {
     echo hash > "$t/state/soul.sha256"; echo cert > "$t/state/pki/ca.crt"; echo why > "$t/state/halt_reason"
     echo settings > "$t/state/network/settings"; echo deeper > "$t/state/pki/web-console/kept"
     echo token-of-the-backup > "$t/state/web-console/token"; echo 100 > "$t/state/last-known-time"
+    echo restore > "$t/state/$STATE_NEXT_BOOT"; echo theirs > "$t/state/network/$STATE_NEXT_BOOT"
     mkfifo "$t/state/pipe"
     copy_state_out "$t/state" "$t/backup/state"
     check "a backup holds the soul's hash, the CA, the halt reason and the network's settings" \
         test -f "$t/backup/state/soul.sha256" -a -f "$t/backup/state/pki/ca.crt" -a -f "$t/backup/state/halt_reason" -a -f "$t/backup/state/network/settings"
     check "a backup does not hold the web console's access token" absent "$t/backup/state/web-console"
     check "a backup does not hold the saved clock" absent "$t/backup/state/last-known-time"
+    check "a backup does not hold a job for the next boot" absent "$t/backup/state/$STATE_NEXT_BOOT"
     check "a name of that kind deeper in STATE is no exclusion" holds "$t/backup/state/pki/web-console/kept" deeper
+    check "nor is a next-boot deeper in STATE" holds "$t/backup/state/network/$STATE_NEXT_BOOT" theirs
     check "a backup holds no pipe of STATE" absent "$t/backup/state/pipe"
 
     # A backup of before the rule, which carries both, onto another image.
@@ -835,6 +863,7 @@ do_self_test() {
     cp -a "$t/backup/state/." "$t/old/state/"
     echo token-of-the-backup > "$t/old/state/web-console/token"; echo 100 > "$t/old/state/last-known-time"
     echo token-of-the-image > "$t/image/web-console/token"; echo 200 > "$t/image/last-known-time"
+    echo restore-of-the-backup > "$t/old/state/$STATE_NEXT_BOOT"; echo restore-of-the-image > "$t/image/$STATE_NEXT_BOOT"
     echo gone > "$t/image/stale/dir/file"; echo gone > "$t/image/.hidden"; echo other-hash > "$t/image/soul.sha256"
     clear_state "$t/image"
     check "a restore removes what the image held" absent "$t/image/stale"
@@ -843,6 +872,7 @@ do_self_test() {
     check "a restore brings the backup's STATE" holds "$t/image/soul.sha256" hash
     check "a restore keeps the image's own access token" holds "$t/image/web-console/token" token-of-the-image
     check "a restore keeps the image's own saved clock" holds "$t/image/last-known-time" 200
+    check "a restore leaves no job for the next boot, the image's or the backup's" absent "$t/image/$STATE_NEXT_BOOT"
 
     # An image that has neither (a new one): a backup's are still not copied.
     mkdir -p "$t/new"
@@ -996,7 +1026,7 @@ case "$COMMAND" in
         echo "  5. Start the VM (./scripts/run-qemu.sh)"
         echo "  6. Verify: /status, /sessions, memory_scan"
         echo ""
-        echo "The VM must be stopped before backup or restore."
+        echo "The VM must be stopped before backup, restore or verify. verify reads the image and writes nothing to it."
         echo "WardSONDB does not need to be running — this is a file-level operation."
         ;;
     *)

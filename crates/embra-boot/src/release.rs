@@ -1658,7 +1658,7 @@ mod tests {
         let run = |body: &str| {
             let script = format!(
                 "set -uo pipefail\n\
-                 eval \"$(sed -n '/^# --- Backup ---/,/^# --- List ---/p' '{file}')\"\n\
+                 eval \"$(sed -n -e '/^STATE_NEXT_BOOT=/p' -e '/^# --- Backup ---/,/^# --- List ---/p' '{file}')\"\n\
                  BACKUP_DIR=\"$1\"; IMAGE=/nowhere/embraos.img; STATE_PART=state; DATA_PART=data; YELLOW=''; NC=''\n\
                  check_root() {{ :; }}; check_image() {{ :; }}; check_vm_stopped() {{ :; }}; do_list() {{ :; }}\n\
                  make_mount_points() {{ MOUNT_STATE=\"$BACKUP_DIR/../mount-point\"; MOUNT_DATA=\"$MOUNT_STATE\"; }}\n\
@@ -1698,6 +1698,43 @@ mod tests {
         std::fs::remove_file(backups.join("2026-01-01_000000/backup.json")).unwrap();
         let (ok, said) = run("( do_restore '' )");
         assert!(!ok && said.contains("REFUSED No complete backup"), "{said}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A job that waits for the next boot is of the machine it was given to,
+    /// at the moment it was given: the host's backup copies none, and a
+    /// restore neither brings one from a backup of before this rule nor
+    /// leaves the one that stood on the image, where the next boot would run
+    /// it over what was just brought back. The script knows the marker by the
+    /// name the OS gives it.
+    #[test]
+    fn a_job_for_the_next_boot_is_in_no_backup_of_the_host_and_survives_no_restore() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let file = repo.join("scripts/embraos-backup.sh");
+        let dir = std::env::temp_dir().join(format!("embra-boot-next-boot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let marker = crate::next_boot::MARKER_NAME;
+        let job = |name: &str| crate::next_boot::Scheduled::Restore { name: name.into() }.text();
+        for at in ["machine/deeper", "backup", "old", "image"] {
+            std::fs::create_dir_all(dir.join(at)).unwrap();
+        }
+        std::fs::write(dir.join("machine").join(marker), job("2026-01-01_000000")).unwrap();
+        std::fs::write(dir.join("machine/deeper").join(marker), "a file of another's").unwrap();
+        std::fs::write(dir.join("machine/soul.sha256"), "hash").unwrap();
+        std::fs::write(dir.join("old").join(marker), job("2026-01-02_000000")).unwrap();
+        std::fs::write(dir.join("old/soul.sha256"), "hash").unwrap();
+        std::fs::write(dir.join("image").join(marker), job("2026-01-03_000000")).unwrap();
+        let script = format!(
+            "set -euo pipefail\neval \"$(sed -n '/^STATE_MACHINE_OWN=/,/^# --- What of DATA/p' '{}')\"\ncd \"$1\"\ncopy_state_out machine backup\nclear_state image\ncopy_state_in old image\n",
+            file.display()
+        );
+        let out = std::process::Command::new("bash").arg("-c").arg(&script).arg("bash").arg(&dir).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let held = |at: &str| dir.join(at).join(marker).exists();
+        assert!(!held("backup"), "a backup holds no job");
+        assert!(dir.join("backup/soul.sha256").exists() && held("backup/deeper"), "it holds the rest, a file of that name deeper on STATE among it");
+        assert!(!held("image"), "a restore leaves no job, the image's nor the backup's");
+        assert!(dir.join("image/soul.sha256").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2097,7 +2134,8 @@ mod tests {
     }
 
     /// The seed scripts' check of a running VM (scripts/lib/vm-guard.sh),
-    /// with stand-ins on `PATH` for `pgrep`, `ps` and `qemu-img`. A QEMU runs
+    /// with stand-ins on `PATH` for `pgrep`, `ps`, `lsof` and `qemu-img`, as
+    /// a Mac has it: `ps` gives a whole command on one line. A QEMU runs
     /// the image when any drive of its command line is the image, the first
     /// often being the firmware's flash (run-qemu.sh's UEFI path), or an
     /// overlay with the image in its chain (an `EMBRA_INSTANCE` disk); a
@@ -2123,10 +2161,13 @@ mod tests {
             std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
         };
         // pgrep names the pids of $STANDIN_PIDS, and fails without one; ps
-        // prints the command line kept for the pid; qemu-img prints the
-        // chain kept beside the file, and fails without one.
+        // prints the command line kept for the pid, and lsof the directory
+        // it was started in; qemu-img prints the chain kept beside the
+        // file, and fails without one. No process has a pid over 4194304,
+        // so /proc says nothing of these.
         stand_in("pgrep", "#!/bin/sh\n[ -n \"$STANDIN_PIDS\" ] || exit 1\nfor p in $STANDIN_PIDS; do echo \"$p\"; done\n");
-        stand_in("ps", "#!/bin/sh\ncat \"$STANDIN_DIR/args-$4\"\n");
+        stand_in("ps", "#!/bin/sh\n[ \"$1 $2 $3 $4\" = \"-ww -o args= -p\" ] || exit 2\ncat \"$STANDIN_DIR/args-$5\"\n");
+        stand_in("lsof", "#!/bin/sh\n[ \"$1 $2 $4 $5 $6\" = \"-a -p -d cwd -Fn\" ] || exit 2\nprintf 'p%s\\nfcwd\\nn%s\\n' \"$3\" \"$STANDIN_CWD\"\n");
         stand_in("qemu-img", "#!/bin/sh\n[ \"$1 $2 $3 $4\" = \"info -U --backing-chain --output=json\" ] || exit 2\ncat \"$5.chain\" 2>/dev/null\n");
         let image = root.join("output/images/embraos.img");
         std::fs::create_dir_all(image.parent().unwrap()).unwrap();
@@ -2147,11 +2188,13 @@ mod tests {
         let firmware = format!("-drive if=pflash,format=raw,readonly=on,file={} -drive if=pflash,format=raw,file={}", root.join("code.fd").display(), root.join("vars.fd").display());
         let lib = repo.join("scripts/lib/vm-guard.sh");
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
-        // The QEMUs of the host, by pid: what the check says of them.
+        // The QEMUs of the host, by pid, and where they were started: what
+        // the check says of them.
+        let started_in = std::cell::RefCell::new(root.clone());
         let check = |qemus: &[&str]| -> (Option<i32>, String) {
             let mut pids = Vec::new();
             for (i, args) in qemus.iter().enumerate() {
-                let pid = 4200 + i;
+                let pid = 5_000_000 + i;
                 std::fs::write(root.join(format!("args-{pid}")), format!("{args}\n")).unwrap();
                 pids.push(pid.to_string());
             }
@@ -2165,6 +2208,7 @@ mod tests {
                 .env("PATH", &path)
                 .env("STANDIN_PIDS", pids.join(" "))
                 .env("STANDIN_DIR", &root)
+                .env("STANDIN_CWD", started_in.borrow().as_path())
                 .output()
                 .unwrap();
             (out.status.code(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
@@ -2190,7 +2234,121 @@ mod tests {
         // Drives that cannot be told: an overlay whose chain is not had, no file= at all.
         refused(&[&format!("qemu-system-x86_64 {firmware} -drive file={},format=qcow2", unread.display())], "could not be determined");
         refused(&["qemu-system-x86_64 -nographic -kernel bzImage embraos"], "could not be determined");
+        // A file that is not there names no image, so it is not another one.
+        refused(&["qemu-system-x86_64 -drive file=/nowhere/embraos.img,format=raw"], "could not be determined");
+        // A path with a blank, in the middle of an argument and at its end,
+        // where `ps` puts the next arguments right behind it.
+        let blank = root.join("my images");
+        std::fs::create_dir_all(&blank).unwrap();
+        std::os::unix::fs::symlink(&image, blank.join("embraos.img")).unwrap();
+        std::fs::write(blank.join("other.img"), b"\xeb\x63\x90 raw").unwrap();
+        refused(&[&format!("qemu-system-aarch64 {firmware} -drive file={},format=raw,if=virtio -m 4G", blank.join("embraos.img").display())], "is running with this image");
+        refused(&[&format!("qemu-system-aarch64 -drive if=none,file={} -smbios type=11,value=x -m 4G", blank.join("embraos.img").display())], "is running with this image");
+        clear(&[&format!("qemu-system-aarch64 {firmware} -drive if=none,file={} -m 4G", blank.join("other.img").display())]);
+        // A relative path is of the directory the QEMU was started in, not
+        // of the checkout: the image from another one, and another image by
+        // the words of the checkout's.
+        *started_in.borrow_mut() = blank.clone();
+        refused(&["qemu-system-aarch64 -drive file=embraos.img,format=raw"], "is running with this image");
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("output/images")).unwrap();
+        std::fs::write(elsewhere.join("output/images/embraos.img"), b"\xeb\x63\x90 raw").unwrap();
+        *started_in.borrow_mut() = elsewhere;
+        clear(&["qemu-system-aarch64 -drive file=output/images/embraos.img,format=raw"]);
+        *started_in.borrow_mut() = std::path::PathBuf::new();
+        refused(&["qemu-system-aarch64 -drive file=output/images/embraos.img,format=raw"], "could not be determined");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The same check beside processes that run, whose arguments and whose
+    /// directory the kernel gives exactly. A stand-in called
+    /// `qemu-system-x86_64` waits until the test lets it go, and `pgrep`
+    /// names it alone. The image is found by any path to it: with a blank,
+    /// with a comma (QEMU writes it twice), relative, through a link, by a
+    /// name without `embraos` in it, under an overlay whose own path has a
+    /// blank. What is no QEMU is passed over, whatever its line says: the
+    /// launcher's shell, the seed script itself on an image in a directory
+    /// called qemu. A VM of something else whose drives cannot be told stops
+    /// nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_seed_scripts_find_a_running_vms_image_by_whatever_path_it_was_given() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let root = std::env::temp_dir().join(format!("embra-vm-guard-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let program = |name: &str, text: &str| {
+            std::fs::write(bin.join(name), text).unwrap();
+            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        // It says that it runs, and ends when its input does.
+        const WAITS: &str = "#!/bin/sh\necho up\nread gone\n";
+        program("qemu-system-x86_64", WAITS);
+        program("run-qemu.sh", WAITS);
+        program("pgrep", "#!/bin/sh\necho \"$STANDIN_PID\"\n");
+        program("qemu-img", "#!/bin/sh\ncat \"$5.chain\" 2>/dev/null\n");
+        let raw = |path: &str| {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, b"\xeb\x63\x90 raw").unwrap();
+            file.display().to_string()
+        };
+        let lib = repo.join("scripts/lib/vm-guard.sh");
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let check = |image: &str, program: &str, args: &[&str], from: &Path| -> String {
+            let mut vm = Command::new(bin.join(program)).args(args).current_dir(from).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            let mut up = [0u8; 3];
+            std::io::Read::read_exact(vm.stdout.as_mut().unwrap(), &mut up).unwrap();
+            let out = Command::new("bash")
+                .arg("-c")
+                .arg(r#"set -euo pipefail; . "$1"; die() { echo "ERROR: $*"; exit 1; }; IMAGE="$2"; EMBRAOS_ROOT=/nowhere; check_no_vm_using_image; echo clear"#)
+                .args(["check", lib.to_str().unwrap(), image])
+                .env("PATH", &path)
+                .env("STANDIN_PID", vm.id().to_string())
+                .output()
+                .unwrap();
+            drop(vm.stdin.take());
+            vm.wait().unwrap();
+            let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            ["is running with this image under an overlay", "is running with this image", "could not be determined", "clear"].into_iter().find(|w| said.contains(w)).map(str::to_string).unwrap_or(said)
+        };
+        const QEMU: &str = "qemu-system-x86_64";
+        const RUNS: &str = "is running with this image";
+        let image = raw("my images/embraos.img");
+        let other = raw("elsewhere/embraos.img");
+        let drive = |file: &str| format!("file={file},format=raw,if=virtio");
+        assert_eq!(check(&image, QEMU, &["-m", "4G", "-drive", &drive(&image)], &root), RUNS);
+        assert_eq!(check(&image, QEMU, &["-drive", &format!("if=none,file={image}")], &root), RUNS);
+        assert_eq!(check(&image, QEMU, &["-drive", &drive(&other)], &root), "clear");
+        // Relative, from its own directory; the same words from another one.
+        assert_eq!(check(&image, QEMU, &["-drive", &drive("embraos.img")], &root.join("my images")), RUNS);
+        assert_eq!(check(&image, QEMU, &["-drive", &drive("embraos.img")], &root.join("elsewhere")), "clear");
+        // A comma in the path, a link to the image, a name of the operator's.
+        let comma = raw("a,b/embraos.img");
+        assert_eq!(check(&comma, QEMU, &["-drive", &drive(&comma.replace(',', ",,"))], &root), RUNS);
+        std::os::unix::fs::symlink(&image, root.join("link.img")).unwrap();
+        assert_eq!(check(&image, QEMU, &["-drive", &drive(root.join("link.img").to_str().unwrap())], &root), RUNS);
+        let named = raw("disks/first.img");
+        assert_eq!(check(&named, QEMU, &["-drive", &drive(&named)], &root), RUNS);
+        // An overlay, its path and its base's with a blank each.
+        let overlay = root.join("my images/embraos-instance-1.qcow2");
+        std::fs::write(&overlay, b"QFI\xfb\0\0\0\x03").unwrap();
+        std::fs::write(root.join("my images/embraos-instance-1.qcow2.chain"), format!("[\n    {{\n        \"full-backing-filename\": \"{image}\",\n    }}\n]\n")).unwrap();
+        let on_overlay = format!("file={},format=qcow2,if=virtio", overlay.display());
+        assert_eq!(check(&image, QEMU, &["-drive", &on_overlay], &root), "is running with this image under an overlay");
+        assert_eq!(check(&other, QEMU, &["-drive", &on_overlay], &root), "clear");
+        // A name QEMU has written in its own escapes is not told apart.
+        std::fs::write(root.join("my images/embraos-instance-1.qcow2.chain"), "[\n    {\n        \"full-backing-filename\": \"/data/bl\\u00e4tter/embraos.img\",\n    }\n]\n").unwrap();
+        assert_eq!(check(&other, QEMU, &["-drive", &on_overlay], &root), "could not be determined");
+        // What cannot be told: an embraOS VM's stops the seed, another's not.
+        assert_eq!(check(&image, QEMU, &["-blockdev", "driver=raw,embraos"], &root), "could not be determined");
+        assert_eq!(check(&image, QEMU, &["-blockdev", "driver=raw,node-name=disk"], &root), "clear");
+        // No QEMU: the launcher's shell, whose line names an image.
+        assert_eq!(check(&image, "run-qemu.sh", &[&other], &root), "clear");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// The VM's processor model. Where the launcher accelerates the VM (KVM,

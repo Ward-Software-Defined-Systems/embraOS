@@ -599,6 +599,58 @@ fn an_images_partitions_are_mounted_as_data_and_a_restore_is_of_roots_files() {
     }
 }
 
+/// `embraos-backup.sh verify` looks and changes nothing. It mounts both
+/// partitions read-only, and like a backup and a restore it goes nowhere
+/// near an image a VM of this host may have open. A filesystem whose VM was
+/// ended and not stopped has its last writes in the journal, which a
+/// read-only device cannot replay: it is mounted without the journal then,
+/// and that is said.
+#[test]
+fn a_look_at_an_image_writes_nothing_to_it_and_leaves_a_running_vms_alone() {
+    let host = Host::new("a-look-at-an-image");
+    host.program("id", "echo 0");
+    let script = repo().join("scripts/embraos-backup.sh");
+    let (disk, backups) = (host.path("disk.img"), host.path("backups"));
+    let run = |command: &str| {
+        let _ = std::fs::remove_file(host.root.join("asked"));
+        let line = format!("export EMBRAOS_BACKUP_DIR='{backups}'; unset SUDO_USER; bash '{}' --image '{disk}' {command} < /dev/null", script.display());
+        let (ok, said) = host.bash(&["-c", &line]);
+        (ok, said, std::fs::read_to_string(host.root.join("asked")).unwrap_or_default())
+    };
+    let options = |asked: &str| -> Vec<Vec<String>> {
+        asked.lines().filter_map(|l| l.strip_prefix("mount -o ")).map(|l| l.split(' ').next().unwrap().split(',').map(str::to_string).collect()).collect()
+    };
+    let has = |mount: &[String], option: &str| mount.iter().any(|o| o == option);
+
+    let (ok, said, asked) = run("verify");
+    assert!(ok, "{said}");
+    let mounts = options(&asked);
+    assert_eq!(mounts.len(), 2, "{asked}");
+    assert!(mounts.iter().all(|m| has(m, "ro") && !has(m, "noload")), "both read-only, with their journals: {asked}");
+    assert!(!said.contains("journal"), "{said}");
+    // A backup reads what the journal holds as well: it mounts as before.
+    let (ok, said, asked) = run("backup");
+    assert!(ok, "{said}");
+    assert!(options(&asked).iter().all(|m| !has(m, "ro")), "{asked}");
+
+    // A mount that the journal stands in the way of.
+    host.program("mount", &format!("{}\ncase \"$2\" in *,noload) exit 0 ;; *,ro) echo 'cannot mount read-only' >&2; exit 32 ;; esac", host.logged("mount", "\"$@\"")));
+    let (ok, said, asked) = run("verify");
+    assert!(ok, "{said}");
+    let mounts = options(&asked);
+    assert_eq!(mounts.len(), 4, "each once with its journal and once without: {asked}");
+    assert!(mounts.iter().all(|m| has(m, "ro")), "never writable: {asked}");
+    assert_eq!(said.matches("journal").count(), 2, "said of each of the two: {said}");
+
+    // A VM of this host runs: nothing is mounted, whatever is asked.
+    host.program("pgrep", "exit 0");
+    for command in ["verify", "backup", "restore"] {
+        let (ok, said, asked) = run(command);
+        assert!(!ok && said.contains("QEMU appears to be running with this image"), "{command}: {said}");
+        assert_eq!(asked, "", "{command}: nothing is mounted");
+    }
+}
+
 /// What goes into an image is named by the repository: the program that packs
 /// the web console's bundle at one version, here and in CI, and the embedding
 /// model's two files by their hashes, in the build's stage and in the root

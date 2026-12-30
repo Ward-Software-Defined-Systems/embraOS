@@ -178,7 +178,7 @@ seed_inputs_check "$PHASE0_DATA" "$IMPORT_DIR" "$SEED_DIR" "$CA_DIR" "$UPDATE_KE
 # pgrep, this compares every drive of each running QEMU, and the chain under
 # an overlay, against the resolved target, so a VM running a DIFFERENT image
 # does not block seeding this one — with multiple builds around, a coarse
-# check blocks legitimate work. It stays fail-closed: a QEMU whose image
+# check blocks legitimate work. It stays fail-closed: an embraOS VM whose image
 # cannot be determined refuses the seed (scripts/lib/vm-guard.sh).
 #
 # Inside the Docker wrapper this is a no-op (a container cannot see host

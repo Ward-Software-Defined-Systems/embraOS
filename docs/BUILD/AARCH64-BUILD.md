@@ -598,7 +598,7 @@ from `partx` and mounting from `mount`, both in `ubuntu:24.04`'s base image. It 
 The QEMU-running check happens on the host side before Docker starts, since the container
 can't see host processes. It compares every drive of each running VM, and the image under
 an instance's overlay (`EMBRA_INSTANCE`), against the one being seeded, so a VM running a
-*different* image doesn't block the seed, and one whose drives can't be told does.
+*different* image doesn't block the seed, and an embraOS VM whose drives can't be told does.
 
 #### Workflow
 
