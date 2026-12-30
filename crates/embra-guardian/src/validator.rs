@@ -341,6 +341,14 @@ const DENIED_MACROS: &[&str] = &[
     "include", "include_str", "include_bytes", "env", "option_env",
     "asm", "global_asm", "concat_idents", "macro_rules",
 ];
+/// The attributes the scaffold owns. `cfg_attr` is among them: it wraps
+/// another attribute in tokens this walker would never see as one
+/// (`#[cfg_attr(all(), no_mangle)]`), so it is refused with the names it
+/// could carry.
+const OWNED_ATTRIBUTES: &[&str] = &[
+    "no_mangle", "export_name", "link", "link_section",
+    "panic_handler", "global_allocator", "no_std", "feature", "cfg_attr",
+];
 const USE_ROOTS_OK: &[&str] =
     &["core", "alloc", "crate", "self", "super", "json", "host", "html_text", "inject"];
 
@@ -438,32 +446,7 @@ impl<'ast> Visit<'ast> for Deny {
     }
     fn visit_attribute(&mut self, a: &'ast syn::Attribute) {
         if let Some(seg) = a.path().segments.last() {
-            let n = ident_name(&seg.ident);
-            // `#[unsafe(no_mangle)]` is the edition-2024 spelling of an ABI
-            // attribute: the last segment is `unsafe`, not the name inside
-            // it, so the wrapper is refused outright (#12).
-            if n == "unsafe" {
-                self.flag(err_at(
-                    "attribute",
-                    "`#[unsafe(...)]` is not allowed (the scaffold owns ABI/runtime attrs)",
-                    a.span(),
-                ));
-            }
-            // `cfg_attr` wraps another attribute in tokens this walker
-            // would never see as an attribute (`#[cfg_attr(all(), no_mangle)]`),
-            // so the wrapper is refused with the names it could carry.
-            if matches!(
-                n.as_str(),
-                "no_mangle" | "export_name" | "link" | "link_section"
-                    | "panic_handler" | "global_allocator" | "no_std" | "feature"
-                    | "cfg_attr"
-            ) {
-                self.flag(err_at(
-                    "attribute",
-                    format!("`#[{n}]` is not allowed (the scaffold owns ABI/runtime attrs)"),
-                    a.span(),
-                ));
-            }
+            self.judge_attribute(&ident_name(&seg.ident), a.span());
         }
         syn::visit::visit_attribute(self, a);
     }
@@ -500,16 +483,63 @@ fn flatten(tokens: proc_macro2::TokenStream, out: &mut Vec<proc_macro2::TokenTre
 }
 
 impl Deny {
+    /// An attribute by the last segment of its path.
+    fn judge_attribute(&mut self, name: &str, span: proc_macro2::Span) {
+        // `#[unsafe(no_mangle)]` is the edition-2024 spelling of an ABI
+        // attribute: the last segment is `unsafe`, not the name inside
+        // it, so the wrapper is refused outright (#12).
+        if name == "unsafe" || OWNED_ATTRIBUTES.contains(&name) {
+            let shown = if name == "unsafe" { "unsafe(...)" } else { name };
+            self.flag(err_at(
+                "attribute",
+                format!("`#[{shown}]` is not allowed (the scaffold owns ABI/runtime attrs)"),
+                span,
+            ));
+        }
+    }
+
+    /// The attributes among a stream's tokens, at any depth: a `#`, an `!`
+    /// behind it for an inner one, and a bracketed group that begins with
+    /// the attribute's path.
+    fn scan_attributes(&mut self, tokens: proc_macro2::TokenStream) {
+        use proc_macro2::{Delimiter, TokenTree};
+        let mut opened = false;
+        for tt in tokens {
+            match tt {
+                TokenTree::Punct(p) => opened = p.as_char() == '#' || (opened && p.as_char() == '!'),
+                TokenTree::Group(g) => {
+                    if opened && g.delimiter() == Delimiter::Bracket {
+                        let path = g.stream().into_iter().map_while(|t| match t {
+                            TokenTree::Ident(id) => Some(Some(ident_name(&id))),
+                            TokenTree::Punct(p) if p.as_char() == ':' => Some(None),
+                            _ => None,
+                        });
+                        if let Some(name) = path.flatten().last() {
+                            self.judge_attribute(&name, g.span());
+                        }
+                    }
+                    opened = false;
+                    self.scan_attributes(g.stream());
+                }
+                _ => opened = false,
+            }
+        }
+    }
+
     /// The tokens of a macro invocation or a list attribute, which `syn`
-    /// leaves unparsed. The scan checks three things, each as the parsed
-    /// form is checked: the ident `unsafe`; a path `denied_path` refuses;
-    /// and a denied macro name followed by `!`, bare or as the last segment
-    /// of a path (`core::include_str!`), the segment `visit_macro` reads
-    /// (#12), every identifier read unraw'd (`ident_name`). It does not
-    /// recognise items, so a declared macro's body is kept out by refusing
-    /// `macro_rules!` itself.
+    /// leaves unparsed. The scan checks what the walker checks in parsed
+    /// code: the ident `unsafe`; a path `denied_path` refuses; a denied
+    /// macro name followed by `!`, bare or as the last segment of a path
+    /// (`core::include_str!`), the segment `visit_macro` reads (#12), every
+    /// identifier read unraw'd (`ident_name`); an attribute the scaffold
+    /// owns; and an item that is refused, or that only its parsed form could
+    /// be judged by: `mod`, `extern` and `use`. An import renames what it
+    /// names, and `inc!` says nothing of the file it reads (`format!("{}", {
+    /// use core::include_str as inc; inc!("/x") })`); a tool imports above.
+    /// A declared macro's body is kept out by refusing `macro_rules!` itself.
     fn scan_tokens(&mut self, tokens: proc_macro2::TokenStream) {
         use proc_macro2::TokenTree;
+        self.scan_attributes(tokens.clone());
         let mut flat = Vec::new();
         flatten(tokens, &mut flat);
         let is_colon = |tt: Option<&TokenTree>| matches!(tt, Some(TokenTree::Punct(p)) if p.as_char() == ':');
@@ -522,6 +552,16 @@ impl Deny {
             let name = ident_name(id);
             if name == "unsafe" {
                 self.flag(err_at("unsafe", "`unsafe` inside a macro invocation is not allowed", id.span()));
+            }
+            // The keyword as it is written: `r#use` is a name and begins no item.
+            let item = match id.to_string().as_str() {
+                "mod" => Some(("module", "`mod` inside a macro invocation is not allowed")),
+                "extern" => Some(("ffi", "`extern` inside a macro invocation is not allowed")),
+                "use" => Some(("use", "`use` inside a macro invocation is not allowed; put the import above the function")),
+                _ => None,
+            };
+            if let Some((rule, why)) = item {
+                self.flag(err_at(rule, why, id.span()));
             }
             // A path: `ident (:: ident)*`.
             let mut segs = vec![name];
@@ -773,6 +813,20 @@ fn run(input: &str) -> String {
             ("macro", "fn run(input: &str) -> String { use core::include_bytes as b; let _ = b!(\"/x\"); String::new() }"),
             ("macro", "use core::r#include_str as inc;\nfn run(input: &str) -> String { inc!(\"/x\").into() }"),
             ("forbidden_path", "use core::arch as a;\nfn run(input: &str) -> String { String::new() }"),
+            // An item inside a macro's arguments, which are tokens to `syn`:
+            // the renamed import read a file into the tool as it was
+            // compiled, and so did a module from a path (rustc, 2026-12-30).
+            ("use", "fn run(input: &str) -> String { format!(\"{}\", { use core::include_str as inc; inc!(\"/x\") }) }"),
+            ("use", "fn run(input: &str) -> String { format!(\"{}\", vec![{ use core::{include_bytes as b}; b!(\"/x\").len() }].len()) }"),
+            ("module", "fn run(input: &str) -> String { let v = vec![{ #[path = \"/x\"] mod secret; 1 }]; format!(\"{}\", v.len()) }"),
+            ("module", "fn run(input: &str) -> String { let v = vec![{ mod inner { pub fn f() -> u8 { 1 } } inner::f() }]; format!(\"{}\", v.len()) }"),
+            ("ffi", "fn run(input: &str) -> String { let v = vec![{ extern \"C\" { fn syscall(); } 1 }]; format!(\"{}\", v.len()) }"),
+            ("ffi", "fn run(input: &str) -> String { let v = vec![{ extern crate alloc as a; 1 }]; format!(\"{}\", v.len()) }"),
+            // An attribute the scaffold owns, on an item in there.
+            ("attribute", "fn run(input: &str) -> String { let v = vec![{ #[no_mangle] fn galloc() {} 1 }]; format!(\"{}\", v.len()) }"),
+            ("attribute", "fn run(input: &str) -> String { let v = vec![{ #[export_name = \"galloc\"] fn g() {} 1 }]; format!(\"{}\", v.len()) }"),
+            ("attribute", "fn run(input: &str) -> String { let v = vec![{ #[cfg_attr(all(), no_mangle)] fn g() {} 1 }]; format!(\"{}\", v.len()) }"),
+            ("attribute", "fn run(input: &str) -> String { let v = vec![{ #[r#no_mangle] fn g() {} 1 }]; format!(\"{}\", v.len()) }"),
         ];
         for (rule, body) in cases {
             let src = format!(
@@ -797,6 +851,14 @@ fn run(input: &str) -> String {
                    fn run(input: &str) -> String { let v = vec![1, 2]; let s = alloc::format!(\"{} {}\", v.len(), core::cmp::max(1, 2)); let _: S = S::new(); format!(\"{s} {input}\") }";
         let m = validate(src, &[]).expect("ordinary macro arguments pass");
         assert_eq!(m.name, "demo");
+        // Words of an item that begin none: a raw identifier, a name that
+        // holds one, a text; and an attribute the scaffold does not own.
+        let src = "// guardian-tool: demo\nconst GUARDIAN_NAME: &str=\"demo\";\
+                   const GUARDIAN_DESC: &str=\"d\";\
+                   const GUARDIAN_SCHEMA: &str=r#\"{\"type\":\"object\"}\"#;\n\
+                   fn run(input: &str) -> String { let r#use = 1; let module = 2; let external = 3; let env = 4; \
+                   let v = vec![{ #[allow(unused_variables)] let path = 5; path }, r#use, module, external, env]; format!(\"use mod extern {} {}\", v.len(), env) }";
+        validate(src, &[]).expect("no item in there");
     }
 
     /// Ordinary attributes keep passing: the scan of a list attribute's

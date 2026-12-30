@@ -77,8 +77,9 @@ raw (`r#include_str!`, which the compiler resolves as the plain name) or importe
 another name (`use core::include_str as inc;`); the
 attributes `#[no_mangle]`, `#[export_name]`, `#[link]`, `#[link_section]`,
 `#[panic_handler]`, `#[global_allocator]`, `#![no_std]`, `#![feature]`, the
-edition-2024 `#[unsafe(…)]` wrapper and `#[cfg_attr(…)]`; and any third-party crate
-(v1 guests are dependency-free). Other `std::` paths pass the validator and fail in the
+edition-2024 `#[unsafe(…)]` wrapper and `#[cfg_attr(…)]`, inside a macro's arguments as
+well; any `use`, `mod` or `extern` inside a macro's arguments (an import goes above the
+function); and any third-party crate (v1 guests are dependency-free). Other `std::` paths pass the validator and fail in the
 build, the second gate, since a guest is `#![no_std]`. `vec![]` and `format!` are
 available.
 
