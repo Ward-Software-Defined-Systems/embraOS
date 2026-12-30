@@ -500,11 +500,10 @@ async fn run_request(
             }
 
             // Build system prompt: from a soul that was read, or the turn is
-            // refused (`learning::soul_for_turn`, Embra #11). A failed seal
-            // probe used to render the Learning Mode placeholder and a
-            // failed soul read "(no soul sealed)" under the SOUL header: a
-            // normal-looking turn with no constitution. The seal is read
-            // once; the load probes the collection no second time (#38).
+            // refused (`learning::soul_for_turn`, Embra #11). A machine that
+            // has none sealed yet runs no turn either: its console goes back
+            // into Learning Mode (`NoSoul`). The seal is read once; the load
+            // probes the collection no second time (#38).
             let soul = match learning::soul_for_turn(db).await {
                 learning::SoulForTurn::Refused(text) => {
                     let _ = tx.send(Ok(ConversationResponse {
@@ -517,10 +516,10 @@ async fn run_request(
                     })).await;
                     return Ok(());
                 }
-                learning::SoulForTurn::Learning => None,
-                learning::SoulForTurn::Sealed(soul) => Some(soul),
+                learning::SoulForTurn::Unsealed => return Err(NoSoul.into()),
+                learning::SoulForTurn::Sealed(soul) => soul,
             };
-            let system_prompt = if let Some(soul) = soul {
+            let system_prompt = {
                 // Operational mode — build full system prompt
                 // Pass the soul as a Value — operational_mode renders it
                 // into the embraOS constitution via brain::render_constitution.
@@ -565,9 +564,6 @@ async fn run_request(
                         &config_name, &soul, &identity, &user_profile, &session_context,
                     )
                 }
-            } else {
-                // Learning mode — use phase-specific prompt
-                "You are in Learning Mode. The system prompt will be set once the soul is defined.".to_string()
             };
 
             // Construct the right provider per-turn based on the

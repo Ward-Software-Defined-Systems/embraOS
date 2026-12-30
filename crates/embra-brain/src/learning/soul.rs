@@ -10,14 +10,28 @@ use crate::db::WardsonDbClient;
 /// boot, and a stored hash with no soul document halts the boot.
 pub(crate) const SOUL_HASH_PATH: &str = "/embra/state/soul.sha256";
 
+/// The soul's collection: one document, `soul`.
+const SOUL: &str = "soul.invariant";
+
+/// Seals `soul`: the document in the database, then its hash on STATE. An
+/// error leaves no seal behind, whole or half, and the seal can be tried
+/// again: a soul whose hash could not be stored is taken back, since the
+/// next boot halts on one without the other. An error for which
+/// `db::error::is_conflict` is true says that another console's soul stands
+/// there.
 pub async fn seal_soul(db: &WardsonDbClient, soul: &serde_json::Value) -> Result<()> {
     seal_soul_at(db, soul, Path::new(SOUL_HASH_PATH)).await
 }
 
 /// `seal_soul` with the hash file named (a test's directory).
 async fn seal_soul_at(db: &WardsonDbClient, soul: &serde_json::Value, hash_path: &Path) -> Result<()> {
-    if !db.collection_exists("soul.invariant").await? {
-        db.create_collection("soul.invariant").await?;
+    if !db.collection_exists(SOUL).await? {
+        // Two consoles may both find it missing; the second create is told so.
+        if let Err(e) = db.create_collection(SOUL).await
+            && !crate::db::error::is_conflict(&e)
+        {
+            return Err(e);
+        }
     }
 
     // The hash embra-trustd computes again at every boot. Both sides have to
@@ -34,7 +48,15 @@ async fn seal_soul_at(db: &WardsonDbClient, soul: &serde_json::Value, hash_path:
         "sealed": true,
     });
 
-    db.write("soul.invariant", &sealed_doc).await?;
+    if let Err(e) = db.write(SOUL, &sealed_doc).await {
+        // An answer can be lost after the write was made: what stands there
+        // says whether it was. The time in it is this seal's alone.
+        let stands = matches!(read_soul_doc(db).await, Ok(Some(doc)) if doc["sealed_at"] == sealed_doc["sealed_at"] && doc["sha256"] == sealed_doc["sha256"]);
+        if !stands {
+            return Err(e);
+        }
+        tracing::warn!("the soul's write was answered with an error and is there all the same: {e}");
+    }
 
     // The soul is on the disk before its hash is. The database answers a
     // write it has handed to the kernel, which writes it out within about
@@ -47,7 +69,17 @@ async fn seal_soul_at(db: &WardsonDbClient, soul: &serde_json::Value, hash_path:
     crate::durable::sync_data().await;
 
     // Write hash to STATE partition for boot-time verification by embra-trustd
-    write_soul_hash(hash_path, &hash).await?;
+    if let Err(e) = write_soul_hash(hash_path, &hash).await {
+        return Err(match db.delete(SOUL, "soul").await {
+            Ok(()) => {
+                crate::durable::sync_data().await;
+                e
+            }
+            Err(kept) => anyhow::anyhow!(
+                "{e}. The soul itself is stored and could not be taken back ({kept}): with a soul and no hash of it the next boot halts"
+            ),
+        });
+    }
     tracing::info!("Soul hash written to {}", hash_path.display());
 
     Ok(())
@@ -72,7 +104,7 @@ const SEAL_PRESENT: u8 = 2;
 /// The seal as last read, for [`is_soul_sealed`].
 static LAST_KNOWN_SEAL: AtomicU8 = AtomicU8::new(SEAL_UNKNOWN);
 
-/// Whether a soul is sealed: the `soul.invariant` collection exists. The
+/// Whether a soul is sealed: `soul.invariant` holds a document. The
 /// answer is remembered, and a read that fails answers the last known one
 /// with a warning — never "unsealed", which every caller would act on as
 /// Learning Mode (the verification of 2026-10-24: twelve callers read the
@@ -80,12 +112,26 @@ static LAST_KNOWN_SEAL: AtomicU8 = AtomicU8::new(SEAL_UNKNOWN);
 /// returned. A seal or a ceremony changes the collection, and the next
 /// successful read follows it.
 pub async fn is_soul_sealed(db: &WardsonDbClient) -> Result<bool> {
-    is_soul_sealed_with(db, &LAST_KNOWN_SEAL).await
+    is_soul_sealed_with(db, &LAST_KNOWN_SEAL, Path::new(SOUL_HASH_PATH)).await
 }
 
-/// [`is_soul_sealed`] with the memory as a parameter, for a test.
-pub(crate) async fn is_soul_sealed_with(db: &WardsonDbClient, last_known: &AtomicU8) -> Result<bool> {
-    match db.collection_exists("soul.invariant").await {
+/// The read behind [`is_soul_sealed`]. The collection alone says nothing: a
+/// seal that failed at its document leaves it empty, and a machine that
+/// took that for sealed had no way back into Learning Mode. Empty beside a
+/// stored hash it is a soul that was lost, which is no first boot.
+async fn a_soul_stands(db: &WardsonDbClient, hash_path: &Path) -> Result<bool> {
+    if !db.collection_exists(SOUL).await? {
+        return Ok(false);
+    }
+    let mut body = crate::db::client::first_doc_query_body();
+    body["fields"] = serde_json::json!(["_id"]);
+    Ok(!db.query(SOUL, &body).await?.is_empty() || soul_hash_is_stored(hash_path)?)
+}
+
+/// [`is_soul_sealed`] with the memory and the hash file as parameters, for
+/// a test.
+pub(crate) async fn is_soul_sealed_with(db: &WardsonDbClient, last_known: &AtomicU8, hash_path: &Path) -> Result<bool> {
+    match a_soul_stands(db, hash_path).await {
         Ok(sealed) => {
             last_known.store(if sealed { SEAL_PRESENT } else { SEAL_ABSENT }, Ordering::Relaxed);
             Ok(sealed)
@@ -119,39 +165,39 @@ pub async fn prime_seal_memory(db: &WardsonDbClient) {
 }
 
 /// What the operational turn builds its system prompt from, decided in one
-/// place (Embra #11; the round-2 verification's `turn.rs:178`): `Learning`
-/// while no soul is sealed; `Sealed` once it is, with the document read;
-/// `Refused` when the question could not be answered — the seal probe
-/// failing before anything was ever read, the document read failing, or a
-/// sealed collection without its document, the state trustd halts a boot
-/// on. The turn sends `Refused` to the operator as an Error frame and calls
-/// no model. It used to render the Learning Mode placeholder on a failed
-/// probe and "(no soul sealed)" under the SOUL header on a failed read: a
-/// normal-looking turn, every tool available, no constitution.
+/// place (Embra #11; the round-2 verification's `turn.rs:178`): the soul
+/// that was read, or no turn. `Unsealed` while no soul is sealed: the
+/// machine is still in Learning Mode, and a turn beside it would run every
+/// tool without a constitution. `Refused` when the question could not be
+/// answered — the seal probe or the document's read failing — or when the
+/// document is gone and its hash is not, the state trustd halts a boot on.
+/// The turn says either to the operator and calls no model.
 #[derive(Debug)]
 pub enum SoulForTurn {
-    Learning,
+    Unsealed,
     Sealed(serde_json::Value),
     Refused(String),
 }
 
 pub async fn soul_for_turn(db: &WardsonDbClient) -> SoulForTurn {
-    soul_for_turn_with(db, &LAST_KNOWN_SEAL).await
+    soul_for_turn_at(db, Path::new(SOUL_HASH_PATH)).await
 }
 
-/// [`soul_for_turn`] with the seal memory as a parameter, for a test.
-pub(crate) async fn soul_for_turn_with(db: &WardsonDbClient, last_known: &AtomicU8) -> SoulForTurn {
-    match is_soul_sealed_with(db, last_known).await {
-        Ok(false) => SoulForTurn::Learning,
+/// [`soul_for_turn`] against a given hash file (a test's directory).
+pub(crate) async fn soul_for_turn_at(db: &WardsonDbClient, hash_path: &Path) -> SoulForTurn {
+    match db.collection_exists(SOUL).await {
+        Ok(false) => SoulForTurn::Unsealed,
         Err(e) => SoulForTurn::Refused(format!(
             "Could not verify the sealed soul (storage error: {e}). This turn was not sent; retry in a moment."
         )),
         Ok(true) => match load_sealed_soul(db).await {
             Ok(Some(soul)) => SoulForTurn::Sealed(soul),
+            // A seal that failed at its document (`a_soul_stands`).
+            Ok(None) if matches!(soul_hash_is_stored(hash_path), Ok(false)) => SoulForTurn::Unsealed,
             Ok(None) => {
-                tracing::error!("the soul collection is present and its document is not; the turn was refused");
+                tracing::error!("the soul's hash is stored and its document is gone; the turn was refused");
                 SoulForTurn::Refused(
-                    "The sealed soul document could not be read: the collection is there, the document is not. \
+                    "The sealed soul could not be read: its hash is stored, its document is not there. \
                      This turn was not sent; check the database before the next one."
                         .to_string(),
                 )
@@ -258,7 +304,7 @@ pub async fn load_sealed_soul(db: &WardsonDbClient) -> Result<Option<serde_json:
 
 /// Load the soul document, trying direct GET first, falling back to query.
 async fn load_soul_doc(db: &WardsonDbClient) -> Result<Option<serde_json::Value>> {
-    if !db.collection_exists("soul.invariant").await? {
+    if !db.collection_exists(SOUL).await? {
         return Ok(None);
     }
     read_soul_doc(db).await
@@ -270,14 +316,14 @@ async fn read_soul_doc(db: &WardsonDbClient) -> Result<Option<serde_json::Value>
     // Try direct GET by well-known ID. Only a document that is not there
     // falls through to the query (pre-migration data under another id); a
     // failing server is an error, never an absence.
-    match db.read("soul.invariant", "soul").await {
+    match db.read(SOUL, "soul").await {
         Ok(doc) => return Ok(Some(doc)),
         Err(e) if crate::db::error::is_not_found(&e) => {}
         Err(e) => return Err(e),
     }
     // Fallback: query (pre-migration data)
     let results = db
-        .query("soul.invariant", &crate::db::client::first_doc_query_body())
+        .query(SOUL, &crate::db::client::first_doc_query_body())
         .await?;
     Ok(results.into_iter().next())
 }
@@ -403,28 +449,10 @@ mod hash_file_tests {
 mod seal_memory_tests {
     use super::*;
     use crate::db::WardsonDbClient;
+    use crate::db::mem::MemDb;
+    use serde_json::json;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    async fn server(status: u16) -> MockServer {
-        let server = MockServer::start().await;
-        Mock::given(method("GET")).and(path("/soul.invariant")).respond_with(ResponseTemplate::new(status)).mount(&server).await;
-        server
-    }
-
-    /// A database that has the soul's collection and takes the document.
-    async fn sealing_server() -> MockServer {
-        let server = server(200).await;
-        Mock::given(method("POST"))
-            .and(path("/soul.invariant/docs"))
-            .respond_with(
-                ResponseTemplate::new(201)
-                    .set_body_json(serde_json::json!({"ok": true, "data": {"_id": "soul"}, "meta": {}})),
-            )
-            .mount(&server)
-            .await;
-        server
-    }
 
     fn scratch(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("embra-seal-{tag}-{}", std::process::id()));
@@ -433,47 +461,127 @@ mod seal_memory_tests {
         dir
     }
 
+    fn soul() -> serde_json::Value {
+        json!({"format": "graph.v1", "name": "Embra", "nodes": [], "edges": []})
+    }
+
+    /// Whether a machine with this database and this hash file reads as
+    /// sealed, asked for the first time.
+    async fn sealed(db: &WardsonDbClient, hash_path: &Path) -> bool {
+        is_soul_sealed_with(db, &AtomicU8::new(SEAL_UNKNOWN), hash_path).await.expect("the database answers")
+    }
+
     /// The database answers the soul's write before the kernel has written
     /// it out, and the hash is written with an fsync: a power cut between
     /// the two left a hash without a soul, and a boot that halts. The seal
     /// has DATA written out after the soul is handed over and before the
-    /// hash exists. The second half shows the order: a hash that cannot be
-    /// written ends the seal, and DATA had been written out by then.
+    /// hash exists.
     #[tokio::test]
     async fn the_soul_is_written_out_before_its_hash_is_stored() {
-        let server = sealing_server().await;
-        let db = WardsonDbClient::from_url(&server.uri());
-        let soul = serde_json::json!({"format": "graph.v1", "name": "Embra", "nodes": [], "edges": []});
-
+        let (_server, mem, db) = MemDb::start().await;
         let dir = scratch("order");
         let hash_path = dir.join("soul.sha256");
         let before = crate::durable::asked();
-        seal_soul_at(&db, &soul, &hash_path).await.expect("the seal is made");
+        seal_soul_at(&db, &soul(), &hash_path).await.expect("the seal is made");
         assert_eq!(crate::durable::asked() - before, 1, "DATA is written out once at the seal");
-        assert_eq!(std::fs::read_to_string(&hash_path).unwrap(), compute_soul_hash(&soul).unwrap());
+        assert_eq!(std::fs::read_to_string(&hash_path).unwrap(), compute_soul_hash(&soul()).unwrap());
+        assert_eq!(mem.docs(SOUL)[0]["soul"], soul());
+        assert!(sealed(&db, &hash_path).await);
 
-        // The hash's parent is a file: the hash cannot be written.
-        std::fs::write(dir.join("state"), "a file where the directory should be").unwrap();
-        let before = crate::durable::asked();
-        let err = seal_soul_at(&db, &soul, &dir.join("state").join("soul.sha256")).await.unwrap_err();
-        assert!(err.to_string().starts_with("Failed to write soul hash to STATE"), "{err}");
-        assert_eq!(crate::durable::asked() - before, 1, "DATA was written out before the hash was tried");
+        // Another console's seal is a conflict, and stays as it is.
+        let other = json!({"format": "graph.v1", "name": "Aster", "nodes": [], "edges": []});
+        let err = seal_soul_at(&db, &other, &hash_path).await.unwrap_err();
+        assert!(crate::db::error::is_conflict(&err), "{err}");
+        assert_eq!(mem.docs(SOUL)[0]["soul"], soul());
+        assert_eq!(std::fs::read_to_string(&hash_path).unwrap(), compute_soul_hash(&soul()).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A soul the database refuses is not written out and gets no hash.
+    /// A soul the database refuses gets no hash, and leaves its collection
+    /// empty. That read as a seal: the console was told "Soul sealed", every
+    /// turn was refused for want of the document, and nothing short of
+    /// wiping DATA led back into Learning Mode. It is no seal, and the next
+    /// try makes one.
     #[tokio::test]
-    async fn a_soul_the_database_refuses_gets_no_hash() {
-        let server = server(200).await;
-        Mock::given(method("POST")).and(path("/soul.invariant/docs")).respond_with(ResponseTemplate::new(507)).mount(&server).await;
-        let db = WardsonDbClient::from_url(&server.uri());
+    async fn a_seal_that_fails_at_its_document_is_no_seal_and_can_be_tried_again() {
+        let (_server, mem, db) = MemDb::start().await;
         let dir = scratch("refused");
         let hash_path = dir.join("soul.sha256");
+        mem.fail_writes(SOUL, true);
         let before = crate::durable::asked();
-        let soul = serde_json::json!({"format": "graph.v1", "name": "Embra", "nodes": [], "edges": []});
-        assert!(seal_soul_at(&db, &soul, &hash_path).await.is_err());
+        assert!(seal_soul_at(&db, &soul(), &hash_path).await.is_err());
         assert_eq!(crate::durable::asked(), before, "nothing was handed over, so nothing is written out");
         assert!(!hash_path.exists(), "no hash without its soul");
+        assert!(mem.has(SOUL) && mem.docs(SOUL).is_empty());
+        assert!(!sealed(&db, &hash_path).await, "an empty collection is no soul");
+        assert!(matches!(soul_for_turn_at(&db, &hash_path).await, SoulForTurn::Unsealed));
+
+        // Beside a stored hash it is a soul that was lost, and no first boot.
+        std::fs::write(&hash_path, "0000").unwrap();
+        assert!(sealed(&db, &hash_path).await);
+        assert!(matches!(soul_for_turn_at(&db, &hash_path).await, SoulForTurn::Refused(_)));
+        std::fs::remove_file(&hash_path).unwrap();
+
+        mem.fail_writes(SOUL, false);
+        seal_soul_at(&db, &soul(), &hash_path).await.expect("the next try");
+        assert!(sealed(&db, &hash_path).await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The next boot halts on a soul without its hash. One whose hash cannot
+    /// be stored is taken back, and that is written out as the soul was;
+    /// where it cannot be taken back the error says what the next boot does.
+    #[tokio::test]
+    async fn a_soul_whose_hash_cannot_be_stored_is_taken_back() {
+        let (_server, mem, db) = MemDb::start().await;
+        let dir = scratch("no-hash");
+        // The hash's parent is a file: the hash cannot be written.
+        std::fs::write(dir.join("state"), "a file where the directory should be").unwrap();
+        let hash_path = dir.join("state").join("soul.sha256");
+        let before = crate::durable::asked();
+        let err = seal_soul_at(&db, &soul(), &hash_path).await.unwrap_err().to_string();
+        assert!(err.starts_with("Failed to write soul hash to STATE") && !err.contains("halts"), "{err}");
+        assert_eq!(crate::durable::asked() - before, 2, "the soul was written out before the hash was tried, and its removal after it");
+        assert!(mem.docs(SOUL).is_empty());
+        assert!(!sealed(&db, &dir.join("none")).await);
+
+        // Asked whether the collection is there, handed the soul, and then
+        // asked to take it back.
+        mem.fail_calls(SOUL, 2, 1);
+        let err = seal_soul_at(&db, &soul(), &hash_path).await.unwrap_err().to_string();
+        assert!(err.contains("could not be taken back") && err.contains("the next boot halts"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An answer that is lost says nothing of the write behind it: what
+    /// stands in the database does.
+    #[tokio::test]
+    async fn a_soul_that_stands_though_its_write_was_answered_with_an_error_is_sealed() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Default)]
+        struct TakesItAndSaysNo(Arc<Mutex<Option<serde_json::Value>>>);
+        impl wiremock::Respond for TakesItAndSaysNo {
+            fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+                match (request.method.as_str(), request.url.path()) {
+                    ("POST", "/soul.invariant/docs") => {
+                        *self.0.lock().unwrap() = Some(serde_json::from_slice(&request.body).unwrap());
+                        ResponseTemplate::new(500)
+                    }
+                    ("GET", "/soul.invariant/docs/soul") => match self.0.lock().unwrap().clone() {
+                        Some(doc) => ResponseTemplate::new(200).set_body_json(json!({"ok": true, "data": doc, "meta": {}})),
+                        None => ResponseTemplate::new(404),
+                    },
+                    _ => ResponseTemplate::new(200),
+                }
+            }
+        }
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any()).respond_with(TakesItAndSaysNo::default()).mount(&server).await;
+        let db = WardsonDbClient::from_url(&server.uri());
+        let dir = scratch("lost-answer");
+        let hash_path = dir.join("soul.sha256");
+        seal_soul_at(&db, &soul(), &hash_path).await.expect("it stands");
+        assert_eq!(std::fs::read_to_string(&hash_path).unwrap(), compute_soul_hash(&soul()).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -483,50 +591,56 @@ mod seal_memory_tests {
     #[tokio::test]
     async fn a_failed_seal_read_answers_the_last_known_state_and_never_unsealed() {
         let known = AtomicU8::new(SEAL_UNKNOWN);
-        let failing = server(500).await;
-        let db_failing = WardsonDbClient::from_url(&failing.uri());
-        assert!(is_soul_sealed_with(&db_failing, &known).await.is_err(), "nothing known yet: the error is returned");
-        let sealed = server(200).await;
-        assert!(is_soul_sealed_with(&WardsonDbClient::from_url(&sealed.uri()), &known).await.unwrap());
-        assert!(is_soul_sealed_with(&db_failing, &known).await.unwrap(), "the last known state is sealed");
-        let unsealed = server(404).await;
-        assert!(!is_soul_sealed_with(&WardsonDbClient::from_url(&unsealed.uri()), &known).await.unwrap());
-        assert!(!is_soul_sealed_with(&db_failing, &known).await.unwrap(), "the last known state is unsealed");
+        let no_hash = Path::new("/nonexistent/soul.sha256");
+        let failing = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/soul.invariant")).respond_with(ResponseTemplate::new(500)).mount(&failing).await;
+        let down = WardsonDbClient::from_url(&failing.uri());
+        assert!(is_soul_sealed_with(&down, &known, no_hash).await.is_err(), "nothing known yet: the error is returned");
+        let (_server, mem, db) = MemDb::start().await;
+        mem.put(SOUL, json!({"_id": "soul", "soul": soul()}));
+        assert!(is_soul_sealed_with(&db, &known, no_hash).await.unwrap());
+        assert!(is_soul_sealed_with(&down, &known, no_hash).await.unwrap(), "the last known state is sealed");
+        // The collection answers, and the look into it fails.
+        mem.fail_calls(SOUL, 1, 1);
+        assert!(is_soul_sealed_with(&db, &known, no_hash).await.unwrap());
+        assert_eq!(mem.refused(), 1);
+        mem.drop_collection(SOUL);
+        assert!(!is_soul_sealed_with(&db, &known, no_hash).await.unwrap());
+        assert!(!is_soul_sealed_with(&down, &known, no_hash).await.unwrap(), "the last known state is unsealed");
     }
 }
 
 #[cfg(test)]
 mod seal_state_tests {
-    use super::{SealState, SoulForTurn, compute_soul_hash, seal_state_at, soul_for_turn_with};
+    use super::{SealState, SoulForTurn, compute_soul_hash, seal_state_at, soul_for_turn_at};
     use crate::db::WardsonDbClient;
     use serde_json::json;
-    use std::sync::atomic::AtomicU8;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// Embra #11: the turn's soul is read or the turn is refused. A sealed
     /// soul reaches the turn; a probe that fails before anything was read,
     /// a document that cannot be read behind a present collection, and a
-    /// present collection without its document each refuse the turn with a
-    /// sentence for the operator — never the Learning placeholder, never a
-    /// Null soul rendered as "(no soul sealed)".
+    /// stored hash without its document each refuse the turn with a
+    /// sentence for the operator, and a machine without a soul has none —
+    /// never a Null soul rendered as "(no soul sealed)".
     #[tokio::test]
     async fn the_turn_takes_a_soul_that_was_read_or_is_refused() {
         let soul = json!({"name": "Embra"});
         let server = server_with_soul(&soul).await;
         let db = WardsonDbClient::from_url(&server.uri());
-        let memory = AtomicU8::new(0);
-        assert!(matches!(soul_for_turn_with(&db, &memory).await, SoulForTurn::Sealed(s) if s == soul));
+        let no_hash = hash_file("turn-none", None);
+        assert!(matches!(soul_for_turn_at(&db, &no_hash).await, SoulForTurn::Sealed(s) if s == soul));
 
         let empty = MockServer::start().await;
         Mock::given(method("GET")).and(path("/soul.invariant")).respond_with(ResponseTemplate::new(404)).mount(&empty).await;
         let db = WardsonDbClient::from_url(&empty.uri());
-        assert!(matches!(soul_for_turn_with(&db, &AtomicU8::new(0)).await, SoulForTurn::Learning));
+        assert!(matches!(soul_for_turn_at(&db, &no_hash).await, SoulForTurn::Unsealed));
 
         let down = MockServer::start().await;
         Mock::given(method("GET")).and(path("/soul.invariant")).respond_with(ResponseTemplate::new(500)).mount(&down).await;
         let db = WardsonDbClient::from_url(&down.uri());
-        match soul_for_turn_with(&db, &AtomicU8::new(0)).await {
+        match soul_for_turn_at(&db, &no_hash).await {
             SoulForTurn::Refused(t) => assert!(t.starts_with("Could not verify the sealed soul") && t.contains("not sent"), "{t}"),
             other => panic!("{other:?}"),
         }
@@ -535,7 +649,7 @@ mod seal_state_tests {
         Mock::given(method("GET")).and(path("/soul.invariant")).respond_with(ResponseTemplate::new(200)).mount(&half).await;
         Mock::given(method("GET")).and(path("/soul.invariant/docs/soul")).respond_with(ResponseTemplate::new(500)).mount(&half).await;
         let db = WardsonDbClient::from_url(&half.uri());
-        match soul_for_turn_with(&db, &AtomicU8::new(0)).await {
+        match soul_for_turn_at(&db, &no_hash).await {
             SoulForTurn::Refused(t) => assert!(t.starts_with("Could not read the sealed soul"), "{t}"),
             other => panic!("{other:?}"),
         }
@@ -545,8 +659,8 @@ mod seal_state_tests {
         Mock::given(method("GET")).and(path("/soul.invariant/docs/soul")).respond_with(ResponseTemplate::new(404)).mount(&gone).await;
         Mock::given(method("POST")).and(path("/soul.invariant/query")).respond_with(envelope(json!([]))).mount(&gone).await;
         let db = WardsonDbClient::from_url(&gone.uri());
-        match soul_for_turn_with(&db, &AtomicU8::new(0)).await {
-            SoulForTurn::Refused(t) => assert!(t.contains("the collection is there, the document is not"), "{t}"),
+        match soul_for_turn_at(&db, &hash_file("turn-lost", Some("0000"))).await {
+            SoulForTurn::Refused(t) => assert!(t.contains("its hash is stored, its document is not there"), "{t}"),
             other => panic!("{other:?}"),
         }
     }

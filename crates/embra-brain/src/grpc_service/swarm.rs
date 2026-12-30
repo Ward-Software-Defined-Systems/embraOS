@@ -2850,7 +2850,7 @@ mod tests {
     async fn answered(ctx: &ServiceCtx, request: conversation_request::RequestType) -> Vec<String> {
         let (tx, mut frames) = mpsc::channel(256);
         let stop = ctx.turns.stop.subscribe();
-        console_request(ConversationRequest { request_type: Some(request) }, &tx, ctx, "UTC", "", &stop).await;
+        let _ = console_request(ConversationRequest { request_type: Some(request) }, &tx, ctx, "UTC", "", &stop).await;
         drop(tx);
         let mut words = Vec::new();
         while let Some(frame) = frames.recv().await {
@@ -2867,11 +2867,13 @@ mod tests {
         conversation_request::RequestType::SlashCommand(SlashCommand { command: command.to_string(), args: args.to_string() })
     }
 
-    /// The collections every boot's migrations make.
+    /// The collections every boot's migrations make, and the soul of an
+    /// instance that has been set up: no turn runs without one.
     fn made_by_every_boot(mem: &MemDb) {
         for collection in ["tools.turn_trace", "memory.entries", "memory.semantic", "memory.procedural", "memory.edges"] {
             mem.make(collection);
         }
+        mem.put("soul.invariant", json!({"_id": "soul", "soul": {"name": "Embra", "purpose": "I serve one operator."}}));
     }
 
     impl Brain {
@@ -3105,7 +3107,6 @@ mod tests {
     #[tokio::test]
     async fn a_members_console_takes_no_message_while_its_epoch_runs_and_its_commands_still_run() {
         let brain = Brain::in_epoch(1).await;
-        brain.mem.put("soul.invariant", serde_json::json!({"_id": "soul"}));
         brain.settle().await;
         let ctx = brain.ctx();
         let gate = format!(
@@ -3316,7 +3317,6 @@ mod tests {
     #[tokio::test]
     async fn an_attach_lands_in_the_epochs_session_and_no_turn_of_the_brains_own_starts_there() {
         let brain = Brain::in_epoch(1).await;
-        brain.mem.put("soul.invariant", serde_json::json!({"_id": "soul"}));
         brain.settle().await;
         // The epoch's session holds a turn, and was idle for a day.
         let store = brain.sessions.read().await.store();
@@ -3354,7 +3354,6 @@ mod tests {
     #[tokio::test]
     async fn a_question_at_any_console_holds_a_trigger_turn() {
         let brain = Brain::in_epoch(1).await;
-        brain.mem.put("soul.invariant", serde_json::json!({"_id": "soul"}));
         brain.settle().await;
         brain.hub.set_paused_here(true);
         let (holder, other) = (brain.ctx(), brain.ctx());
@@ -6180,7 +6179,6 @@ mod tests {
             })),
         });
         let brain = Brain::configured(hub, link, config).await;
-        brain.mem.put("soul.invariant", json!({"_id": "soul", "soul": {"name": "Embra", "purpose": "I serve one operator."}}));
         let before = crate::swarm::charter::before(&charter_bytes(), &machine).expect("the charter names this machine");
         (brain, Model { server, script }, before)
     }

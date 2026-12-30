@@ -137,7 +137,7 @@ async fn answered(ctx: &ServiceCtx, request: conversation_request::RequestType) 
     let (tx, mut frames) = mpsc::channel(256);
     let stop = ctx.turns.stop.subscribe();
     within(async {
-        console_request(ConversationRequest { request_type: Some(request) }, &tx, ctx, "UTC", "", &stop).await;
+        let _ = console_request(ConversationRequest { request_type: Some(request) }, &tx, ctx, "UTC", "", &stop).await;
         drop(tx);
         let mut words = Vec::new();
         while let Some(frame) = frames.recv().await {
@@ -465,7 +465,7 @@ fn slow_console(brain: &Brain) -> (Console, mpsc::Sender<Result<ConversationResp
 
 /// A request of a console's whose answers go into the sink it is shown the
 /// others' moves in.
-fn asks(console: &Console, tx: &mpsc::Sender<Result<ConversationResponse, Status>>, request: conversation_request::RequestType) -> tokio::task::JoinHandle<()> {
+fn asks(console: &Console, tx: &mpsc::Sender<Result<ConversationResponse, Status>>, request: conversation_request::RequestType) -> tokio::task::JoinHandle<std::ops::ControlFlow<()>> {
     let (ctx, tx, stop) = (console.ctx.clone(), tx.clone(), console.ctx.turns.stop.subscribe());
     tokio::spawn(async move { console_request(ConversationRequest { request_type: Some(request) }, &tx, &ctx, "UTC", "", &stop).await })
 }
@@ -494,7 +494,7 @@ async fn a_console_is_sent_one_session_at_a_time() {
     answered(&other.ctx, typed("/switch", "research")).await;
     words.extend(slow.through("info:").await);
     assert!(begin_with(&words, &[OF_MAIN, OF_RESEARCH].concat()), "{words:?}");
-    within(attached).await.unwrap();
+    let _ = within(attached).await.unwrap();
 
     // A command of its own waits for the session it is being sent, and
     // passes over the move after that, which was made before it.
@@ -517,7 +517,7 @@ async fn a_console_is_sent_one_session_at_a_time() {
         assert_eq!((words[0].as_str(), words[5].as_str()), (format!("reset:{}", moves[0]).as_str(), format!("info:Another console switched to session '{}'.", moves[0]).as_str()), "{words:?}");
         let status = status_of(now.unwrap_or("<none>"));
         assert!(begin_with(&words[6..], &[answer, &[status.as_str()]].concat()), "{command}: {words:?}");
-        within(own).await.unwrap();
+        let _ = within(own).await.unwrap();
     }
 
     // So does an attach of its own: what it attached to is the last session
@@ -532,7 +532,7 @@ async fn a_console_is_sent_one_session_at_a_time() {
     assert_eq!(words[0], "reset:main", "{words:?}");
     assert_eq!(slow.through("status:").await.len(), 1);
     assert_eq!(slow.sent_before_a_mark(&brain.bus, "mark").await, [] as [&str; 0]);
-    within(own).await.unwrap();
+    let _ = within(own).await.unwrap();
 }
 
 /// An attach passes over the moves made before it once it sends its console
@@ -575,7 +575,7 @@ async fn a_move_is_shown_to_a_console_whose_attach_is_refused_on_its_way() {
     if !words.iter().any(refused) {
         words.extend(slow.through("error:").await);
     }
-    within(asked).await.unwrap();
+    let _ = within(asked).await.unwrap();
     words.remove(words.iter().position(refused).expect("the attach is refused"));
     assert_eq!((words.len(), words[0].as_str(), words[6].as_str()), (12, "reset:main", "reset:research"), "{words:?}");
 }

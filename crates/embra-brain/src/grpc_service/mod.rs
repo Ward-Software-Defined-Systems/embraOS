@@ -391,6 +391,7 @@ impl BrainService for BrainGrpcService {
             }
 
             // Stage 2: Learning Mode (if soul not sealed)
+            let mut learned = true;
             let soul_sealed = learning::is_soul_sealed(&db).await.unwrap_or(false);
             if !soul_sealed {
                 info!("Soul not sealed — entering Learning Mode");
@@ -441,8 +442,16 @@ impl BrainService for BrainGrpcService {
                             info!("Session 'main' activated for Operational mode");
                         }
                     }
+                    // A provider that cannot be built, as a rule. The
+                    // commands are answered here, `/provider --setup` among
+                    // them, and no turn: the next message ends this
+                    // conversation, and the console comes back into
+                    // Learning Mode (`NoSoul`).
                     Err(e) => {
                         error!("Learning Mode failed: {}", e);
+                        setup_commands.stage_is_over().await;
+                        send_system(&tx, learning_failed_notice(&e), SystemMessageType::Error).await;
+                        learned = false;
                     }
                 }
             }
@@ -452,7 +461,10 @@ impl BrainService for BrainGrpcService {
             // answered, and for as long as this stream lives.
             let _shown = mirror::Shown::start(outlet, mirror_bus.subscribe(), tx.clone());
 
-            answer_the_attach_passed_by(&setup_commands, &tx, &ctx, &config_tz, &api_key, &stop_rx).await;
+            // Without a soul there is no session to attach to.
+            if learned {
+                answer_the_attach_passed_by(&setup_commands, &tx, &ctx, &config_tz, &api_key, &stop_rx).await;
+            }
 
             in_a_session(incoming, triggers.place(), &tx, &ctx, &config_tz, &api_key, &stop_rx).await;
         });
@@ -1019,7 +1031,10 @@ async fn in_a_session(
         tokio::select! {
             request = incoming.next() => match request {
                 Some(Ok(request)) => {
-                    console_request(request, tx, ctx, config_tz, api_key, stop_rx).await;
+                    if console_request(request, tx, ctx, config_tz, api_key, stop_rx).await.is_break() {
+                        info!("No soul is sealed: the console's conversation ends, and its next one goes on in Learning Mode");
+                        return;
+                    }
                     // An attach says it itself, ahead of the briefing it
                     // may bring; one that was refused, or a client that
                     // sends none, is said here.
@@ -1056,6 +1071,9 @@ async fn in_a_session(
 /// a message. Only what a console sends comes this way. A trigger's turn,
 /// and the turn `/continue` hands over, are the brain's own and go to
 /// `handle_request` as they did.
+///
+/// `Break` where the console's conversation ends with this request: it asked
+/// for a turn on a machine without a soul ([`NoSoul`]).
 async fn console_request(
     req: ConversationRequest,
     tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
@@ -1063,14 +1081,19 @@ async fn console_request(
     config_tz: &str,
     api_key: &str,
     stop_rx: &watch::Receiver<u64>,
-) {
+) -> std::ops::ControlFlow<()> {
+    use std::ops::ControlFlow::{Break, Continue};
     let attach = matches!(req.request_type, Some(conversation_request::RequestType::SessionAttach(_)));
-    let Some(req) = ctx.license.hold(req, tx).await else { return };
+    let Some(req) = ctx.license.hold(req, tx).await else { return Continue(()) };
     if ctx.login.take(&req, tx).await {
-        return;
+        return Continue(());
     }
-    let Some(req) = swarm::hold(req, tx, ctx).await else { return };
+    let Some(req) = swarm::hold(req, tx, ctx).await else { return Continue(()) };
     if let Err(e) = handle_request(req, tx, ctx, config_tz, api_key, stop_rx).await {
+        if e.is::<NoSoul>() {
+            send_system(tx, e.to_string(), SystemMessageType::Warning).await;
+            return Break(());
+        }
         error!("Error handling request: {}", e);
         let _ = tx
             .send(Ok(ConversationResponse {
@@ -1085,6 +1108,23 @@ async fn console_request(
         ctx.license.after_attach(tx).await;
         ctx.login.after_attach(tx, ctx.license.open()).await;
     }
+    Continue(())
+}
+
+/// A turn was asked for on a machine whose soul is not sealed. No model is
+/// asked: a turn there would have every tool and no constitution. The
+/// console's conversation ends, and the one it begins next, by itself, goes
+/// on in Learning Mode.
+#[derive(Debug, thiserror::Error)]
+#[error("No soul is sealed on this machine yet, so this message was sent to no model. Learning Mode goes on.")]
+struct NoSoul;
+
+/// What a console is told when Learning Mode ended with an error.
+fn learning_failed_notice(why: &anyhow::Error) -> String {
+    format!(
+        "Learning Mode could not go on: {why}. No soul is sealed yet, so no message is sent to a model here. \
+         If the provider is the cause, `/provider --setup` names one that works. Then send any message, and Learning Mode goes on."
+    )
 }
 
 /// The attach a console sent while the setup or Learning Mode ran, answered
@@ -1102,7 +1142,7 @@ async fn answer_the_attach_passed_by(
 ) {
     if let Some(attach) = setup_commands.attach_passed_by() {
         let attach = ConversationRequest { request_type: Some(conversation_request::RequestType::SessionAttach(attach)) };
-        console_request(attach, tx, ctx, config_tz, api_key, stop_rx).await;
+        let _ = console_request(attach, tx, ctx, config_tz, api_key, stop_rx).await;
     }
 }
 

@@ -139,6 +139,11 @@ nothing. The phases that had completed are stored, and the next console takes
 up after them; the phase that was in progress starts again, since its
 conversation is kept in memory alone. A model call that fails ends no phase:
 the phase stays open and the operator's next message is one more turn of it.
+Nor does a phase end that the model calls complete without having written the
+phase's own document in it (the operator's profile, the identity, the soul): a
+document from an earlier phase does not stand in for it. The console says what
+is missing, nothing is stored, and the model is told in front of the operator's
+next message.
 
 Two consoles can be in Learning Mode at once: the web console keeps a
 console of its own attached beside a chat client's, and each runs its own
@@ -148,7 +153,15 @@ nothing over it. A console still in a phase before the seal when another
 one seals writes nothing, announces the sealed soul and follows it. A
 phase whose completion fails (the database refused the write) says so and
 stays open: the operator's next message is the next turn, and no turn is
-run without one (`grpc_service/learning_loop.rs::complete_phase`).
+run without one (`grpc_service/learning_loop.rs::complete_phase`). A seal that
+fails on its way leaves no soul behind, and can be made again: the soul counts
+as sealed once its document stands in the database, and a soul whose hash could
+not be stored is taken back, since a boot halts on one without the other.
+
+No turn runs on a machine without a soul. Where Learning Mode cannot go on,
+since the configured provider cannot be used, the console says why and answers
+commands alone: `/provider --setup` names a provider that works, and the next
+message goes on with Learning Mode.
 
 ## Migration ceremony — re-sealing a pre-existing instance
 

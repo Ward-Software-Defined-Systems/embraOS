@@ -2,10 +2,10 @@
 //! database that are one mock: what a turn asks the model, what it writes
 //! and what it tells the client. The provider is the LM Studio preset
 //! pointed at the mock. The database answers 404 to what a test did not
-//! mount, which is "no such document" and "no seal", so a turn here runs on
-//! the placeholder prompt of an unsealed instance. The session's two
-//! documents are kept as the database keeps them: a query answers what the
-//! last write left, so a second turn reads what the first one saved.
+//! mount, which is "no such document"; the instance has a soul, since no
+//! turn runs without one. The session's two documents are kept as the
+//! database keeps them: a query answers what the last write left, so a
+//! second turn reads what the first one saved.
 //!
 //! A message stays under `knowledge::enrichment`'s minimum length, so no
 //! turn here asks the knowledge graph anything.
@@ -323,6 +323,10 @@ impl Rig {
         traces.mount(&server, "tools.turn_trace").await;
         let script = Script::default();
         Mock::given(method("POST")).and(path(CHAT)).respond_with(script.clone()).mount(&server).await;
+        let soul = json!({"_id": "soul", "soul": {"purpose": "To count what is asked."}});
+        Mock::given(method("GET")).and(path("/soul.invariant")).respond_with(ResponseTemplate::new(200)).mount(&server).await;
+        Mock::given(method("GET")).and(path("/soul.invariant/docs/soul")).respond_with(data(soul)).mount(&server).await;
+        Mock::given(method("POST")).and(path("/soul.invariant/query")).respond_with(data(json!([{"_id": "soul"}]))).mount(&server).await;
 
         let mut sessions = SessionManager::new(WardsonDbClient::from_url(&server.uri()));
         sessions.active_session = Some(SESSION.to_string());
@@ -543,7 +547,8 @@ impl Rig {
             }
             frames
         });
-        console_request(request, &tx, &self.ctx, "UTC", "", &self.stop_rx).await;
+        let goes_on = console_request(request, &tx, &self.ctx, "UTC", "", &self.stop_rx).await;
+        assert!(goes_on.is_continue(), "no request ends the conversation of a console whose machine has a soul");
         drop(tx);
         reader.await.expect("the reader ends with the request")
     }
@@ -1736,13 +1741,6 @@ async fn a_continued_call_goes_back_under_the_system_prompt_it_had() {
     ];
     for (provider, prefix, says) in cases {
         let rig = if prefix.is_empty() { Rig::new().await } else { Rig::on(provider).await };
-        // A sealed instance: its prompt is built from the stored name.
-        Mock::given(method("GET")).and(path("/soul.invariant")).respond_with(ResponseTemplate::new(200)).mount(&rig.server).await;
-        Mock::given(method("GET"))
-            .and(path("/soul.invariant/docs/soul"))
-            .respond_with(data(json!({"_id": "soul", "soul": {"purpose": "To count what is asked."}})))
-            .mount(&rig.server)
-            .await;
         let asked = async || if prefix.is_empty() { rig.asked().await } else { rig.asked_at(prefix).await };
         rig.then(refuses(400, r#"{"error": {"message": "busy"}}"#))
             .then(refuses(400, r#"{"error": {"message": "busy"}}"#))
@@ -2587,6 +2585,36 @@ async fn a_console_that_attaches_while_a_turn_runs_is_told_and_is_sent_the_reply
     assert_eq!(rig.asked().await.len(), 1, "the attach asked the model nothing beside the running turn");
 }
 
+/// A machine whose soul is not sealed runs no turn, whatever let a console
+/// past Learning Mode: a message there ran with every tool under one line
+/// of prompt. It reaches no model and is not saved, the console is told, and
+/// its conversation ends, which brings it back into Learning Mode. A
+/// command is answered: `/provider --setup` may be what is needed.
+#[tokio::test]
+async fn a_message_on_a_machine_without_a_soul_reaches_no_model_and_ends_the_conversation() {
+    let rig = Rig::new().await;
+    session_is_there(&rig).await;
+    Mock::given(method("GET")).and(path("/soul.invariant")).respond_with(ResponseTemplate::new(404)).with_priority(1).mount(&rig.server).await;
+    let sent = async |request: conversation_request::RequestType| {
+        let (tx, mut rx) = mpsc::channel::<Result<ConversationResponse, Status>>(64);
+        let goes_on = console_request(ConversationRequest { request_type: Some(request) }, &tx, &rig.ctx, "UTC", "", &rig.stop_rx).await;
+        drop(tx);
+        let mut frames = Vec::new();
+        while let Some(frame) = rx.recv().await {
+            frames.push(frame.expect("a frame").response_type.expect("a typed frame"));
+        }
+        (goes_on.is_continue(), frames)
+    };
+    let (goes_on, frames) = sent(conversation_request::RequestType::SlashCommand(SlashCommand { command: "/help".into(), args: String::new() })).await;
+    assert!(goes_on && !frames.is_empty(), "{frames:?}");
+
+    let (goes_on, frames) = sent(conversation_request::RequestType::UserMessage(UserMessage { content: "hello?".into(), ..Default::default() })).await;
+    assert!(!goes_on, "the conversation ends");
+    assert!(said(&frames).iter().any(|m| m.contains("No soul is sealed") && m.contains("Learning Mode goes on")), "{frames:?}");
+    assert!(rig.asked().await.is_empty(), "no model was asked");
+    assert!(rig.history.doc.lock().unwrap()["turns"].as_array().unwrap().is_empty(), "and nothing was saved");
+}
+
 /// The licence's question on a configured machine, through the loop's own
 /// step for a request a console sent. While the text this release carries
 /// is not accepted there, a message reaches no model and is not saved, a
@@ -2597,8 +2625,7 @@ async fn a_console_that_attaches_while_a_turn_runs_is_told_and_is_sent_the_reply
 async fn a_console_reaches_no_model_until_the_license_is_accepted() {
     let mut rig = Rig::new().await;
     session_is_there(&rig).await;
-    // A sealed instance with a conversation from before: an attach of one briefs.
-    let sealed = Mock::given(method("GET")).and(path("/soul.invariant")).respond_with(ResponseTemplate::new(200)).mount_as_scoped(&rig.server).await;
+    // An instance with a conversation from before: an attach of one briefs.
     let earlier = json!([{"role": "user", "content": "earlier"}, {"role": "assistant", "content": "an earlier reply"}]);
     rig.history.doc.lock().unwrap()["turns"] = earlier.clone();
     let (root, the_license) = crate::license::test_support::machine("console-request", true);
@@ -2635,19 +2662,18 @@ async fn a_console_reaches_no_model_until_the_license_is_accepted() {
     assert!(said(&frames)[0].starts_with("Accepted on this machine and recorded: "), "{frames:?}");
     assert!(rig.asked().await.is_empty());
 
-    // An attach briefs as it did. (The briefing itself has no soul to read
-    // on this rig and ends there; that it was begun is the attach's part.)
+    // An attach briefs as it did.
+    rig.then(says("Good to see you again."));
     let frames = rig.console(attach_to(SESSION)).await;
     assert!(!frames.iter().any(|f| matches!(f, ResponseType::Setup(_))), "asked once: {frames:?}");
     assert!(briefing_begun().await, "the attach after the answer briefs");
-    assert!(rig.asked().await.is_empty());
+    assert_eq!(rig.asked().await.len(), 1);
 
-    // And a message is a turn: on this rig's unsealed instance again, where a turn reaches the model.
-    drop(sealed);
+    // And a message is a turn.
     rig.then(says("Nothing happened while you were away."));
     let frames = rig.console(message("what did I miss?")).await;
     assert_eq!(dones(&frames), ["Nothing happened while you were away."], "{frames:?}");
-    assert_eq!(rig.asked().await.len(), 1);
+    assert_eq!(rig.asked().await.len(), 2);
     std::fs::remove_dir_all(root).unwrap();
 }
 

@@ -275,8 +275,9 @@ where
             })).await;
         }
 
-        // Add kickoff as user message to conversation history and call Brain
-        state.conversation_history.push(Message::user(&kickoff));
+        // The phase begins with its kickoff as a user message: what the
+        // model wrote before it is no part of this phase.
+        state.begin_phase(&kickoff);
 
         // Send thinking indicator
         let _ = tx.send(Ok(ConversationResponse {
@@ -339,7 +340,7 @@ where
                     return Ok(LearningEnd::ConsoleLeft);
                 }
             };
-            state.conversation_history.push(Message::user(&content));
+            state.operator_says(&content);
 
             // Rebuild system prompt (may include newly extracted docs)
             let system_prompt = learning::system_prompt_for_phase(&state, &config);
@@ -510,10 +511,25 @@ async fn complete_phase(
             }
             PhaseEnd::Advanced
         }
+        // The model is told with the operator's next message, and asked
+        // nothing before it: a turn of the loop's own would ask one that
+        // keeps calling the phase complete without end.
+        Err(e) if e.is::<learning::NoDocument>() => {
+            state.document_missing = true;
+            info!(phase = learning::phase_label(&state.phase), "the phase was called complete without its document and stays open");
+            send_system(
+                tx,
+                format!("The phase is not complete yet: {} called it complete, and {e}. Nothing was stored. Send a message, and it is asked to write it.", config.name),
+                SystemMessageType::Warning,
+            )
+            .await;
+            PhaseEnd::Failed
+        }
         Err(e) => {
             // A seal that another console wrote first is refused here as a
-            // conflict: that is a seal, not a failure.
-            if behind_a_seal && learning::is_soul_sealed(db).await.unwrap_or(false) {
+            // conflict: that is a seal, not a failure. Any other error is
+            // one of this console's own, and left no seal behind.
+            if behind_a_seal && crate::db::error::is_conflict(&e) {
                 return PhaseEnd::SealedElsewhere;
             }
             error!("Phase complete handling failed: {}", e);
@@ -864,6 +880,10 @@ mod loop_tests {
             config.api_provider = "lm_studio".into();
             config.openai_compat.lm_studio_endpoint = provider.uri();
             config.openai_compat.lm_studio_model = "scripted".into();
+            Self::attach_with(config, db)
+        }
+
+        fn attach_with(config: config::SystemConfig, db: &MockServer) -> Self {
             let db = Arc::new(WardsonDbClient::from_url(&db.uri()));
             let (say, said) = mpsc::channel(8);
             let (tx, frames) = mpsc::channel(256);
@@ -996,6 +1016,66 @@ mod loop_tests {
         assert_eq!(texts, [learning::phase_kickoff(&learning::LearningPhase::UserConfiguration).as_str(), "try again"]);
 
         console.detach().await.expect("a console that goes away ends the loop without an error");
+    }
+
+    /// A model that calls a phase complete without having written its
+    /// document: a weak one forgets it, and an identity phase or a soul
+    /// phase went on with whatever JSON stood in the conversation. The
+    /// phase stays open, the operator is told, and the model is asked
+    /// nothing until the operator writes. It reads then what is missing, in
+    /// front of the operator's words, and once.
+    #[tokio::test]
+    async fn a_phase_called_complete_without_its_document_stays_open_and_the_model_is_told() {
+        let provider = MockServer::start().await;
+        let turn = |template: ResponseTemplate| {
+            Mock::given(method("POST")).and(path("/v1/chat/completions")).respond_with(template).up_to_n_times(1)
+        };
+        turn(answer("Noted, all of it. [PHASE_COMPLETE]")).mount(&provider).await;
+        turn(answer("Which one do you mean?")).mount(&provider).await;
+        turn(completes_with(r#"{"name": "Operator"}"#)).mount(&provider).await;
+        turn(answer("What would you like me to be called?")).mount(&provider).await;
+        let (_server, mem, database) = crate::db::mem::MemDb::start().await;
+        drop(database);
+        let mut console = Console::attach(&provider, &_server);
+
+        let frames = console.until("the notice", |f| system(f, SystemMessageType::Warning, "The phase is not complete yet")).await;
+        let ResponseType::System(said) = frames.last().unwrap() else { unreachable!() };
+        assert!(said.content.contains("the operator's profile") && said.content.contains("Send a message"), "{}", said.content);
+        assert!(!frames.iter().any(|f| system(f, SystemMessageType::Info, "advancing to") || system(f, SystemMessageType::Error, "")), "{frames:?}");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(asked(&provider).await.len(), 1, "the kickoff's turn and no other");
+
+        console.message("go on").await;
+        console.until("the question", |f| matches!(f, ResponseType::Done(d) if d.full_response.contains("Which one"))).await;
+        console.message("the profile").await;
+        console.until("the next phase", |f| system(f, SystemMessageType::Info, "advancing to: Identity Formation")).await;
+        assert_eq!(mem.docs("memory.user")[0]["name"], "Operator");
+        console.until("its first answer", |f| matches!(f, ResponseType::Done(d) if d.full_response.contains("called"))).await;
+
+        let last_words = |request: &serde_json::Value| request["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+        let requests = asked(&provider).await;
+        assert_eq!(last_words(&requests[1]), format!("{}\n\ngo on", learning::DOCUMENT_MISSING_NOTE));
+        assert_eq!(last_words(&requests[2]), "the profile", "said once");
+        console.detach().await.expect("the loop went on");
+    }
+
+    /// A provider that cannot be built ends the loop with an error that
+    /// names it, before anything is asked or written. The console is told
+    /// what helps: it stays without a turn until a soul is sealed.
+    #[tokio::test]
+    async fn a_provider_that_cannot_be_built_is_named_to_the_console() {
+        let (_server, mem, database) = crate::db::mem::MemDb::start().await;
+        drop(database);
+        let nowhere = MockServer::start().await;
+        let mut config = minimal_cfg();
+        config.api_provider = "lm_studio".into();
+        config.openai_compat.lm_studio_endpoint = nowhere.uri();
+        config.openai_compat.lm_studio_model = String::new();
+        let console = Console::attach_with(config, &_server);
+        let ended = tokio::time::timeout(Duration::from_secs(10), console.task).await.expect("the loop ends").unwrap().unwrap_err();
+        let notice = learning_failed_notice(&ended);
+        assert!(notice.contains(&ended.to_string()) && notice.contains("LM Studio") && notice.contains("/provider --setup"), "{notice}");
+        assert!(asked(&nowhere).await.is_empty() && mem.docs("memory.user").is_empty());
     }
 
     /// A learning turn's call is refused before any stream. On Gemini and
@@ -1283,6 +1363,7 @@ mod loop_tests {
         // Unsealed at the loop's two reads before the turn, sealed after it.
         Mock::given(method("GET")).and(path("/soul.invariant")).respond_with(ResponseTemplate::new(404)).up_to_n_times(2).mount(&db).await;
         Mock::given(method("GET")).and(path("/soul.invariant")).respond_with(ResponseTemplate::new(200)).mount(&db).await;
+        Mock::given(method("POST")).and(path("/soul.invariant/query")).respond_with(stored(json!([{"_id": "soul"}]))).mount(&db).await;
         // The profile's write would go through, were it made.
         Mock::given(method("GET")).and(path("/memory.user")).respond_with(ResponseTemplate::new(200)).mount(&db).await;
         Mock::given(method("POST")).and(path("/memory.user/docs")).respond_with(stored(json!({"_id": "user"}))).expect(0).mount(&db).await;
@@ -1313,7 +1394,7 @@ mod loop_tests {
             Mock::given(method("POST")).and(path("/v1/chat/completions")).respond_with(template).up_to_n_times(1)
         };
         turn(answer("What would you like me to be called?")).mount(&provider).await;
-        turn(completes_with(r#"{"name": "Aster"}"#)).mount(&provider).await;
+        turn(completes_with(r#"{"name": "Aster", "voice": "plain"}"#)).mount(&provider).await;
         turn(answer("Now the values.")).mount(&provider).await;
         let db = MockServer::start().await;
         // The first phase is done: the loop starts at the identity.

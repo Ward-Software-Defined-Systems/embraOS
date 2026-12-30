@@ -390,10 +390,14 @@ where
         let canonical = candidate.graph.canonicalize(&canonical_name);
 
         if let Err(e) = crate::learning::seal_soul(db, &canonical).await {
+            // The seal another console made while this one was asked.
+            if crate::db::error::is_conflict(&e) {
+                return Ok(ImportOutcome::SealedByOtherStream);
+            }
             // Nothing irreversible happened — sealing itself failed.
             send_system(
                 tx,
-                format!("Import failed at the seal step: {e}. Nothing was written — choose again."),
+                format!("Import failed at the seal step: {e}. This instance has no soul yet — choose again."),
                 SystemMessageType::Error,
             )
             .await;

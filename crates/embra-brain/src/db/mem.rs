@@ -3,8 +3,8 @@
 //!
 //! It answers what a test of sessions and settings needs: whether a
 //! collection is there, making and dropping one, writing (a document whose
-//! `_id` is taken is a conflict, as it is to the database), reading, replacing and
-//! patching a document by its id, a collection's retention, which it keeps
+//! `_id` is taken is a conflict, as it is to the database), reading, replacing,
+//! patching and deleting a document by its id, a collection's retention, which it keeps
 //! and never acts on, the values a field has, and a query or a delete by
 //! one, whose filter is on top-level fields (equal, or `$gt`, `$gte`,
 //! `$lt`, `$lte`, `$ne`, `$in`, with two timestamps compared as the times
@@ -240,6 +240,10 @@ impl Respond for MemDb {
                 Some(doc) => data(doc.clone()),
                 None => absent(),
             },
+            ("DELETE", [collection, "docs", id]) => match collections.get_mut(*collection).and_then(|docs| docs.iter().position(|doc| doc["_id"] == *id).map(|at| docs.remove(at))) {
+                Some(_) => data(json!({})),
+                None => absent(),
+            },
             ("PUT", [collection, "docs", id]) => match collections.get_mut(*collection).and_then(|docs| docs.iter_mut().find(|doc| doc["_id"] == *id)) {
                 Some(held) => {
                     let mut doc = body;
@@ -339,6 +343,10 @@ mod tests {
         assert!(db.query("tools.turn_trace", &json!({"limit": 10})).await.unwrap().is_empty() && mem.docs("config.system").len() == 1);
         assert_eq!(db.read("config.system", "config").await.unwrap()["name"], "Embra");
         assert!(db.read("config.system", "other").await.is_err());
+        mem.put("config.system", json!({"_id": "other"}));
+        db.delete("config.system", "other").await.unwrap();
+        assert!(crate::db::error::is_not_found(&db.delete("config.system", "other").await.unwrap_err()));
+        assert_eq!(mem.docs("config.system").len(), 1);
         let taken = db.write("config.system", &json!({"_id": "config", "name": "Other"})).await.unwrap_err();
         assert!(taken.downcast_ref::<crate::db::WardsonDbError>().is_some_and(|error| error.is_conflict()), "{taken}");
 

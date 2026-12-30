@@ -219,73 +219,88 @@ pub fn tool_summary_message(name: &str) -> String {
     )
 }
 
+/// The model called a phase complete, and none of its replies in that phase
+/// holds the phase's document. Nothing was stored and the phase is where it
+/// was. A phase used to end all the same, on the last JSON of the whole
+/// conversation: a soul phase that ended in prose sealed the identity
+/// document as the soul, and one with no JSON before it sealed nothing and
+/// said that it had.
+#[derive(Debug, thiserror::Error)]
+#[error("none of its replies in this phase holds {0}")]
+pub struct NoDocument(&'static str);
+
+/// What the model reads in front of the operator's next message after a
+/// [`NoDocument`]: the operator need not know the document's shape.
+pub const DOCUMENT_MISSING_NOTE: &str = "[This phase is still open. You called it complete, and none of your replies in it holds its document. \
+Write the whole document in one ```json code block, in the shape your instructions give, and ask for confirmation. Only then call the phase complete.]";
+
 /// Returns `Some(new_name)` when Phase 2's identity document carried a
 /// valid name differing from `config.name` and it was synced to the
 /// persisted config (see [`sync_name_from_identity`]); `None` otherwise.
+///
+/// A phase before the toolset ends with its own document alone: one the
+/// model wrote in this phase, with something in it that is the phase's
+/// (`transform::holds_an_identity`, `transform::holds_a_soul`). Without one
+/// it does not end: [`NoDocument`].
 pub async fn handle_phase_complete(
     state: &mut LearningState,
     db: &WardsonDbClient,
     config: &SystemConfig,
 ) -> Result<Option<String>> {
-    // Extract the most recent JSON document from conversation
-    let doc = extract_last_json_document(&state.conversation_history);
+    use crate::identity_graph::transform;
+    let own = state.conversation_history.get(state.phase_began..).unwrap_or_default();
     let mut renamed_to: Option<String> = None;
 
     match state.phase {
         LearningPhase::UserConfiguration => {
-            if let Some(profile) = doc {
-                // Stored first, and into the state only then: a write that
-                // fails leaves the phase and its state as they were.
-                let kept = persist_or_adopt(db, "memory.user", &profile, "user", "User profile").await?;
-                state.user_profile = Some(kept);
-            }
+            let profile = last_document(own, |doc| doc.as_object().is_some_and(|doc| !doc.is_empty())).ok_or(NoDocument("the operator's profile"))?;
+            // Stored first, and into the state only then: a write that
+            // fails leaves the phase and its state as they were.
+            let kept = persist_or_adopt(db, "memory.user", &profile, "user", "User profile").await?;
+            state.user_profile = Some(kept);
             state.phase = LearningPhase::IdentityFormation;
         }
         LearningPhase::IdentityFormation => {
-            if let Some(identity) = doc {
-                let kept = persist_or_adopt(db, "memory.identity", &identity, "identity", "Identity").await?;
-                renamed_to = sync_name_from_identity(db, config, &kept).await;
-                state.identity = Some(kept);
-            }
+            let identity = last_document(own, transform::holds_an_identity).ok_or(NoDocument("the identity document"))?;
+            let kept = persist_or_adopt(db, "memory.identity", &identity, "identity", "Identity").await?;
+            renamed_to = sync_name_from_identity(db, config, &kept).await;
+            state.identity = Some(kept);
             state.phase = LearningPhase::SoulDefinition;
         }
         LearningPhase::SoulDefinition => {
-            if let Some(soul) = doc {
-                // Kept FLAT in state for the Phase-5 confirmation display —
-                // it is what the operator co-authored.
-                state.soul = Some(soul.clone());
-                // Graph-era seal (kg-native-identity): the sealed inner
-                // value is the deterministic star graph transformed from
-                // the flat identity+soul documents. seal_soul itself is
-                // unchanged — it hashes whatever inner value it receives
-                // (to_string_pretty → SHA-256 → STATE hash file).
-                let identity = state
-                    .identity
-                    .clone()
-                    .unwrap_or_else(|| serde_json::json!({}));
-                let graph = crate::identity_graph::transform::flat_to_graph(
-                    &identity, &soul, &config.name,
-                );
-                // Canonical display name = the validated config name (the
-                // Phase-2 sync already arbitrated it); the sealed doc and
-                // SystemConfig agree at seal time.
-                let canonical = graph.canonicalize(&config.name);
-                super::seal_soul(db, &canonical).await?;
-                tracing::info!(
-                    "Soul sealed (identity graph: {} nodes, {} edges)",
-                    graph.nodes.len(),
-                    graph.edges.len()
-                );
-                // KG projection + memory.user flat→graph transition.
-                // Best-effort AFTER the irreversible seal — every part is
-                // derivable and the boot reconcile heals partial writes.
-                crate::identity_graph::project::complete_graph_transition(
-                    db,
-                    &graph,
-                    crate::identity_graph::ORIGIN_LEARNED,
-                )
-                .await;
-            }
+            let soul = last_document(own, transform::holds_a_soul).ok_or(NoDocument("the soul document"))?;
+            // Graph-era seal (kg-native-identity): the sealed inner
+            // value is the deterministic star graph transformed from
+            // the flat identity+soul documents. seal_soul itself is
+            // unchanged — it hashes whatever inner value it receives
+            // (to_string_pretty → SHA-256 → STATE hash file).
+            let identity = state
+                .identity
+                .clone()
+                .unwrap_or_else(|| serde_json::json!({}));
+            let graph = transform::flat_to_graph(&identity, &soul, &config.name);
+            // Canonical display name = the validated config name (the
+            // Phase-2 sync already arbitrated it); the sealed doc and
+            // SystemConfig agree at seal time.
+            let canonical = graph.canonicalize(&config.name);
+            super::seal_soul(db, &canonical).await?;
+            // Kept FLAT in state for the Phase-5 confirmation display —
+            // it is what the operator co-authored.
+            state.soul = Some(soul);
+            tracing::info!(
+                "Soul sealed (identity graph: {} nodes, {} edges)",
+                graph.nodes.len(),
+                graph.edges.len()
+            );
+            // KG projection + memory.user flat→graph transition.
+            // Best-effort AFTER the irreversible seal — every part is
+            // derivable and the boot reconcile heals partial writes.
+            crate::identity_graph::project::complete_graph_transition(
+                db,
+                &graph,
+                crate::identity_graph::ORIGIN_LEARNED,
+            )
+            .await;
             state.phase = LearningPhase::InitialToolset;
         }
         LearningPhase::InitialToolset => {
@@ -427,17 +442,10 @@ async fn persist_or_adopt(
     }
 }
 
-fn extract_last_json_document(history: &[crate::brain::Message]) -> Option<serde_json::Value> {
-    // Search backwards through assistant messages for JSON code blocks
-    for msg in history.iter().rev() {
-        if msg.role != "assistant" {
-            continue;
-        }
-        if let Some(json) = extract_json_from_text(&msg.content) {
-            return Some(json);
-        }
-    }
-    None
+/// The document of the newest of the model's `messages` that has one which
+/// is `wanted`. The operator's own are never read.
+fn last_document(messages: &[crate::brain::Message], wanted: impl Fn(&serde_json::Value) -> bool) -> Option<serde_json::Value> {
+    messages.iter().rev().filter(|message| message.role == "assistant").filter_map(|message| extract_json_from_text(&message.content)).find(wanted)
 }
 
 /// The JSON document in a model turn: the last fenced ```json block that
@@ -607,7 +615,7 @@ mod extraction_tests {
     //! What becomes the sealed soul (#53 b5): the fenced block first, a
     //! bare object whole and string-aware, the last assistant turn that
     //! carries one, never a user turn.
-    use super::{extract_json_from_text, extract_last_json_document};
+    use super::{extract_json_from_text, last_document};
     use crate::brain::Message;
     use serde_json::json;
 
@@ -650,9 +658,12 @@ mod extraction_tests {
             Message::assistant("```json\n{\"pick\":\"me\"}\n```"),
             Message::assistant("no json"),
         ];
-        assert_eq!(extract_last_json_document(&history), Some(json!({"pick":"me"})));
+        assert_eq!(last_document(&history, |_| true), Some(json!({"pick":"me"})));
         let only_user = [Message::user("```json\n{\"from\":\"user\"}\n```")];
-        assert_eq!(extract_last_json_document(&only_user), None);
+        assert_eq!(last_document(&only_user, |_| true), None);
+        // One that is not wanted is passed over for an earlier one that is.
+        let corrected = [Message::assistant("```json\n{\"pick\":\"me\"}\n```"), Message::assistant("{\"an\":\"aside\"}")];
+        assert_eq!(last_document(&corrected, |doc| doc.get("pick").is_some()), Some(json!({"pick":"me"})));
     }
 
     #[test]
@@ -737,7 +748,7 @@ mod completion_tests {
         Mock::given(method("POST")).and(path("/memory.identity/docs")).respond_with(conflict("identity")).mount(&server).await;
         Mock::given(method("GET"))
             .and(path("/memory.identity/docs/identity"))
-            .respond_with(stored(json!({"_id": "identity", "name": "Aster"})))
+            .respond_with(stored(json!({"_id": "identity", "name": "Aster", "voice": "plain"})))
             .mount(&server)
             .await;
         Mock::given(method("PUT")).and(path("/memory.identity/docs/identity")).respond_with(stored(json!({}))).expect(0).mount(&server).await;
@@ -748,12 +759,12 @@ mod completion_tests {
         Mock::given(method("GET")).and(path("/config.system/docs/config")).respond_with(stored(config_doc)).mount(&server).await;
         Mock::given(method("POST")).and(path("/config.system/docs")).respond_with(stored(json!({"_id": "config"}))).mount(&server).await;
         let db = WardsonDbClient::from_url(&server.uri());
-        let mut state = state_with(LearningPhase::IdentityFormation, r#"{"name": "Borealis"}"#);
+        let mut state = state_with(LearningPhase::IdentityFormation, r#"{"name": "Borealis", "voice": "warm"}"#);
 
         let renamed = handle_phase_complete(&mut state, &db, &minimal_cfg()).await.expect("no failure");
         assert_eq!(renamed.as_deref(), Some("Aster"), "the stored identity's name, not this console's");
         assert_eq!(state.phase, LearningPhase::SoulDefinition);
-        assert_eq!(state.identity, Some(json!({"_id": "identity", "name": "Aster"})));
+        assert_eq!(state.identity, Some(json!({"_id": "identity", "name": "Aster", "voice": "plain"})));
         server.verify().await;
     }
 
@@ -773,6 +784,61 @@ mod completion_tests {
         assert_eq!(state.phase, LearningPhase::UserConfiguration);
         assert_eq!(state.user_profile, None);
         server.verify().await;
+    }
+
+    /// A phase that the model calls complete without having written its
+    /// document stays open, and nothing is stored: not the document of the
+    /// phase before it, which was sealed as the soul, and not one of this
+    /// phase that is another phase's. An earlier reply of the phase counts,
+    /// since the document comes before the operator's confirmation.
+    #[tokio::test]
+    async fn a_phase_ends_with_a_document_of_its_own_or_not_at_all() {
+        const PROFILE: &str = r#"{"name": "Operator", "role": "developer"}"#;
+        const IDENTITY: &str = r#"{"name": "Aster", "traits": ["curious"], "voice": "plain"}"#;
+        const SOUL: &str = r#"{"purpose": "To keep the light on.", "values": ["candor"]}"#;
+        let fenced = |document: &str| Message::assistant(format!("Here it is.\n```json\n{document}\n```\nDoes that hold?"));
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+
+        for (phase, before, own, missing) in [
+            (LearningPhase::UserConfiguration, None, None, "the operator's profile"),
+            (LearningPhase::IdentityFormation, Some(PROFILE), None, "the identity document"),
+            (LearningPhase::IdentityFormation, Some(PROFILE), Some(PROFILE), "the identity document"),
+            (LearningPhase::SoulDefinition, Some(IDENTITY), None, "the soul document"),
+            (LearningPhase::SoulDefinition, Some(IDENTITY), Some(IDENTITY), "the soul document"),
+            // A console that attached again: nothing stands before the phase.
+            (LearningPhase::SoulDefinition, None, None, "the soul document"),
+        ] {
+            let mut state = LearningState::new();
+            state.phase = phase.clone();
+            state.conversation_history.extend(before.map(fenced));
+            state.begin_phase("Now this phase.");
+            state.conversation_history.extend(own.map(fenced));
+            state.operator_says("yes");
+            state.conversation_history.push(Message::assistant("Then it is settled."));
+
+            let err = handle_phase_complete(&mut state, &db, &minimal_cfg()).await.expect_err("no document of its own");
+            assert!(err.is::<NoDocument>() && err.to_string().ends_with(missing), "{phase:?}: {err}");
+            assert_eq!(state.phase, phase, "it stays open");
+            assert!(state.user_profile.is_none() && state.identity.is_none() && state.soul.is_none(), "{phase:?}");
+        }
+        assert!(db.list_collections().await.unwrap().is_empty(), "nothing was stored, and no soul was sealed");
+
+        // Its own, in an earlier reply than the one that ends the phase.
+        let mut state = LearningState::new();
+        state.phase = LearningPhase::IdentityFormation;
+        state.conversation_history.push(fenced(PROFILE));
+        state.begin_phase("Now this phase.");
+        state.conversation_history.push(fenced(IDENTITY));
+        state.operator_says("yes");
+        state.conversation_history.push(Message::assistant("Then it is settled."));
+        handle_phase_complete(&mut state, &db, &minimal_cfg()).await.expect("a document of its own");
+        assert_eq!(state.phase, LearningPhase::SoulDefinition);
+        assert_eq!(mem.docs("memory.identity")[0]["voice"], "plain");
+
+        use crate::identity_graph::transform::{holds_a_soul, holds_an_identity};
+        let doc = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+        assert!(holds_a_soul(&doc(SOUL)) && !holds_a_soul(&doc(IDENTITY)) && !holds_a_soul(&doc(r#"{"purpose": " ", "values": []}"#)));
+        assert!(holds_an_identity(&doc(IDENTITY)) && !holds_an_identity(&doc(PROFILE)) && !holds_an_identity(&doc(SOUL)));
     }
 
     /// The path every first boot takes: the profile is written under its

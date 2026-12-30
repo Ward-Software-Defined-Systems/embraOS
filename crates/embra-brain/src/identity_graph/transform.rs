@@ -77,6 +77,19 @@ pub fn flat_to_graph(
     builder.finish(Some(name))
 }
 
+/// Whether `doc` is a soul: it has one of a soul's four parts, in the shape
+/// [`flat_to_graph`] reads. Any other document would be sealed as nothing
+/// at all, with the identity and the name standing for the soul.
+pub fn holds_a_soul(doc: &Value) -> bool {
+    !flat_to_graph(&Value::Null, doc, "self").edges.is_empty()
+}
+
+/// Whether `doc` is an identity: more of one than the name, which the
+/// operator's profile has as well.
+pub fn holds_an_identity(doc: &Value) -> bool {
+    !str_field(doc, "personality").is_empty() || !flat_to_graph(doc, &Value::Null, "self").edges.is_empty()
+}
+
 /// Build the operator subgraph from the flat USER profile document. All
 /// node ids carry the reserved `user_` prefix (import files are validated
 /// against squatting on it, so projection collisions are impossible).
