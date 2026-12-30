@@ -73,8 +73,7 @@ fn encryption_report(mounts: &str, sysfs: &std::path::Path) -> String {
 }
 
 /// The system overview the tool's description promises, and nothing it
-/// does not: processes, load, the listening ports, the seal's state and
-/// the storage mounts' flags, STATE's and DATA's encryption among them.
+/// does not. A block that joins is named there too.
 pub async fn security_check(db: &WardsonDbClient) -> String {
     let mut output = String::from("=== Security Check ===\n");
 
@@ -1469,7 +1468,7 @@ use crate::tools::registry::DispatchContext;
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "security_check",
-    description = "System security overview: processes, load, open ports, soul status, and storage integrity flags."
+    description = "System security overview: the number of processes, the load, the TCP ports something listens on, the soul's seal, the console login, the storage mounts with their flags, and whether STATE and DATA are encrypted."
 )]
 pub struct SecurityCheckArgs {}
 
@@ -1715,6 +1714,31 @@ mod native_args_tests {
             })
             .collect();
         assert_eq!(names.len(), 6, "all 6 security tools registered: {:?}", names);
+    }
+}
+
+#[cfg(test)]
+mod description_tests {
+    /// The model calls a tool for what its description names: every block of
+    /// the report is named there, and a new one is added to both.
+    #[tokio::test]
+    async fn the_description_of_security_check_names_every_block_of_its_report() {
+        let report = super::security_check(&crate::db::WardsonDbClient::from_url("http://127.0.0.1:1")).await;
+        let heads: Vec<&str> = report.lines().filter(|line| !line.starts_with([' ', '='])).filter_map(|line| Some(line.split_once(':')?.0)).collect();
+        let named = [
+            ("Processes", "the number of processes"),
+            ("Load average", "the load"),
+            ("Listening ports", "the TCP ports something listens on"),
+            ("Soul", "the soul's seal"),
+            ("Console login", "the console login"),
+            ("Storage", "the storage mounts with their flags"),
+            ("Encryption", "whether STATE and DATA are encrypted"),
+        ];
+        assert_eq!(heads, named.map(|(head, _)| head), "{report}");
+        let description = crate::tools::registry::REGISTRY.get("security_check").expect("the tool").description;
+        for (head, words) in named {
+            assert!(description.contains(words), "{head}: {description}");
+        }
     }
 }
 
