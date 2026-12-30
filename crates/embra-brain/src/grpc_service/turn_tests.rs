@@ -1726,6 +1726,44 @@ async fn an_attached_text_file_reads_back_as_its_turn_showed_it_whatever_stands_
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// One picture of a message that cannot be read refuses the message. What
+/// `/attach` had staged for it stays, the text file beside the picture too,
+/// and goes with the next message that is sent.
+#[tokio::test]
+async fn a_message_that_is_refused_for_one_attachment_leaves_what_was_staged() {
+    let rig = Rig::new().await;
+    let dir = std::env::temp_dir().join(format!("embra-turn-staged-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("map.md");
+    std::fs::write(&path, "the old coast").unwrap();
+    let (upload, _) = media::text::read_text_file(&path).await.unwrap();
+    // The store has no such picture.
+    let gone: media::MediaMeta = serde_json::from_value(json!({
+        "id": "att-20260820T153012Z-0000dead", "file": "att-20260820T153012Z-0000dead.png", "media_type": "image/png", "width": 2, "height": 2,
+        "byte_size": 70, "name": "a.png", "origin": "attached", "session": SESSION, "created_at": "", "sha256": ""
+    }))
+    .unwrap();
+    {
+        let mut sessions = rig.ctx.session_mgr.write().await;
+        sessions.stage_file(SESSION, upload);
+        sessions.stage_media(SESSION, gone);
+    }
+
+    let refused = rig.say("look at both").await;
+    assert!(refused.iter().any(|frame| matches!(frame, ResponseType::System(m) if m.content.contains("could not be read") && m.content.contains("Nothing was sent"))), "{refused:?}");
+    assert!(rig.asked().await.is_empty(), "no model call");
+    {
+        let mut sessions = rig.ctx.session_mgr.write().await;
+        assert_eq!((sessions.staged_media(SESSION).len(), sessions.staged_files(SESSION).len()), (1, 1), "both are staged still");
+        sessions.take_staged_media(SESSION);
+    }
+    rig.then(says("Read."));
+    assert_eq!(dones(&rig.say("then the map alone").await), ["Read."]);
+    assert!(conversation(&rig.asked().await[0])[0].to_string().contains("the old coast"));
+    assert!(rig.ctx.session_mgr.read().await.staged_files(SESSION).is_empty(), "it was sent");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The call goes back under the system prompt it had. A turn may change
 /// what that prompt is built from (`set_name` stores another name): the
 /// continued call is still the one that failed, whole, on every provider,
@@ -2923,6 +2961,49 @@ async fn a_console_that_asked_is_sent_another_consoles_turn_between_its_two_brac
     );
     assert_eq!(shown[1..n - 1], first[..], "between the two: what the turn's own console was sent, frame for frame");
     assert!(first.iter().any(|f| matches!(f, ResponseType::Tool(_))), "a tool call among them: {first:?}");
+}
+
+/// A turn that is over on the bus is over before the next one begins there,
+/// however slowly the console that started it takes its last frames: what
+/// the bus says of the running turn (`MirrorBus::live`) is one turn's.
+#[tokio::test]
+async fn the_next_turn_begins_on_the_bus_once_the_one_before_has_ended_there() {
+    let rig = Rig::new().await;
+    let (second, mut events) = rig.another_console();
+    rig.ctx.mirror.set_all(true);
+    second.mirror.set_all(true);
+    rig.then(says("Four.")).then(says("Six."));
+    let message = |text: &str| conversation_request::RequestType::UserMessage(UserMessage { content: text.to_string(), ..Default::default() });
+
+    let (slow, mut frames) = mpsc::channel(1);
+    let first = async {
+        let request = ConversationRequest { request_type: Some(message("two plus two?")) };
+        handle_request(request, &slow, &rig.ctx, "UTC", "", &rig.stop_rx).await.unwrap();
+        drop(slow);
+    };
+    let next = async {
+        while !matches!(events.recv().await.unwrap(), mirror::BusEvent::Begin { .. }) {}
+        rig.send_at(&second, message("and three plus three?")).await
+    };
+    let reads = async {
+        while rig.saved().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // The first turn is saved, and its console has taken one frame of it
+        // at most. The next would begin in this time.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        while frames.recv().await.is_some() {}
+    };
+    let (_, then, _) = tokio::join!(first, next, reads);
+    assert_eq!(dones(&then), ["Six."]);
+    let brackets: Vec<&str> = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            mirror::BusEvent::Begin { .. } => Some("begin"),
+            mirror::BusEvent::End { .. } => Some("end"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(brackets, ["end", "begin", "end"], "behind the first one's begin");
 }
 
 /// The turn a reminder asked for shows its row on every console, once: on

@@ -518,6 +518,17 @@ impl SessionManager {
         self.pending_files.remove(session).unwrap_or_default()
     }
 
+    /// What a message of `session` carries is staged no more. What another
+    /// `/attach` staged while its files were read waits for the next one.
+    pub fn unstage(&mut self, session: &str, media: &[crate::media::MediaMeta], files: &[(crate::media::text::TextUpload, String)]) {
+        if let Some(staged) = self.pending_media.get_mut(session) {
+            staged.retain(|m| !media.iter().any(|sent| sent.id == m.id));
+        }
+        if let Some(staged) = self.pending_files.get_mut(session) {
+            staged.retain(|u| !files.iter().any(|(sent, _)| sent.path == u.path));
+        }
+    }
+
     /// True when a resume briefing was started for `name` less than
     /// `cooldown` ago. `Instant` is monotonic, so wall-clock jumps can't
     /// spoof the window.

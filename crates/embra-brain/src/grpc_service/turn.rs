@@ -127,6 +127,13 @@ async fn handle_turn(
     // thread's 2 MiB and overflowed it now and then.
     let mut entered = Entered::default();
     let result = Box::pin(run_request(req, handed, tx, ctx, config_tz, api_key, stop_rx, &mut entered)).await;
+    // A turn that other consoles were shown went through a tee (`mirror`),
+    // which ended with the turn's arm: its last frame is in this stream's
+    // sink before the caller sends the next one, on every way out. Waited
+    // for while the gate is still held: the next turn may be another
+    // console's, and it opens a tee of its own once this one has ended on
+    // the bus (`MirrorBus::live` is one turn's).
+    ctx.mirror.drain().await;
     // A console whose turn waited for the gate was shown as busy. A turn
     // that goes ahead ends with a `Done`, which takes that away; one that is
     // refused after the wait has none. Said while the gate is still held:
@@ -146,10 +153,6 @@ async fn handle_turn(
     if !ctx.in_turn.load(Ordering::SeqCst) {
         apply_queued_switch(&ctx.pending_provider, &ctx.db, &ctx.session_mgr).await;
     }
-    // A turn that other consoles were shown went through a tee (`mirror`),
-    // which ended with the turn's arm: its last frame is in this stream's
-    // sink before the caller sends the next one, on every way out.
-    ctx.mirror.drain().await;
     result
 }
 
@@ -874,12 +877,6 @@ async fn run_request(
                     })).await;
                     return Ok(());
                 }
-                if !turn_media.is_empty() {
-                    let _ = session_mgr.write().await.take_staged_media(&session_name);
-                }
-                if !turn_files.is_empty() {
-                    let _ = session_mgr.write().await.take_staged_files(&session_name);
-                }
             }
             let mut turn_images: Vec<crate::provider::ir::ImageData> = Vec::with_capacity(turn_media.len());
             let mut turn_refs: Vec<crate::brain::AttachmentRef> = Vec::with_capacity(turn_media.len());
@@ -901,6 +898,11 @@ async fn run_request(
                         return Ok(());
                     }
                 }
+            }
+            // Every attachment is read: from here on nothing refuses the
+            // message for one, and what it carries is staged no more.
+            if !turn_media.is_empty() || !turn_files.is_empty() {
+                session_mgr.write().await.unstage(&session_name, &turn_media, &turn_files);
             }
             if !turn_images.is_empty() {
                 let dims: Vec<String> = turn_images
