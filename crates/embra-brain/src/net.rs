@@ -418,6 +418,23 @@ pub(crate) fn error_chain(e: &reqwest::Error) -> String {
     }
 }
 
+/// Why no connection came about: a refused one by its name, every other by
+/// its cause (a name nobody knows, a certificate that is not trusted, no way
+/// to the network). A socket that is not there is one nobody listens on.
+pub(crate) fn connect_fault(e: &reqwest::Error) -> String {
+    use std::error::Error as _;
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+    let mut cause = e.source();
+    while let Some(c) = cause {
+        if c.downcast_ref::<std::io::Error>().is_some_and(|io| matches!(io.kind(), ConnectionRefused | NotFound)) {
+            return "connection refused".to_string();
+        }
+        cause = c.source();
+    }
+    let chain = error_chain(e);
+    chain.strip_prefix("client error (Connect): ").unwrap_or(&chain).to_string()
+}
+
 /// A certificate refused on its dates, as rustls reports it: "certificate
 /// not valid yet: verification time N (UNIX), but certificate is not valid
 /// before M (…)" and "certificate expired: verification time N (UNIX), but
@@ -745,6 +762,11 @@ mod tests {
         };
         let refused = ask(before).await.unwrap_err();
         assert!(error_chain(&refused).contains("UnknownIssuer"), "{}", error_chain(&refused));
+        // No connection came about, and none was refused.
+        assert!(refused.is_connect());
+        assert_eq!(connect_fault(&refused), "invalid peer certificate: UnknownIssuer");
+        let nobody = reqwest::Client::new().get("http://127.0.0.1:1/").send().await.unwrap_err();
+        assert_eq!(connect_fault(&nobody), "connection refused");
         assert_eq!(ask(after).await.unwrap().status(), 200);
 
         std::fs::remove_file(dir.join("gateway-ca.pem")).unwrap();

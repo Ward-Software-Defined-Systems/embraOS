@@ -313,7 +313,7 @@ impl OpenAICompatProvider {
             if e.is_timeout() {
                 ProviderError::Network(format!("timeout connecting to {shown}"))
             } else if e.is_connect() {
-                ProviderError::Network(format!("connection refused: {shown}"))
+                ProviderError::Network(format!("{}: {shown}", crate::net::connect_fault(&e.without_url())))
             } else {
                 ProviderError::Network(crate::net::error_chain(&e.without_url()))
             }

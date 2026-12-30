@@ -39,8 +39,11 @@ pub(crate) const NO_LOGIN: &str = "No login on this machine";
 /// The choice that leaves it for the next boot (a configured machine's
 /// question alone).
 pub(crate) const LATER: &str = "Ask me at the next boot";
-/// The new passphrase's prompt.
-pub(crate) const NEW_PROMPT: &str = "The console passphrase: at least 8 characters, not beginning with /. An empty answer goes back.";
+/// The new passphrase's prompt. No console sends an empty line, so the way
+/// back is a word ([`BACK`]), too short to be a passphrase.
+pub(crate) const NEW_PROMPT: &str = "The console passphrase: at least 8 characters, not beginning with /. The word back goes back.";
+/// The answer to [`NEW_PROMPT`] that sets none.
+const BACK: &str = "back";
 /// The prompt that asks for it again.
 pub(crate) const AGAIN_PROMPT: &str = "The same passphrase again:";
 /// The current passphrase's prompt, before a change, a longer idle time or
@@ -156,7 +159,7 @@ async fn answer(step: Step, text: &str, login: &Login, tx: &Tx) -> Step {
             }
         }
         Step::New { first_boot, change } => {
-            if text.trim().is_empty() {
+            if text.trim().is_empty() || text.trim().eq_ignore_ascii_case(BACK) {
                 if change.is_none() && login.standing() == Standing::Unset {
                     ask_choice(tx, first_boot).await;
                     return Step::Choice { first_boot };

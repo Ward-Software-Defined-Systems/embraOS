@@ -1576,6 +1576,8 @@ pub(crate) async fn run_config_wizard_with(
     if let Err(why) = crate::native_model::follow(native_env, &config.openai_compat) {
         tracing::warn!("Config wizard: {why}");
     }
+    // The probe found nothing to look at until now.
+    crate::provider::health::request_probe();
 
     // Write timezone to STATE partition so embrad can set TZ on subsequent boots
     let tz_path = "/embra/state/timezone";
@@ -2934,6 +2936,18 @@ mod wizard_channel_tests {
     /// one.
     fn no_license() -> crate::license::License {
         crate::license::License::at("/nonexistent/embra-license-text", "/nonexistent/embra-license-acceptance")
+    }
+
+    /// The setup ends with a provider. Nobody else asks for a look at it: the
+    /// pill and `/status` would say "not configured" of it until the next
+    /// check, five minutes later. Read in the source: a permit of the
+    /// probe's belongs to the one test that takes it.
+    #[test]
+    fn the_end_of_the_setup_asks_for_a_probe() {
+        let source = include_str!("mod.rs");
+        let saved = source.find("info!(\"Config wizard complete, saved to WardSONDB\");").expect("where the setup is saved");
+        let rest = &source[saved..];
+        assert!(rest[..rest.find("\n}\n").expect("the function's end")].contains("crate::provider::health::request_probe();"));
     }
 
     /// The first boot asks for the console login after the licence and

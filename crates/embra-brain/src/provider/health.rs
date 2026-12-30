@@ -454,7 +454,7 @@ async fn probe_model_url(t: &ProbeTarget, url: &str, endpoint_label: &str) -> Pr
                 out.context_window = models_own_window(t.kind, &body, Utc::now());
             }
         }
-        Err(e) => out.error = Some(network_error_text(&e)),
+        Err(e) => out.error = Some(network_error_text(e)),
     }
     out
 }
@@ -503,13 +503,14 @@ fn classify_model_status(out: &mut ProviderProbe, status: u16) {
     }
 }
 
-fn network_error_text(e: &reqwest::Error) -> String {
+fn network_error_text(e: reqwest::Error) -> String {
+    let e = e.without_url();
     if e.is_timeout() {
         "timeout".to_string()
     } else if e.is_connect() {
-        "connection refused".to_string()
+        crate::net::connect_fault(&e)
     } else {
-        e.to_string()
+        crate::net::error_chain(&e)
     }
 }
 

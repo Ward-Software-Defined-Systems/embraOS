@@ -199,7 +199,8 @@ impl Canceled {
         }
     }
 
-    /// The deadline's words: the request was `last` when the wait ran out.
+    /// The deadline's words, and a refused status read's: the request was
+    /// `last` when the wait ended.
     fn at_the_deadline(&self, last: &str) -> String {
         match self {
             Canceled::Yes => format!("it was {last} and is canceled: nothing is charged"),
@@ -447,7 +448,7 @@ impl HiggsfieldImageProvider {
                     }
                     tracing::info!(target: "media", status = answer.status().as_u16(), "Higgsfield answered a status read with an error; read again");
                 }
-                Ok(answer) if !answer.status().is_success() => return Waited::Failed(api_error(answer, Asked::Model, &self.route).await),
+                Ok(answer) if !answer.status().is_success() => return Waited::Refused(api_error(answer, Asked::Status, &self.route).await, last),
                 Ok(answer) => {
                     let read = net::read_capped(answer, API_ANSWER_MAX)
                         .await
@@ -473,9 +474,25 @@ impl HiggsfieldImageProvider {
     /// At the deadline: the request is asked to cancel, once, and the error
     /// says which it came to.
     async fn cancel_at_deadline(&self, cancel_url: &reqwest::Url, request_id: &str, last: &str) -> ImageGenError {
-        let answer = self.http.post(cancel_url.clone()).header(AUTHORIZATION, self.authorization.clone()).send().await;
-        let detail = Canceled::of(answer).at_the_deadline(last);
+        let detail = self.cancel(cancel_url).await.at_the_deadline(last);
         ImageGenError::StillRunning { request_id: request_id.to_string(), waited_secs: self.pacing.wait.as_secs(), detail }
+    }
+
+    /// The API refused to say how a request stands that it had taken: the
+    /// request is asked to cancel, once, and the refusal says which it came
+    /// to, since a request that goes on is charged.
+    async fn cancel_after_a_refusal(&self, refusal: ImageGenError, cancel_url: &reqwest::Url, request_id: &str, last: &str) -> ImageGenError {
+        let detail = self.cancel(cancel_url).await.at_the_deadline(last);
+        let with = |said: String| format!("{said} Its request {request_id} had been taken: {detail}.");
+        match refusal {
+            ImageGenError::Api { status, body } => ImageGenError::Api { status, body: with(body) },
+            ImageGenError::Gateway { status, body } => ImageGenError::Gateway { status, body: with(body) },
+            other => ImageGenError::NoImage(with(format!("{other}."))),
+        }
+    }
+
+    async fn cancel(&self, cancel_url: &reqwest::Url) -> Canceled {
+        Canceled::of(self.http.post(cancel_url.clone()).header(AUTHORIZATION, self.authorization.clone()).send().await)
     }
 
     /// The picture of a completed request, from the address the status
@@ -576,7 +593,10 @@ impl ImageProvider for HiggsfieldImageProvider {
                 guard.armed = None;
                 Err(self.cancel_at_deadline(&cancel_url, request_id, &last).await)
             }
-            Waited::Failed(e) => Err(e),
+            Waited::Refused(refusal, last) => {
+                guard.armed = None;
+                Err(self.cancel_after_a_refusal(refusal, &cancel_url, request_id, &last).await)
+            }
             Waited::Ended(status) => {
                 guard.armed = None;
                 match status {
@@ -609,8 +629,8 @@ enum Waited {
     Ended(Status),
     /// The deadline, with the last status read.
     Deadline(String),
-    /// A read the API refused (a 4xx but 429).
-    Failed(ImageGenError),
+    /// A read the API refused (a 4xx but 429), with the last status read.
+    Refused(ImageGenError, String),
 }
 
 /// Sends the cancel of a request when it is dropped armed: the call it
@@ -811,6 +831,9 @@ fn retry_after(answer: &reqwest::Response) -> Option<Duration> {
 enum Asked {
     Model,
     Storage,
+    /// How a request stands that was taken: no advice on it says that
+    /// nothing is charged.
+    Status,
 }
 
 /// The code of an error's `detail`, when it is an object that has one.
@@ -850,7 +873,8 @@ async fn api_error(answer: reqwest::Response, asked: Asked, route: &Route) -> Im
     if let (Route::Gateway { .. }, Some(code)) = (route, code.as_deref())
         && GATEWAY_REFUSALS.contains(&code)
     {
-        return ImageGenError::Gateway { status, body: format!("{detail} ({code}).{}", gateway_advice(code)) };
+        let advice = if asked == Asked::Status { "" } else { gateway_advice(code) };
+        return ImageGenError::Gateway { status, body: format!("{detail} ({code}).{advice}") };
     }
     let advice = match status {
         401 => " The key was refused: /image-provider key <key id>:<key secret> stores another (the API console at open.higgsfield.ai makes keys).".to_string(),
@@ -1424,6 +1448,36 @@ mod tests {
                 }
                 other => panic!("{other:?}"),
             }
+        }
+    }
+
+    /// The API may refuse to say how a request stands that it took. The
+    /// request is asked to cancel, once, and the refusal says what that came
+    /// to. Nobody stopped the call, and no notice says so.
+    #[tokio::test]
+    async fn a_refused_status_read_cancels_the_request_and_says_what_it_came_to_in_its_own_error() {
+        for (canceled, fate) in [
+            (ResponseTemplate::new(202), "it was queued and is canceled: nothing is charged"),
+            (ResponseTemplate::new(403), "it was queued, and the cancel was answered HTTP 403: it may still complete, and is charged if it does"),
+        ] {
+            let server = MockServer::start().await;
+            let (told, mut notices) = tokio::sync::mpsc::unbounded_channel();
+            mount_once(&server, "POST", "/xai/grok-imagine-image-2.0", queued(&server, "r-1")).await;
+            mount_once(&server, "GET", "/requests/r-1/status", ResponseTemplate::new(403).set_body_json(json!({"detail": "Insufficient balance"}))).await;
+            mount_once(&server, "POST", "/requests/r-1/cancel", canceled).await;
+            let on_stop: StopNotice = Arc::new(move |notice| {
+                let _ = told.send(notice);
+            });
+            let p = HiggsfieldImageProvider::new(KEY, "xai/grok-imagine-image-2.0", &server.uri(), Route::StandIn, QUICK, on_stop).expect("a provider");
+            let err = p.generate(&req("a lighthouse", None, None)).await.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "image API error 403: Insufficient balance. Higgsfield refused the account: the API's balance at open.higgsfield.ai may be empty, or the key disabled. Its request r-1 had been taken: {fate}."
+                )
+            );
+            assert_eq!(p.cancels_on_drop.load(Ordering::SeqCst), 0, "no call was dropped");
+            assert!(notices.try_recv().is_err(), "nobody stopped it");
         }
     }
 

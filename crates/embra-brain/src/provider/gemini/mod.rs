@@ -398,8 +398,9 @@ async fn send_with_retry(
                 }
             }
             Err(e) => {
-                last = Some(SendOutcome::Network(e.to_string()));
-                warn!(target: "gemini::http", attempt = attempt + 1, "network error: {e}");
+                let said = crate::net::error_chain(&e.without_url());
+                warn!(target: "gemini::http", attempt = attempt + 1, "network error: {said}");
+                last = Some(SendOutcome::Network(said));
             }
         }
     }
@@ -658,7 +659,9 @@ mod tests {
         let err = send_with_retry(&crate::net::client(), &url, "k", &serde_json::json!({"m": 1}), &[0, 0])
             .await
             .unwrap_err();
-        assert!(matches!(err, ProviderError::Network(_)), "{err:?}");
+        // The cause, and neither reqwest's own line nor the address.
+        let ProviderError::Network(said) = err else { panic!("{err:?}") };
+        assert!(said.contains("Connection refused") && !said.contains("error sending request") && !said.contains("http"), "{said}");
     }
 
     /// A ladder that ends on a retryable status reports that status with

@@ -134,6 +134,29 @@ fn not_changed(why: config::UpdateError) -> String {
     }
 }
 
+/// Why a model was not loaded, and what the configuration says of it now.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum NotLoaded {
+    /// Nothing was changed.
+    Refused(String),
+    /// The configuration asks for the model, and the record embrad follows
+    /// does not say so: the brain writes it from the configuration at its
+    /// next start.
+    Unrecorded(String),
+}
+
+impl NotLoaded {
+    fn words(&self, model: &NativeModel) -> String {
+        match self {
+            NotLoaded::Refused(why) => format!("{} was not loaded: {why}. Nothing was changed.", model.id),
+            NotLoaded::Unrecorded(why) => format!(
+                "{} is the model the configuration asks for now, and it was not loaded: {why}. The brain writes the record that embrad follows again at its next start.",
+                model.id
+            ),
+        }
+    }
+}
+
 /// Ask for `model` to be kept loaded, with a window of `window` tokens when
 /// one is asked for with it: the stored configuration names the model and
 /// keeps the window as the model's own, the record embrad follows is
@@ -144,12 +167,14 @@ pub(super) async fn load_native_model(
     window: Option<u32>,
     db: &Arc<WardsonDbClient>,
     env: &Env,
-) -> Result<(config::SystemConfig, Loaded), String> {
+) -> Result<(config::SystemConfig, Loaded), NotLoaded> {
     // Whatever led here: no configuration names a model whose terms are
     // not accepted on this machine. The callers say it with the policy's
     // notice before they come this far (`pick_native_model`).
     if !contract::terms_settled(model, &env.terms()) {
-        return Err(contract::terms_open_words(model).unwrap_or_else(|| format!("the terms of {} are not accepted on this machine", model.id)));
+        return Err(NotLoaded::Refused(
+            contract::terms_open_words(model).unwrap_or_else(|| format!("the terms of {} are not accepted on this machine", model.id)),
+        ));
     }
     let (cfg, was) = config::update(db, |cfg| {
         // The window the model is kept loaded with until now, when it is
@@ -164,15 +189,15 @@ pub(super) async fn load_native_model(
         was
     })
     .await
-    .map_err(not_changed)?;
+    .map_err(|why| NotLoaded::Refused(not_changed(why)))?;
     // The record also when the configuration said it already: one that was
     // lost is written again.
-    native_model::follow(env, &cfg.openai_compat)?;
+    native_model::follow(env, &cfg.openai_compat).map_err(NotLoaded::Unrecorded)?;
     // Another model than before, or the same one with another window:
     // either is another record, and embrad loads anew.
     let loaded = match was != Some(cfg.openai_compat.native_context(model)) {
         true => Loaded::Changed,
-        false if native_model::ask_again_if_halted(env).await? => Loaded::Restarted,
+        false if native_model::ask_again_if_halted(env).await.map_err(NotLoaded::Unrecorded)? => Loaded::Restarted,
         false => Loaded::AsItWas,
     };
     crate::provider::health::request_probe();
@@ -226,7 +251,7 @@ async fn load_and_say(
                 send_brain_status(tx, &cfg, &hands.session_mgr, model.id).await;
             }
         }
-        Err(why) => say(tx, format!("{} was not loaded: {why}. Nothing was changed.", model.id), SystemMessageType::Error).await,
+        Err(why) => say(tx, why.words(model), SystemMessageType::Error).await,
     }
 }
 
@@ -2503,7 +2528,7 @@ mod tests {
         pick_native_model(inkling(), None, &tx, &db, &hands(&env)).await;
         assert_eq!(told(&mut rx).await, format!("{notice}\n\nNot loaded: {INKLING_OPEN}. Nothing was changed."));
         // Whatever led there: the load itself names no such model.
-        assert_eq!(load_native_model(inkling(), None, &db, &env).await.unwrap_err(), INKLING_OPEN);
+        assert_eq!(load_native_model(inkling(), None, &db, &env).await.unwrap_err(), NotLoaded::Refused(INKLING_OPEN.to_string()));
         assert!(saved_models(&db_server).await.is_empty(), "no configuration was saved");
         assert!(!env.settings.exists(), "nothing was asked of embrad");
 
@@ -2528,6 +2553,25 @@ mod tests {
         // A model with its licence alone never meets the question.
         assert_eq!(native_model::terms_refusal(q27(), &env, "loaded"), None);
         assert_eq!(native_model::terms_question(q27(), &env), None);
+    }
+
+    /// The configuration is saved before the record that embrad follows is
+    /// written. Where only the second fails, the model is asked for all the
+    /// same, and the operator is told so and not that nothing was changed.
+    #[tokio::test]
+    async fn a_record_that_cannot_be_written_leaves_the_model_asked_for_and_says_so() {
+        let (_root, env) = machine("record-lost");
+        install(q27(), &env);
+        // Nothing can be written where a directory stands.
+        std::fs::create_dir_all(env.settings.join("in-the-way")).unwrap();
+        let db_server = config_db("anthropic", "").await;
+        let db = Arc::new(WardsonDbClient::from_url(&db_server.uri()));
+        let (tx, mut rx) = mpsc::channel(16);
+        load_and_say(q27(), None, None, &tx, &db, &hands(&env)).await;
+        let said = told(&mut rx).await;
+        assert!(said.starts_with("qwen3.8-27b is the model the configuration asks for now, and it was not loaded: the native model's settings could not be written to "), "{said}");
+        assert!(said.ends_with(". The brain writes the record that embrad follows again at its next start.") && !said.contains("Nothing was changed"), "{said}");
+        assert_eq!(saved_models(&db_server).await, ["qwen3.8-27b"]);
     }
 
     /// The model question (`/model`, `/provider --setup native`): a pick of

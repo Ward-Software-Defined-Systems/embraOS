@@ -85,6 +85,28 @@ async fn two_answers_that_differ_set_nothing_and_both_are_asked_again() {
     assert!(!flow.take(&message("the next message"), &tx).await, "the question is closed");
 }
 
+/// No console sends an empty line: the way back from the passphrase to the
+/// choice is a word, and the prompt names it.
+#[tokio::test]
+async fn the_word_back_leads_from_the_passphrase_to_the_choice() {
+    let (login, _root) = scratch("back");
+    let flow = Flow::of(login.clone());
+    let (tx, mut rx) = mpsc::channel(64);
+    flow.after_attach(&tx, false).await;
+    let choice = drain(&mut rx);
+    for answer in ["back", " Back "] {
+        assert!(flow.take(&message(SET_ONE), &tx).await);
+        assert_eq!(drain(&mut rx), [secret(NEW_PROMPT)]);
+        assert!(NEW_PROMPT.contains("The word back goes back."));
+        assert!(flow.take(&message(answer), &tx).await);
+        assert_eq!(drain(&mut rx), choice, "{answer:?}");
+    }
+    assert!(flow.take(&message(NO_LOGIN), &tx).await);
+    assert!(matches!(login.standing(), Standing::Off { .. }));
+    // It is no passphrase that is refused by it.
+    assert!(embra_tools_core::login::refusal("back").is_some());
+}
+
 #[tokio::test]
 async fn a_passphrase_set_at_another_console_is_not_replaced_by_a_late_answer() {
     let (login, _root) = scratch("late");
