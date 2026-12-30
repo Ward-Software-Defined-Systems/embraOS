@@ -60,8 +60,9 @@ enum ClientMsg {
     /// `attachment_ids` = media ids from `PUT /api/media`; `file_paths` =
     /// the workspace-relative paths of text uploads (the same route's file
     /// answer). Both empty for a plain text turn; the bridge defaults
-    /// them, so older bridges parse.
-    Msg { text: String, attachment_ids: Vec<String>, file_paths: Vec<String> },
+    /// them, so older bridges parse. `secret` marks what was typed into a
+    /// form that masks it: the brain runs no turn on such a message.
+    Msg { text: String, attachment_ids: Vec<String>, file_paths: Vec<String>, secret: bool },
     /// The operator took control: this page writes, every other console
     /// observes. Sent before the message that asked for it.
     Takeover,
@@ -141,6 +142,9 @@ enum ServerMsg {
         #[serde(default)]
         default_value: String,
     },
+    /// The last prompt's question is over, unanswered: a command ended it.
+    #[serde(rename = "setup_ended")]
+    SetupEnded,
     Reasoning {
         #[serde(default)]
         text: String,
@@ -623,10 +627,8 @@ fn ws_url(seat: Seat) -> String {
 /// Split a slash line into `(command, args)`. Caller must have verified
 /// the line starts with `/`.
 fn parse_slash(line: &str) -> (String, String) {
-    match line.find(' ') {
-        Some(i) => (line[..i].to_string(), line[i + 1..].trim().to_string()),
-        None => (line.to_string(), String::new()),
-    }
+    let (command, args) = embra_tools_core::split_command(line);
+    (command.to_string(), args.trim().to_string())
 }
 
 /// DOM-find + focus the chat input textarea. Used after closing a
@@ -1029,6 +1031,7 @@ impl Chat {
                 text: trimmed.to_string(),
                 attachment_ids: sent_images.iter().map(|c| c.id.clone()).collect(),
                 file_paths: sent_files.iter().map(|f| f.path.clone()).collect(),
+                secret: false,
             }
         };
         if !is_slash {
@@ -1086,7 +1089,7 @@ impl Chat {
 
     /// A wizard's answer: a plain message on the wire, as if it had been
     /// typed into the composer. Echoed beside the wizard's prompt, a secret
-    /// as its mask.
+    /// as its mask, and marked as one on the wire.
     fn send_text(self, text: String, secret: bool) {
         let Chat { messages, reasoning, writes, held, takeover_open, outbound, .. } = self;
         if text.is_empty() {
@@ -1101,7 +1104,7 @@ impl Chat {
         let shown = if secret { SECRET_ECHO.to_string() } else { text.clone() };
         messages.update(|m| m.push(Arc::new(Bubble::User { text: shown, images: Vec::new(), files: Vec::new() })));
         if let Some(tx) = outbound.get_untracked() {
-            let _ = tx.unbounded_send(ClientMsg::Msg { text, attachment_ids: Vec::new(), file_paths: Vec::new() });
+            let _ = tx.unbounded_send(ClientMsg::Msg { text, attachment_ids: Vec::new(), file_paths: Vec::new(), secret });
         }
         reasoning.set(String::new());
     }
@@ -1907,6 +1910,7 @@ fn handle_server_msg(srv: ServerMsg, chat: Chat) {
             }));
             messages.update(|m| m.push(Arc::new(Bubble::Setup { prompt })));
         }
+        ServerMsg::SetupEnded => current_setup.set(None),
         // Into its own signal, for the side sheet. Never a `Bubble` in
         // `messages`, and never sent back over the socket.
         ServerMsg::Reasoning { text } => {
@@ -2631,6 +2635,33 @@ mod seat_tests {
         assert!(arm.contains("&& offer_downloads_by_itself(writes.get_untracked(), crate::kiosk()) {"), "{arm}");
         let call = ["start_download", "(&"].concat();
         assert_eq!(source.matches(&call).count(), 1, "and no other place starts one");
+    }
+}
+
+#[cfg(test)]
+mod secret_tests {
+    use super::*;
+
+    /// A form that masks its answer sends it marked, as embra-web's
+    /// `chat_bridge::ClientMsg` reads it; the composer's message is not. The
+    /// brain's word that a question is over is a frame of its own.
+    #[test]
+    fn a_masked_answer_is_marked_on_the_wire_and_an_ended_question_is_read() {
+        let msg = |secret| serde_json::to_string(&ClientMsg::Msg { text: "x".into(), attachment_ids: vec![], file_paths: vec![], secret }).unwrap();
+        assert_eq!(msg(true), r#"{"t":"msg","text":"x","attachment_ids":[],"file_paths":[],"secret":true}"#);
+        assert_eq!(msg(false), r#"{"t":"msg","text":"x","attachment_ids":[],"file_paths":[],"secret":false}"#);
+        assert!(matches!(serde_json::from_str::<ServerMsg>(r#"{"t":"setup_ended"}"#).unwrap(), ServerMsg::SetupEnded));
+    }
+
+    /// Enter is a line break in the composer: a command ends there as it
+    /// does at a blank, and its token is its argument.
+    #[test]
+    fn a_command_and_its_token_on_two_lines_are_a_command_and_its_argument() {
+        let cut = |line: &str| parse_slash(line);
+        assert_eq!(cut("/github-token\nmade-up-value"), ("/github-token".to_string(), "made-up-value".to_string()));
+        assert_eq!(cut("/git-token git.example.org\nmade-up-value"), ("/git-token".to_string(), "git.example.org\nmade-up-value".to_string()));
+        assert_eq!(cut("/switch  notes "), ("/switch".to_string(), "notes".to_string()));
+        assert_eq!(cut("/status"), ("/status".to_string(), String::new()));
     }
 }
 

@@ -668,7 +668,7 @@ impl SetupCommands {
 
     /// The client's stream, which the door answers on: a stage that is
     /// handed the door speaks to the client through the same one.
-    pub(super) fn stream(&self) -> &mpsc::Sender<Result<ConversationResponse, Status>> {
+    pub(crate) fn stream(&self) -> &mpsc::Sender<Result<ConversationResponse, Status>> {
         &self.tx
     }
 
@@ -747,9 +747,7 @@ mod backup_tests {
         ConversationRequest {
             request_type: Some(conversation_request::RequestType::UserMessage(UserMessage {
                 content: text.to_string(),
-                timestamp: None,
-                attachment_ids: Vec::new(),
-                file_paths: Vec::new(),
+                ..Default::default()
             })),
         }
     }

@@ -2860,7 +2860,7 @@ mod tests {
     }
 
     fn message(text: &str) -> conversation_request::RequestType {
-        conversation_request::RequestType::UserMessage(UserMessage { content: text.to_string(), timestamp: None, attachment_ids: Vec::new(), file_paths: Vec::new() })
+        conversation_request::RequestType::UserMessage(UserMessage { content: text.to_string(), ..Default::default() })
     }
 
     fn typed(command: &str, args: &str) -> conversation_request::RequestType {

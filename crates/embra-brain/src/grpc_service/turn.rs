@@ -63,7 +63,7 @@ pub(super) async fn swarm_turn(
     stop_rx: &watch::Receiver<u64>,
 ) -> anyhow::Result<()> {
     let request = ConversationRequest {
-        request_type: Some(conversation_request::RequestType::UserMessage(UserMessage { content: row, timestamp: None, attachment_ids: Vec::new(), file_paths: Vec::new() })),
+        request_type: Some(conversation_request::RequestType::UserMessage(UserMessage { content: row, ..Default::default() })),
     };
     handle_turn(request, Handed::Swarm(job), tx, ctx, config_tz, api_key, stop_rx).await
 }
@@ -100,7 +100,7 @@ pub(super) const BRIEFING_ROW: &str = "[Session resumed]";
 /// A message of the brain's own making, as a console's would arrive.
 fn synthetic_message(content: String) -> ConversationRequest {
     ConversationRequest {
-        request_type: Some(conversation_request::RequestType::UserMessage(UserMessage { content, timestamp: None, attachment_ids: Vec::new(), file_paths: Vec::new() })),
+        request_type: Some(conversation_request::RequestType::UserMessage(UserMessage { content, ..Default::default() })),
     }
 }
 
@@ -339,6 +339,14 @@ async fn run_request(
                     return Ok(());
                 }
                 None => {}
+            }
+
+            // What was typed under a mask is no message to the model, and
+            // every question that could have taken it is behind us: the one
+            // it was typed for ended (a command, a stream that was new).
+            if !own && msg.secret_answer {
+                super::questions::refuse_a_secret(tx).await;
+                return Ok(());
             }
 
             // One turn at a time (`turn_gate`): the gate is held from here
@@ -2208,6 +2216,7 @@ async fn run_request(
             {
                 let cancelled = pending_openai_compat_setup.lock().await.take();
                 if let Some(cancelled) = cancelled {
+                    super::questions::say_ended(tx).await;
                     let is_reentry = cmd.command == "/provider"
                         && cmd.args.contains("--setup");
                     if !is_reentry {
@@ -2233,6 +2242,9 @@ async fn run_request(
                 let (kept, ended) = key_setup_after_slash(*guard, &cmd.command);
                 *guard = kept;
                 drop(guard);
+                if ended.is_some() {
+                    super::questions::say_ended(tx).await;
+                }
                 let is_reentry = cmd.command == "/provider" && cmd.args.contains("--setup");
                 let said = match ended {
                     Some(KeySetupStep::Model(target)) if !is_reentry => Some(format!("Model choice cancelled; the {} model is unchanged.", cloud_provider_name(target))),
@@ -2249,8 +2261,7 @@ async fn run_request(
             }
             // Any slash command also cancels an in-flight guided session
             // deletion (always announced — even a /sessions delete re-entry
-            // replaces the old flow, and saying so is honest). Deliberately
-            // unlike pending_key_setup, which a slash leaves armed.
+            // replaces the old flow, and saying so is honest).
             {
                 let cancelled = pending_session_delete.lock().await.take();
                 if let Some(state) = cancelled {

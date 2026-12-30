@@ -299,6 +299,7 @@ impl Flow {
             }
             Some(conversation_request::RequestType::SlashCommand(_)) => {
                 *step = Step::Idle;
+                super::questions::say_ended(tx).await;
                 say(tx, LEFT.to_string(), SystemMessageType::Info).await;
                 false
             }

@@ -24,9 +24,34 @@ use super::attach::PendingSessionDelete;
 use super::mirror::MirrorBus;
 use super::provider_setup::{KeySetupStep, OpenAiCompatSetupState};
 use super::update::PendingBackupRestore;
-use embra_common::proto::brain::SystemMessageType;
+use embra_common::proto::brain::{ConversationRequest, ConversationResponse, SetupEnded, SystemMessage, SystemMessageType, conversation_request, conversation_response};
 
 type Slot<T> = Arc<Mutex<Option<T>>>;
+type Tx = tokio::sync::mpsc::Sender<Result<ConversationResponse, tonic::Status>>;
+
+/// Tells the console that the question it was asked last is over without
+/// its answer: it takes away what it shows of it, the mask of a secret
+/// among it. Said where a command ends the flow that asked, before the
+/// command's own words.
+pub(super) async fn say_ended(tx: &Tx) {
+    let _ = tx.send(Ok(ConversationResponse { response_type: Some(conversation_response::ResponseType::SetupEnded(SetupEnded {})) })).await;
+}
+
+/// What a console is told of a secret that no question waited for.
+pub(crate) const SECRET_NOT_SENT: &str = "That was typed for a question that is over (a key, a token or a passphrase): it was not sent to the model, and nothing was stored. The command that asked for it asks again: /provider --setup <name>, /login set.";
+
+/// Whether a request is what an operator typed under a mask
+/// (`UserMessage.secret_answer`).
+pub(crate) fn is_a_secret(req: &ConversationRequest) -> bool {
+    matches!(&req.request_type, Some(conversation_request::RequestType::UserMessage(m)) if m.secret_answer)
+}
+
+/// Refuses it, where nothing asked for one: no model is sent it, whatever
+/// the console still showed.
+pub(crate) async fn refuse_a_secret(tx: &Tx) {
+    let line = SystemMessage { content: SECRET_NOT_SENT.to_string(), msg_type: SystemMessageType::Warning as i32 };
+    let _ = tx.send(Ok(ConversationResponse { response_type: Some(conversation_response::ResponseType::System(line)) })).await;
+}
 
 /// One stream's questions, each at most once.
 #[derive(Clone, Default)]

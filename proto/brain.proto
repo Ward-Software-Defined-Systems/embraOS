@@ -93,6 +93,11 @@ message UserMessage {
   // jailed to the workspace, read, and inlined for the model under a cap;
   // an unreadable one aborts the turn like an unknown attachment id.
   repeated string file_paths = 4;
+  // The console showed a prompt that asks for a secret
+  // (SETUP_FIELD_TYPE_SECRET) and masked what was typed. No model turn runs
+  // on such a message: where no question takes it any more, it is refused,
+  // stored nowhere and sent to no provider.
+  bool secret_answer = 5;
 }
 
 message SlashCommand {
@@ -120,6 +125,7 @@ message ConversationResponse {
     ReasoningDelta reasoning_delta = 8;  // Live reasoning/CoT shard for the expression panel
     MediaRef media = 9;              // An image became visible (attached / tool-produced / replayed)
     FileRef file = 10;               // A file became visible (attached / offered / replayed)
+    SetupEnded setup_ended = 11;     // The question of the last SetupPrompt is over, unanswered
   }
 }
 
@@ -261,6 +267,12 @@ message SetupPrompt {
   repeated string options = 3;  // For selector fields
   string default_value = 4;
 }
+
+// The question this console was asked last is over without its answer: a
+// command ended the flow that asked it. The console takes away what it showed
+// of the question (the options, the default, the mask). A question that is
+// over because it was answered, or because another one follows it, needs none.
+message SetupEnded {}
 
 enum SetupFieldType {
   SETUP_FIELD_TYPE_UNSPECIFIED = 0;

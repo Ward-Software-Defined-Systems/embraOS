@@ -382,10 +382,13 @@ pub struct AppState {
     pub should_quit: bool,
     pub selector: Option<Selector>,
     pub setup_default: Option<String>,
-    /// The pending setup prompt asks for a secret (an API key, a bearer):
-    /// the input box draws a mask and the echoed row names the length
-    /// alone, until the answer is sent; a slash command typed meanwhile
-    /// leaves it armed, as the brain keeps its key step through one (#20).
+    /// The pending setup prompt asks for a secret (an API key, a bearer, a
+    /// passphrase): the input box draws a mask, the echoed row names the
+    /// length alone, and the message is marked as a secret's answer, which
+    /// the brain runs no turn on (`typed_message`). It stands until the
+    /// answer is sent, the brain says that the question is over
+    /// ([`AppState::end_question`]) or the mode changes: never by a command
+    /// typed meanwhile, since the brain alone knows which one ends it.
     pub secret_prompt: bool,
     pub config_name: String,
     pub config_version: String,
@@ -517,6 +520,14 @@ impl AppState {
     /// Shift-scroll chords should mutate `expression_scroll`).
     pub fn expression_panel_visible(&self) -> bool {
         self.viewport_cols >= 80 && self.viewport_rows >= 20
+    }
+
+    /// The question this console was asked is over: its options, its default
+    /// and its mask go together.
+    pub fn end_question(&mut self) {
+        self.selector = None;
+        self.setup_default = None;
+        self.secret_prompt = false;
     }
 
     /// Media band shows when there is an image, the operator hasn't

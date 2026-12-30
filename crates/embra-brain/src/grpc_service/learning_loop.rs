@@ -891,9 +891,15 @@ mod loop_tests {
         }
 
         async fn message(&self, text: &str) {
+            self.typed(text, false).await;
+        }
+
+        /// A message, or what was typed under a mask.
+        async fn typed(&self, text: &str, secret_answer: bool) {
             let request = ConversationRequest {
                 request_type: Some(conversation_request::RequestType::UserMessage(UserMessage {
                     content: text.to_string(),
+                    secret_answer,
                     ..Default::default()
                 })),
             };
@@ -1047,6 +1053,30 @@ mod loop_tests {
         );
 
         console.detach().await.expect("the loop went on, and ends when its console goes");
+    }
+
+    /// What was typed for a question of the setup that is over by the time
+    /// it arrives (a key, a passphrase) is no line of the learning
+    /// conversation: the console is told so, and the model never reads it.
+    #[tokio::test]
+    async fn a_secret_that_comes_late_is_no_line_of_the_learning_conversation() {
+        let provider = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/v1/chat/completions")).respond_with(answer("What would you like me to be called?")).mount(&provider).await;
+        let db = MockServer::start().await;
+        let mut console = Console::attach(&provider, &db);
+        let asks = |f: &ResponseType| matches!(f, ResponseType::Done(d) if d.full_response.contains("called"));
+        console.until("the first question", asks).await;
+
+        console.typed("made-up-value-0123", true).await;
+        console.until("the refusal", |f| system(f, SystemMessageType::Warning, crate::grpc_service::questions::SECRET_NOT_SENT)).await;
+        console.message("Call yourself Atlas").await;
+        console.until("the next question", asks).await;
+
+        let requests = asked(&provider).await;
+        assert_eq!(requests.len(), 2, "the kickoff's turn, and the operator's one message");
+        let sent = requests[1].to_string();
+        assert!(sent.contains("Call yourself Atlas") && !sent.contains("made-up-value"), "{sent}");
+        console.detach().await.expect("the loop went on");
     }
 
     /// An answer whose stream the server closes before it says why the

@@ -122,9 +122,8 @@ pub(super) async fn trigger_refusal(ctx: &ServiceCtx, budget: &mut ActBudget) ->
 /// Guided `/sessions delete <name>` flow state (the pending_key_setup
 /// family). Armed by the `/sessions` slash arm right before it returns the
 /// kickoff synthetic prompt; the UserMessage intercept advances/consumes
-/// it; ANY slash command mid-flow cancels it (deliberately unlike
-/// `pending_key_setup`, which a slash leaves armed — that asymmetry is a
-/// documented wart, not a pattern to copy).
+/// it; ANY slash command mid-flow cancels it, where a key setup's step
+/// stands through a `/provider` command (`key_setup_after_slash`).
 #[derive(Debug, Clone)]
 pub struct PendingSessionDelete {
     pub name: String,

@@ -30,6 +30,7 @@ mod session_move_tests;
 pub(crate) use attach::*;
 use learning_loop::*;
 pub(crate) use provider_setup::*;
+pub(crate) use questions::{is_a_secret, refuse_a_secret};
 use slash::*;
 pub(crate) use turn::*;
 use mirror::{Moved, MirrorBus, Outlet};

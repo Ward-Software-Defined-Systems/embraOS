@@ -12,6 +12,8 @@ use crate::login::test_support::scratch;
 enum Seen {
     Said(String),
     Asked { secret: bool, prompt: String, options: Vec<String> },
+    /// The question asked last is over, unanswered.
+    Ended,
 }
 
 fn drain(rx: &mut mpsc::Receiver<Result<ConversationResponse, Status>>) -> Vec<Seen> {
@@ -24,6 +26,7 @@ fn drain(rx: &mut mpsc::Receiver<Result<ConversationResponse, Status>>) -> Vec<S
                 prompt: p.prompt,
                 options: p.options,
             }),
+            Some(conversation_response::ResponseType::SetupEnded(_)) => seen.push(Seen::Ended),
             _ => {}
         }
     }
@@ -38,9 +41,7 @@ fn message(text: &str) -> ConversationRequest {
     ConversationRequest {
         request_type: Some(conversation_request::RequestType::UserMessage(UserMessage {
             content: text.to_string(),
-            timestamp: None,
-            attachment_ids: Vec::new(),
-            file_paths: Vec::new(),
+            ..Default::default()
         })),
     }
 }
@@ -135,7 +136,7 @@ async fn a_console_is_asked_after_its_attach_and_never_while_the_license_is_open
     flow.after_attach(&tx, false).await;
     let _ = drain(&mut rx);
     assert!(!flow.take(&command("/status", ""), &tx).await, "the command goes on");
-    assert_eq!(drain(&mut rx), [Seen::Said(LEFT.to_string())]);
+    assert_eq!(drain(&mut rx), [Seen::Ended, Seen::Said(LEFT.to_string())]);
     assert!(!flow.take(&message("hello"), &tx).await, "the next message is the operator's");
     // A record of any kind: nothing is asked. Nor without STATE.
     login.turn_off().unwrap();

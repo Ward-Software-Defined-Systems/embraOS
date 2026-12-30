@@ -2804,6 +2804,55 @@ async fn a_question_is_answered_by_the_console_that_was_asked_it_alone() {
     assert_eq!(rig.asked().await.len(), 1, "the answer reaches no model");
 }
 
+/// What was typed under a mask reaches no model. A command ends the key
+/// setup, and the console is told that its question is over (`SetupEnded`).
+/// The key that comes all the same, marked as a secret's answer, starts no
+/// turn: it is stored nowhere, sent to no provider and not said back.
+/// `/provider` alone leaves the key step, and says nothing of an end. A
+/// setup of a local server is ended by `/provider` as well.
+#[tokio::test]
+async fn what_was_typed_for_a_secret_reaches_no_model_once_its_question_is_over() {
+    const TYPED: &str = "made-up-value-0123";
+    let rig = Rig::new().await;
+    let secret = || conversation_request::RequestType::UserMessage(UserMessage { content: TYPED.to_string(), secret_answer: true, ..Default::default() });
+    let ends = |frames: &[ResponseType]| frames.iter().filter(|f| matches!(f, ResponseType::SetupEnded(_))).count();
+    let refused = |frames: &[ResponseType]| {
+        assert!(matches!(frames, [ResponseType::System(m)] if m.content == super::questions::SECRET_NOT_SENT && m.msg_type == SystemMessageType::Warning as i32), "one line and no turn: {frames:?}");
+        assert!(!format!("{frames:?}").contains(TYPED), "never said back");
+    };
+
+    *rig.ctx.pending_key_setup.lock().await = Some(super::provider_setup::KeySetupStep::Key(ProviderKind::Gemini));
+    assert_eq!(ends(&rig.command("/provider", "").await), 0, "a look at the providers leaves the question");
+    assert!(rig.ctx.pending_key_setup.lock().await.is_some());
+    assert_eq!(ends(&rig.command("/help", "").await), 1, "another command ends it, and the console is told");
+    assert!(rig.ctx.pending_key_setup.lock().await.is_none());
+    refused(&rig.send(secret()).await);
+
+    *rig.ctx.pending_openai_compat_setup.lock().await = Some(super::provider_setup::OpenAiCompatSetupState {
+        preset: crate::provider::openai_compat::OpenAiCompatPreset::Ollama,
+        current_endpoint: None,
+        current_bearer: None,
+        current_model: None,
+        step: super::provider_setup::OpenAiCompatSetupStep::AwaitingEndpoint,
+        model_only: false,
+        gateway: None,
+        native: None,
+    });
+    assert_eq!(ends(&rig.command("/provider", "").await), 1);
+    refused(&rig.send(secret()).await);
+
+    // A deletion that waits for its reason is not given the key for one.
+    *rig.ctx.pending_session_delete.lock().await =
+        Some(super::attach::PendingSessionDelete { name: "notes".to_string(), phase: super::attach::DeleteFlowPhase::AwaitingReason });
+    refused(&rig.send(secret()).await);
+    assert!(rig.ctx.pending_session_delete.lock().await.take().is_some(), "it waits on");
+
+    assert!(rig.asked().await.is_empty(), "no provider was asked anything");
+    assert!(!serde_json::to_string(&rig.server.received_requests().await.unwrap_or_default().iter().map(|r| String::from_utf8_lossy(&r.body).into_owned()).collect::<Vec<_>>()).unwrap().contains(TYPED), "and no write holds it");
+    rig.then(says("Hello."));
+    assert_eq!(dones(&rig.say("hello").await), ["Hello."], "a message is a turn as ever");
+}
+
 /// A turn's frames went to the console that started it and to no other. A
 /// console that asked at its attach (`SessionAttach.mirror`) is sent
 /// another console's turn as it runs: the row the turn is saved under,

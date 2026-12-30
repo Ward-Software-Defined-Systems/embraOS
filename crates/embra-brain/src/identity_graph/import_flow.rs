@@ -222,7 +222,15 @@ where
         };
         match next {
             Some(Ok(req)) => {
+                // No stage that waits here asks for a secret: one that was
+                // typed for a question before it is no line of the
+                // conversation, which goes to the model.
+                let secret = crate::grpc_service::is_a_secret(&req);
                 if let Some(line) = commands.take(req).await {
+                    if secret {
+                        crate::grpc_service::refuse_a_secret(commands.stream()).await;
+                        continue;
+                    }
                     return Ok(Wait::Line(line));
                 }
             }

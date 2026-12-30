@@ -64,6 +64,26 @@ pub fn mask_credential_headers(value: &mut serde_json::Value) -> bool {
     }
 }
 
+/// A typed slash line as its command and what stands behind it. The command
+/// ends at the first white space, a line break like a blank: cut at a blank
+/// alone, a command on one line and its token on the next were one command,
+/// which a console's log names and the brain says back.
+pub fn split_command(line: &str) -> (&str, &str) {
+    match line.char_indices().find(|(_, c)| c.is_whitespace()) {
+        Some((at, c)) => (&line[..at], &line[at + c.len_utf8()..]),
+        None => (line, ""),
+    }
+}
+
+/// `command` as a log may name it: the word itself when it has the form of a
+/// command's name (a slash, then small letters and dashes), nothing
+/// otherwise. A client sends what it likes there.
+pub fn command_word(command: &str) -> Option<&str> {
+    let name = command.strip_prefix('/')?;
+    let of_a_name = |c: char| c.is_ascii_lowercase() || c == '-';
+    (!name.is_empty() && name.len() <= 24 && name.chars().all(of_a_name)).then_some(command)
+}
+
 /// The forms: the leading tokens that identify one, then the index of the
 /// token where the secret starts; it runs to the last token of the line.
 /// `remove` in that place is a command word, not a value, and is left as it
@@ -202,6 +222,31 @@ mod tests {
         let mut copy = plain.clone();
         assert!(!mask_credential_headers(&mut copy));
         assert_eq!(copy, plain);
+    }
+
+    /// A command ends at the first white space of any kind; what follows it
+    /// is as it was typed. A line without another white space than a blank
+    /// is cut as it always was.
+    #[test]
+    fn a_command_ends_at_the_first_white_space_of_any_kind() {
+        assert_eq!(split_command("/github-token\nmade-up-value"), ("/github-token", "made-up-value"));
+        assert_eq!(split_command("/git-token\tgit.example.org made-up-value"), ("/git-token", "git.example.org made-up-value"));
+        assert_eq!(split_command("/git-token\ngit.example.org made-up-value"), ("/git-token", "git.example.org made-up-value"));
+        assert_eq!(split_command("/guardian define\n// a module"), ("/guardian", "define\n// a module"));
+        assert_eq!(split_command("/status"), ("/status", ""));
+        for line in ["/switch  two blanks", "/new notes", "/guardian define\nfn run()\n", "/x ", "/"] {
+            let old = line.split_once(' ').unwrap_or((line, ""));
+            assert_eq!(split_command(line), old, "{line:?}");
+        }
+        // What a log may name.
+        for named in ["/status", "/github-token", "/local-ai-gateway"] {
+            assert_eq!(command_word(named), Some(named));
+        }
+        for not in ["/github-token\nmade-up-value", "/made_up_value_1", "/", "", "status", "/a-very-long-word-of-small-letters"] {
+            assert_eq!(command_word(not), None, "{not:?}");
+        }
+        // The masks find the token on the next line as well.
+        assert_eq!(mask_secret_argument("/github-token\nmade-up-value"), "/github-token\n••••");
     }
 
     #[test]
