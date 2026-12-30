@@ -531,12 +531,20 @@ pub(super) async fn cancel_pending_restore(
     pending_restore: &Arc<Mutex<Option<PendingBackupRestore>>>,
     tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
 ) {
+    drop_pending_restore(pending_restore, "a command arrived instead of the confirmation", tx).await;
+}
+
+async fn drop_pending_restore(
+    pending_restore: &Arc<Mutex<Option<PendingBackupRestore>>>,
+    why: &str,
+    tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
+) {
     let cancelled = pending_restore.lock().await.take();
     if let Some(pending) = cancelled {
         let _ = tx
             .send(Ok(ConversationResponse {
                 response_type: Some(conversation_response::ResponseType::System(SystemMessage {
-                    content: format!("Restore of '{}' not scheduled (a command arrived instead of the confirmation).", pending.name),
+                    content: format!("Restore of '{}' not scheduled ({why}).", pending.name),
                     msg_type: SystemMessageType::Info as i32,
                 })),
             }))
@@ -673,6 +681,7 @@ impl SetupCommands {
     pub(super) async fn stage_is_over(&self) {
         self.question.answered().await;
         self.login.leave(&self.tx).await;
+        drop_pending_restore(&self.pending_restore, "the setup went on without its confirmation", &self.tx).await;
     }
 
     /// Whether a question that a command asked waits for its answer here.
@@ -1150,6 +1159,9 @@ mod backup_tests {
         way.door.take(command("/login", "off")).await;
         way.door.stage_is_over().await;
         let _ = way.asked();
+        *way.pending.lock().await = Some(PendingBackupRestore { name: "2026-11-12_101200_manual".into() });
+        way.door.stage_is_over().await;
+        assert!(way.pending.lock().await.is_none(), "nor a restore's confirmation");
         assert_eq!(way.door.take(message("hello")).await.as_deref(), Some("hello"), "no passphrase is waited for");
         way.door.take(command("/login", "off")).await;
         way.door.take(command("/status", "")).await;

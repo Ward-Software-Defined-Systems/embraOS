@@ -1016,7 +1016,7 @@ pub(crate) const NOT_ONE_WORD: &str = "a token has no blank and no line break in
 /// password manager's whole entry, a request on the next line): stored as it
 /// came, it would take the place of a token that works.
 pub(crate) fn one_word(token: &str) -> bool {
-    !token.contains(char::is_whitespace)
+    !token.contains(|c: char| c.is_whitespace() || c.is_control())
 }
 
 /// The record that `/sessions delete` and `/sessions restore` go by, or what

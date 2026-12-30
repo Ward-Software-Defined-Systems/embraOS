@@ -2230,8 +2230,7 @@ async fn run_request(
             }
             // A slash command ends the key setup: its model step at any
             // command, its key step at any command but `/provider`
-            // (`key_setup_after_slash`). A `/provider --setup` re-entry
-            // starts a new flow and needs no word.
+            // (`key_setup_after_slash`). It is said, as above.
             {
                 let mut guard = pending_key_setup.lock().await;
                 let (kept, ended) = key_setup_after_slash(*guard, &cmd.command);
@@ -2240,9 +2239,8 @@ async fn run_request(
                 if ended.is_some() {
                     super::questions::say_ended(tx).await;
                 }
-                let is_reentry = cmd.command == "/provider" && cmd.args.contains("--setup");
                 let said = match ended {
-                    Some(KeySetupStep::Model(target)) if !is_reentry => Some(format!("Model choice cancelled; the {} model is unchanged.", cloud_provider_name(target))),
+                    Some(KeySetupStep::Model(target)) => Some(format!("Model choice cancelled; the {} model is unchanged.", cloud_provider_name(target))),
                     Some(KeySetupStep::Key(target)) => Some(format!("The {} key setup is cancelled: no key was stored.", cloud_provider_name(target))),
                     _ => None,
                 };

@@ -619,7 +619,7 @@ impl AppState {
                 SetupStep::Provider => "↑/↓ to choose, Enter to confirm",
                 SetupStep::ApiKey => "Enter your API key...",
                 SetupStep::Endpoint => "Enter the endpoint URL (or press Enter for default)...",
-                SetupStep::BearerToken => "Enter bearer token (or press Enter for no auth)...",
+                SetupStep::BearerToken => "Enter the bearer token, or none...",
                 SetupStep::ModelSelect => "↑/↓ to choose model, Enter to confirm",
                 SetupStep::ModelInstall => "Enter for progress, or cancel to stop it...",
                 SetupStep::Terms | SetupStep::License => "↑/↓ to choose, Enter to answer",

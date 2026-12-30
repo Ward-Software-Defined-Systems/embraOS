@@ -47,8 +47,9 @@ pub async fn run_openai_compat_subflow(
 ) -> Result<OpenAiCompatSubflow> {
     loop {
         let endpoint = prompt_endpoint(preset, gateway, tx, response_rx).await?;
+        let mut again = false;
         loop {
-            let bearer = prompt_bearer(preset, tx, response_rx).await?;
+            let bearer = prompt_bearer(preset, again, tx, response_rx).await?;
             match probe_and_select(preset, gateway, &endpoint, bearer.as_deref(), tx, response_rx).await {
                 Ok(model_id) => {
                     return Ok(OpenAiCompatSubflow {
@@ -61,7 +62,10 @@ pub async fn run_openai_compat_subflow(
                 // The token is asked for again and not the endpoint: a
                 // second try typed there would stand in clear, and be taken
                 // for a host's name.
-                Err(e @ SubflowError::TokenRefused { .. }) => send_system(tx, e.to_string(), SystemMessageType::Error).await,
+                Err(e @ SubflowError::TokenRefused { .. }) => {
+                    send_system(tx, e.to_string(), SystemMessageType::Error).await;
+                    again = true;
+                }
                 Err(e) => {
                     send_system(tx, format!("{e} Re-entering endpoint step…"), SystemMessageType::Error).await;
                     break;
@@ -136,65 +140,72 @@ async fn prompt_endpoint(
     }
 }
 
-/// Bearer step: a set/skip Selector first ("Bearer token for X? (current: none)")
-/// followed by a Text prompt for the actual token only when the
-/// operator picks Set. Selector-then-Text is required because the
-/// console enforces non-empty Text submissions — a single empty-string
-/// Text prompt for "leave empty for no auth" is unreachable on the
-/// console side. The Selector defaults to Skip so Enter without arrowing
-/// accepts no-auth in the typical case. Wording + options + default
-/// mirror `grpc_service.rs` `/provider --setup` fresh-setup branch so
-/// the operator sees the same prompt in both flows.
+/// The word that gives no token at the question for one. That question is
+/// masked, neither console sends an empty line, and at the first boot no
+/// command ends it: without a word a made-up token was the only way on.
+const NO_TOKEN: &str = "none";
+
+/// The question for a bearer token, at the first boot and in
+/// `/provider --setup`.
+pub(crate) fn token_question(preset: OpenAiCompatPreset) -> SetupPrompt {
+    SetupPrompt {
+        field_type: SetupFieldType::Secret as i32,
+        prompt: format!("Enter the {} bearer token, or {NO_TOKEN}:", preset.label()),
+        options: vec![],
+        default_value: String::new(),
+    }
+}
+
+/// What its answer gives: a token, none, or why it is not taken. A paste
+/// can bring more than the token, and no header is made of that: the server
+/// is asked nothing, and the token once more.
+pub(crate) fn token_answer(answer: &str) -> Result<Option<String>, String> {
+    let token = answer.trim();
+    if token.is_empty() || token.eq_ignore_ascii_case(NO_TOKEN) {
+        return Ok(None);
+    }
+    if !crate::grpc_service::one_word(token) {
+        return Err(format!("Not taken: {}", crate::grpc_service::NOT_ONE_WORD));
+    }
+    Ok(Some(token.to_string()))
+}
+
+/// Bearer step: a set/skip Selector first ("Bearer token for X? (current: none)"),
+/// then the question for the token when the operator picks Set. `again`: the
+/// server has just refused one, and another is asked for at once.
 async fn prompt_bearer(
     preset: OpenAiCompatPreset,
+    again: bool,
     tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
     response_rx: &mut mpsc::Receiver<String>,
 ) -> Result<Option<String>> {
-    // Step 1: set/skip choice.
-    let _ = tx
-        .send(Ok(ConversationResponse {
-            response_type: Some(conversation_response::ResponseType::Setup(SetupPrompt {
-                field_type: SetupFieldType::Selector as i32,
-                prompt: format!("Bearer token for {}? (current: none)", preset.label()),
-                options: vec!["Set".to_string(), "Skip".to_string()],
-                default_value: "Skip".to_string(),
-            })),
-        }))
+    let ask = |prompt: SetupPrompt| async move {
+        let _ = tx.send(Ok(ConversationResponse { response_type: Some(conversation_response::ResponseType::Setup(prompt)) })).await;
+    };
+    let mut wanted = again;
+    while !wanted {
+        ask(SetupPrompt {
+            field_type: SetupFieldType::Selector as i32,
+            prompt: format!("Bearer token for {}? (current: none)", preset.label()),
+            options: vec!["Set".to_string(), "Skip".to_string()],
+            default_value: "Skip".to_string(),
+        })
         .await;
-
-    let choice = response_rx
-        .recv()
-        .await
-        .ok_or_else(|| anyhow!("setup channel closed during bearer choice step"))?;
-    let want_bearer = choice.trim().eq_ignore_ascii_case("set");
-    if !want_bearer {
-        return Ok(None);
+        let choice = response_rx.recv().await.ok_or_else(|| anyhow!("setup channel closed during bearer choice step"))?;
+        match choice.trim().to_ascii_lowercase().as_str() {
+            "set" => wanted = true,
+            "skip" | "" => return Ok(None),
+            // Not said back: what was typed here may be the token itself.
+            _ => send_system(tx, "That is none of the options: Set asks for the token, Skip goes on without one.".to_string(), SystemMessageType::Error).await,
+        }
     }
-
-    // Step 2: text prompt for the actual token. Console enforces
-    // non-empty so this branch always returns Some(<non-empty>).
-    let _ = tx
-        .send(Ok(ConversationResponse {
-            response_type: Some(conversation_response::ResponseType::Setup(SetupPrompt {
-                field_type: SetupFieldType::Secret as i32,
-                prompt: format!("Enter your {} bearer token:", preset.label()),
-                options: vec![],
-                default_value: String::new(),
-            })),
-        }))
-        .await;
-
-    let raw = response_rx
-        .recv()
-        .await
-        .ok_or_else(|| anyhow!("setup channel closed during bearer token step"))?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        // Defensive: if the console somehow emits empty here, treat
-        // as no-bearer rather than a hard error.
-        Ok(None)
-    } else {
-        Ok(Some(trimmed.to_string()))
+    loop {
+        ask(token_question(preset)).await;
+        let raw = response_rx.recv().await.ok_or_else(|| anyhow!("setup channel closed during bearer token step"))?;
+        match token_answer(&raw) {
+            Ok(token) => return Ok(token),
+            Err(why) => send_system(tx, why, SystemMessageType::Error).await,
+        }
     }
 }
 
@@ -285,7 +296,7 @@ async fn probe_and_select(
 pub enum SubflowError {
     #[error("Probe failed: {0}.")]
     ProbeFailed(String),
-    #[error("{base} does not take the token it was sent ({reason}). Give another one, or none.")]
+    #[error("{base} does not take the token it was sent ({reason}).")]
     TokenRefused { base: String, reason: String },
     #[error("Probe through the gateway at {base} failed: {reason}. Its [backends.{prefix}] upstream must answer.")]
     ProbeThroughGatewayFailed {
@@ -969,8 +980,9 @@ mod tests {
     }
 
     /// The same at the first boot: a refused token goes back to its own
-    /// step, where the next one is typed under a mask, and the endpoint
-    /// stands.
+    /// question, under its mask, and the endpoint stands. An answer that is
+    /// none of the choice's is asked for again and not taken for a no, and
+    /// one with more than the token in it is sent to nobody.
     #[tokio::test]
     async fn a_refused_token_is_asked_for_again_and_the_endpoint_stands() {
         use wiremock::matchers::{header, method, path};
@@ -985,7 +997,7 @@ mod tests {
         Mock::given(method("GET")).and(path("/v1/models")).respond_with(ResponseTemplate::new(401)).with_priority(9).mount(&server).await;
         let (resp_tx, mut resp_rx) = mpsc::channel(64);
         let (user_tx, mut user_rx) = mpsc::channel(32);
-        for answer in [server.uri().as_str(), "Set", "a-wrong-one", "Set", "the-right-one", "m"] {
+        for answer in [server.uri().as_str(), "a-made-up-token", "Set", "a-wrong-one", "the-right-one\nalice", "the-right-one", "m"] {
             user_tx.send(answer.to_string()).await.unwrap();
         }
         let out = run_openai_compat_subflow(OpenAiCompatPreset::Ollama, None, &resp_tx, &mut user_rx).await.unwrap();
@@ -998,7 +1010,25 @@ mod tests {
             }
         }
         let (text, choice, secret) = (SetupFieldType::Text as i32, SetupFieldType::Selector as i32, SetupFieldType::Secret as i32);
-        assert_eq!(asked, [text, choice, secret, choice, secret, choice], "the endpoint once, each token under a mask");
+        assert_eq!(asked, [text, choice, choice, secret, secret, secret, choice], "the endpoint once, each token under a mask");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2, "the refused one and the right one");
+
+        // Whoever has no other token goes back to the endpoint with a word.
+        let (resp_tx, mut resp_rx) = mpsc::channel(64);
+        let (user_tx, mut user_rx) = mpsc::channel(32);
+        for answer in [server.uri().as_str(), "Set", "a-wrong-one", "none"] {
+            user_tx.send(answer.to_string()).await.unwrap();
+        }
+        drop(user_tx);
+        run_openai_compat_subflow(OpenAiCompatPreset::Ollama, None, &resp_tx, &mut user_rx).await.expect_err("the endpoint's question has no answer");
+        drop(resp_tx);
+        let mut last = None;
+        while let Some(Ok(frame)) = resp_rx.recv().await {
+            if let Some(conversation_response::ResponseType::Setup(p)) = frame.response_type {
+                last = Some(p.field_type);
+            }
+        }
+        assert_eq!(last, Some(text));
     }
 
     #[tokio::test]
@@ -1141,7 +1171,7 @@ mod tests {
         let mut bearer_prompt = None;
         while let Some(Ok(r)) = resp_rx.recv().await {
             if let Some(conversation_response::ResponseType::Setup(p)) = r.response_type
-                && p.prompt.contains("bearer token:")
+                && p.prompt.contains("bearer token, or none:")
             {
                 bearer_prompt = Some(p);
             }

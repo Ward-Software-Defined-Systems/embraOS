@@ -990,7 +990,7 @@ pub(super) async fn handle_pending_openai_compat_step(
                     }
                 }
             };
-            ask_for_the_bearer(state, endpoint_input, false, tx).await
+            ask_for_the_bearer(state, endpoint_input, tx).await
         }
 
         OpenAiCompatSetupStep::AwaitingBearerChoice { endpoint } => {
@@ -999,59 +999,25 @@ pub(super) async fn handle_pending_openai_compat_step(
                     let bearer = state.current_bearer.clone();
                     advance_to_probe(state, endpoint, bearer, tx, pending).await
                 }
-                BEARER_CHANGE | BEARER_SET => {
-                    let _ = tx
-                        .send(Ok(ConversationResponse {
-                            response_type: Some(conversation_response::ResponseType::Setup(
-                                SetupPrompt {
-                                    field_type: SetupFieldType::Secret as i32,
-                                    prompt: format!(
-                                        "Enter the {} bearer token:",
-                                        state.preset.label()
-                                    ),
-                                    options: vec![],
-                                    default_value: String::new(),
-                                },
-                            )),
-                        }))
-                        .await;
-                    state.step = OpenAiCompatSetupStep::AwaitingBearerToken { endpoint: without_credentials(&endpoint) };
-                    SetupStepOutcome::Advance
-                }
+                BEARER_CHANGE | BEARER_SET => ask_for_the_token(state, &endpoint, tx).await,
                 BEARER_REMOVE | BEARER_SKIP => {
                     advance_to_probe(state, without_credentials(&endpoint), None, tx, pending).await
                 }
-                other => {
-                    // Unrecognized choice — re-emit the Selector at the
-                    // same step. Conservatively treat as Keep when one
-                    // exists, Skip otherwise.
-                    let _ = tx
-                        .send(Ok(ConversationResponse {
-                            response_type: Some(conversation_response::ResponseType::System(
-                                SystemMessage {
-                                    content: format!(
-                                        "Unknown bearer choice '{other}'. Pick from the options."
-                                    ),
-                                    msg_type: SystemMessageType::Error as i32,
-                                },
-                            )),
-                        }))
-                        .await;
-                    state.step = OpenAiCompatSetupStep::AwaitingBearerChoice { endpoint };
-                    SetupStepOutcome::Advance
+                // Not said back: what was typed here may be the token itself.
+                _ => {
+                    send_system(tx, "That is none of the options. Pick one of them.".to_string(), SystemMessageType::Error).await;
+                    ask_for_the_bearer(state, endpoint, tx).await
                 }
             }
         }
 
-        OpenAiCompatSetupStep::AwaitingBearerToken { endpoint } => {
-            // Console enforces non-empty Text; defensive empty=None.
-            let bearer = if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            };
-            advance_to_probe(state, endpoint, bearer, tx, pending).await
-        }
+        OpenAiCompatSetupStep::AwaitingBearerToken { endpoint } => match crate::setup::wizard::token_answer(trimmed) {
+            Ok(bearer) => advance_to_probe(state, endpoint, bearer, tx, pending).await,
+            Err(why) => {
+                send_system(tx, why, SystemMessageType::Error).await;
+                ask_for_the_token(state, &endpoint, tx).await
+            }
+        },
 
         OpenAiCompatSetupStep::AwaitingModelSelection {
             endpoint,
@@ -1164,12 +1130,10 @@ fn native_terms_question(state: &OpenAiCompatSetupState, chosen: &str) -> Option
 }
 
 /// The bearer's step for `endpoint`: whether the preset's server is sent a
-/// token, and which. `refused`: it has just refused the one it was sent, and
-/// giving another stands first, where Enter takes it.
+/// token, and which.
 async fn ask_for_the_bearer(
     state: &mut OpenAiCompatSetupState,
     endpoint: String,
-    refused: bool,
     tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
 ) -> SetupStepOutcome {
     // An endpoint stored by an earlier release may carry a user and a
@@ -1182,11 +1146,10 @@ async fn ask_for_the_bearer(
         (true, true) => Some("set, and a user and a password in the endpoint's URL"),
     };
     // 3-way if there is one, 2-way otherwise.
-    let (options, default_value) = match (current.is_some(), refused) {
-        (true, false) => (vec![BEARER_KEEP, BEARER_CHANGE, BEARER_REMOVE], BEARER_KEEP),
-        (true, true) => (vec![BEARER_CHANGE, BEARER_KEEP, BEARER_REMOVE], BEARER_CHANGE),
-        (false, false) => (vec![BEARER_SET, BEARER_SKIP], BEARER_SKIP),
-        (false, true) => (vec![BEARER_SET, BEARER_SKIP], BEARER_SET),
+    let (options, default_value) = if current.is_some() {
+        (vec![BEARER_KEEP, BEARER_CHANGE, BEARER_REMOVE], BEARER_KEEP)
+    } else {
+        (vec![BEARER_SET, BEARER_SKIP], BEARER_SKIP)
     };
     let _ = tx
         .send(Ok(ConversationResponse {
@@ -1199,6 +1162,19 @@ async fn ask_for_the_bearer(
         }))
         .await;
     state.step = OpenAiCompatSetupStep::AwaitingBearerChoice { endpoint };
+    SetupStepOutcome::Advance
+}
+
+/// The question for the token itself.
+async fn ask_for_the_token(
+    state: &mut OpenAiCompatSetupState,
+    endpoint: &str,
+    tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
+) -> SetupStepOutcome {
+    let _ = tx
+        .send(Ok(ConversationResponse { response_type: Some(conversation_response::ResponseType::Setup(crate::setup::wizard::token_question(state.preset))) }))
+        .await;
+    state.step = OpenAiCompatSetupStep::AwaitingBearerToken { endpoint: without_credentials(endpoint) };
     SetupStepOutcome::Advance
 }
 
@@ -1260,15 +1236,11 @@ pub(super) async fn advance_to_probe(
         Ok(m) => m,
         // The server is there and refuses the token. That is asked for again
         // and not the endpoint: a second try typed there would stand in
-        // clear, and be taken for a host's name.
-        Err(e) if e.refuses_the_token() && (bearer.is_some() || carries_credentials(&endpoint)) => {
-            let content = format!("{shown} does not take the token it was sent ({e}). Give another one, or none.");
-            let _ = tx
-                .send(Ok(ConversationResponse {
-                    response_type: Some(conversation_response::ResponseType::System(SystemMessage { content, msg_type: SystemMessageType::Error as i32 })),
-                }))
-                .await;
-            return ask_for_the_bearer(state, endpoint, true, tx).await;
+        // clear, and be taken for a host's name. Through the gateway a user
+        // and a password in the endpoint's URL are sent to nobody.
+        Err(e) if e.refuses_the_token() && (bearer.is_some() || (!routed && carries_credentials(&endpoint))) => {
+            send_system(tx, format!("{shown} does not take the token it was sent ({e})."), SystemMessageType::Error).await;
+            return ask_for_the_token(state, &endpoint, tx).await;
         }
         Err(e) => {
             let _ = tx
