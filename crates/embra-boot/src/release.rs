@@ -1711,7 +1711,7 @@ mod tests {
     fn a_job_for_the_next_boot_is_in_no_backup_of_the_host_and_survives_no_restore() {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let file = repo.join("scripts/embraos-backup.sh");
-        let dir = std::env::temp_dir().join(format!("embra-boot-next-boot-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("embra-boot-next-boot-script-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let marker = crate::next_boot::MARKER_NAME;
         let job = |name: &str| crate::next_boot::Scheduled::Restore { name: name.into() }.text();
