@@ -273,7 +273,7 @@ curl -X PUT http://localhost:8080/events/ttl \
 | `--bitmap-fields` | | Comma-separated fields for bitmap scan acceleration |
 | `--bitmap-memory-mb` | `0` | Bitmap memory budget in MiB (0 = auto: min(4096, 10% system RAM)) |
 | `--verbose` | `false` | Enable per-request logging (terminal **and** file; off by default — request logs grow without bound over long uptimes) |
-| `--query-timeout` | `30` | Read timeout in seconds for query/aggregate/distinct/get-by-id (0 = no timeout) |
+| `--query-timeout` | `30` | Read timeout in seconds for query/aggregate/distinct/get-by-id, a collection's storage info, and its replication status, conflicts and discarded changes (0 = no timeout) |
 | `--max-query-limit` | `100000` | Maximum query `limit`; larger requests are clamped silently |
 | `--max-body-mb` | `64` | Maximum HTTP request body size in MiB (413 `DOCUMENT_TOO_LARGE` on overrun) |
 | `--cache-size-mb` | `64` | Block + blob cache size in MiB (shared across all partitions) |

@@ -52,7 +52,7 @@ wardsondb [OPTIONS]
 | `--api-key <KEY>` | | | API key for authentication (repeatable) |
 | `--api-key-file <PATH>` | | | File with API keys (one per line, # comments) |
 | `--metrics-public` | | `false` | Make `/_metrics` publicly accessible (bypasses auth) |
-| `--query-timeout <SECS>` | | `30` | Read timeout in seconds for query, aggregate, distinct, get-by-id, and a collection's replication status, conflicts and discarded changes (0 = no timeout) |
+| `--query-timeout <SECS>` | | `30` | Read timeout in seconds for query, aggregate, distinct, get-by-id, a collection's storage info, and its replication status, conflicts and discarded changes (0 = no timeout) |
 | `--max-query-limit <N>` | | `100000` | Maximum query `limit`; larger requests are clamped silently |
 | `--max-body-mb <N>` | | `64` | Maximum HTTP request body size in MiB; oversized requests get 413 `DOCUMENT_TOO_LARGE` |
 | `--cache-size-mb <N>` | | `64` | Block cache size in MiB (read cache for all partitions) |
@@ -1602,6 +1602,7 @@ curl -X PUT http://localhost:8080/ledger/replication \
     "admit": "all",
     "append_only": false,
     "streams": [{"origin": "5f0c…", "oseq": 30, "hash": "9a41…", "forked": false}],
+    "streams_max": 1024,
     "conflicts": 0,
     "pulls": [{"source": "peer-b", "checkpoint": 17, "journal_id": "c09d…"}],
     "discarded": 0
@@ -1762,7 +1763,7 @@ A **peer** is another database this one replicates with. It is known by a certif
 
 A peer's status carries the SHA-256 of its anchor certificate in hex (not the PEM the `PUT` takes), its addresses and, for each collection, how far its journal is read (`checkpoint`) and what the reading met (`link`): when and where the peer last answered, why the last try failed and when, the peer's own stream, its journal's id and last place, each stream's head as the peer tells it, the label it is frozen under, its seal, and how often its journal was read from the start again.
 
-**The replication port** speaks TLS 1.3. A caller that shows no certificate a peer is known by does not get past the handshake, which takes five seconds and five certificates at most, and a connection that takes nothing more of an answer for 30 seconds is closed. A peer is served one thing, the journal of a collection it was given:
+**The replication port** speaks TLS 1.3. A caller that shows no certificate a peer is known by does not get past the handshake, which takes five seconds and five certificates at most, and a connection that takes nothing more of an answer for 30 seconds is closed. The port holds 256 connections at once and closes one past them, and the head of a request has 60 seconds to arrive. A peer is served one thing, the journal of a collection it was given:
 
 ```
 GET /v1/{collection}/changes?after=<place>&limit=<n>&wait=<seconds>&journal_id=<id>
@@ -2008,7 +2009,7 @@ These values are reported in the `GET /_stats` response under `memory_config`. I
 | Dot-notation depth | 20 | Max segments in `a.b.c...` paths |
 | Regex pattern length | 1,024 chars | Regex uses Rust `regex` crate (linear-time, no backtracking) |
 | Document size | 16 MB | Per document |
-| Query timeout | 30 seconds | Applies to query, aggregate, distinct, get-by-id, and a collection's replication status, conflicts and discarded changes; configurable via `--query-timeout` (0 = no timeout) |
+| Query timeout | 30 seconds | Applies to query, aggregate, distinct, get-by-id, a collection's storage info, and its replication status, conflicts and discarded changes; configurable via `--query-timeout` (0 = no timeout) |
 | `$collect` accumulator | 1,000 unique values | Returns `{"values": [...], "_truncated": true}` if cap is reached |
 | API key comparison | Constant-time | Uses `subtle` crate to prevent timing attacks |
 

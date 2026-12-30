@@ -233,6 +233,9 @@ Behavior changes an existing client could observe, most significant first.
 
 ### Fixed
 
+- **A first start that was cut short no longer leaves a data directory that
+  is refused.** The `.engine` marker is on the disk whole or not at all, and
+  one that an earlier version left empty is written again.
 - **Dropping a collection removes its TTL policy** in the same write batch.
   The policy outlived the collection, could not be deleted over the API once
   the collection was gone, and failed the TTL worker every tick; policies
