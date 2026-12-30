@@ -10,10 +10,12 @@
 # util-linux, Priority:required, so the Docker wrappers install nothing.
 
 # partition_by_name <image> <gpt name> → "START SECTORS" (512-byte sectors),
-# nothing when the image has no partition of that name.
+# nothing when the image has no partition of that name. awk reads to the end:
+# one that left at its match could close the pipe under a writer that has a
+# line to go, and under pipefail the script would end there without a word.
 partition_by_name() {
     partx -g -o START,SECTORS,NAME -- "$1" 2>/dev/null \
-        | awk -v n="$2" '$3 == n { print $1, $2; exit }'
+        | awk -v n="$2" '$3 == n && !seen { print $1, $2; seen = 1 }'
 }
 
 # The options a partition of an image is mounted with on this host, behind its
