@@ -266,15 +266,15 @@ pub fn start_proactive_engine(
         }
     });
 
-    // The tool calls of the sessions the database has removed since the last
-    // look. The boot's sweep did the same before this loop began.
+    // The tool calls of sessions that are there no more: at the start, and
+    // every hour after it.
     let db_removed = db.clone();
     supervise("removed sessions", move || {
         let db_removed = db_removed.clone();
         async move {
             loop {
-                tokio::time::sleep(crate::sessions::removed::LOOK_EVERY).await;
                 crate::sessions::removed::look(&db_removed).await;
+                tokio::time::sleep(crate::sessions::removed::LOOK_EVERY).await;
             }
         }
     });

@@ -673,13 +673,11 @@ impl SessionStore {
     async fn create_tagged(&self, name: &str, epoch: Option<EpochTag>) -> Result<SessionMeta> {
         let meta_collection = format!("sessions.{}.meta", name);
         let left = self.left_of(name).await?;
-        // What is on record under the name is the removed session's: the
-        // new one does not begin with it.
-        if left.record || left.history.is_some() {
-            removed::remove_calls(&self.db, name, None)
-                .await
-                .map_err(|e| anyhow::anyhow!("the tool calls of an earlier session '{name}' could not be removed, and the name is not given to a new one with them: {e}"))?;
-        }
+        // What is on record under the name is an earlier session's: the new
+        // one does not begin with it.
+        removed::remove_calls(&self.db, &[name], None)
+            .await
+            .map_err(|e| anyhow::anyhow!("the tool calls of an earlier session '{name}' could not be removed, and the name is not given to a new one with them: {e}"))?;
         if !left.record {
             self.db.create_collection(&meta_collection).await?;
         }
@@ -1753,6 +1751,7 @@ mod append_turn_tests {
     async fn a_session_named_like_an_epochs_is_refused_to_the_operator() {
         let server = MockServer::start().await;
         Mock::given(method("GET")).respond_with(ResponseTemplate::new(404)).mount(&server).await;
+        Mock::given(method("POST")).and(path("/tools.turn_trace/query")).respond_with(data(json!([]))).mount(&server).await;
         Mock::given(method("POST")).respond_with(data(json!({"_id": "new"}))).mount(&server).await;
         let store = SessionManager::new(WardsonDbClient::from_url(&server.uri())).store();
 
@@ -1834,6 +1833,7 @@ mod append_turn_tests {
             .respond_with(ResponseTemplate::new(404))
             .mount(&server)
             .await;
+        Mock::given(method("POST")).and(path("/tools.turn_trace/query")).respond_with(data(json!([]))).mount(&server).await;
         Mock::given(method("POST")).respond_with(data(json!({"_id": "new"}))).mount(&server).await;
         Mock::given(method("GET"))
             .and(path("/config.system/docs/config"))

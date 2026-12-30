@@ -2467,6 +2467,8 @@ mod turn_trace_tests {
     async fn another_sessions_turns_are_counted_back_from_its_own_newest_turn() {
         let (_server, mem, db) = crate::db::mem::MemDb::start().await;
         mem.make(CALLS);
+        let store = crate::sessions::SessionManager::new(db.clone()).store();
+        store.create("ops").await.unwrap();
         for (session, turn, tool, at) in [
             ("ops", 7, "git_status", "2026-12-10T20:00:00+00:00"),
             ("ops", 9, "file_read", "2026-12-10T21:00:00+00:00"),
@@ -2476,8 +2478,6 @@ mod turn_trace_tests {
         ] {
             mem.put(CALLS, json!({"session": session, "turn_index": turn, "name": tool, "started_at": at}));
         }
-        let store = crate::sessions::SessionManager::new(db.clone()).store();
-        store.create("ops").await.unwrap();
         let config: crate::config::SystemConfig = serde_json::from_value(json!({
             "name": "Embra", "api_key": "k", "timezone": "UTC", "deployment_mode": "phase1",
             "created_at": "", "version": "test", "embedding_enabled": false

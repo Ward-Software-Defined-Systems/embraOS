@@ -5,11 +5,12 @@
 //! collection is there, making and dropping one, writing (a document whose
 //! `_id` is taken is a conflict, as it is to the database), reading, replacing and
 //! patching a document by its id, a collection's retention, which it keeps
-//! and never acts on, and a query or a delete by one, whose filter is on
-//! top-level fields (equal, or `$gt`, `$gte`, `$lt`, `$lte`, `$ne`, with
-//! two timestamps compared as the times they are) and whose answer is in
-//! the order of writing. It sorts nothing and pages nothing: a test that
-//! needs either is a test of the query, and has a server of its own.
+//! and never acts on, the values a field has, and a query or a delete by
+//! one, whose filter is on top-level fields (equal, or `$gt`, `$gte`,
+//! `$lt`, `$lte`, `$ne`, `$in`, with two timestamps compared as the times
+//! they are) and whose answer is in the order of writing. It sorts nothing
+//! and pages nothing: a test that needs either is a test of the query, and
+//! has a server of its own.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -59,6 +60,7 @@ fn wanted(held: Option<&Value>, want: &Value) -> bool {
     };
     operators.iter().all(|(operator, other)| match (operator.as_str(), order(other)) {
         ("$ne", _) => held != other,
+        ("$in", _) => other.as_array().is_some_and(|list| list.contains(held)),
         ("$gt", Some(order)) => order.is_gt(),
         ("$gte", Some(order)) => order.is_ge(),
         ("$lt", Some(order)) => order.is_lt(),
@@ -267,6 +269,21 @@ impl Respond for MemDb {
                 }
                 None => absent(),
             },
+            ("POST", [collection, "distinct"]) => match collections.get(*collection) {
+                Some(docs) => {
+                    let mut values: Vec<Value> = Vec::new();
+                    for value in docs.iter().filter_map(|doc| doc.get(body["field"].as_str().unwrap_or_default())) {
+                        if !values.contains(value) {
+                            values.push(value.clone());
+                        }
+                    }
+                    let limit = body["limit"].as_u64().unwrap_or(1000) as usize;
+                    let truncated = values.len() >= limit;
+                    values.truncate(limit);
+                    data(json!({"field": body["field"], "count": values.len(), "values": values, "truncated": truncated}))
+                }
+                None => absent(),
+            },
             ("POST", [collection, "query"]) => match collections.get(*collection) {
                 Some(docs) => {
                     let filter = body["filter"].as_object().cloned().unwrap_or_default();
@@ -322,6 +339,13 @@ mod tests {
             assert_eq!(db.query("reminders", &json!({"limit": 10, "filter": {"fired_at": {"$gt": since}}})).await.unwrap().len(), fired, "{since}");
         }
         assert_eq!(db.query("reminders", &json!({"limit": 10, "filter": {"message": {"$ne": "tea"}}})).await.unwrap().len(), 1);
+        assert_eq!(db.query("reminders", &json!({"limit": 10, "filter": {"message": {"$in": ["walk", "swim"]}}})).await.unwrap().len(), 1);
+
+        // The values of a field, each once, and whether it ended at the limit.
+        mem.put("reminders", json!({"message": "walk", "fired_at": "2026-12-10T22:00:00+00:00"}));
+        assert_eq!(db.distinct("reminders", "message", 10).await.unwrap(), (vec![json!("tea"), json!("walk")], false));
+        assert_eq!(db.distinct("reminders", "message", 1).await.unwrap(), (vec![json!("tea")], true));
+        assert!(crate::db::error::is_not_found(&db.distinct("nowhere", "message", 10).await.unwrap_err()));
 
         // What has a retention goes once it carries the field it goes by.
         assert!(crate::db::error::is_not_found(&db.set_ttl("nowhere", 7, "deleted_at").await.unwrap_err()));

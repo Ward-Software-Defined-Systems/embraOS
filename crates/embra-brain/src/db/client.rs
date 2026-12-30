@@ -176,6 +176,13 @@ struct WardsonEnvelope<T> {
     meta: serde_json::Value,
 }
 
+/// The server's answer to [`WardsonDbClient::distinct`].
+#[derive(Deserialize)]
+struct Distinct {
+    values: Vec<serde_json::Value>,
+    truncated: bool,
+}
+
 #[derive(Debug, Deserialize)]
 struct CollectionInfo {
     name: String,
@@ -758,6 +765,24 @@ impl WardsonDbClient {
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
         Ok(inserted)
+    }
+
+    /// The values `field` has in the documents of `collection`, each once,
+    /// and whether the server ended at `limit` of them. Where an index on
+    /// that field alone stands, it answers from the index and reads no
+    /// document; without one it reads them all.
+    pub async fn distinct(&self, collection: &str, field: &str, limit: usize) -> Result<(Vec<serde_json::Value>, bool)> {
+        let started = std::time::Instant::now();
+        let resp = self
+            .http_client
+            .post(self.url(&[Segment::Collection(collection), Segment::Fixed("distinct")])?)
+            .json(&serde_json::json!({"field": field, "limit": limit}))
+            .send()
+            .await?;
+        crate::activity::db_op(collection, crate::activity::DbVerb::Query, started);
+        let resp = ensure_ok(resp).await?;
+        let envelope: WardsonEnvelope<Distinct> = resp.json().await?;
+        Ok((envelope.data.values, envelope.data.truncated))
     }
 
     /// Run an aggregation pipeline.
