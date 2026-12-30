@@ -281,7 +281,7 @@ const SPECS: &[Spec] = &[
         fields: &[sel("Action",
             &["(show status)", "anthropic", "gemini", "openai", "ollama", "lm_studio", "native"], false)] },
     Spec { cmd: "/model", title: "Model",
-        note: "Anthropic, Gemini or OpenAI: pick a model. Ollama / LM Studio: keep the first choice to pick from the models the server lists. A native model (experimental): pick one, or keep the first choice for the catalogue; a model that is not installed is downloaded first. Inkling 2 Mini comes with its maker's Model Acceptable Use Policy, which is accepted on this machine first (/native terms shows it). Takes effect on your next message.",
+        note: "Anthropic, Gemini or OpenAI: pick a model. Ollama / LM Studio: keep the first choice to pick from the models the server lists. A native model (experimental): pick one, or keep the first choice for the catalogue; a model that is not installed is downloaded first. Inkling 2 Mini and Muse Glimmer 1.5 30B each come with their maker's policy on their use, which is accepted on this machine first (/native terms shows it). Takes effect on your next message.",
         join: " ", guided: false,
         fields: &[sel("Model",
             &["(show, or pick from a list)", "opus-5.6", "opus-5.5", "opus-5", "opus-4.8", "fable-5.2", "fable-5.1", "fable-5",
@@ -291,7 +291,7 @@ const SPECS: &[Spec] = &[
         join: " ", guided: false,
         fields: &[t("URL / on / off / reset", "http(s)://host:4000 (blank = show)", false)] },
     Spec { cmd: "/attach", title: "Attach an image, a document or a text file",
-        note: "Stage an image, a document or a text file for your next message: an uploaded media id or uploads/ path (📎 / drop / paste does this for you), or any workspace path. Blank = list staged; 'clear' = drop them.",
+        note: "Stage an image, a document or a text file for your next message: an uploaded media id or uploads/ path (📎 / drop / paste does this for you), or any path file_read reaches. Blank = list staged; 'clear' = drop them.",
         join: " ", guided: false,
         fields: &[t("Id or path", "att-… | uploads/notes.md | /embra/workspace/repos/x/shot.png | list | clear", false)] },
     Spec { cmd: "/download", title: "Download a workspace file",
@@ -325,7 +325,7 @@ const SPECS: &[Spec] = &[
         join: " ", guided: false,
         fields: &[t("Minutes / reset", "blank = show current", false)] },
     Spec { cmd: "/native", title: "Native models (experimental)",
-        note: "A model that runs on this machine. Blank = the models' files, what is kept loaded, the model server and the job that runs. install downloads a model's two files (the model, and what it reads images through) and checks them; import uploads one of them from this browser, for a machine that cannot reach the source (the machine tells which model's which file it is and checks it); use loads a model (installing it first when needed; a number of tokens after the model is the context window it is loaded with) and off frees its memory, whichever provider leads the session; context is the loaded model's window, a number of tokens or reset; a load that takes more memory than the machine has free is told so and made when it is asked for once more; terms shows the licence each model keeps and the policy on its use a model comes with (blank = every model), and accept accepts such a policy on this machine: a model that comes with one is installed, imported and loaded after that; remove deletes a model's files; cancel stops the job that runs.",
+        note: "A model that runs on this machine. Blank = the models' files, what is kept loaded, the model server and the job that runs. install downloads a model's two files (the model, and what it reads images through) and checks them; import uploads one of them from this browser, for a machine that cannot reach the source (the machine tells which model's which file it is and checks it); use loads a model, whichever provider leads the session (installing it first when needed; a number of tokens after the model is the context window it is loaded with), and off frees its memory, which is refused while a native model leads; context is the loaded model's window, a number of tokens or reset; a load that takes more memory than the machine has free is told so and made when it is asked for once more; terms shows the licence each model keeps and the policy on its use a model comes with (blank = every model), and accept accepts such a policy on this machine: a model that comes with one is installed, imported and loaded after that; remove deletes a model's files; cancel stops the job that runs.",
         join: " ", guided: false,
         fields: &[sel("Action", &["(show)", "install", NATIVE_IMPORT, "use", "off", "context", "terms", "accept", "remove", "cancel"], false),
             t("Model (install, use, terms, accept, remove), model and tokens (use) or tokens (context)", "qwen3.8-27b · qwen3.8-27b-bf16 · inkling-2-mini · qwen4-35b-a3b · bonsai-2.5-27b · muse-glimmer-1.5-30b · muse-glimmer-1.5-30b-bf16 · qwen3.8-27b 16384 · 32768 · reset", false)] },
@@ -1119,7 +1119,7 @@ pub fn App() -> impl IntoView {
                             {move || if editor_guardian.get() {
                                 "Paste a Guardian tool module (// guardian-tool: marker + GUARDIAN_* + fn run). Validated, then built in the background."
                             } else {
-                                "Sent as one message. A leading / or a lone . line is literal."
+                                "Sent as one message. With a line break in it, a leading / or a lone . line is literal; a single line is sent as if typed."
                             }}
                         </div>
                         <div class="m-body">

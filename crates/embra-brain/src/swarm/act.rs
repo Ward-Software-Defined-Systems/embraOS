@@ -789,7 +789,7 @@ async fn step_out(planned: Planned, form: &str, deps: &Deps<'_>) -> Done {
         },
         Step::Show(Show::Enrich) => match settings_of(deps.db).await {
             Ok(cfg) => said(if cfg.swarm.unwrap_or_default().enriches() {
-                "A swarm turn on this instance is handed what its memory holds of the work's own text, as your own turns are: the nodes of the knowledge graph that the request (on the leader, what arrived) brings up, before the work. They reach another instance only where the intelligence writes them in a message. /swarm enrich off stops it."
+                "A swarm turn on this instance is handed what its memory holds of the work's own text, as your own turns are: the nodes of the knowledge graph that the request (on the leader, what arrived) brings up, before the work. They reach another instance only where the intelligence writes them in a message or in the epoch's ledger. /swarm enrich off stops it."
             } else {
                 "A swarm turn on this instance is handed none of its memory: the intelligence looks up what it wants with recall and the knowledge tools. /swarm enrich on hands it what its memory holds of the work's own text."
             }),

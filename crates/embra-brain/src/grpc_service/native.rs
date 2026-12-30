@@ -548,8 +548,8 @@ pub(super) fn native_usage() -> String {
          A native model (experimental) runs on this machine; the catalogue: {}. /native shows the models, what is kept loaded, the model server and the job that runs. \
          install downloads a model's two files, the model file and the file it reads images through, and checks them; \
          import says how a file comes in through the web console, for a machine that cannot reach the source. \
-         use loads a model, installing it first when it is not there, with a context window of its own when a number of tokens follows the model, and off frees its memory: \
-         both whichever provider leads the session, and /provider native switches to a loaded model. \
+         use loads a model, installing it first when it is not there, with a context window of its own when a number of tokens follows the model, whichever provider leads the session, \
+         and off frees its memory, which is refused while a native model leads. /provider native switches to a loaded model, with no session open. \
          context is the window the loaded model is given. \
          A load that takes more memory than the machine has free is told so and changes nothing: asked for once more, it is made. \
          terms shows the licence each model keeps and the policy on its use a model comes with, and accept accepts such a policy on this machine: \
@@ -587,7 +587,7 @@ pub(super) fn import_instructions() -> String {
     format!(
         "A model's files come in through the web console, from a browser on another machine (experimental): in the sidebar, /native with the action import, then a file. \
          It is for a machine that cannot reach the catalogue's source. A model has two files, each sent by itself: {}. \
-         The machine tells which file of which model it is by its name and size, checks it against the catalogue's sha256 while it arrives, and keeps nothing of a file that is not the catalogue's. \
+         The machine tells which file of which model it is by its size, checks it against the catalogue's sha256 while it arrives, and keeps nothing of a file that is not the catalogue's. \
          A model that comes with a policy on its use is taken after that policy is accepted on this machine (/native terms <model>, /native accept <model>). \
          A model runs once its model file is there and reads images once its image file is. /native use <model> loads it then.",
         files.join("; ")

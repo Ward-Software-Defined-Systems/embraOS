@@ -25,7 +25,7 @@ Session:
 Turn:
   /ml                            Toggle multi-line mode (. on own line to send)
   /stop                          Stop a stuck in-flight turn (or press Esc while it runs)
-  /continue                      Send the last call of a turn that a failed model call cut once more, with everything the turn held
+  /continue                      Send the last call of a turn that was cut once more, with everything the turn held
   /iter-cap                      Show the per-turn tool iteration cap
   /iter-cap <N>                  Set the cap (1..=1000, default 100)
   /iter-cap reset                Restore the default cap
@@ -57,11 +57,11 @@ Model:
   /native                                Native models (experimental): the models' files, what is kept loaded, the model server, the job that runs
   /native install <model>                Download a model's two files and check them (qwen3.8-27b|qwen3.8-27b-bf16|inkling-2-mini|qwen4-35b-a3b|bonsai-2.5-27b|muse-glimmer-1.5-30b|muse-glimmer-1.5-30b-bf16); /native cancel stops the job that runs
   /native import                         How a model's files come in through the web console, for a machine that cannot reach the source
-  /native use <model> [<tokens>] | off   Keep a model loaded, installing it first when needed (tokens: with a context window of its own), or free its memory; whichever provider leads
+  /native use <model> [<tokens>] | off   Keep a model loaded, installing it first when needed (tokens: with a context window of its own), whichever provider leads; or free its memory (refused while a native model leads)
   /native context [<tokens>|reset]       The context window the loaded model is given
   /native terms [<model>]                The licence each model keeps, and the policy on its use a model comes with
   /native accept <model>                 Accept such a policy on this machine: the model is installed, imported and loaded after that
-  /native remove <model>                 Delete a model's file
+  /native remove <model>                 Delete a model's files
   /local-ai-gateway                      Show WSDS Local AI Gateway's URL and whether requests go through it
   /local-ai-gateway <url>|on|off|reset   Route every provider request through its unified listener (http(s)://host:4000,
                                          which must answer with its x-local-ai-gateway header); off keeps the URL
@@ -70,7 +70,7 @@ Model:
   /embeddings backfill [--force]         Embed nodes that need it (local, ~55ms/node)
 
 Media:
-  /attach <id|path>              Attach an image, a document or a text file (uploaded id, uploads/ path or any workspace path) to your next message
+  /attach <id|path>              Attach an image, a document or a text file (uploaded id, uploads/ path or any path file_read reaches) to your next message
   /attach list | clear           Show or drop the staged attachments
   /download <path>               Hand a workspace file to your browser as a download
   /media                         Show the last image in the media pane (console-local)
@@ -141,11 +141,11 @@ System:
   /lock                          Lock every console now; /lock after <minutes>|never changes the time after which a
                                  console locks itself
   /theme                         Show the web console's themes and the one in use; /theme <name> sets it for the whole
-                                 machine: every browser, the phone's page and the display console follow, and this
+                                 machine: every browser, the phone's page and the display console follow, and the
                                  serial console keeps its terminal's colours; /theme reset goes back to the default
   /font                          Show the web console's fonts, the one in use and the size of its text; /font <name>
                                  sets the font for the whole machine and /font size <12-32> the terminal's text in
-                                 pixels: every browser, the phone's page and the display console follow, and this
+                                 pixels: every browser, the phone's page and the display console follow, and the
                                  serial console keeps its terminal's font; /font reset goes back to the default
   /feedback-loop                 Trigger Phase 2 Continuity Engine self-evaluation (experimental)
 

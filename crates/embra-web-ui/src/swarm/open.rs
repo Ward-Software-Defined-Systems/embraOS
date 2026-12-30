@@ -37,7 +37,7 @@ pub fn Off() -> impl IntoView {
                 "embraOS-Epoch-Swarm is experimental. Switched on, this instance runs the swarm service: it says on its network that it is here, \
                 with its name and its release, and it takes a link from an instance it is paired with. Several instances then work on one goal, \
                 one of them leading. Each keeps its own soul, its own provider, its own tools and its own memory: nothing of an instance's memory \
-                or workspace reaches another except what its intelligence writes in a message."
+                or workspace reaches another except what its intelligence writes in a message or in the epoch's ledger."
             </p>
             {move || if disabled() {
                 view! { <p class="sw-note">"It is off for this boot: the kernel line says embra.swarm=0."</p> }.into_any()
