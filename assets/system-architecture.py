@@ -203,7 +203,7 @@ box(880, 200, 280, 188, "Also in the workspace", [
     "the installer, disk encryption, DATA's growth, models",
     "wardsondb · vendored fork, over HTTPS with a key",
 ], KERNEL, size=9.6, lead=10.2)
-box(880, 607, 280, 156, "Writable mounts", [
+box(880, 607, 280, 156, "Writable mounts on the disk", [
     "the root filesystem is a slot's read-only SquashFS",
     "/embra/state ← STATE: soul.sha256, keys (0600),",
     "pki/ (the CA and its key), CA drop-ins, timezone,",
@@ -226,7 +226,7 @@ arrow([(780, 142), (780, 199)], "ttyS0 | ttyAMA0", (788, 172))
 # web ↔ console over the PTY
 arrow([(480, 236), (519, 236)], "PTY", (500, 230), anchor="middle")
 # web / console → apid
-arrow([(300, 272), (300, 307)], "gRPC TLS :50000 · chat, sessions, stop, media, status, both feeds, /swarm", (312, 293))
+arrow([(300, 272), (300, 307)], "gRPC TLS :50000 · chat, sessions, stop, media, files, status, feeds, /swarm", (312, 293))
 arrow([(690, 272), (690, 307)], "gRPC TLS :50000 · Converse", (702, 293))
 # apid → brain
 arrow([(300, 364), (300, 399)], "gRPC TLS :50002 · the consoles' brain RPCs", (312, 385))
@@ -278,8 +278,8 @@ Y_HOST, H_HOST = Y_GRUB + H_GRUB + 24, 97
 assert Y_HOST + H_HOST + 37 == H, "the canvas ends 37 px under the last slab"
 
 slab(Y_EMBRAD, H_EMBRAD, "embrad · PID 1 · init and service supervisor", SLAB, [
-    "starts the services in order ① → ⑤, then ⑥ ⑦ where the machine has a display (a boot goes on without those two) · soul gate: VerifySoul through trustd — a mismatch halts the boot, no soul and no hash is a first run",
-    "any exit is restarted, 1 s · 2ⁿ up to 30 s, ten in a burst halts the service · 5 s reconciliation loop · bind-mounts /embra/workspace · makes the web token once, keeps it on STATE and prints the URL on both consoles",
+    "starts the services in order ① → ⑤, then ⑥ ⑦ where a card has a display connector (a boot goes on without them) · soul gate: VerifySoul through trustd — a mismatch halts, no soul and no hash is a first run",
+    "any exit is restarted, 1 s · 2ⁿ up to 30 s, ten times in a burst at most · 5 s reconciliation loop · bind-mounts /embra/workspace · makes the web token once, keeps it on STATE and prints the URL on both consoles",
     "before the services: their ports given to no client · CA certificates merged · DATA grown to the end of its disk · a trial boot (embra.trial=1) snapshots STATE and DATA and is confirmed once every service is healthy",
     "embra.mode=update|backup|restore|install|encrypt|passphrase runs embra-update on both consoles in place of the services: an update, a snapshot, a restore, the installer, the disk's encryption, its passphrase",
     "the network: a udhcpc for every card on DHCP, started and stopped as the cards come and go, the wired cards first · Wi-Fi: the card's driver loaded as a module, a wpa_supplicant with the stored networks",
@@ -288,7 +288,7 @@ slab(Y_EMBRAD, H_EMBRAD, "embrad · PID 1 · init and service supervisor", SLAB,
     "native models (experimental): one llama-server on a socket of root's while a model is kept loaded, for one checked file on DATA · never awaited, started again when it ends, the first the kernel ends for memory",
     "the swarm service (experimental) under its own user, kept while the swarm or mDNS is on · while the swarm is on, the ledger's database too: a second wardsondb, started before it as the same user",
     "before any service: a token for each, made at every boot · the database's and the backups' directories root's alone · the ledger's database ended if it answers a request without its key",
-    "a stop — /reboot now (SIGTERM, a restart) or /reboot halt (SIGUSR2, a power-off): the services stopped in reverse order, every other process ended, the workspace, DATA and STATE unmounted",
+    "a stop — SIGTERM (/reboot now) or SIGINT (Ctrl+Alt+Del while no display console draws) restarts, SIGUSR2 (/reboot halt) powers off: services stopped in reverse order, the rest ended, the disk unmounted",
 ])
 slab(Y_KERNEL, H_KERNEL, "Linux kernel 6.18 LTS · Buildroot 2026.02.3 · initramfs /init = embra-init", KERNEL, [
     "drivers built in: virtio, AHCI, NVMe, pvscsi, vmxnet3, Hyper-V, wired NICs, SAS, RAID, USB · modules: Wi-Fi, some GPUs' · every linux-firmware family on the rootfs · probe-time firmware and CPU microcode as initrds",

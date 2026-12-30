@@ -388,7 +388,7 @@ def draw(ctx):
          "(cosine ≥ 0.75) for the intelligence to link.",
          8.5, DIM)
     text(ctx, 40, ly + 32,
-         "Retrieval on every turn: tag match, IDF-weighted text match, cosine over the vector index, session adjacency — "
+         "Retrieval for every message of 15 characters or more: tag match, IDF-weighted text match, cosine over the vector index, session adjacency — "
          "then relevance·0.6 + recency·0.2 + access·0.2, a relevance floor, and at most five nodes injected.",
          8.5, DIM)
 
