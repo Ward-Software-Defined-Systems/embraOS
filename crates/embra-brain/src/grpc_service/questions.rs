@@ -37,31 +37,116 @@ pub(super) async fn say_ended(tx: &Tx) {
     let _ = tx.send(Ok(ConversationResponse { response_type: Some(conversation_response::ResponseType::SetupEnded(SetupEnded {})) })).await;
 }
 
-/// The question a console was sent last and has not answered, noted as the
-/// frames leave for it ([`Self::note`]). A console shows one question. The
-/// stages before a session ask one at a time, and a command typed there can
-/// ask another over it, which takes its options and its mask away: that one
-/// over, the stage's is asked again (`SetupCommands::take`).
-#[derive(Clone, Default)]
-pub(crate) struct LastAsked(Arc<StdMutex<Option<SetupPrompt>>>);
+/// The question a stage before a session has for its console (the first
+/// boot's setup, the identity import), beside one that a command typed there
+/// asks (`/login set`, a restore's confirmation). A console shows one
+/// question, with its options and its mask. So the command's stands alone
+/// while it is open: what the stage asks meanwhile waits here, and once the
+/// command's is over the console is asked what the stage asks by then.
+#[derive(Clone)]
+pub(crate) struct StageQuestion {
+    tx: Tx,
+    /// Held over a send: whether a question goes out and whether another one
+    /// covers it are decided together.
+    standing: Arc<Mutex<Standing>>,
+}
 
-impl LastAsked {
-    fn held(&self) -> std::sync::MutexGuard<'_, Option<SetupPrompt>> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+#[derive(Default)]
+struct Standing {
+    prompt: Option<SetupPrompt>,
+    /// The console shows it.
+    shown: bool,
+    /// A command's question is open, or a command that may ask one runs.
+    covered: bool,
+}
+
+impl StageQuestion {
+    pub(super) fn new(tx: &Tx) -> Self {
+        Self { tx: tx.clone(), standing: Arc::default() }
     }
 
-    pub(super) fn note(&self, frame: &Result<ConversationResponse, tonic::Status>) {
-        if let Ok(ConversationResponse { response_type: Some(conversation_response::ResponseType::Setup(prompt)) }) = frame {
-            *self.held() = Some(prompt.clone());
+    async fn send(&self, prompt: &SetupPrompt) {
+        let _ = self.tx.send(Ok(ConversationResponse { response_type: Some(conversation_response::ResponseType::Setup(prompt.clone())) })).await;
+    }
+
+    /// The stage asks, at once or when nothing covers it any more.
+    pub(crate) async fn ask(&self, prompt: SetupPrompt) {
+        let mut standing = self.standing.lock().await;
+        if !standing.covered {
+            self.send(&prompt).await;
+        }
+        standing.shown = !standing.covered;
+        standing.prompt = Some(prompt);
+    }
+
+    /// The stage has its answer, or is over and asks nothing.
+    pub(super) async fn answered(&self) {
+        *self.standing.lock().await = Standing::default();
+    }
+
+    /// From here on the console may be asked something else.
+    pub(super) async fn cover(&self) {
+        self.standing.lock().await.covered = true;
+    }
+
+    /// Something else was asked: the console shows the stage's no more.
+    pub(super) async fn displaced(&self) {
+        self.standing.lock().await.shown = false;
+    }
+
+    /// Nothing covers the stage's question any more: it is asked, unless the
+    /// console shows it still.
+    pub(super) async fn uncover(&self) {
+        let mut standing = self.standing.lock().await;
+        standing.covered = false;
+        if !standing.shown && let Some(prompt) = standing.prompt.clone() {
+            self.send(&prompt).await;
+            standing.shown = true;
         }
     }
 
-    pub(super) fn standing(&self) -> Option<SetupPrompt> {
-        self.held().clone()
+    /// A sink for a stage that writes its frames itself, the setup's: what
+    /// it asks is asked here, and any other frame goes on as it is, all in
+    /// the order they came in.
+    pub(super) fn relay(&self) -> Relay {
+        let (sink, mut frames) = tokio::sync::mpsc::channel::<Result<ConversationResponse, tonic::Status>>(100);
+        let (mark, marks) = tokio::sync::watch::channel(());
+        let this = self.clone();
+        tokio::spawn(async move {
+            while let Some(frame) = frames.recv().await {
+                match frame {
+                    Ok(ConversationResponse { response_type: Some(conversation_response::ResponseType::Setup(prompt)) }) => this.ask(prompt).await,
+                    // No stage sends an empty frame: `Relay::flush` does.
+                    Ok(ConversationResponse { response_type: None }) => {
+                        mark.send_replace(());
+                    }
+                    frame => {
+                        if this.tx.send(frame).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        Relay { sink, marks }
     }
+}
 
-    pub(super) fn answered(&self) {
-        *self.held() = None;
+/// [`StageQuestion::relay`]'s sink.
+pub(super) struct Relay {
+    pub(super) sink: Tx,
+    marks: tokio::sync::watch::Receiver<()>,
+}
+
+impl Relay {
+    /// Returns once every frame that went into the sink is out: what the
+    /// next stage sends goes past the relay.
+    pub(super) async fn flush(mut self) {
+        self.marks.mark_unchanged();
+        if self.sink.send(Ok(ConversationResponse { response_type: None })).await.is_ok() {
+            // An error is the relay's end: the console is gone.
+            let _ = self.marks.changed().await;
+        }
     }
 }
 
@@ -283,5 +368,42 @@ mod tests {
         assert!(one.session_delete.lock().await.is_none() && other.session_delete.lock().await.is_none());
         assert!(quiet.backup_restore.lock().await.is_some(), "a restore's confirmation is no session's");
         assert_eq!(moved_to(None), "the consoles are in no session now.");
+    }
+
+    /// The setup writes its frames itself, and they come out in the order it
+    /// wrote them, its questions among them; `flush` returns once the last
+    /// is out, since the next stage writes past the relay. With the console
+    /// gone it returns as well.
+    #[tokio::test]
+    async fn a_relays_frames_are_out_in_their_order_once_it_is_flushed() {
+        let line = |text: &str| ConversationResponse { response_type: Some(conversation_response::ResponseType::System(SystemMessage { content: text.to_string(), msg_type: SystemMessageType::Info as i32 })) };
+        let prompt = |text: &str| ConversationResponse { response_type: Some(conversation_response::ResponseType::Setup(SetupPrompt { prompt: text.to_string(), ..Default::default() })) };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let question = StageQuestion::new(&tx);
+        let relay = question.relay();
+        for n in 0..20 {
+            relay.sink.send(Ok(line(&format!("line {n}")))).await.unwrap();
+        }
+        relay.sink.send(Ok(prompt("a question"))).await.unwrap();
+        relay.sink.send(Ok(line("the last"))).await.unwrap();
+        // A download that goes on after the stage keeps a sink of its own.
+        let _kept = relay.sink.clone();
+        relay.flush().await;
+        tx.try_send(Ok(line("the next stage's"))).unwrap();
+        let mut out = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            out.push(match frame.unwrap().response_type {
+                Some(conversation_response::ResponseType::System(m)) => m.content,
+                Some(conversation_response::ResponseType::Setup(p)) => p.prompt,
+                other => format!("{other:?}"),
+            });
+        }
+        let lines: Vec<String> = (0..20).map(|n| format!("line {n}")).chain(["a question", "the last", "the next stage's"].map(String::from)).collect();
+        assert_eq!(out, lines);
+
+        let relay = question.relay();
+        drop(rx);
+        let _ = relay.sink.send(Ok(line("to nobody"))).await;
+        tokio::time::timeout(std::time::Duration::from_secs(120), relay.flush()).await.expect("it comes back");
     }
 }

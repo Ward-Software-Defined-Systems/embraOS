@@ -47,29 +47,25 @@ pub async fn run_openai_compat_subflow(
 ) -> Result<OpenAiCompatSubflow> {
     loop {
         let endpoint = prompt_endpoint(preset, gateway, tx, response_rx).await?;
-        let bearer = prompt_bearer(preset, tx, response_rx).await?;
-
-        match probe_and_select(preset, gateway, &endpoint, bearer.as_deref(), tx, response_rx).await {
-            Ok(model_id) => {
-                return Ok(OpenAiCompatSubflow {
-                    preset,
-                    endpoint,
-                    bearer,
-                    model_id,
-                });
-            }
-            Err(e) => {
-                let _ = tx
-                    .send(Ok(ConversationResponse {
-                        response_type: Some(conversation_response::ResponseType::System(
-                            SystemMessage {
-                                content: format!("{e} Re-entering endpoint step…"),
-                                msg_type: SystemMessageType::Error as i32,
-                            },
-                        )),
-                    }))
-                    .await;
-                continue;
+        loop {
+            let bearer = prompt_bearer(preset, tx, response_rx).await?;
+            match probe_and_select(preset, gateway, &endpoint, bearer.as_deref(), tx, response_rx).await {
+                Ok(model_id) => {
+                    return Ok(OpenAiCompatSubflow {
+                        preset,
+                        endpoint,
+                        bearer,
+                        model_id,
+                    });
+                }
+                // The token is asked for again and not the endpoint: a
+                // second try typed there would stand in clear, and be taken
+                // for a host's name.
+                Err(e @ SubflowError::TokenRefused { .. }) => send_system(tx, e.to_string(), SystemMessageType::Error).await,
+                Err(e) => {
+                    send_system(tx, format!("{e} Re-entering endpoint step…"), SystemMessageType::Error).await;
+                    break;
+                }
             }
         }
     }
@@ -231,7 +227,9 @@ async fn probe_and_select(
     let models = OpenAICompatProvider::probe_models(preset, &probe_base, bearer)
         .await
         .map_err(|e| {
-            if gateway.is_some() {
+            if bearer.is_some() && e.refuses_the_token() {
+                SubflowError::TokenRefused { base: probe_base.clone(), reason: e.to_string() }
+            } else if gateway.is_some() {
                 SubflowError::ProbeThroughGatewayFailed {
                     base: probe_base.clone(),
                     // Every preset this sub-flow sets up has a prefix; a
@@ -287,6 +285,8 @@ async fn probe_and_select(
 pub enum SubflowError {
     #[error("Probe failed: {0}.")]
     ProbeFailed(String),
+    #[error("{base} does not take the token it was sent ({reason}). Give another one, or none.")]
+    TokenRefused { base: String, reason: String },
     #[error("Probe through the gateway at {base} failed: {reason}. Its [backends.{prefix}] upstream must answer.")]
     ProbeThroughGatewayFailed {
         base: String,
@@ -966,6 +966,39 @@ mod tests {
 
         // Drain response stream so we don't hold the channel open.
         while resp_rx.try_recv().is_ok() {}
+    }
+
+    /// The same at the first boot: a refused token goes back to its own
+    /// step, where the next one is typed under a mask, and the endpoint
+    /// stands.
+    #[tokio::test]
+    async fn a_refused_token_is_asked_for_again_and_the_endpoint_stands() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("authorization", "Bearer the-right-one"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"object": "list", "data": [{"id": "m"}]})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET")).and(path("/v1/models")).respond_with(ResponseTemplate::new(401)).with_priority(9).mount(&server).await;
+        let (resp_tx, mut resp_rx) = mpsc::channel(64);
+        let (user_tx, mut user_rx) = mpsc::channel(32);
+        for answer in [server.uri().as_str(), "Set", "a-wrong-one", "Set", "the-right-one", "m"] {
+            user_tx.send(answer.to_string()).await.unwrap();
+        }
+        let out = run_openai_compat_subflow(OpenAiCompatPreset::Ollama, None, &resp_tx, &mut user_rx).await.unwrap();
+        assert_eq!((out.endpoint, out.bearer.as_deref(), out.model_id.as_str()), (server.uri(), Some("the-right-one"), "m"));
+        drop(resp_tx);
+        let mut asked = Vec::new();
+        while let Some(Ok(frame)) = resp_rx.recv().await {
+            if let Some(conversation_response::ResponseType::Setup(p)) = frame.response_type {
+                asked.push(p.field_type);
+            }
+        }
+        let (text, choice, secret) = (SetupFieldType::Text as i32, SetupFieldType::Selector as i32, SetupFieldType::Secret as i32);
+        assert_eq!(asked, [text, choice, secret, choice, secret, choice], "the endpoint once, each token under a mask");
     }
 
     #[tokio::test]

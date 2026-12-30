@@ -990,50 +990,7 @@ pub(super) async fn handle_pending_openai_compat_step(
                     }
                 }
             };
-            // An endpoint stored by an earlier release may carry a user and a
-            // password, which the client sends as the token would be sent:
-            // they are kept, removed or replaced here too.
-            let current = match (state.current_bearer.is_some(), carries_credentials(&endpoint_input)) {
-                (false, false) => None,
-                (true, false) => Some("set"),
-                (false, true) => Some("a user and a password in the endpoint's URL"),
-                (true, true) => Some("set, and a user and a password in the endpoint's URL"),
-            };
-            // Build bearer-choice prompt — 3-way if there is one, 2-way
-            // otherwise.
-            let (options, default_value) = if current.is_some() {
-                (
-                    vec![
-                        BEARER_KEEP.to_string(),
-                        BEARER_CHANGE.to_string(),
-                        BEARER_REMOVE.to_string(),
-                    ],
-                    BEARER_KEEP.to_string(),
-                )
-            } else {
-                (
-                    vec![BEARER_SET.to_string(), BEARER_SKIP.to_string()],
-                    BEARER_SKIP.to_string(),
-                )
-            };
-            let _ = tx
-                .send(Ok(ConversationResponse {
-                    response_type: Some(conversation_response::ResponseType::Setup(SetupPrompt {
-                        field_type: SetupFieldType::Selector as i32,
-                        prompt: format!(
-                            "Bearer token for {}? (current: {})",
-                            state.preset.label(),
-                            current.unwrap_or("none"),
-                        ),
-                        options,
-                        default_value,
-                    })),
-                }))
-                .await;
-            state.step = OpenAiCompatSetupStep::AwaitingBearerChoice {
-                endpoint: endpoint_input,
-            };
-            SetupStepOutcome::Advance
+            ask_for_the_bearer(state, endpoint_input, false, tx).await
         }
 
         OpenAiCompatSetupStep::AwaitingBearerChoice { endpoint } => {
@@ -1206,9 +1163,49 @@ fn native_terms_question(state: &OpenAiCompatSetupState, chosen: &str) -> Option
     crate::native_model::terms_question(model, &hands.env)
 }
 
+/// The bearer's step for `endpoint`: whether the preset's server is sent a
+/// token, and which. `refused`: it has just refused the one it was sent, and
+/// giving another stands first, where Enter takes it.
+async fn ask_for_the_bearer(
+    state: &mut OpenAiCompatSetupState,
+    endpoint: String,
+    refused: bool,
+    tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
+) -> SetupStepOutcome {
+    // An endpoint stored by an earlier release may carry a user and a
+    // password, which the client sends as the token would be sent: they are
+    // kept, removed or replaced here too.
+    let current = match (state.current_bearer.is_some(), carries_credentials(&endpoint)) {
+        (false, false) => None,
+        (true, false) => Some("set"),
+        (false, true) => Some("a user and a password in the endpoint's URL"),
+        (true, true) => Some("set, and a user and a password in the endpoint's URL"),
+    };
+    // 3-way if there is one, 2-way otherwise.
+    let (options, default_value) = match (current.is_some(), refused) {
+        (true, false) => (vec![BEARER_KEEP, BEARER_CHANGE, BEARER_REMOVE], BEARER_KEEP),
+        (true, true) => (vec![BEARER_CHANGE, BEARER_KEEP, BEARER_REMOVE], BEARER_CHANGE),
+        (false, false) => (vec![BEARER_SET, BEARER_SKIP], BEARER_SKIP),
+        (false, true) => (vec![BEARER_SET, BEARER_SKIP], BEARER_SET),
+    };
+    let _ = tx
+        .send(Ok(ConversationResponse {
+            response_type: Some(conversation_response::ResponseType::Setup(SetupPrompt {
+                field_type: SetupFieldType::Selector as i32,
+                prompt: format!("Bearer token for {}? (current: {})", state.preset.label(), current.unwrap_or("none")),
+                options: options.into_iter().map(str::to_string).collect(),
+                default_value: default_value.to_string(),
+            })),
+        }))
+        .await;
+    state.step = OpenAiCompatSetupStep::AwaitingBearerChoice { endpoint };
+    SetupStepOutcome::Advance
+}
+
 /// Run probe_models against the gathered endpoint+bearer; on success,
 /// emit the Model Selector and advance state. On failure or 0 models,
-/// emit an error message and reset to AwaitingEndpoint.
+/// emit an error message and reset to AwaitingEndpoint; where the server
+/// refused the token, go back to that step instead.
 pub(super) async fn advance_to_probe(
     state: &mut OpenAiCompatSetupState,
     endpoint: String,
@@ -1261,6 +1258,18 @@ pub(super) async fn advance_to_probe(
             return reset_to_endpoint_step(state, tx).await;
         }
         Ok(m) => m,
+        // The server is there and refuses the token. That is asked for again
+        // and not the endpoint: a second try typed there would stand in
+        // clear, and be taken for a host's name.
+        Err(e) if e.refuses_the_token() && (bearer.is_some() || carries_credentials(&endpoint)) => {
+            let content = format!("{shown} does not take the token it was sent ({e}). Give another one, or none.");
+            let _ = tx
+                .send(Ok(ConversationResponse {
+                    response_type: Some(conversation_response::ResponseType::System(SystemMessage { content, msg_type: SystemMessageType::Error as i32 })),
+                }))
+                .await;
+            return ask_for_the_bearer(state, endpoint, true, tx).await;
+        }
         Err(e) => {
             let _ = tx
                 .send(Ok(ConversationResponse {

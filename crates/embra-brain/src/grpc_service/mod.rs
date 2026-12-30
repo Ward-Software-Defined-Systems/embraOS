@@ -32,6 +32,7 @@ pub(crate) use attach::*;
 use learning_loop::*;
 pub(crate) use provider_setup::*;
 pub(crate) use questions::{is_a_secret, refuse_a_secret, said_back};
+pub(crate) use slash::{NOT_ONE_WORD, one_word};
 use slash::*;
 pub(crate) use turn::*;
 use mirror::{Moved, MirrorBus, Outlet};
@@ -261,8 +262,6 @@ impl BrainService for BrainGrpcService {
         let mut incoming = request.into_inner();
 
         let (tx, rx) = mpsc::channel::<Result<ConversationResponse, Status>>(100);
-        let last_asked = questions::LastAsked::default();
-        let noted = last_asked.clone();
 
         let db = self.db.clone();
         let session_mgr = self.session_manager.clone();
@@ -311,7 +310,7 @@ impl BrainService for BrainGrpcService {
             // command is answered or told to wait, never dropped: `/backup`
             // and `/reboot` work during the first boot's setup, which is
             // where a machine that was installed again is restored.
-            let setup_commands = SetupCommands::new(&tx, &pending_backup_restore, &ctx.login, &ctx.mirror, &last_asked);
+            let setup_commands = SetupCommands::new(&tx, &pending_backup_restore, &ctx.login, &ctx.mirror);
 
             // Check for first-run: no config in WardSONDB. A read that
             // failed is no first run: the setup is never run over a
@@ -347,7 +346,8 @@ impl BrainService for BrainGrpcService {
 
                 // Spawn wizard task
                 let wizard_db = db.clone();
-                let wizard_grpc_tx = tx.clone();
+                let relay = setup_commands.question().relay();
+                let wizard_grpc_tx = relay.sink.clone();
                 let mut wizard_handle = tokio::spawn(async move {
                     config::run_config_wizard_grpc(&wizard_grpc_tx, &mut wizard_rx, &wizard_db).await
                 });
@@ -356,7 +356,10 @@ impl BrainService for BrainGrpcService {
                 // console has no business in the stages that follow: one
                 // that closed its stream is gone, and a wizard that failed
                 // left nothing to learn or to talk on.
-                match drive_wizard(&mut incoming, &mut wizard_handle, &wizard_tx, &setup_commands, &db, &onboarding_stage).await {
+                let end = drive_wizard(&mut incoming, &mut wizard_handle, &wizard_tx, &setup_commands, &db, &onboarding_stage).await;
+                relay.flush().await;
+                setup_commands.stage_is_over().await;
+                match end {
                     WizardEnd::Configured { api_key: key, timezone } => {
                         api_key = key;
                         config_tz = timezone;
@@ -412,6 +415,7 @@ impl BrainService for BrainGrpcService {
                     }
                     Ok(LearningEnd::Sealed) => {
                         info!("Learning Mode complete — transitioning to Operational");
+                        setup_commands.stage_is_over().await;
                         // Reload config in case it was updated
                         if let Ok(cfg) = config::load_config(&db).await {
                             api_key = cfg.api_key;
@@ -447,10 +451,7 @@ impl BrainService for BrainGrpcService {
             in_a_session(incoming, triggers.place(), &tx, &ctx, &config_tz, &api_key, &stop_rx).await;
         });
 
-        let output_stream = ReceiverStream::new(rx).map(move |frame| {
-            noted.note(&frame);
-            frame
-        });
+        let output_stream = ReceiverStream::new(rx);
         Ok(Response::new(Box::pin(output_stream)))
     }
 

@@ -660,7 +660,7 @@ async fn an_attach_the_setup_passed_by_is_answered_when_the_stream_reaches_the_s
     let console = brain.console();
     let ctx = &console.ctx;
     let (tx, mut frames) = mpsc::channel(256);
-    let door = update::SetupCommands::new(&tx, &ctx.pending_backup_restore, &ctx.login, &ctx.mirror, &Default::default());
+    let door = update::SetupCommands::new(&tx, &ctx.pending_backup_restore, &ctx.login, &ctx.mirror);
     assert_eq!(door.take(ConversationRequest { request_type: Some(attach("")) }).await, None, "the setup answers it with nothing");
     let stop = ctx.turns.stop.subscribe();
     answer_the_attach_passed_by(&door, &tx, ctx, "UTC", "", &stop).await;

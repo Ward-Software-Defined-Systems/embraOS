@@ -434,6 +434,9 @@ fn key_cmd(rest: &str) -> String {
                         .to_string()
                 };
             }
+            if !crate::grpc_service::one_word(token) {
+                return format!("guardian: not stored: {} The stored key, if there is one, is as it was.", crate::grpc_service::NOT_ONE_WORD);
+            }
             match crate::config::write_credential_state(BRAVE_KEY_PATH, token) {
                 Ok(()) => "guardian: Brave Search API key saved (STATE, 0600). \
                            web_search-capable tools can now search."
@@ -3237,5 +3240,14 @@ mod replicant_gate_tests {
         assert!(proposal_is_blocked_by(&ToolStatus::Ready).is_some_and(|w| w.contains("already exists")));
         assert!(proposal_is_blocked_by(&ToolStatus::Building).is_some());
         assert!(proposal_is_blocked_by(&ToolStatus::Failed).is_none(), "a failed build may be proposed again");
+    }
+
+    /// The search key is one word, as every token is.
+    #[test]
+    fn a_search_key_with_something_behind_it_is_not_stored() {
+        for sent in ["brave made-up-key\nand a request", "brave made-up-key and-more"] {
+            let said = super::key_cmd(sent);
+            assert!(said.starts_with("guardian: not stored: ") && !said.contains("made-up-key"), "{said}");
+        }
     }
 }

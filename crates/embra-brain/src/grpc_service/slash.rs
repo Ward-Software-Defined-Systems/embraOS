@@ -756,6 +756,10 @@ pub(super) async fn handle_slash_command(
                 }
             } else {
                 let token = args.trim().to_string();
+                if !one_word(&token) {
+                    send_msg(tx, format!("Not stored: {NOT_ONE_WORD} The stored token, if there is one, is as it was.")).await;
+                    return None;
+                }
                 if !token.starts_with("ghp_") && !token.starts_with("gho_") && !token.starts_with("github_pat_") {
                     send_msg(tx, "Warning: token doesn't look like a GitHub token (expected ghp_/gho_/github_pat_ prefix). Saving anyway.".to_string()).await;
                 }
@@ -1003,6 +1007,16 @@ pub(super) async fn handle_slash_command(
         }
     }
     None
+}
+
+/// What is said of a token with something behind it.
+pub(crate) const NOT_ONE_WORD: &str = "a token has no blank and no line break in it, and what was sent has. Send the command with the token alone.";
+
+/// Whether `token` is one word. A paste can bring more than the token (a
+/// password manager's whole entry, a request on the next line): stored as it
+/// came, it would take the place of a token that works.
+pub(crate) fn one_word(token: &str) -> bool {
+    !token.contains(char::is_whitespace)
 }
 
 /// The record that `/sessions delete` and `/sessions restore` go by, or what

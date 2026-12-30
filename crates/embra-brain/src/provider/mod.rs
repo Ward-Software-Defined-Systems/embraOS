@@ -241,6 +241,14 @@ pub enum ProviderError {
     Decode(String),
 }
 
+impl ProviderError {
+    /// Whether the server answered that it does not take the token it was
+    /// sent, or wants one.
+    pub fn refuses_the_token(&self) -> bool {
+        matches!(self, ProviderError::Http { status: 401 | 403, .. })
+    }
+}
+
 /// Per-turn request-shaping knobs the brain reads from `SystemConfig`
 /// and threads through `stream_turn`. Additive struct — new fields are
 /// `Default`-derived so older provider impls compile through additions.

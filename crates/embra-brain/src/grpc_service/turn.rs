@@ -2216,29 +2216,16 @@ async fn run_request(
 
         Some(conversation_request::RequestType::SlashCommand(cmd)) => {
             // Sprint 5 follow-up: cancel any in-flight OpenAI-compat
-            // reconfigure when a slash command arrives — except when
-            // the new command is itself /provider --setup (re-entry,
-            // handled by enter_openai_compat_setup which replaces the
-            // state). All other slash commands surface a SystemMessage
-            // before dispatching to the regular handler.
+            // reconfigure when a slash command arrives, one that begins
+            // another setup among them, and say so.
             {
                 let cancelled = pending_openai_compat_setup.lock().await.take();
                 if let Some(cancelled) = cancelled {
                     super::questions::say_ended(tx).await;
-                    let is_reentry = cmd.command == "/provider"
-                        && cmd.args.contains("--setup");
-                    if !is_reentry {
-                        let _ = tx
-                            .send(Ok(ConversationResponse {
-                                response_type: Some(conversation_response::ResponseType::System(
-                                    SystemMessage {
-                                        content: setup_cancelled_words(&cancelled.step),
-                                        msg_type: SystemMessageType::Info as i32,
-                                    },
-                                )),
-                            }))
-                            .await;
-                    }
+                    // Said before another setup begins as well: that one may
+                    // be refused (a name mistyped), and the question that is
+                    // over would be the last on the screen.
+                    send_system(tx, setup_cancelled_words(&cancelled.step), SystemMessageType::Info).await;
                 }
             }
             // A slash command ends the key setup: its model step at any

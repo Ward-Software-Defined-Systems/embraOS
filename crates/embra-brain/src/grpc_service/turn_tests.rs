@@ -2853,6 +2853,20 @@ async fn what_was_typed_for_a_secret_reaches_no_model_once_its_question_is_over(
     assert_eq!(dones(&rig.say("hello").await), ["Hello."], "a message is a turn as ever");
 }
 
+/// A token is one word. A paste can bring more behind it (a password
+/// manager's whole entry, a request on the next line), and stored as it came
+/// it took the place of a token that worked.
+#[tokio::test]
+async fn a_token_with_something_behind_it_is_not_stored() {
+    let rig = Rig::new().await;
+    for sent in ["made-up-value\nalice\nhttps://example.org", "made-up-value and more"] {
+        let frames = rig.command("/github-token", sent).await;
+        assert_eq!(said(&frames), [format!("Not stored: {NOT_ONE_WORD} The stored token, if there is one, is as it was.")]);
+    }
+    let asked = rig.server.received_requests().await.unwrap_or_default();
+    assert!(asked.iter().all(|r| r.method.as_str() == "GET" || r.url.path().ends_with("/query")), "nothing was written");
+}
+
 /// A turn's frames went to the console that started it and to no other. A
 /// console that asked at its attach (`SessionAttach.mirror`) is sent
 /// another console's turn as it runs: the row the turn is saved under,

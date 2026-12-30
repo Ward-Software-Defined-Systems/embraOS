@@ -329,6 +329,33 @@ mod tests {
         next.through("notification:[NOTICE] nobody is there").await;
     }
 
+    /// A turn runs on without its console, for hours on a slow model. The
+    /// console that went away in the middle of it is attached no more: a
+    /// notice waits for the next one, and is not said to nobody.
+    #[tokio::test]
+    async fn a_console_that_left_in_the_middle_of_its_request_is_attached_no_more() {
+        let told = Told::new().await;
+        let mut terminal = told.console().await;
+        let held = told.brain.turns.gate.enter(Holder::Switch).await;
+        terminal.send(typed("/switch", "research")).await;
+        terminal.through("info:").await;
+        let mut attached = told.brain.bus.attached();
+        assert_eq!(*attached.borrow_and_update(), 1);
+        let Attached { sends: _sends, shown, stream } = terminal;
+        drop(shown);
+        within(attached.wait_for(|consoles| *consoles == 0)).await.unwrap();
+        assert!(!stream.is_finished(), "its request runs on");
+        told.hand_over(notice("Reminder: the oven")).await;
+        // The gate is another console's to pass: it attaches where they are.
+        let mut phone = told.console().await;
+        phone.through("notification:[NOTICE] Reminder: the oven").await;
+        // The stream that ends then counts nobody down a second time.
+        drop(held);
+        drop(_sends);
+        within(stream).await.unwrap();
+        assert_eq!(*told.brain.bus.attached().borrow(), 1);
+    }
+
     /// A notice does not wait for what a console does: with the terminal in
     /// a request that lasts (a turn typed there, on a slow model for hours),
     /// every console shows it at once, the terminal too. The turn it asks

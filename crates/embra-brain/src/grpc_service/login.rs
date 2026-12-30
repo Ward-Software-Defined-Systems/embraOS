@@ -288,6 +288,13 @@ impl Flow {
         Flow::of(Login::at("/nonexistent/embra-console-login", "/nonexistent/embra-console-lock"))
     }
 
+    /// Ends the question that is open, where the console no longer shows it.
+    pub(crate) async fn leave(&self, tx: &Tx) {
+        if !matches!(std::mem::take(&mut *self.step.lock().await), Step::Idle) {
+            say(tx, LEFT.to_string(), SystemMessageType::Info).await;
+        }
+    }
+
     /// Whether a question waits for its answer on this stream.
     pub(crate) async fn is_open(&self) -> bool {
         !matches!(*self.step.lock().await, Step::Idle)

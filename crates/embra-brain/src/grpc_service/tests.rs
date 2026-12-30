@@ -1533,6 +1533,32 @@ mod setup_reconfigure_tests {
         assert_eq!(prompt.field_type, SetupFieldType::Text as i32);
     }
 
+    /// A token the server refuses is asked for again, giving another one
+    /// first, and not the endpoint: typed a second time there it stood in
+    /// clear and was taken for a host's name. Without a token there is none
+    /// to give again, and a server that cannot be reached refuses none.
+    #[tokio::test]
+    async fn a_token_the_server_refuses_is_asked_for_again_and_not_the_endpoint() {
+        for status in [401, 403] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET")).and(path("/v1/models")).respond_with(ResponseTemplate::new(status)).mount(&server).await;
+            let bearer_step = || OpenAiCompatSetupStep::AwaitingBearerToken { endpoint: server.uri() };
+            for (stored, options) in [(None, vec![BEARER_SET, BEARER_SKIP]), (Some("old"), vec![BEARER_CHANGE, BEARER_KEEP, BEARER_REMOVE])] {
+                let mut state = make_state(OpenAiCompatPreset::Ollama, Some(&server.uri()), stored, None, bearer_step());
+                let (events, _) = run_step(&mut state, "a-made-up-token").await;
+                assert!(matches!(&state.step, OpenAiCompatSetupStep::AwaitingBearerChoice { endpoint } if *endpoint == server.uri()), "{status}, {stored:?}");
+                let prompt = last_setup_prompt(&events).unwrap();
+                assert_eq!((prompt.options.iter().map(String::as_str).collect::<Vec<_>>(), prompt.default_value.as_str()), (options.clone(), options[0]));
+                // Enter takes the first: the token, under its mask.
+                let (events, _) = run_step(&mut state, options[0]).await;
+                assert_eq!(last_setup_prompt(&events).unwrap().field_type, SetupFieldType::Secret as i32);
+            }
+            let mut state = make_state(OpenAiCompatPreset::Ollama, Some(&server.uri()), None, None, OpenAiCompatSetupStep::AwaitingBearerChoice { endpoint: server.uri() });
+            run_step(&mut state, BEARER_SKIP).await;
+            assert!(matches!(state.step, OpenAiCompatSetupStep::AwaitingEndpoint), "{status}: no token was sent");
+        }
+    }
+
     #[tokio::test]
     async fn zero_models_resets_to_endpoint() {
         let server = MockServer::start().await;
@@ -4767,7 +4793,7 @@ mod wizard_stage_tests {
             WizardRig {
                 say,
                 said: tokio_stream::wrappers::ReceiverStream::new(said),
-                commands: SetupCommands::new(&tx, &pending, &Arc::new(super::login::Flow::nowhere()), &super::mirror::Outlet::for_a_test(), &Default::default()),
+                commands: SetupCommands::new(&tx, &pending, &Arc::new(super::login::Flow::nowhere()), &super::mirror::Outlet::for_a_test()),
                 stage: Arc::new(watch::channel(OperatingMode::Setup as i32).0),
                 // No database answers here: a stage that reads the stored
                 // configuration finds none.

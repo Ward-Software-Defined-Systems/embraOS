@@ -26,7 +26,7 @@
 
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use embra_common::proto::brain::{ConversationResponse, ModeTransition, OperatingMode, SystemMessage, SystemMessageType, conversation_response};
 use tokio::sync::{Mutex, MutexGuard, broadcast, mpsc, watch};
@@ -136,7 +136,7 @@ impl MirrorBus {
             bus: self.clone(),
             stream: StreamId(self.next_stream.fetch_add(1, Ordering::SeqCst)),
             asked: AtomicBool::new(false),
-            attached: AtomicBool::new(false),
+            attached: AtomicU8::new(NOT_YET),
             forwarding: StdMutex::new(None),
             replay: Mutex::new(0),
         }
@@ -179,6 +179,11 @@ impl MirrorBus {
     }
 }
 
+/// Where a stream's console stands ([`Outlet::set_attached`]).
+const NOT_YET: u8 = 0;
+const ATTACHED: u8 = 1;
+const GONE: u8 = 2;
+
 /// One stream's side of the mirror: what it puts on the bus (the turns it
 /// starts, through the tee) and whether it asked to be shown the others'.
 pub(super) struct Outlet {
@@ -186,8 +191,8 @@ pub(super) struct Outlet {
     stream: StreamId,
     /// Whether this stream asked, at its attach, to be shown every turn.
     asked: AtomicBool,
-    /// Whether this stream's console is attached.
-    attached: AtomicBool,
+    /// Whether this stream's console is attached: not yet, now, or no more.
+    attached: AtomicU8,
     /// The task that empties this stream's tee, for [`Outlet::drain`].
     forwarding: StdMutex<Option<JoinHandle<()>>>,
     /// Held while this stream's console is sent a session. In it, the last
@@ -236,13 +241,21 @@ impl Outlet {
     /// an attach with the session it is in. What it is shown from here on
     /// stays on its screen; before, the replay would clear it.
     pub(super) fn set_attached(&self) {
-        if !self.attached.swap(true, Ordering::SeqCst) {
+        if self.attached.compare_exchange(NOT_YET, ATTACHED, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
             self.bus.attached.send_modify(|consoles| *consoles += 1);
         }
     }
 
+    /// This stream's console is gone, for good. Its stream can go on for
+    /// long: a turn runs on without its console.
+    fn set_gone(&self) {
+        if self.attached.swap(GONE, Ordering::SeqCst) == ATTACHED {
+            self.bus.attached.send_modify(|consoles| *consoles -= 1);
+        }
+    }
+
     pub(super) fn is_attached(&self) -> bool {
-        self.attached.load(Ordering::SeqCst)
+        self.attached.load(Ordering::SeqCst) == ATTACHED
     }
 
     pub(super) fn wants_all(&self) -> bool {
@@ -399,9 +412,7 @@ impl Drop for Outlet {
         // A stream that ends no longer asks, and is no console that is
         // attached.
         self.set_all(false);
-        if *self.attached.get_mut() {
-            self.bus.attached.send_modify(|consoles| *consoles -= 1);
-        }
+        self.set_gone();
     }
 }
 
@@ -449,8 +460,17 @@ async fn tell_moved(sink: &Sink, moved: &Moved) {
 /// One stream's reading of the bus, for the life of its operational loop:
 /// what `forwards` gives it of a turn goes to its client, and so does what
 /// the brain does to every console. Ends when the client or the bus is
-/// gone.
-pub(super) async fn show(outlet: Arc<Outlet>, mut events: broadcast::Receiver<BusEvent>, sink: Sink) {
+/// gone, and the console is not attached then, whatever its stream still
+/// does.
+pub(super) async fn show(outlet: Arc<Outlet>, events: broadcast::Receiver<BusEvent>, sink: Sink) {
+    tokio::select! {
+        () = forward(&outlet, events, &sink) => {}
+        () = sink.closed() => {}
+    }
+    outlet.set_gone();
+}
+
+async fn forward(outlet: &Outlet, mut events: broadcast::Receiver<BusEvent>, sink: &Sink) {
     loop {
         let event = match events.recv().await {
             Ok(event) => event,
@@ -469,7 +489,7 @@ pub(super) async fn show(outlet: Arc<Outlet>, mut events: broadcast::Receiver<Bu
             BusEvent::Session(moved, number) => {
                 let passed = outlet.replay.lock().await;
                 if number > *passed {
-                    tell_moved(&sink, &moved).await;
+                    tell_moved(sink, &moved).await;
                 }
                 drop(passed);
                 if sink.is_closed() {
@@ -478,7 +498,7 @@ pub(super) async fn show(outlet: Arc<Outlet>, mut events: broadcast::Receiver<Bu
                 continue;
             }
             BusEvent::Notice { kind, text } => {
-                if !outlet.line(&sink, kind, text).await {
+                if !outlet.line(sink, kind, text).await {
                     return;
                 }
                 continue;

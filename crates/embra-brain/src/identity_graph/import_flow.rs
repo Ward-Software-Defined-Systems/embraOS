@@ -273,22 +273,9 @@ fn confirm_options() -> Vec<String> {
     vec![CONFIRM_NO.to_string(), CONFIRM_YES.to_string()]
 }
 
-async fn send_selector(
-    tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
-    prompt: String,
-    options: Vec<String>,
-    default_value: String,
-) {
-    let _ = tx
-        .send(Ok(ConversationResponse {
-            response_type: Some(conversation_response::ResponseType::Setup(SetupPrompt {
-                field_type: SetupFieldType::Selector as i32,
-                prompt,
-                options,
-                default_value,
-            })),
-        }))
-        .await;
+async fn send_selector(commands: &crate::grpc_service::SetupCommands, prompt: String, options: Vec<String>, default_value: String) {
+    let prompt = SetupPrompt { field_type: SetupFieldType::Selector as i32, prompt, options, default_value };
+    commands.question().ask(prompt).await;
 }
 
 /// The import offer. Called once per learning loop when the phase reaches
@@ -326,7 +313,7 @@ where
 
     loop {
         send_selector(
-            tx,
+            commands,
             "A pre-built intelligence can be imported instead of building \
              identity and soul conversationally. Importing seals the chosen \
              graph as this instance's identity."
@@ -359,7 +346,7 @@ where
 
         send_system(tx, summary_message(candidate), SystemMessageType::Info).await;
         send_selector(
-            tx,
+            commands,
             format!(
                 "Seal '{}' permanently as this instance's identity and soul? \
                  The soul seal is IRREVERSIBLE.",
