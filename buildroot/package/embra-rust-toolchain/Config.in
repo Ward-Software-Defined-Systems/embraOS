@@ -8,7 +8,8 @@ config BR2_PACKAGE_EMBRA_RUST_TOOLCHAIN
 	  wasm32-unknown-unknown std + bundled rust-lld. Enables
 	  embra-guardian-v1 to compile intelligence-authored
 	  dynamic tools to a wasmtime sandbox
-	  at runtime (CARGO_HOME / target dir live on writable DATA).
+	  at runtime (the target directory lives on writable DATA, a
+	  build's CARGO_HOME on the ephemeral tmpfs).
 
 	  Staged host-side by scripts/build-image.sh (Step 3.5) into
 	  vendor/rust-toolchain. Adds substantial size to the rootfs.

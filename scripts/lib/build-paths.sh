@@ -15,7 +15,8 @@
 # The root filesystem carries records of the build as well, which nothing
 # reads at run time: post_build.sh removes them (remove_build_records). Four
 # packages Buildroot compiles would name its own directory, and are handed a
-# stand-in or patched (BUILD_PATHS_BY_PACKAGE). The image script reads the
+# stand-in or patched (BUILD_PATHS_BY_PACKAGE); so would NVIDIA's kernel
+# modules, whose recipe hands them the stand-in. The image script reads the
 # whole target directory back. The kernel's banner names who built it, and is
 # told a name of the image's own (KERNEL_BUILT_BY).
 #

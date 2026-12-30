@@ -248,10 +248,10 @@ fn not_in_view<'a>(qualifying: Vec<&'a RankedNode>, history: &[Message], superse
 }
 
 /// The `<retrieved_context>` block and the operator's message after it.
-/// Every line names its node as `collection:id`, the form the id tools
-/// take (`knowledge_update`, `knowledge_link`, `knowledge_traverse`,
-/// `forget`), so the model acts on an injected node without a lookup; a
-/// superseded node's line names its successor.
+/// Every line names its node as `collection:id`: `knowledge_update`,
+/// `knowledge_link` and `knowledge_traverse` take the two as separate
+/// arguments and `forget` the id alone, so the model acts on an injected
+/// node without a lookup; a superseded node's line names its successor.
 fn retrieved_context_block(
     qualifying: &[&RankedNode],
     superseders: &HashMap<NodeKey, NodeKey>,

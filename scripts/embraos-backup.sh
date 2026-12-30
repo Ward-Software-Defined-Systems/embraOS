@@ -991,7 +991,7 @@ case "$COMMAND" in
         echo "Workflow:"
         echo "  1. Stop the VM"
         echo "  2. sudo $0 backup --label pre-rebuild"
-        echo "  3. Rebuild the image (./scripts/build-image.sh)"
+        echo "  3. Rebuild the image (./scripts/build-image.sh --storage-engine <the engine it had>)"
         echo "  4. sudo $0 restore"
         echo "  5. Start the VM (./scripts/run-qemu.sh)"
         echo "  6. Verify: /status, /sessions, memory_scan"

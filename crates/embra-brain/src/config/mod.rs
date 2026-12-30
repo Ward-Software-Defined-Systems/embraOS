@@ -56,8 +56,8 @@ pub struct SystemConfig {
     pub kg_edge_candidate_limit: u32,
     /// Per-hop edge fetch window for graph traversal (FIX-7, locked D3).
     /// Ranked `weight desc, created_at desc` so saturation prunes the
-    /// weakest/oldest edges. 500 > the structural creation ceiling
-    /// (~450 outgoing docs) at kg_edge_candidate_limit=50.
+    /// weakest/oldest edges: at the defaults a dense node has more automatic
+    /// edges than this window holds.
     #[serde(default = "default_kg_traversal_edge_limit")]
     pub kg_traversal_edge_limit: u32,
     /// BFS node budget for graph traversal (FIX-7, locked D3). Inert at

@@ -6,7 +6,7 @@
 # Usage: ./scripts/seed-state.sh [<image>] [--image <path>] [--phase0-data <dir>]
 #                                [--soul-hash <hash>] [--import-dir <dir>]
 #                                [--seed-dir <dir>] [--ca-dir <dir>]
-#                                [--update-key <pem>]
+#                                [--update-key <pem>] [--wipe <targets>] [--yes]
 #
 # --import-dir copies *.graph.json intelligence files into STATE's
 # imported-intelligence/ directory so Learning Mode offers them for import
@@ -23,9 +23,10 @@
 # is refused, scripts/lib/seed-inputs.sh); embrad merges them with the stock CA bundle
 # at boot and exports GIT_SSL_CAINFO/SSL_CERT_FILE so the git tools trust
 # self-hosted git servers (e.g. GitLab behind an mkcert CA). The brain's
-# HTTP clients read the same directory themselves, once per boot: the
-# GitLab tools, the Guardian transport, the providers through an HTTPS
-# provider gateway (/local-ai-gateway).
+# HTTP clients read the same directory themselves, at the first client a
+# boot builds and again after /ca import and /ca remove: the GitLab tools,
+# the Guardian transport with its WebSocket connections, the providers,
+# directly or through an HTTPS provider gateway (/local-ai-gateway).
 #
 # Image resolution (same precedence as run-qemu.sh and embraos-backup.sh, so
 # you always seed the image QEMU will actually boot):
@@ -85,9 +86,10 @@ seeding, so a clean first boot and a fresh seed are one command:
   ./scripts/seed-state.sh --wipe state,data --ca-dir <dir> # reset, then seed
 
 Wiping STATE destroys the soul hash, PKI and API keys; wiping DATA destroys
-WardSONDB — all memory, sessions and the workspace — with the in-OS backups
-and the files of the native models (experimental; a model is installed
-again). Both are irreversible.
+WardSONDB (all memory and sessions) and the workspace, with the in-OS backups,
+the files of the native models (experimental; a model is installed again),
+the epoch the machine is in and the ledger's database (experimental). Both
+are irreversible.
 Wiping DATA alone also removes STATE/soul.sha256: a sealed hash with no soul
 document halts the next boot.
 
@@ -156,7 +158,7 @@ else
     echo "ERROR: No disk image found." >&2
     echo "  Searched: ${EMBRAOS_ROOT}/buildroot-src/output/images/embraos.img" >&2
     echo "            ${EMBRAOS_ROOT}/output/images/embraos.img" >&2
-    echo "  Pass one explicitly or set EMBRAOS_IMAGE. Build with ./scripts/build-image.sh" >&2
+    echo "  Pass one explicitly or set EMBRAOS_IMAGE. Build with ./scripts/build-image.sh --storage-engine <fjall|rocksdb>" >&2
     exit 1
 fi
 
@@ -278,7 +280,7 @@ if [ -n "$WIPE" ]; then
     echo ""
     echo "WIPE — reformats these partitions in $IMAGE:"
     [ "$wipe_state" -eq 1 ] && echo "  STATE ('$STATE_PART') — soul hash, PKI, API keys, config"
-    [ "$wipe_data" -eq 1 ]  && echo "  DATA  ('$DATA_PART') — WardSONDB: all memory, sessions, workspace, the in-OS backups, and the native models' files"
+    [ "$wipe_data" -eq 1 ]  && echo "  DATA  ('$DATA_PART') — WardSONDB (all memory and sessions), the workspace, the in-OS backups, the native models' files, the epoch the machine is in, and the ledger's database"
     if [ "$wipe_data" -eq 1 ] && [ "$wipe_state" -eq 0 ]; then
         echo "  and STATE/soul.sha256 (a sealed hash with no soul document halts the boot)"
     fi

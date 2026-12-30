@@ -87,7 +87,7 @@ elif [ -f "output/images/embraos.img" ]; then
     IMAGE="output/images/embraos.img"
 else
     echo "ERROR: No disk image found."
-    echo "Build it first with: ./scripts/build-image-aarch64.sh"
+    echo "Build it first with: ./scripts/build-image-aarch64.sh --storage-engine <fjall|rocksdb>"
     exit 1
 fi
 
@@ -453,7 +453,7 @@ if [ "$EMBRA_BOOT" = "direct" ]; then
         exit 1
     fi
     if [ ! -f "$KERNEL" ]; then
-        echo "ERROR: ${KERNEL_NAME} not found. Build with ./scripts/build-image-aarch64.sh first."
+        echo "ERROR: ${KERNEL_NAME} not found. Build with ./scripts/build-image-aarch64.sh --storage-engine <fjall|rocksdb> first."
         exit 1
     fi
     WEB_CMDLINE="embra.web=1"

@@ -94,7 +94,7 @@ elif [ -f "output/images/embraos.img" ]; then
     IMAGE="output/images/embraos.img"
 else
     echo "ERROR: No disk image found."
-    echo "Build it first with: ./scripts/build-image.sh"
+    echo "Build it first with: ./scripts/build-image.sh --storage-engine <fjall|rocksdb>"
     exit 1
 fi
 
@@ -468,7 +468,7 @@ if [ "$EMBRA_BOOT" = "direct" ]; then
         exit 1
     fi
     if [ ! -f "$KERNEL" ]; then
-        echo "ERROR: bzImage not found. Build with ./scripts/build-image.sh first."
+        echo "ERROR: bzImage not found. Build with ./scripts/build-image.sh --storage-engine <fjall|rocksdb> first."
         exit 1
     fi
     # The web console unless EMBRA_TUI=1 (the GRUB entries say embra.web=1

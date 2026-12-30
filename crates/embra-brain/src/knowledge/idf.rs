@@ -62,7 +62,7 @@ impl DocFreq {
     }
 
     /// Smoothed IDF, floored at 1.0 so no query token ever weighs zero.
-    /// At the production corpus (N = 2,281): `the` (df ~1,324) scores 1.55,
+    /// At the production corpus (N = 2,281): `the` (df ~1,324) scores 1.54,
     /// `review` (df 14) scores 6.02 — a ~3.9x spread.
     pub(crate) fn idf(&self, token: &str) -> f64 {
         let df = self.df.get(token).copied().unwrap_or(0) as f64;

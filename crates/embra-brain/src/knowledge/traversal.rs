@@ -29,8 +29,8 @@ pub(crate) const AUTO_EDGE_TYPE_NAMES: [&str; 3] = ["same_session", "temporal", 
 /// Meaningful-partition window (locked D3 escalation, landed 2026-07-31):
 /// the non-auto types — brain-created, `derived_from`, free-form identity
 /// relations — ride their own per-hop window so weight-1.0 `same_session`
-/// floods can never prune them. Module const, NOT SystemConfig: 2000 is
-/// more than 2× ALL meaningful edge docs in the production graph (856), so
+/// floods can never prune them. Module const, NOT SystemConfig: no node is
+/// expected to have as many as 2000 meaningful edges, so
 /// saturation here is real signal (warn) rather than working-as-designed
 /// pruning (the auto window's debug).
 const MEANINGFUL_EDGE_LIMIT: u32 = 2000;

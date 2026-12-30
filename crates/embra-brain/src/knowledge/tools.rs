@@ -2933,9 +2933,9 @@ pub(crate) async fn knowledge_sweep_orphans_at(
 ) -> String {
     let limit = limit.clamp(1, SWEEP_LIMIT_MAX);
     // The nodes first. A pointerless node is healed or adopted and never
-    // deleted, so nothing here changes what the edge check that follows
-    // sees: the two modes scan the same graph, and their replies differ in
-    // what was written, not in what was found.
+    // deleted. A real run has written them when the edge check that follows
+    // reads: an edge that names an entry it wrote back is an orphan in the
+    // dry run alone, and the `derived_from` edges it wrote are scanned.
     let pointerless = find_pointerless_nodes(db).await;
     let mut cases: Vec<PointerlessCase> = Vec::new();
     if let Ok(found) = &pointerless {
@@ -5093,8 +5093,8 @@ mod query_result_line_tests {
     use super::query_result_line;
     use crate::knowledge::types::{GraphNode, NodeType, RankedNode};
 
-    /// A query result names its node as `collection:id`, the form the id
-    /// tools take, so the model acts on a node it found without a second
+    /// A query result names its node as `collection:id`, the two values the
+    /// id tools take, so the model acts on a node it found without a second
     /// lookup; the superseded note follows the score as before.
     #[test]
     fn a_query_result_names_its_node_as_collection_and_id() {

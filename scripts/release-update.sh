@@ -9,7 +9,8 @@
 #   embraos-<tag>-<arch>-<engine>.rootfs.squashfs   the slot image the build produced
 #   embraos-<arch>-<engine>.manifest.json            update.v1: version, tag, build id, arch,
 #                                                     engine, schema, kernel, the rootfs's size and
-#                                                     sha256, when it was built, the notes URL
+#                                                     sha256, when the manifest was made, the
+#                                                     notes URL
 #   embraos-<arch>-<engine>.manifest.json.sig        a raw Ed25519 signature over the manifest
 #                                                     bytes, base64, made with the operator's key
 #   embraos-<tag>-<arch>-<engine>.iso                 the installer medium of the same build
@@ -36,7 +37,8 @@
 # one CITATION.cff records, and the tree clean.
 # The slot image and the installer medium must be the build of that commit:
 # the build id in the image's release stamp and in the ISO's manifest is the
-# tagged commit's, with no -dirty behind it.
+# tagged commit's, with no -dirty behind it, and the slot image was made with
+# the Buildroot that commit is pinned to.
 #
 # A release trusts no certificate authority of the builder's own. An image
 # built with files in Imported_CAs/ carries them under

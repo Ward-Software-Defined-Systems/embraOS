@@ -69,7 +69,11 @@ Options:
   ./scripts/seed-state-mac.sh --wipe state,data --ca-dir <dir> # reset, then seed
 
 Wiping STATE destroys the soul hash, PKI and API keys; wiping DATA destroys
-WardSONDB — all memory, sessions and the workspace. Both are irreversible.
+WardSONDB (all memory and sessions) and the workspace, with the in-OS backups,
+the files of the native models (experimental; a model is installed again),
+the epoch the machine is in and the ledger's database (experimental). Both
+are irreversible. Wiping DATA alone also removes STATE/soul.sha256: a sealed
+hash with no soul document halts the next boot.
 
 Environment:
   EMBRAOS_IMAGE   Disk image path (overridden by the argument/--image)
@@ -130,7 +134,7 @@ else
     die "No disk image found.
   Searched: ${EMBRAOS_ROOT}/buildroot-src/output/images/embraos.img
             ${EMBRAOS_ROOT}/output/images/embraos.img
-  Pass one explicitly or set EMBRAOS_IMAGE. Build with ./scripts/build-image-aarch64.sh"
+  Pass one explicitly or set EMBRAOS_IMAGE. Build with ./scripts/build-image.sh [--arch aarch64] --storage-engine <fjall|rocksdb>"
 fi
 
 # --- Inner-script compatibility -----------------------------------------
