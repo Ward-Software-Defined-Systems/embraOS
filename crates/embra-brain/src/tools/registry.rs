@@ -221,29 +221,35 @@ fn outbound_refusal(name: &str, input: &JsonValue, secrets: &SecretSet) -> Optio
 /// A stored secret never leaves through a tool's output either: git echoes
 /// a rewritten remote URL, token included, in some of its failure messages,
 /// and a file a tool read may hold a value the operator also stored. Every
-/// stored value in the text, or in a handler's error, is replaced by its
-/// kind before the loop, the trace and the model see it.
+/// stored value in the text, in a handler's error, or in the sentence on an
+/// input that does not read (which quotes the value it found), is replaced
+/// by its kind before the loop, the trace and the model see it.
 fn scrub_output(
     name: &str,
     raw: Result<ToolOutput, DispatchError>,
     secrets: &SecretSet,
 ) -> Result<ToolOutput, DispatchError> {
+    let clean = |text: &str, place: &str| {
+        let clean = secrets.redact(text)?;
+        tracing::warn!("a stored secret in the {place} of {name} was redacted");
+        Some(clean)
+    };
     match raw {
         Ok(mut out) => {
-            if let Some(clean) = secrets.redact(&out.text) {
-                tracing::warn!("a stored secret in the output of {name} was redacted");
+            if let Some(clean) = clean(&out.text, "output") {
                 out.text = clean;
             }
             Ok(out)
         }
-        Err(DispatchError::Handler(m)) => Err(DispatchError::Handler(match secrets.redact(&m) {
-            Some(clean) => {
-                tracing::warn!("a stored secret in the error of {name} was redacted");
-                clean
-            }
-            None => m,
-        })),
-        Err(e) => Err(e),
+        Err(DispatchError::Handler(m)) => Err(DispatchError::Handler(clean(&m, "error").unwrap_or(m))),
+        Err(DispatchError::BadInput { tool, source }) => Err(DispatchError::BadInput {
+            source: match clean(&source.to_string(), "refused input") {
+                Some(clean) => serde::de::Error::custom(clean),
+                None => source,
+            },
+            tool,
+        }),
+        Err(e @ (DispatchError::Unknown(_) | DispatchError::Timeout { .. })) => Err(e),
     }
 }
 
@@ -753,6 +759,40 @@ mod outbound_tests {
             out.text.contains("https://oauth2:[a git host token redacted]@gitlab.example/x.git/"),
             "{}",
             out.text
+        );
+    }
+
+    /// serde's sentence on a field of the wrong type quotes the value it
+    /// found, and a stored secret with it.
+    #[tokio::test]
+    async fn a_stored_secret_in_a_field_of_the_wrong_type_is_redacted_from_the_refusal() {
+        let config = config_with_token();
+        let db = WardsonDbClient::from_url("http://127.0.0.1:1");
+        let trace = embra_tools_core::new_turn_trace_handle();
+        let refused = async |act: &str| {
+            let input = serde_json::json!({"duration": "5m", "act": act});
+            let ctx = DispatchContext {
+                db: &db,
+                config: &config,
+                session_name: "main",
+                config_tz: "UTC",
+                trace: &trace,
+                turn_index: 0,
+                deleting_session: None,
+                swarm_turn: None,
+                swarm: None,
+            };
+            match dispatch("countdown", input, ctx).await {
+                Err(refused @ DispatchError::BadInput { .. }) => refused.to_string(),
+                other => panic!("the input does not read: {other:?}"),
+            }
+        };
+        let said = refused(config.github_token.as_deref().unwrap()).await;
+        assert!(said.contains("[the GitHub token redacted]") && !said.contains("ghp_"), "{said}");
+        assert_eq!(
+            refused("soon").await,
+            "input deserialization failed for tool countdown: invalid type: string \"soon\", expected a boolean",
+            "any other value is quoted as ever"
         );
     }
 

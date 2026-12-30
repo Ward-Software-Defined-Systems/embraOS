@@ -176,9 +176,15 @@ fn parse_nvidia_smi(text: &str) -> Vec<NvidiaFigures> {
 /// nvidia-smi's answer on this machine, or nothing when it is not there,
 /// fails, or has not answered within [`NVIDIA_SMI_WAIT`] (it is then ended).
 fn run_nvidia_smi() -> Option<String> {
+    answer_of(NVIDIA_SMI, &NVIDIA_SMI_ARGS)
+}
+
+/// What the program prints. It is given no environment: the web console's
+/// holds the access token, the brain's the providers' keys.
+fn answer_of(program: &str, args: &[&str]) -> Option<String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
-    let mut child = Command::new(NVIDIA_SMI).args(NVIDIA_SMI_ARGS).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut child = Command::new(program).args(args).env_clear().stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let deadline = Instant::now() + NVIDIA_SMI_WAIT;
     loop {
         match child.try_wait() {
@@ -425,6 +431,15 @@ mod tests {
 
     const I915: &str = "pos:\t0\nflags:\t02100002\ndrm-driver:\ti915\ndrm-client-id:\t7\ndrm-pdev:\t0000:00:02.0\ndrm-engine-render:\t9288864723 ns\ndrm-engine-copy:\t2035071108 ns\n";
     const XE: &str = "drm-driver:\txe\ndrm-client-id:\t3\ndrm-pdev:\t0000:00:02.0\ndrm-cycles-rcs:\t28257900\ndrm-total-cycles-rcs:\t7655183225\ndrm-cycles-bcs:\t0\n";
+
+    /// The web console's environment holds the access token and the brain's
+    /// a provider's key: the program that is asked gets neither.
+    #[test]
+    fn the_program_that_is_asked_for_the_figures_is_given_no_environment() {
+        assert!(std::env::vars_os().next().is_some(), "this test has one to hand on");
+        assert_eq!(answer_of("/usr/bin/env", &[]).as_deref(), Some(""));
+        assert_eq!(answer_of("/usr/bin/env", &["A=b"]).as_deref(), Some("A=b\n"), "it is what the program prints");
+    }
 
     #[test]
     fn an_fdinfo_file_is_read_as_a_clients_use_of_its_gpu() {

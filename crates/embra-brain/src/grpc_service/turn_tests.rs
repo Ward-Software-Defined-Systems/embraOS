@@ -1331,7 +1331,7 @@ async fn a_briefing_or_a_trigger_decided_on_before_the_seat_is_not_run_in_the_ep
 
 /// A reminder that asked for a turn, for the tests.
 fn tea() -> crate::sessions::TriggerTurn {
-    crate::sessions::TriggerTurn { kind: crate::proactive::TriggerKind::Reminder, headline: "tea".to_string(), body: "the tea is ready".to_string() }
+    crate::sessions::TriggerTurn { kind: crate::proactive::TriggerKind::Reminder, headline: "tea".to_string(), body: "the tea is ready".to_string(), reminder: None }
 }
 
 /// A briefing and a trigger ride their own turns. A console's message that
@@ -2937,7 +2937,7 @@ async fn a_reminders_turn_shows_its_row_on_every_console() {
     let _shown = mirror::Shown::start(second.mirror.clone(), events, sink);
     rig.then(says("Take the bread out."));
 
-    let trigger = crate::sessions::TriggerTurn { kind: crate::proactive::TriggerKind::Reminder, headline: "the oven".into(), body: "the oven".into() };
+    let trigger = crate::sessions::TriggerTurn { kind: crate::proactive::TriggerKind::Reminder, headline: "the oven".into(), body: "the oven".into(), reminder: None };
     let own = rig.trigger(trigger, "[Reminder fired] the oven").await;
     let shown = shown_to_the_end(&mut frames).await;
 

@@ -35,7 +35,7 @@ pub mod swarm;
 
 pub(crate) use memory::{remember_record, untag, Recorded};
 pub use reminders::{check_reminders, FiredReminder};
-pub(crate) use reminders::{REMINDER_RETENTION_DAYS, REMINDER_TTL_FIELD};
+pub(crate) use reminders::{REMINDER_RETENTION_DAYS, REMINDER_TTL_FIELD, settle as settle_reminder};
 pub use status::{init_start_time, system_status};
 
 /// Every subprocess a tool starts begins here: the child is killed when the

@@ -421,7 +421,7 @@ pub fn guarded_websocket(caps: &Capabilities, input: &str) -> String {
         Some("open") => open(caps, broker.as_ref(), &op),
         Some("send") => send(caps, broker.as_ref(), &op),
         Some("receive") => receive(broker.as_ref(), &op, None),
-        Some("close") => close(broker.as_ref(), &op),
+        Some("close") => close(caps, broker.as_ref(), &op),
         Some("list") => Ok(json!({
             "ok": true,
             "connections": broker.list().iter().map(connection_json).collect::<Vec<_>>(),
@@ -454,9 +454,12 @@ fn id_of(op: &Op) -> Result<&str, String> {
 fn open(caps: &Capabilities, broker: &dyn WebSocketBroker, op: &Op) -> Result<Value, String> {
     let url = op.get("url").and_then(Value::as_str).ok_or("open needs a \"url\" (wss://…)")?;
     let mut headers: Vec<(String, String)> = Vec::new();
+    // The names as the guest gives them: one is lowercased on its way out.
+    let mut names: Vec<&str> = Vec::new();
     if let Some(given) = op.get("headers") {
         let given = given.as_object().ok_or("\"headers\" must be an object of strings")?;
         for (name, value) in given {
+            names.push(name);
             let value = value.as_str().ok_or_else(|| format!("header '{name}' must be a string"))?;
             let lname = name.trim().to_ascii_lowercase();
             if !is_header_token(&lname) {
@@ -489,6 +492,7 @@ fn open(caps: &Capabilities, broker: &dyn WebSocketBroker, op: &Op) -> Result<Va
         }
     }
     let mut sent: Vec<&str> = vec![url];
+    sent.append(&mut names);
     sent.extend(headers.iter().map(|(_, value)| value.as_str()));
     sent.extend(protocols.iter().map(String::as_str));
     carries_secret(caps, &sent)?;
@@ -649,12 +653,15 @@ fn receive(broker: &dyn WebSocketBroker, op: &Op, sent: Option<bool>) -> Result<
     Ok(answer)
 }
 
-fn close(broker: &dyn WebSocketBroker, op: &Op) -> Result<Value, String> {
+fn close(caps: &Capabilities, broker: &dyn WebSocketBroker, op: &Op) -> Result<Value, String> {
     let id = id_of(op)?;
     let code = op.get("code").and_then(Value::as_u64).map_or(1000, |c| u16::try_from(c).unwrap_or(1000));
-    let reason: String = op.get("reason").and_then(Value::as_str).unwrap_or("").chars().take(123).collect();
+    // The reason goes to the server, and is searched whole: a part of a
+    // secret that the cut leaves is one too.
+    let reason = op.get("reason").and_then(Value::as_str).unwrap_or("");
+    carries_secret(caps, &[reason])?;
     // A close reason is at most 123 bytes on the wire.
-    let reason = cut_reason(&reason);
+    let reason = cut_reason(reason);
     let batch = broker.close(id, code, reason)?;
     Ok(json!({
         "ok": true,
@@ -877,6 +884,7 @@ mod tests {
         for op in [
             json!({"op": "open", "url": "wss://1.1.1.1/?token=tok-0123456789abcdef"}),
             json!({"op": "open", "url": "wss://1.1.1.1/", "headers": {"x-token": "tok-0123456789abcdef"}}),
+            json!({"op": "open", "url": "wss://1.1.1.1/", "headers": {"tok-0123456789abcdef": "x"}}),
             json!({"op": "open", "url": "wss://1.1.1.1/", "protocols": ["tok-0123456789abcdef"]}),
         ] {
             let answer = ask(&caps, op);
@@ -889,11 +897,16 @@ mod tests {
             json!({"op": "send", "id": id, "text": "say tok-0123456789abcdef"}),
             json!({"op": "send", "id": id, "json": {"params": {"value": "tok-0123456789abcdef"}}}),
             json!({"op": "send", "id": id, "binary": encoded}),
+            json!({"op": "close", "id": id, "reason": "bye tok-0123456789abcdef"}),
+            // Cut at its 123 bytes the reason would hold half of it.
+            json!({"op": "close", "id": id, "reason": format!("{}tok-0123456789abcdef", "x".repeat(110))}),
         ] {
             let answer = ask(&caps, op);
             assert!(answer["error"].as_str().unwrap().contains("carries the browser service's token"), "{answer}");
         }
         assert!(fake.sent.lock().unwrap().is_empty());
+        assert_eq!(ask(&caps, json!({"op": "list"}))["connections"].as_array().map(Vec::len), Some(1), "it is still open");
+        assert_eq!(ask(&caps, json!({"op": "close", "id": id, "reason": "bye"}))["ok"], true);
     }
 
     #[test]

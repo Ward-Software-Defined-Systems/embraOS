@@ -398,6 +398,8 @@ pub struct TriggerTurn {
     pub kind: crate::proactive::TriggerKind,
     pub headline: String,
     pub body: String,
+    /// The reminder it is of, settled once the turn is on record.
+    pub reminder: Option<String>,
 }
 
 /// A resume briefing, handed to its own turn (`Handed::Briefing`) by the

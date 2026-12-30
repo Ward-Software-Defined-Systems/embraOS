@@ -724,6 +724,7 @@ async fn run_request(
             // handed the same way: synthetic for the attachments, an
             // operator turn for the events block.
             let pending_trigger = trigger;
+            let of_reminder = pending_trigger.as_ref().and_then(|trigger| trigger.reminder.clone());
             // A briefing or a trigger's turn is decided on before the gate,
             // and the brain may have taken its seat in an epoch while this
             // one waited: the consoles are in the epoch's session now, and
@@ -1165,6 +1166,11 @@ async fn run_request(
                 let message = Message::user_with_attachments(&msg.content, saved_refs.clone());
                 store.open_turn(&session_name, &message, history.len()).await
             };
+            // From here on a brain that ends in the middle of the turn a
+            // reminder asked for finds it on record as cut.
+            if let Some(id) = of_reminder {
+                crate::tools::settle_reminder(db, id);
+            }
 
             // Send thinking indicator. The turn shows itself from here on,
             // and ends with a `Done`.

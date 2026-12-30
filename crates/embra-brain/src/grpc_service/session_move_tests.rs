@@ -23,8 +23,8 @@ pub(super) async fn within<F: Future>(wait: F) -> F::Output {
 /// is the active one, and `research` holds another.
 pub(super) struct Brain {
     _server: wiremock::MockServer,
-    mem: MemDb,
-    db: Arc<WardsonDbClient>,
+    pub(super) mem: MemDb,
+    pub(super) db: Arc<WardsonDbClient>,
     sessions: Arc<RwLock<SessionManager>>,
     pub(super) bus: Arc<MirrorBus>,
     pub(super) turns: Turns,

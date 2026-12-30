@@ -180,8 +180,8 @@ impl BrainGrpcService {
 
         let mirror = MirrorBus::new();
         let triggers = notices::Line::new();
-        let (handed_over, bus, line) = (Arc::new(Mutex::new(proactive_rx)), mirror.clone(), triggers.clone());
-        crate::proactive::supervise("notices", move || notices::say(handed_over.clone(), bus.clone(), line.clone()));
+        let (handed_over, bus, line, says_from) = (Arc::new(Mutex::new(proactive_rx)), mirror.clone(), triggers.clone(), (*db).clone());
+        crate::proactive::supervise("notices", move || notices::say(handed_over.clone(), bus.clone(), line.clone(), says_from.clone()));
 
         Self {
             db,

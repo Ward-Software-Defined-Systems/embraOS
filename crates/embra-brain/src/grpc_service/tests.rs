@@ -4517,6 +4517,7 @@ mod trigger_turn_tests {
             kind: TriggerKind::Reminder,
             headline: "check the build".into(),
             body: "check the build".into(),
+            reminder: None,
         };
         assert_eq!(trigger_turn_text(&reminder), "[Reminder fired] check the build");
         let long = "日".repeat(1000);
@@ -4524,6 +4525,7 @@ mod trigger_turn_tests {
             kind: TriggerKind::Cron,
             headline: "system_status".into(),
             body: long.clone(),
+            reminder: None,
         };
         let text = trigger_turn_text(&cron);
         assert!(text.starts_with("[embraCRON acted] system_status: 日"), "{text}");

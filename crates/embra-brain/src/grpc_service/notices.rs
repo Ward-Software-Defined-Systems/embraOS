@@ -16,6 +16,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use embra_common::proto::brain::{ConversationResponse, SystemMessageType};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Mutex, OwnedMutexGuard, mpsc, watch};
 use tonic::Status;
 use tracing::{error, info, warn};
@@ -23,16 +24,19 @@ use tracing::{error, info, warn};
 use super::mirror::MirrorBus;
 use super::{ActBudget, ServiceCtx, send_system, trigger_refusal, trigger_turn, trigger_turn_text};
 use crate::activity;
+use crate::db::WardsonDbClient;
 use crate::proactive::{ActTrigger, Notification};
+use crate::tools::settle_reminder;
 
 /// The triggers that may wait for a stream, as many as notices wait for a
 /// console.
 const TRIGGERS_WAITING: usize = 64;
 
 /// Says each notice on every console that is attached, and hands on the
-/// trigger of one that asks for a turn. It ends in no way but with a panic,
-/// and is started again then (`proactive::supervise`).
-pub(super) async fn say(handed_over: Arc<Mutex<mpsc::Receiver<Notification>>>, bus: Arc<MirrorBus>, line: Line) {
+/// trigger of one that asks for a turn. A reminder that asks for none is
+/// settled by it. It ends in no way but with a panic, and is started again
+/// then (`proactive::supervise`).
+pub(super) async fn say(handed_over: Arc<Mutex<mpsc::Receiver<Notification>>>, bus: Arc<MirrorBus>, line: Line, db: WardsonDbClient) {
     let mut handed_over = handed_over.lock().await;
     let mut attached = bus.attached();
     loop {
@@ -50,11 +54,16 @@ pub(super) async fn say(handed_over: Arc<Mutex<mpsc::Receiver<Notification>>>, b
         };
         activity::emit(activity::Event::Notification { priority: notice.priority_label().to_string() });
         bus.notice(SystemMessageType::Notification, format!("[{}] {}", notice.priority_label(), notice.message));
+        let mut shown = notice.reminder;
         if let Some(act) = notice.act
-            && let Err(e) = line.queue.try_send(act)
+            && let Err(TrySendError::Full(act) | TrySendError::Closed(act)) = line.queue.try_send(act)
         {
-            warn!(target: "proactive", "trigger turn not run: {e}");
+            warn!(target: "proactive", kind = act.kind.as_str(), "trigger turn not run: {TRIGGERS_WAITING} others wait for their turn");
             bus.notice(SystemMessageType::Info, format!("[trigger not run] {TRIGGERS_WAITING} others wait for their turn"));
+            shown = act.reminder;
+        }
+        if let Some(id) = shown {
+            settle_reminder(&db, id);
         }
     }
 }
@@ -132,17 +141,23 @@ impl Place {
         stop_rx: &watch::Receiver<u64>,
     ) {
         let Place::First(triggers) = self else { return };
+        let reminder = act.reminder.clone();
         if let Some(why) = trigger_refusal(ctx, &mut triggers.budget).await {
             warn!(target: "proactive", kind = act.kind.as_str(), "trigger turn not run: {}", why);
             ctx.mirror.bus().notice(SystemMessageType::Info, format!("[trigger not run] {why}"));
-            return;
+        } else {
+            info!(target: "proactive", kind = act.kind.as_str(), "trigger turn starting");
+            let row = trigger_turn_text(&act);
+            let trigger = crate::sessions::TriggerTurn { kind: act.kind, headline: act.headline, body: act.body, reminder: act.reminder };
+            if let Err(e) = trigger_turn(trigger, row, tx, ctx, config_tz, api_key, stop_rx).await {
+                error!("Error handling trigger turn: {}", e);
+                send_system(tx, format!("Error: {e}"), SystemMessageType::Error).await;
+            }
         }
-        info!(target: "proactive", kind = act.kind.as_str(), "trigger turn starting");
-        let row = trigger_turn_text(&act);
-        let trigger = crate::sessions::TriggerTurn { kind: act.kind, headline: act.headline, body: act.body };
-        if let Err(e) = trigger_turn(trigger, row, tx, ctx, config_tz, api_key, stop_rx).await {
-            error!("Error handling trigger turn: {}", e);
-            send_system(tx, format!("Error: {e}"), SystemMessageType::Error).await;
+        // A turn that went on record settled its reminder there. One that
+        // did not get so far was refused, and the operator was told.
+        if let Some(id) = reminder {
+            settle_reminder(&ctx.db, id);
         }
     }
 }
@@ -167,7 +182,7 @@ mod tests {
     }
 
     fn trigger(message: &str) -> ActTrigger {
-        ActTrigger { kind: TriggerKind::Reminder, headline: message.to_string(), body: message.to_string() }
+        ActTrigger { kind: TriggerKind::Reminder, headline: message.to_string(), body: message.to_string(), reminder: None }
     }
 
     /// The stream behind the first takes over when that one ends, with the
@@ -225,7 +240,7 @@ mod tests {
             let brain = Brain::new().await;
             let (loops, handed_over) = mpsc::channel(8);
             let line = Line::new();
-            let says = tokio::spawn(say(Arc::new(Mutex::new(handed_over)), brain.bus.clone(), line.clone()));
+            let says = tokio::spawn(say(Arc::new(Mutex::new(handed_over)), brain.bus.clone(), line.clone(), (*brain.db).clone()));
             Told { brain, loops, line, says }
         }
 
@@ -301,6 +316,45 @@ mod tests {
         for console in [&mut phone, &mut tablet] {
             assert_eq!(console.through("info:mark").await, ["info:mark"], "and nothing a second time");
         }
+    }
+
+    /// A reminder stays owed until a console was shown it, and one that asks
+    /// for a turn until that turn is decided on: the notice alone does not
+    /// settle it.
+    #[tokio::test]
+    async fn a_reminder_is_settled_by_a_console_that_was_shown_it_and_one_with_a_turn_by_that_turn() {
+        let told = Told::new().await;
+        for id in ["plain", "acting"] {
+            told.brain.mem.put("reminders", serde_json::json!({"_id": id, "message": id, "fired": true, "owed": true}));
+        }
+        let owed = || -> Vec<String> {
+            let docs = told.brain.mem.docs("reminders");
+            docs.iter().filter(|doc| doc["owed"] == true).map(|doc| doc["_id"].as_str().unwrap().to_string()).collect()
+        };
+        let settled = async |left: &[&str]| {
+            within(async {
+                while owed() != left {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+        };
+        told.hand_over(Notification { reminder: Some("plain".to_string()), ..notice("Reminder: plain") }).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(owed(), ["plain", "acting"], "no console is there");
+        let mut terminal = told.console().await;
+        settled(&["acting"]).await;
+
+        // The terminal's stream is busy, so the turn has to wait.
+        let held = told.brain.turns.gate.enter(Holder::Switch).await;
+        terminal.send(typed("/switch", "research")).await;
+        told.hand_over(notice("Reminder: acting").with_act(ActTrigger { reminder: Some("acting".to_string()), ..trigger("acting") })).await;
+        terminal.through("notification:[NOTICE] Reminder: acting").await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(owed(), ["acting"], "it was shown, and its turn has not begun");
+        drop(held);
+        terminal.through("info:[trigger not run]").await;
+        settled(&[]).await;
     }
 
     /// Notices wait for a console that is attached, and one that has only

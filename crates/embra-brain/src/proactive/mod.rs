@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -40,6 +42,9 @@ pub struct ActTrigger {
     /// What the turn carries: the reminder's message, or the run's result
     /// (already cut at `CRON_RESULT_MAX`).
     pub body: String,
+    /// The reminder's id, settled once its turn has begun or is not run
+    /// (`tools::settle_reminder`).
+    pub reminder: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,12 +71,15 @@ pub const TRIGGER_CRON_PREFIX: &str = "[embraCRON acted]";
 /// timestamp or delivery flag: a notification is shown once, on every
 /// console that is attached then, and nothing looks it up afterwards. What
 /// must not repeat is decided before it is built (`health::transition_events`).
-/// `act` is set when the reminder or job that fired asked for a turn.
+/// `act` is set when the reminder or job that fired asked for a turn, and
+/// `reminder` is the id of a reminder that is settled by being shown
+/// (`tools::settle_reminder`): one with `act` waits for its turn.
 #[derive(Debug, Clone)]
 pub struct Notification {
     pub priority: Priority,
     pub message: String,
     pub act: Option<ActTrigger>,
+    pub reminder: Option<String>,
 }
 
 impl Notification {
@@ -80,6 +88,7 @@ impl Notification {
             priority,
             message: message.into(),
             act: None,
+            reminder: None,
         }
     }
 
@@ -102,9 +111,10 @@ pub(crate) fn reminder_notification(fired: &crate::tools::FiredReminder) -> Noti
             kind: TriggerKind::Reminder,
             headline: fired.message.clone(),
             body: fired.message.clone(),
+            reminder: Some(fired.id.clone()),
         })
     } else {
-        notification
+        Notification { reminder: Some(fired.id.clone()), ..notification }
     }
 }
 
@@ -117,6 +127,7 @@ pub(crate) fn cron_notification(fired: &crate::tools::cron::CronFired) -> Notifi
             kind: TriggerKind::Cron,
             headline: fired.display.clone(),
             body: fired.result.clone(),
+            reminder: None,
         })
     } else {
         notification
@@ -226,18 +237,22 @@ pub fn start_proactive_engine(
         }
     });
 
-    // Reminder checks every 15 seconds
+    // Reminder checks every 15 seconds. What was handed over is this
+    // process's to know, and outlives a loop that is started again.
     let tx_reminders = tx.clone();
     let db_reminders = db.clone();
+    let handed_over = Arc::new(tokio::sync::Mutex::new(HashSet::new()));
     supervise("reminders", move || {
         let db_reminders = db_reminders.clone();
         let tx_reminders = tx_reminders.clone();
+        let handed_over = handed_over.clone();
         async move {
+            let mut handed_over = handed_over.lock().await;
             // Initial delay
             tokio::time::sleep(Duration::from_secs(10)).await;
 
             loop {
-                deliver_due_reminders(&db_reminders, &tx_reminders).await;
+                deliver_due_reminders(&db_reminders, &tx_reminders, &mut handed_over).await;
                 tokio::time::sleep(Duration::from_secs(15)).await;
             }
         }
@@ -329,15 +344,17 @@ fn reserve_slots(
 }
 
 /// Hand over the reminders that are due. Unlike every other notification a
-/// reminder is never dropped: firing consumes it, so it fires only into a
-/// slot reserved for it. With the channel full it stays in the store, and
-/// the operator gets it late instead of not at all.
-async fn deliver_due_reminders(db: &WardsonDbClient, tx: &mpsc::Sender<Notification>) {
+/// reminder is never dropped: it is handed over only into a slot reserved
+/// for it, and stays owed on its record until a console was shown it and the
+/// turn it asked for has begun (`tools::settle_reminder`). With the channel
+/// full, or the brain started again in between, the operator gets it late
+/// instead of not at all.
+async fn deliver_due_reminders(db: &WardsonDbClient, tx: &mpsc::Sender<Notification>, handed_over: &mut HashSet<String>) {
     let Some(slots) = reserve_slots(tx, REMINDER_BATCH_MAX) else {
         debug!("proactive channel full — due reminders wait in the store");
         return;
     };
-    let fired = crate::tools::check_reminders(db, slots.len()).await;
+    let fired = crate::tools::check_reminders(db, slots.len(), handed_over).await;
     for (slot, reminder) in slots.zip(fired) {
         slot.send(reminder_notification(&reminder));
     }
@@ -619,16 +636,51 @@ mod tests {
         assert_eq!(got, ["health", "first", "second"]);
     }
 
+    /// A reminder that fired waits in memory for a console. The brain that
+    /// starts again before one came hands it over once more, and none does
+    /// after it was shown.
+    #[tokio::test]
+    async fn a_reminder_that_fired_and_was_shown_to_nobody_is_handed_over_by_the_next_start() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        mem.put("reminders", serde_json::json!({"_id": "r1", "message": "the oven", "trigger_at": "2020-01-01T00:00:00+00:00", "fired": false, "act": true}));
+        // One that an earlier release fired: nothing says that it is owed.
+        mem.put("reminders", serde_json::json!({"_id": "r0", "message": "long ago", "trigger_at": "2020-01-01T00:00:00+00:00", "fired": true}));
+        async fn started(db: &WardsonDbClient, checks: usize) -> Vec<Notification> {
+            let (tx, mut rx) = mpsc::channel(8);
+            let mut handed_over = HashSet::new();
+            for _ in 0..checks {
+                deliver_due_reminders(db, &tx, &mut handed_over).await;
+            }
+            std::iter::from_fn(|| rx.try_recv().ok()).collect()
+        }
+        for start in ["the first", "the next", "the one after"] {
+            let told = started(&db, 3).await;
+            assert_eq!(told.iter().map(|n| n.message.as_str()).collect::<Vec<_>>(), ["Reminder: the oven"], "{start}: once, however often it looks");
+            assert_eq!(told[0].act.as_ref().and_then(|act| act.reminder.as_deref()), Some("r1"), "{start}: with the turn it asks for");
+        }
+        let fired_at = |mem: &crate::db::mem::MemDb| mem.docs("reminders").iter().find(|doc| doc["_id"] == "r1").unwrap()["fired_at"].clone();
+        let first = fired_at(&mem);
+        crate::tools::settle_reminder(&db, "r1".to_string());
+        while mem.docs("reminders").iter().any(|doc| doc["owed"] == true) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(started(&db, 3).await.is_empty(), "it was shown");
+        assert_eq!((fired_at(&mem), first.is_string()), (first, true), "it fired once");
+    }
+
     #[test]
     fn a_reminder_with_act_carries_its_trigger_and_one_without_carries_none() {
         let plain = reminder_notification(&crate::tools::FiredReminder {
+            id: "r1".into(),
             text: "Reminder: check the build".into(),
             message: "check the build".into(),
             act: false,
         });
         assert_eq!(plain.message, "Reminder: check the build");
         assert!(plain.act.is_none());
+        assert_eq!(plain.reminder.as_deref(), Some("r1"), "settled once it is shown");
         let acting = reminder_notification(&crate::tools::FiredReminder {
+            id: "r2".into(),
             text: "Reminder: check the build".into(),
             message: "check the build".into(),
             act: true,
@@ -640,8 +692,10 @@ mod tests {
                 kind: TriggerKind::Reminder,
                 headline: "check the build".into(),
                 body: "check the build".into(),
+                reminder: Some("r2".into()),
             })
         );
+        assert_eq!(acting.reminder, None, "its turn settles it");
         assert_eq!(TriggerKind::Reminder.as_str(), "reminder");
         assert_eq!(TriggerKind::Cron.as_str(), "cron");
     }
@@ -657,6 +711,7 @@ mod tests {
                 kind: TriggerKind::Cron,
                 headline: "system_status".into(),
                 body: "uptime 3h".into(),
+                reminder: None,
             })
         );
         let quiet = crate::tools::cron::CronFired::new("system_status", "uptime 3h", false, " (note)");

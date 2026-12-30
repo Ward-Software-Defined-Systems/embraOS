@@ -1,6 +1,8 @@
 //! The reminder tools: `countdown` and `reminder_list`, and `check_reminders`,
 //! which the proactive loop runs.
 
+use std::collections::HashSet;
+
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use embra_tool_macro::embra_tool;
@@ -228,10 +230,11 @@ pub(crate) const REMINDER_RETENTION_DAYS: u64 = 7;
 /// Most due reminders one check looks at, earliest trigger first.
 const REMINDER_WINDOW: usize = 500;
 
-/// The reminders that are due at `now` and have not fired, earliest trigger
-/// first, under an explicit window. A record without `fired` counts as not
-/// fired (BUG-003), and WardSONDB matches a missing field with `$exists`
-/// only, hence the `$or`. An `$or` is a collection scan; this collection is
+/// The reminders to hand over at `now`, earliest trigger first, under an
+/// explicit window: those that are due and have not fired, and those that
+/// fired and are still owed to the operator ([`OWED`]). A record without
+/// `fired` counts as not fired (BUG-003), and WardSONDB matches a missing
+/// field with `$exists` only, hence the `$or`. An `$or` is a collection scan; this collection is
 /// small and reaped after seven days (migration v4), and nothing here is a
 /// hot path. `trigger_at` compares as a string on the server, exactly as
 /// `due_reminders` compares it here.
@@ -239,26 +242,43 @@ pub(crate) fn due_reminders_query_body(now: &str, limit: usize) -> serde_json::V
     serde_json::json!({
         "filter": {
             "trigger_at": {"$lte": now},
-            "$or": [{"fired": false}, {"fired": {"$exists": false}}],
+            "$or": [{"fired": false}, {"fired": {"$exists": false}}, {OWED: true}],
         },
         "sort": [{"trigger_at": "asc"}, {"_id": "asc"}],
         "limit": limit,
     })
 }
 
-/// Of `docs`, the reminders due at `now` that have not fired — earliest
-/// trigger first, at most `max`. Timestamps compare as the RFC 3339 strings
-/// they are stored as.
+/// The field of a reminder that fired and that no console has been shown
+/// yet, or whose turn (`act`) has not begun. A notice waits in memory for a
+/// console and a trigger for its turn, so a brain that starts again goes by
+/// this field to hand both over again. A record without it is settled.
+const OWED: &str = "owed";
+
+/// Whether the reminder has fired. A record without the field has not
+/// (BUG-003).
+fn has_fired(doc: &serde_json::Value) -> bool {
+    doc.get("fired").and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+fn id_of(doc: &serde_json::Value) -> Option<&str> {
+    doc.get("_id").or(doc.get("id")).and_then(|v| v.as_str())
+}
+
+/// Of `docs`, the reminders to hand over at `now` — earliest trigger first,
+/// at most `max`: the due ones that have not fired, and the owed ones that
+/// this process has not handed over yet. Timestamps compare as the RFC 3339
+/// strings they are stored as.
 fn due_reminders<'a>(
     docs: &'a [serde_json::Value],
     now: &str,
     max: usize,
+    handed_over: &HashSet<String>,
 ) -> Vec<&'a serde_json::Value> {
     let mut due: Vec<(&str, &serde_json::Value)> = docs
         .iter()
         .filter(|doc| {
-            // Missing `fired` field means not yet fired (BUG-003 fix)
-            !doc.get("fired").and_then(|v| v.as_bool()).unwrap_or(false)
+            !has_fired(doc) || (doc[OWED] == true && id_of(doc).is_some_and(|id| !handed_over.contains(id)))
         })
         .filter_map(|doc| {
             let trigger = doc.get("trigger_at").and_then(|v| v.as_str())?;
@@ -269,21 +289,24 @@ fn due_reminders<'a>(
     due.into_iter().take(max).map(|(_, doc)| doc).collect()
 }
 
-/// A reminder that fired: the line the console shows, the message, and
-/// whether the reminder asked for a turn (`act`).
+/// A reminder that fired: its id, by which it is settled ([`settle`]), the
+/// line the console shows, the message, and whether the reminder asked for a
+/// turn (`act`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FiredReminder {
+    pub id: String,
     pub text: String,
     pub message: String,
     pub act: bool,
 }
 
-/// Fire the reminders that are due, at most `max` of them, and return them.
+/// Fire the reminders that are due, at most `max` of them, and return them,
+/// with those that an earlier start of the brain fired and showed nobody.
 /// Called by the proactive engine, which passes the number of
-/// notifications it can hand over right now: firing marks a reminder as
-/// fired, so one that fires without a place to go is lost. What does not
-/// fit stays in the store and fires on a later check.
-pub async fn check_reminders(db: &WardsonDbClient, max: usize) -> Vec<FiredReminder> {
+/// notifications it can hand over right now. What does not fit stays in the
+/// store for a later check. `handed_over` holds what this process has handed
+/// over and is not settled yet: each is said once by it.
+pub async fn check_reminders(db: &WardsonDbClient, max: usize, handed_over: &mut HashSet<String>) -> Vec<FiredReminder> {
     if max == 0 {
         return Vec::new();
     }
@@ -303,11 +326,15 @@ pub async fn check_reminders(db: &WardsonDbClient, max: usize) -> Vec<FiredRemin
             limit = REMINDER_WINDOW,
             "due-reminder window saturated — the latest triggers wait for earlier ones to fire"
         );
+    } else {
+        // Every owed one is among them: what is not has been settled, or
+        // its time on record was over.
+        handed_over.retain(|id| reminders.iter().any(|doc| id_of(doc) == Some(id)));
     }
 
     let mut fired = Vec::new();
 
-    for doc in due_reminders(&reminders, &now, max) {
+    for doc in due_reminders(&reminders, &now, max, handed_over) {
         let message = doc
             .get("message")
             .and_then(|v| v.as_str())
@@ -317,16 +344,20 @@ pub async fn check_reminders(db: &WardsonDbClient, max: usize) -> Vec<FiredRemin
         // cannot be written leaves the reminder in the store for the next
         // tick, where a delivered-then-unmarked one would fire on every
         // tick (#60). Nothing is dropped: it waits.
-        let Some(id) = doc.get("_id").or(doc.get("id")).and_then(|v| v.as_str()) else {
+        let Some(id) = id_of(doc) else {
             tracing::warn!(target: "proactive", "a due reminder has no id and is not delivered");
             continue;
         };
-        if let Err(e) = db.update("reminders", id, &mark_fired(doc, &now)).await {
+        if has_fired(doc) {
+            tracing::info!(target: "proactive", reminder = id, "fired before the brain started and shown to nobody: handed over again");
+        } else if let Err(e) = db.update("reminders", id, &mark_fired(doc, &now)).await {
             tracing::warn!(target: "proactive", reminder = id, "not marked as fired: {e}; it waits for the next tick");
             continue;
         }
 
+        handed_over.insert(id.to_string());
         fired.push(FiredReminder {
+            id: id.to_string(),
             text: format!("Reminder: {}", message),
             message: message.to_string(),
             act: doc.get("act").and_then(|v| v.as_bool()).unwrap_or(false),
@@ -338,13 +369,29 @@ pub async fn check_reminders(db: &WardsonDbClient, max: usize) -> Vec<FiredRemin
 
 /// The reminder as it is stored once it fired: `fired` and the time it
 /// fired (`fired_at`), which the events block of the next turn and
-/// `reminder_list` read. A record from before `fired_at` existed still
-/// reads as fired, without a time.
+/// `reminder_list` read, and that it is owed. A record from before
+/// `fired_at` existed still reads as fired, without a time.
 fn mark_fired(doc: &serde_json::Value, now: &str) -> serde_json::Value {
     let mut updated = doc.clone();
     updated["fired"] = serde_json::json!(true);
     updated["fired_at"] = serde_json::json!(now);
+    updated[OWED] = serde_json::json!(true);
     updated
+}
+
+/// The operator has been shown the reminder, and the turn it asked for has
+/// begun or is not run: no later start of the brain hands it over again. It
+/// is written beside whatever the caller does, which waits for no database;
+/// one that cannot be written is said once more after the next start.
+pub(crate) fn settle(db: &WardsonDbClient, id: String) {
+    let db = db.clone();
+    tokio::spawn(async move {
+        if let Err(e) = db.patch_document("reminders", &id, &serde_json::json!({OWED: false})).await
+            && !crate::db::error::is_not_found(&e)
+        {
+            tracing::warn!(target: "proactive", reminder = %id, "not recorded as shown: {e}; the brain says it once more after its next start");
+        }
+    });
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -546,7 +593,7 @@ mod reminder_tests {
             body["filter"],
             json!({
                 "trigger_at": {"$lte": NOW},
-                "$or": [{"fired": false}, {"fired": {"$exists": false}}],
+                "$or": [{"fired": false}, {"fired": {"$exists": false}}, {"owed": true}],
             })
         );
     }
@@ -563,7 +610,19 @@ mod reminder_tests {
             reminder("no-trigger", "", Some(false)),
             json!({"_id": "no-trigger-field", "message": "x", "fired": false}),
         ];
-        assert_eq!(ids(&due_reminders(&docs, NOW, 16)), ["legacy", "due", "exactly-now"]);
+        assert_eq!(ids(&due_reminders(&docs, NOW, 16, &HashSet::new())), ["legacy", "due", "exactly-now"]);
+    }
+
+    /// One that fired and was shown to nobody is handed over again, by a
+    /// process that has not handed it over itself.
+    #[test]
+    fn a_fired_reminder_that_is_owed_is_handed_over_once_by_each_start() {
+        let fired = mark_fired(&reminder("owed", "2026-09-27T09:00:00+00:00", Some(false)), "2026-09-27T09:00:07+00:00");
+        let mut shown = mark_fired(&reminder("shown", "2026-09-27T08:00:00+00:00", Some(false)), "2026-09-27T08:00:07+00:00");
+        shown[OWED] = json!(false);
+        let docs = vec![reminder("due", "2026-09-27T11:59:00+00:00", Some(false)), fired, shown];
+        assert_eq!(ids(&due_reminders(&docs, NOW, 16, &HashSet::new())), ["owed", "due"]);
+        assert_eq!(ids(&due_reminders(&docs, NOW, 16, &HashSet::from(["owed".to_string()]))), ["due"]);
     }
 
     #[test]
@@ -574,9 +633,10 @@ mod reminder_tests {
             reminder("a", "2026-09-27T09:00:00+00:00", Some(false)),
             reminder("b", "2026-09-27T10:00:00+00:00", Some(false)),
         ];
-        assert_eq!(ids(&due_reminders(&docs, NOW, 2)), ["a", "b"]);
-        assert_eq!(ids(&due_reminders(&docs, NOW, 3)), ["a", "b", "c"]);
-        assert!(due_reminders(&docs, NOW, 0).is_empty());
+        let none = HashSet::new();
+        assert_eq!(ids(&due_reminders(&docs, NOW, 2, &none)), ["a", "b"]);
+        assert_eq!(ids(&due_reminders(&docs, NOW, 3, &none)), ["a", "b", "c"]);
+        assert!(due_reminders(&docs, NOW, 0, &none).is_empty());
     }
 }
 
@@ -598,7 +658,7 @@ mod mark_first_tests {
             .mount(&server)
             .await;
         Mock::given(method("PUT")).and(path("/reminders/docs/r1")).respond_with(mark).mount(&server).await;
-        check_reminders(&WardsonDbClient::from_url(&server.uri()), 5)
+        check_reminders(&WardsonDbClient::from_url(&server.uri()), 5, &mut Default::default())
             .await
             .into_iter()
             .map(|f| f.message)
