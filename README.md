@@ -1,3 +1,10 @@
+> [!WARNING]
+> **Experimental Research Branch (`phase2-qnm`) — Unstable Prototype · Do Not Build or Deploy**
+>
+> This branch contains an early, unvalidated prototype integration of **[embraOS-QNM-Core](https://github.com/Ward-Software-Defined-Systems/embraOS-QNM-Core)** — the Lie–Poisson symplectic world-state co-processor (`embra-qnmd`), 3-stratum temporal multigraph, and Graph-JEPA pre-flight safety runtime — into `embraOS`.
+>
+> **It is unstable and under active architectural development. Do not build disk images or installer ISOs from this branch, and do not boot it against existing `STATE` or `DATA` volumes.** For a working, supported `embraOS` build, switch to the `phase2` branch or use the latest tagged release.
+
 <p align="center">
   <img src="assets/embraos-banner.png" alt="embraOS" width="100%">
 </p>
