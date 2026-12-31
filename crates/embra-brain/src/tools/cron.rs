@@ -200,10 +200,16 @@ pub(crate) fn cron_dispatch_plan(doc: &serde_json::Value) -> Option<CronPlan> {
     Some(CronPlan { display, name, args, note })
 }
 
-/// The next run time from now, given an interval in seconds.
-fn next_run_from_now(interval_secs: u64) -> String {
-    let next = Utc::now() + chrono::Duration::seconds(interval_secs as i64);
-    next.to_rfc3339()
+/// When a job that has run runs next: what its schedule says from now on,
+/// in the time zone that is set now. A daily job counted a day from the end
+/// of its last run, and one run that came late, or summer time, moved its
+/// hour for good. A job whose schedule does not read keeps its interval.
+fn next_run_of(job: &serde_json::Value, interval_secs: u64, config_tz: &str) -> String {
+    let schedule = job.get("schedule").and_then(|v| v.as_str()).unwrap_or("");
+    match parse_schedule(schedule, config_tz) {
+        Some((_, next)) => next,
+        None => (Utc::now() + chrono::Duration::seconds(interval_secs as i64)).to_rfc3339(),
+    }
 }
 
 /// One run as it is recorded. `is_error` is a dispatch error (an unknown
@@ -642,7 +648,7 @@ pub async fn check_crons(db: &WardsonDbClient, config_tz: &str) -> Vec<CronFired
         if let Some(id) = doc.get("_id").or(doc.get("id")).and_then(|v| v.as_str()) {
             let mut updated = doc.clone();
             updated["last_run"] = serde_json::json!(Utc::now().to_rfc3339());
-            updated["next_run"] = serde_json::json!(next_run_from_now(interval_secs));
+            updated["next_run"] = serde_json::json!(next_run_of(doc, interval_secs, &cfg.timezone));
             // A write that failed is said: the job fires again next tick
             // until `next_run` advances (#60).
             if let Err(e) = db.update("crons", id, &updated).await {
@@ -679,6 +685,40 @@ mod run_record_tests {
         assert_eq!(check_crons(&db, "UTC").await.len(), 1);
         assert_eq!(mem.docs(CRON_RUNS).len(), 1);
         assert!(mem.docs("crons")[0]["next_run"].as_str().unwrap() > "2026-12-30", "{:?}", mem.docs("crons"));
+    }
+
+    /// A daily job that ran late keeps its hour: the next run is the hour
+    /// its schedule names, in the operator's zone, and not a day after the
+    /// late one. An interval counts from the run, and a schedule nobody can
+    /// read keeps the interval it was stored with.
+    #[tokio::test]
+    async fn a_daily_job_keeps_its_hour_whenever_it_ran_last() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let mut config = serde_json::to_value(crate::config::tests_support::minimal_cfg()).unwrap();
+        config["_id"] = serde_json::json!("config");
+        config["timezone"] = serde_json::json!("America/Los_Angeles");
+        mem.put("config.system", config);
+        // An hour that is hours away from now, whenever this runs, and none
+        // that the change to or from summer time touches.
+        let zone = chrono_tz::America::Los_Angeles;
+        let in_hours = |ahead| (Utc::now() + chrono::Duration::hours(ahead)).with_timezone(&zone).format("%H").to_string();
+        let hour = [7, 12].map(in_hours).into_iter().find(|hour| !["00", "01", "02", "03"].contains(&hour.as_str())).unwrap();
+        for (id, schedule, interval) in [("daily", format!("daily {hour}:30"), 86400), ("every", "every 5m".into(), 300), ("unread", "at dawn".into(), 600)] {
+            mem.put("crons", serde_json::json!({"_id": id, "schedule": schedule, "command": "time", "enabled": true, "interval_secs": interval, "next_run": "2026-10-08T12:00:00+00:00"}));
+        }
+        let before = Utc::now();
+        // The zone the caller hands over is the fallback's; the stored one counts.
+        assert_eq!(check_crons(&db, "UTC").await.len(), 3);
+        let next = |id: &str| -> DateTime<Utc> {
+            let job = mem.docs("crons").into_iter().find(|job| job["_id"] == id).unwrap();
+            job["next_run"].as_str().unwrap().parse().unwrap()
+        };
+        assert_eq!(next("daily").with_timezone(&zone).format("%H:%M:%S").to_string(), format!("{hour}:30:00"));
+        assert!(next("daily") > before && next("daily") < before + chrono::Duration::hours(14));
+        for (id, seconds) in [("every", 300), ("unread", 600)] {
+            let after = next(id) - before;
+            assert!(after >= chrono::Duration::seconds(seconds) && after < chrono::Duration::seconds(seconds + 200), "{id}: {after}");
+        }
     }
 
     #[test]
