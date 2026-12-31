@@ -21,6 +21,15 @@ use embra_boot::{Cmdline, KioskMode, KioskPaint};
 /// started with, and where its engine marker lives (`boot::remove_empty_engine_marker`).
 pub(crate) const DATABASE_DIR: &str = "/embra/data/wardsondb";
 
+/// What the OS's two databases are both told beside their places. No scan
+/// accelerator: no query here is made for one, and it is off until it is
+/// given fields. And how much of DATA has to be free for a write that adds
+/// to it: the one with the fjall engine answers yes to a document that it
+/// loses where its disk is full.
+pub(crate) fn database_options() -> [String; 3] {
+    ["--no-bitmap".to_string(), "--min-free-mb".to_string(), embra_boot::layout::DATABASE_FLOOR_MIB.to_string()]
+}
+
 /// Service definition. There is no dependency list: `register_services`
 /// registers each service after everything it needs, and registration
 /// order is the start order (and, reversed, the stop order).
@@ -346,6 +355,7 @@ impl Supervisor {
             "--tls-key".to_string(), embra_common::tls::DATABASE_CERT_KEY.to_string(),
             "--api-key-file".to_string(), embra_common::tls::DATABASE_API_KEY.to_string(),
         ];
+        wardsondb_args.extend(database_options());
         // `embra.dbverbose=1`: WardSONDB's per-request log lines are opt-in
         // (`--verbose`); the default boot keeps the tmpfs log at
         // lifecycle/warn/error. An older WardSONDB rejects the flag and
@@ -3826,6 +3836,25 @@ mod launch_argument_tests {
         assert_eq!(pair[1], "127.0.0.1");
         let port = args.windows(2).find(|w| w[0] == "--port").expect("--port is passed");
         assert_eq!(port[1], "8090");
+    }
+
+    /// Both databases keep a floor of free space on DATA and hold nothing
+    /// for a scan accelerator: the graph's and the swarm's ledger. The
+    /// program knows both flags by these names.
+    #[test]
+    fn both_databases_stop_short_of_a_full_disk_and_hold_no_accelerator() {
+        let mut supervisor = Supervisor::new();
+        supervisor.register_services();
+        let graph = supervisor.service_args("wardsondb").expect("the database is registered");
+        let ledger = crate::swarm::ledger_args(&crate::swarm::Paths::os().ledger, "::");
+        for args in [graph, &ledger[..]] {
+            assert!(args.iter().any(|arg| arg == "--no-bitmap"), "{args:?}");
+            assert!(args.windows(2).any(|pair| pair == ["--min-free-mb", "128"]), "{args:?}");
+        }
+        let flags = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../wardsondb/src/config.rs")).unwrap();
+        for field in ["pub no_bitmap: bool", "pub min_free_mb: u64"] {
+            assert!(flags.contains(field), "{field}");
+        }
     }
 
     /// The database's log has one writer, the stream embrad hands it. The

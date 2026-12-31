@@ -113,6 +113,12 @@ impl std::fmt::Display for Fault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Fault::Unreached(why) => write!(f, "the ledger's database does not answer ({why})"),
+            // Its own words name a flag of its program.
+            Fault::Refused { code, .. } if code == "INSUFFICIENT_STORAGE" => write!(
+                f,
+                "DATA is nearly full on this machine: the ledger's database takes nothing new while less than {} MiB are free there",
+                embra_boot::layout::DATABASE_FLOOR_MIB
+            ),
             Fault::Refused { status, code, message } => write!(f, "the ledger's database refused ({status} {code}: {message})"),
             Fault::Unread(why) => write!(f, "the ledger's database's answer does not read ({why})"),
         }
@@ -2245,6 +2251,14 @@ mod tests {
         }
     }
 
+    /// A database that takes nothing new says so in this machine's words,
+    /// and not by a flag of its own program.
+    #[test]
+    fn a_full_disk_is_said_in_words_an_operator_has_a_use_for() {
+        let full = Fault::Refused { status: 507, code: "INSUFFICIENT_STORAGE".into(), message: "less than --min-free-mb".into() }.to_string();
+        assert_eq!(full, "DATA is nearly full on this machine: the ledger's database takes nothing new while less than 128 MiB are free there");
+    }
+
     /// A record has a kind named as a frame's kind is, a title of one line
     /// and a body within its bound, and names records by their ids.
     #[test]
@@ -2374,7 +2388,7 @@ mod tests {
         // The peers are answered under their own name, the collections as a bare list.
         assert!(source("server/routes/replication.rs").contains("serde_json::json!({ \"peers\": peers })") && code.contains("data.get_mut(\"peers\")"));
         let errors = source("error.rs");
-        for refusal in ["DOCUMENT_NOT_FOUND", "COLLECTION_NOT_FOUND", "NOT_REPLICATED", "COLLECTION_EXISTS", "COLLECTION_FROZEN", "COLLECTION_SEALED", "DOCUMENT_CONFLICT"] {
+        for refusal in ["DOCUMENT_NOT_FOUND", "COLLECTION_NOT_FOUND", "NOT_REPLICATED", "COLLECTION_EXISTS", "COLLECTION_FROZEN", "COLLECTION_SEALED", "DOCUMENT_CONFLICT", "INSUFFICIENT_STORAGE"] {
             assert!(errors.contains(&format!("\"{refusal}\"")), "the database has no refusal {refusal}");
             assert!(code.contains(&format!("\"{refusal}\"")), "this service reads no refusal {refusal}");
         }

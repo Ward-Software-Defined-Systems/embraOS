@@ -232,7 +232,7 @@ async fn ensure_ok(resp: reqwest::Response) -> Result<reqwest::Response> {
     }
     let status = resp.status().as_u16();
     let body = resp.text().await.unwrap_or_default();
-    Err(WardsonDbError::Api { status, body }.into())
+    Err(WardsonDbError::of(status, body).into())
 }
 
 /// `ensure_ok` for an idempotent call: a status in `accepted` (the 404 of
@@ -372,7 +372,7 @@ impl WardsonDbClient {
             return Ok(false);
         }
         let body = resp.text().await.unwrap_or_default();
-        Err(WardsonDbError::Api { status: status.as_u16(), body }.into())
+        Err(WardsonDbError::of(status.as_u16(), body).into())
     }
 
     /// Drop an entire collection (docs, indexes, and registry entry).

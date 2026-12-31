@@ -5090,7 +5090,7 @@ mod main_session_tests {
         Mock::given(method("GET")).respond_with(ResponseTemplate::new(404)).mount(&refusing).await;
         Mock::given(method("POST")).and(path("/_collections")).respond_with(ResponseTemplate::new(507)).mount(&refusing).await;
         let store = SessionManager::new(WardsonDbClient::from_url(&refusing.uri())).store();
-        assert!(matches!(ensure_main_session(&store).await, MainSession::NotCreated(e) if e.contains("507")));
+        assert!(matches!(ensure_main_session(&store).await, MainSession::NotCreated(e) if e.contains("DATA is nearly full")));
     }
 }
 

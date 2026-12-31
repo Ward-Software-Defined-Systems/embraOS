@@ -60,7 +60,7 @@ const MEMBERS_MAX: usize = embra_swarm::MAX_MEMBERS;
 /// A record of the inbox: a member's number and an entry's.
 const ACK_LEN: usize = 12;
 /// Storing stops when DATA has less than this free: the updater's reserve.
-pub const FREE_RESERVE: u64 = 256 << 20;
+pub const FREE_RESERVE: u64 = embra_boot::layout::DATA_RESERVE_MIB * embra_boot::layout::MIB;
 
 #[derive(Debug)]
 pub enum StoreError {

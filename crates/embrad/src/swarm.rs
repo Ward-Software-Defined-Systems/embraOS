@@ -245,6 +245,7 @@ pub(crate) fn ledger_args(ledger: &LedgerPaths, bind: &str) -> Vec<String> {
     .into_iter()
     .flat_map(|(flag, value)| [flag.to_string(), value])
     .chain(["--tls".to_string(), "--replication".to_string()])
+    .chain(crate::supervisor::database_options())
     .collect()
 }
 
@@ -1205,7 +1206,7 @@ mod tests {
             ("--replication-client-cert", "/run/embra/ledger/client.crt"),
             ("--replication-client-key", "/run/embra/ledger/client.key"),
         ];
-        let flat: Vec<&str> = expected.iter().flat_map(|(flag, value)| [*flag, *value]).chain(["--tls", "--replication"]).collect();
+        let flat: Vec<&str> = expected.iter().flat_map(|(flag, value)| [*flag, *value]).chain(["--tls", "--replication", "--no-bitmap", "--min-free-mb", "128"]).collect();
         assert_eq!(args, flat);
         // A kernel without IPv6 is given IPv4's every interface.
         assert!(["::", "0.0.0.0"].contains(&replication_bind()));
