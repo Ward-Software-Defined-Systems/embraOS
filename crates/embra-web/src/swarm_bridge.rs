@@ -136,6 +136,7 @@ fn this(this: Option<wire::ThisMachine>, here: &Here) -> This {
         // The service's own sentence: why the epoch it holds is not taken
         // up, and what takes it up or puts it away.
         not_taken_up: shown(&this.not_taken_up, HELD_APART_MAX),
+        store_fault: shown(&this.store_fault, REASON_MAX),
     }
 }
 
@@ -550,6 +551,7 @@ pub(crate) mod tests {
                 forming_since_ms: 0,
                 build: "0.36.0-phase2 0a1b2c3d4e".into(),
                 not_taken_up: String::new(),
+                store_fault: String::new(),
             }),
             peers: vec![
                 wire::FoundPeer { id: vec![0xd4; 32], name: "Delta".into(), reach: v4([192, 0, 2, 114], 3347), release: "0.33.0".into(), open: true, busy: false, known: false, seen_ms: 1_784_505_599_500, build: "0.36.0-phase2 0a1b2c3d4e".into(), other_build: false, known_as: String::new() },
@@ -647,6 +649,7 @@ pub(crate) mod tests {
                 forming_since_ms: 0,
                 build: "0.36.0-phase2 0a1b2c3d4e".into(),
                 not_taken_up: Text::default(),
+                store_fault: Text::default(),
             }
         );
         // A machine of another build is that before it is anything else:

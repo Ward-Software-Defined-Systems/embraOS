@@ -116,6 +116,8 @@ pub enum Input {
     StoreFailed(String),
     /// The store writes again: what waited is written.
     StoreWrites,
+    /// An entry that was handed over just now is not on the disk, and why.
+    Waits { author: usize, seq: u64, why: String },
     /// This start's certificate, and when it ends.
     Leaf(Arc<Leaf>, Option<i64>),
     /// What the ledger's keeper says of the databases.
@@ -321,8 +323,9 @@ fn spawn_store(store: Store, cmds: std::sync::mpsc::Receiver<StoreCmd>, inputs: 
 /// How long after an entry could not be written the store tries it again
 /// when no other command comes.
 const STORE_TRIES_AGAIN: Duration = Duration::from_secs(1);
-/// What the store says while DATA is under its reserve.
-const DATA_IS_FULL: &str = "DATA is full: the swarm stores no more entries until there is room";
+/// What the store says while DATA is under its reserve
+/// ([`crate::store::FREE_RESERVE`]).
+const DATA_IS_FULL: &str = "DATA has less than 256 MiB free, and no entry is stored until it has more";
 
 /// The store's thread: every write is synced before its answer, and
 /// nothing of that waits on the loop.
@@ -338,26 +341,64 @@ const DATA_IS_FULL: &str = "DATA is full: the swarm stores no more entries until
 /// Every other write is tried again in the same way ([`Unwritten`]): the
 /// node hands it over once and takes it for kept, and how an epoch ended
 /// is said by nobody a second time.
+///
+/// Of every entry it says once what became of it at first: that it is on
+/// the disk, or why it waits. Whoever wrote it is answered then.
 fn store_thread(mut store: Store, cmds: std::sync::mpsc::Receiver<StoreCmd>, inputs: mpsc::Sender<Input>, again: Duration) {
     use std::sync::mpsc::RecvTimeoutError;
     let mut unwritten = Unwritten::default();
     loop {
+        let mut entry = None;
+        let mut take = |cmd: StoreCmd, unwritten: &mut Unwritten| {
+            if let StoreCmd::Append { author, seq, .. } = &cmd {
+                entry = Some((*author, *seq));
+            }
+            unwritten.take(cmd);
+        };
         if unwritten.is_empty() {
             let Ok(cmd) = cmds.recv() else { return };
-            unwritten.take(cmd);
+            take(cmd, &mut unwritten);
         } else {
             match cmds.recv_timeout(again) {
-                Ok(cmd) => unwritten.take(cmd),
+                Ok(cmd) => take(cmd, &mut unwritten),
                 Err(RecvTimeoutError::Timeout) => {}
                 // The service ends: what waits is tried once more and not
                 // waited for. No entry of it was ever said to be held.
                 Err(RecvTimeoutError::Disconnected) => {
-                    unwritten.write(&mut store, &inputs);
+                    unwritten.write(&mut store, &inputs, true);
                     return;
                 }
             }
         }
-        unwritten.write(&mut store, &inputs);
+        unwritten.write(&mut store, &inputs, false);
+        let is_it = |waits: &Waits| matches!(waits, Waits::Entry { author, seq, .. } if Some((*author, *seq)) == entry);
+        if let Some((author, seq)) = entry
+            && unwritten.entries.iter().any(is_it)
+        {
+            let _ = inputs.blocking_send(Input::Waits { author, seq, why: unwritten.said.clone().unwrap_or_default() });
+        }
+    }
+}
+
+/// How long whoever had an entry written waits for the store's word of it:
+/// less than the brain waits for its answer (`swarm/link.rs`).
+const STORE_ANSWERS_WITHIN: Duration = if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(10) };
+const STORE_IS_SLOW: &str = "the disk has not taken it yet, and is slow";
+
+/// Who waits to hear what became of an entry it had written: the answer is
+/// not "sent" for one that is on no disk.
+enum Asker {
+    Sent(oneshot::Sender<SendReply>, EntryRef),
+    /// The operator's sentence, and the entry it is of, when it names one.
+    Did(oneshot::Sender<ControlReply>, String, Option<EntryRef>),
+}
+
+impl Asker {
+    fn answer(self, waits: String) {
+        match self {
+            Asker::Sent(reply, at) => drop(reply.send(SendReply { at: Some(at), refused: String::new(), waits })),
+            Asker::Did(reply, message, at) => drop(reply.send(ControlReply { ok: true, message, at, waits })),
+        }
     }
 }
 
@@ -367,10 +408,18 @@ struct Unwritten {
     /// The writes that are no entries, in their order. Of a file that is
     /// written whole the last is kept alone.
     files: std::collections::VecDeque<StoreCmd>,
-    /// The entries: a member, the entry's number and the entry.
-    entries: std::collections::VecDeque<(usize, u64, Envelope)>,
+    /// The entries, and between them which of the others' the brain took: an
+    /// answer that waits is not on the disk, and the work it answers is not
+    /// done before it is.
+    entries: std::collections::VecDeque<Waits>,
     /// Why something waits, as it was last said.
     said: Option<String>,
+}
+
+/// What waits in the order it was handed over.
+enum Waits {
+    Entry { author: usize, seq: u64, envelope: Envelope },
+    Acked(EntryRef),
 }
 
 impl StoreCmd {
@@ -409,9 +458,8 @@ impl Unwritten {
             self.files.retain(|file| matches!(file, StoreCmd::Keep(_)));
         }
         match cmd {
-            StoreCmd::Append { author, seq, envelope } => self.entries.push_back((author, seq, envelope)),
-            // Records of one file, each of its own.
-            StoreCmd::Acked(_) => self.files.push_back(cmd),
+            StoreCmd::Append { author, seq, envelope } => self.entries.push_back(Waits::Entry { author, seq, envelope }),
+            StoreCmd::Acked(at) => self.entries.push_back(Waits::Acked(at)),
             _ => {
                 let kind = std::mem::discriminant(&cmd);
                 self.files.retain(|file| std::mem::discriminant(file) != kind);
@@ -423,8 +471,10 @@ impl Unwritten {
     /// Writes what waits, as far as it can be written, and says each entry
     /// that is on the disk. The first entry that cannot be written stays at
     /// the front with every entry behind it. Why something waits is said
-    /// once; `StoreWrites` follows when nothing waits any more.
-    fn write(&mut self, store: &mut Store, inputs: &mpsc::Sender<Input>) {
+    /// once; `StoreWrites` follows when nothing waits any more. At the
+    /// service's end (`last`) what waits for the reserve alone is written
+    /// into it: it would be lost.
+    fn write(&mut self, store: &mut Store, inputs: &mpsc::Sender<Input>, last: bool) {
         let mut fault = None;
         let mut edge_waits = false;
         for cmd in std::mem::take(&mut self.files) {
@@ -443,13 +493,19 @@ impl Unwritten {
                 Err(e) => self.say(e.to_string(), inputs),
             }
         }
-        while let Some((author, seq, envelope)) = self.entries.front().filter(|_| !edge_waits) {
-            let refused = if store.has_room() { store.append(*author, *seq, envelope).err().map(|e| e.to_string()) } else { Some(DATA_IS_FULL.to_string()) };
+        while let Some(first) = self.entries.front().filter(|_| !edge_waits) {
+            let refused = match first {
+                Waits::Entry { .. } if !last && !store.has_room() => Some(DATA_IS_FULL.to_string()),
+                Waits::Entry { author, seq, envelope } => store.append(*author, *seq, envelope).err().map(|e| e.to_string()),
+                Waits::Acked(at) => store.acked(*at).err().map(|e| e.to_string()),
+            };
             if let Some(why) = refused {
                 fault = Some(why);
                 break;
             }
-            let _ = inputs.blocking_send(Input::Persisted { author: *author, seq: *seq });
+            if let Waits::Entry { author, seq, .. } = first {
+                let _ = inputs.blocking_send(Input::Persisted { author: *author, seq: *seq });
+            }
             self.entries.pop_front();
         }
         match fault {
@@ -497,8 +553,13 @@ struct Driver {
     brain_report: BrainReport,
     brain_gone: Option<Instant>,
     /// Why the store writes nothing now, when it does not: the service's
-    /// health says it.
+    /// health says it, and the node tells its watchers.
     store_fault: Option<String>,
+    /// The entries the store was handed since the last ask began.
+    handed: Vec<EntryRef>,
+    /// Whoever had an entry written that the store has not spoken of yet,
+    /// and since when.
+    askers: Vec<(EntryRef, Instant, Asker)>,
     random: SystemRandom,
     /// What the log said of the epoch so far.
     epoch_log: EpochLog,
@@ -657,6 +718,11 @@ impl Driver {
         }
     }
 
+    fn store_says(&mut self, fault: Option<String>) {
+        self.store_fault = fault.clone();
+        self.with_node(|node, now, wall, outs| node.store_says(fault, now, wall, outs));
+    }
+
     fn with_node<R>(&mut self, call: impl FnOnce(&mut Node, Time, u64, &mut Vec<Do>) -> R) -> Option<R> {
         let (now, wall) = (self.now(), wall_ms());
         let node = self.node.as_mut()?;
@@ -758,7 +824,10 @@ impl Driver {
                         let _ = up.cmds.try_send(LinkCmd::Close);
                     }
                 }
-                Do::Persist { author, seq, envelope } => self.store(StoreCmd::Append { author, seq, envelope }),
+                Do::Persist { author, seq, envelope } => {
+                    self.handed.push(EntryRef { author: author as u32, seq });
+                    self.store(StoreCmd::Append { author, seq, envelope });
+                }
                 Do::Seal(sealed) => {
                     self.another_epoch();
                     self.store(StoreCmd::Seal(sealed));
@@ -1259,19 +1328,21 @@ impl Driver {
                 }
             }
             Ask::Send { request, reply } => {
+                self.handed.clear();
                 let sent = self.with_node(|node, now, wall, outs| node.send(now, wall, request, outs)).unwrap_or_else(|| Err("the swarm service is starting".to_string()));
-                let _ = reply.send(match sent {
-                    Ok(at) => SendReply { at: Some(at), refused: String::new() },
-                    Err(refused) => SendReply { at: None, refused },
-                });
+                match sent {
+                    Ok(at) => self.answer_once_stored(Asker::Sent(reply, at)),
+                    Err(refused) => drop(reply.send(SendReply { at: None, refused, waits: String::new() })),
+                }
             }
             Ask::Control { request, reply } if names_a_machine_under_local(&request) => self.ask_for_names(request, reply),
             Ask::Control { request, reply } => {
+                self.handed.clear();
                 let done = self.with_node(|node, now, wall, outs| node.control(now, wall, request, outs)).unwrap_or_else(|| Err("the swarm service is starting".to_string()));
-                let _ = reply.send(match done {
-                    Ok((message, at)) => ControlReply { ok: true, message, at },
-                    Err(message) => ControlReply { ok: false, message, at: None },
-                });
+                match done {
+                    Ok((message, at)) => self.answer_once_stored(Asker::Did(reply, message, at)),
+                    Err(message) => drop(reply.send(ControlReply { ok: false, message, at: None, waits: String::new() })),
+                }
             }
             Ask::Read { request, reply } => {
                 let read = self.node.as_ref().map(|node| node.read(request.author as usize, request.from_seq, request.to_seq, request.max_bytes as usize)).unwrap_or_default();
@@ -1288,6 +1359,35 @@ impl Driver {
                 // The snapshot and the changes after it, with none between.
                 let _ = reply.send((self.snapshot(), self.watch.subscribe()));
             }
+        }
+    }
+
+    /// Whoever had something written is answered when the store says what
+    /// became of the last entry it was handed for it, and at once where it
+    /// was handed none. That is the entry the answer names, or one the act
+    /// took with it: a leader's end begins with the pause of the work.
+    fn answer_once_stored(&mut self, asker: Asker) {
+        match self.handed.pop() {
+            Some(last) => self.askers.push((last, Instant::now(), asker)),
+            None => asker.answer(String::new()),
+        }
+    }
+
+    fn became(&mut self, author: usize, seq: u64, waits: &str) {
+        let at = EntryRef { author: author as u32, seq };
+        while let Some(asks) = self.askers.iter().position(|(of, _, _)| *of == at) {
+            self.askers.swap_remove(asks).2.answer(waits.to_string());
+        }
+    }
+
+    /// A disk that hangs holds nobody up: the brain gives its question up
+    /// after a while, and the message would be sent a second time.
+    fn answer_who_waits_long(&mut self) {
+        let (long, askers) = std::mem::take(&mut self.askers).into_iter().partition(|(_, since, _)| since.elapsed() >= STORE_ANSWERS_WITHIN);
+        self.askers = askers;
+        let long: Vec<(EntryRef, Instant, Asker)> = long;
+        for (_, _, asker) in long {
+            asker.answer(STORE_IS_SLOW.to_string());
         }
     }
 
@@ -1312,7 +1412,7 @@ impl Driver {
                     let _ = inputs.send(Input::Ask(Ask::Control { request, reply })).await;
                 }
                 Err(message) => {
-                    let _ = reply.send(ControlReply { ok: false, message, at: None });
+                    let _ = reply.send(ControlReply { ok: false, message, at: None, waits: String::new() });
                 }
             }
         });
@@ -1330,14 +1430,16 @@ impl Driver {
             }
             Input::Persisted { author, seq } => {
                 self.with_node(|node, now, wall, outs| node.persisted(now, wall, author, seq, outs));
+                self.became(author, seq, "");
             }
+            Input::Waits { author, seq, why } => self.became(author, seq, &why),
             Input::StoreFailed(why) => {
                 tracing::error!(%why, "the swarm's store");
-                self.store_fault = Some(why);
+                self.store_says(Some(why));
             }
             Input::StoreWrites => {
                 tracing::info!("the swarm's store writes again: what waited is on the disk");
-                self.store_fault = None;
+                self.store_says(None);
             }
             Input::Leaf(leaf, ends) => {
                 self.tls = Some(Arc::new(Tls::new(leaf.clone())));
@@ -1377,6 +1479,7 @@ impl Driver {
             *held = ours;
         }
         self.tell_the_ledger_its_epoch();
+        self.answer_who_waits_long();
         if self.brain_gone.is_some_and(|since| since.elapsed() >= Duration::from_millis(AWAY_AFTER_MS)) {
             self.brain_gone = None;
             self.with_node(|node, now, wall, outs| node.brain(None, now, wall, outs));
@@ -1584,6 +1687,8 @@ pub async fn run(sources: Sources) -> anyhow::Result<()> {
         brain_report: IDLE,
         brain_gone: None,
         store_fault: None,
+        handed: Vec::new(),
+        askers: Vec::new(),
         random: SystemRandom::new(),
         epoch_log: EpochLog::default(),
         ledger,
@@ -1675,6 +1780,12 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The sentence names the reserve the store holds to.
+    #[test]
+    fn the_word_of_a_full_disk_names_the_reserve() {
+        assert!(DATA_IS_FULL.starts_with(&format!("DATA has less than {} MiB free", crate::store::FREE_RESERVE >> 20)));
+    }
+
     /// An entry that cannot be written holds the entries after it, and all
     /// of them are written in their order once it can be. While DATA was
     /// under its reserve the store dropped an entry and wrote the author's
@@ -1687,9 +1798,9 @@ mod tests {
         use embra_swarm::proto::{Charter, Member};
         let dir = std::env::temp_dir().join(format!("embra-swarmd-store-holds-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let (mut store, _) = Store::open(&dir).expect("a store in a new directory");
-        let room = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        store.room = Some(room.clone());
+        let (store, _) = Store::open(&dir).expect("a store in a new directory");
+        let full = crate::store::full_by_a_test(&dir);
+        std::fs::write(&full, "").unwrap();
         let members = (0..2).map(|n| Member { instance: format!("m{n}"), ..Member::default() }).collect();
         let charter = Charter { epoch_id: vec![9; 16], name: "atlas".into(), members, ..Charter::default() };
         let entry = |n: u8| Envelope { body: vec![n; 40], signature: vec![n; 64] };
@@ -1702,12 +1813,16 @@ mod tests {
         }
         let mut next = async || tokio::time::timeout(Duration::from_secs(60), arriving.recv()).await.expect("the store says it").expect("the thread runs");
         assert!(matches!(next().await, Input::StoreFailed(why) if why == DATA_IS_FULL));
+        // Each of them waits, and is said to.
+        for of in [(0, 1), (0, 2), (1, 1)] {
+            assert!(matches!(next().await, Input::Waits { author, seq, why } if (author, seq) == of && why == DATA_IS_FULL));
+        }
         // The store tries again every few milliseconds: nothing is written,
         // and nothing more is said.
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert!(dir.join("09".repeat(16)).join("log").read_dir().unwrap().next().is_none(), "no entry is on the disk");
 
-        room.store(true, std::sync::atomic::Ordering::SeqCst);
+        std::fs::remove_file(&full).unwrap();
         assert!(matches!(next().await, Input::Persisted { author: 0, seq: 1 }));
         assert!(matches!(next().await, Input::Persisted { author: 0, seq: 2 }));
         assert!(matches!(next().await, Input::Persisted { author: 1, seq: 1 }));
@@ -1716,6 +1831,42 @@ mod tests {
         thread.join().unwrap();
         let (_, stored) = Store::open(&dir).expect("the store opens again");
         assert_eq!(stored.logs, [vec![entry(1), entry(2)], vec![entry(3)]], "each log whole and in its order");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What waits for the reserve alone is written into it at the service's
+    /// end: an answer was lost there, and the work it answers was on record
+    /// as done. Until then that record waits behind the answer.
+    #[tokio::test]
+    async fn what_waits_is_written_at_the_services_end_an_acknowledgement_behind_its_answer() {
+        use embra_swarm::proto::{Charter, Member};
+        let dir = std::env::temp_dir().join(format!("embra-swarmd-store-ends-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (store, _) = Store::open(&dir).expect("a store in a new directory");
+        let full = crate::store::full_by_a_test(&dir);
+        std::fs::write(&full, "").unwrap();
+        let members = (0..2).map(|n| Member { instance: format!("m{n}"), ..Member::default() }).collect();
+        let charter = Charter { epoch_id: vec![9; 16], name: "atlas".into(), members, ..Charter::default() };
+        let (cmds, queue) = std::sync::mpsc::sync_channel(0);
+        let (inputs, mut arriving) = mpsc::channel(64);
+        let thread = std::thread::spawn(move || store_thread(store, queue, inputs, Duration::from_millis(5)));
+        let answer = Envelope { body: vec![1; 40], signature: vec![1; 64] };
+        let work = EntryRef { author: 1, seq: 1 };
+        cmds.send(StoreCmd::Seal(SealedCharter { charter: charter.encode_to_vec(), acceptances: Vec::new(), set: None })).unwrap();
+        cmds.send(StoreCmd::Append { author: 0, seq: 1, envelope: answer.clone() }).unwrap();
+        cmds.send(StoreCmd::Acked(work)).unwrap();
+        cmds.send(StoreCmd::Settled { term: 1, mark: 1 }).unwrap();
+        let mut next = async || tokio::time::timeout(Duration::from_secs(60), arriving.recv()).await.expect("the store says it").expect("the thread runs");
+        assert!(matches!(next().await, Input::StoreFailed(why) if why == DATA_IS_FULL));
+        assert!(matches!(next().await, Input::Waits { author: 0, seq: 1, .. }));
+        let inbox = dir.join("09".repeat(16)).join("inbox");
+        assert!(!inbox.exists(), "the work is not done before its answer is on the disk");
+        drop(cmds);
+        assert!(matches!(next().await, Input::Persisted { author: 0, seq: 1 }));
+        thread.join().unwrap();
+        let (_, stored) = Store::open(&dir).expect("the store opens again");
+        assert_eq!((&stored.logs[0], stored.acked.contains(&work)), (&vec![answer], true));
+        std::fs::remove_file(&full).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1745,6 +1896,7 @@ mod tests {
         cmds.send(StoreCmd::Settled { term: 1, mark: 1 }).unwrap();
         let mut next = async || tokio::time::timeout(Duration::from_secs(60), arriving.recv()).await.expect("the store says it").expect("the thread runs");
         assert!(matches!(next().await, Input::StoreFailed(_)), "the epoch has no directory");
+        assert!(matches!(next().await, Input::Waits { author: 0, seq: 1, .. }), "an entry behind it waits");
         std::fs::remove_file(&epoch).unwrap();
         assert!(matches!(next().await, Input::Persisted { author: 0, seq: 1 }), "the epoch first, then its entries");
         assert!(matches!(next().await, Input::StoreWrites));

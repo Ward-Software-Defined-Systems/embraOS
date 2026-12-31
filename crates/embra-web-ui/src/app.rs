@@ -494,6 +494,7 @@ fn pill_state_word(state: &str) -> &'static str {
     match state {
         "up" => "",
         "off" => "off",
+        "fault" => "fault",
         _ => "down",
     }
 }

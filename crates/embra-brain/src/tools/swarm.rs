@@ -288,10 +288,12 @@ pub(crate) async fn send(hub: Option<&Hub>, from_cron: bool, args: SwarmSendArgs
             };
             let id = MsgId::of(&at);
             hub.note_sent(id, re, kind);
-            Ok(match line {
-                Some(_) => format!("sent: {kind} {id} to {to_words}{answering}, with a line of embraOS's in front of it: it cites call ids that no tool call of this session has ({}). Send a correction if a value in it came from no read.", unknown.0.join(", ")),
-                None => format!("sent: {kind} {id} to {to_words}{answering}"),
-            })
+            let sent = if reply.waits.is_empty() { "sent" } else { "not sent yet" };
+            let said = match line {
+                Some(_) => format!("{sent}: {kind} {id} to {to_words}{answering}, with a line of embraOS's in front of it: it cites call ids that no tool call of this session has ({}). Send a correction if a value in it came from no read.", unknown.0.join(", ")),
+                None => format!("{sent}: {kind} {id} to {to_words}{answering}"),
+            };
+            Ok(and_what_waits(said, &reply.waits))
         }
         Route::Ratify => {
             // A change of the frame takes a proposal, or none; what is new
@@ -316,7 +318,7 @@ pub(crate) async fn send(hub: Option<&Hub>, from_cron: bool, args: SwarmSendArgs
             // The entry's id is the log's; the version, the service's sentence.
             let entry = reply.at.as_ref().map(|at| format!(" as entry {}", MsgId::of(at))).unwrap_or_default();
             let taking = re.map(|re| format!(", taking proposal {re}")).unwrap_or_default();
-            Ok(format!("the frame's change is written{entry} (kind ratify{taking}). {changed} {}", reply.message))
+            Ok(and_what_waits(format!("the frame's change is written{entry} (kind ratify{taking}). {changed} {}", reply.message), &reply.waits))
         }
         Route::Declare => {
             let (outcome, note) = declared(&args.body).map_err(refused)?;
@@ -325,8 +327,18 @@ pub(crate) async fn send(hub: Option<&Hub>, from_cron: bool, args: SwarmSendArgs
             if !reply.ok {
                 return Err(refused(format!("refused: {}", reply.message)));
             }
-            Ok(format!("declared {}. {}", if outcome == wire::Outcome::Satisfied { "satisfied" } else { "broken" }, reply.message))
+            let outcome = if outcome == wire::Outcome::Satisfied { "satisfied" } else { "broken" };
+            Ok(and_what_waits(format!("declared {outcome}. {}", reply.message), &reply.waits))
         }
+    }
+}
+
+/// `said` of an entry, and why the entry goes to nobody yet, by the
+/// service's word (`waits`): it is sent once it is on this machine's disk.
+fn and_what_waits(said: String, waits: &str) -> String {
+    match waits {
+        "" => said,
+        why => format!("{}. {} It is not to be sent again.", said.trim_end_matches('.'), embra_tools_core::swarm_page::store_fault_word(why)),
     }
 }
 
@@ -908,6 +920,39 @@ mod tests {
         assert!(said(send(Some(&hub), false, message("finding", None, None, marked)).await).starts_with("sent: finding"));
         let sent = link.sent.lock().unwrap().clone();
         assert_eq!(String::from_utf8_lossy(&sent[0].payload), format!("[ {}", &marked[1..]));
+    }
+
+    /// While the service cannot store what it is handed, what is written
+    /// waits on this machine: `swarm_send` says so by the service's answer
+    /// instead of calling it sent, of a frame and an end too, and so does
+    /// `swarm_status`, by what the service tells its watchers.
+    #[tokio::test]
+    async fn a_message_that_waits_for_the_disk_is_not_called_sent() {
+        let (hub, link) = hub_in_epoch(1);
+        let status = async || -> serde_json::Value { serde_json::from_str(&said(status(Some(&hub), SwarmStatusArgs { section: None, limit: None, id: None }).await)).unwrap() };
+        assert_eq!(status().await["epoch"].get("store_fault"), None);
+        let mut full = hub.with_view(|view| wire::EpochChange { phase: view.phase as i32, this: Some(view.this.clone()), epoch: view.epoch.clone(), charter: view.charter.clone(), note: String::new() }).unwrap();
+        let why = "DATA has less than 256 MiB free, and no entry is stored until it has more".to_string();
+        full.this.as_mut().unwrap().store_fault = why.clone();
+        hub.told(event(40, Change::Epoch(full)));
+        *link.waits.lock().unwrap() = why;
+        let word = "The swarm service cannot store what it is handed now: DATA has less than 256 MiB free, and no entry is stored until it has more. What this instance writes goes to the other members once it is on the disk, and waits here until then.";
+        let kept = said(send(Some(&hub), false, message("finding", None, None, "The cold shelf has no index.")).await);
+        assert!(kept.starts_with("not sent yet: finding ") && kept.ends_with(&format!(" to all. {word} It is not to be sent again.")), "{kept}");
+        assert_eq!(link.sent.lock().unwrap().len(), 1, "the service was handed it");
+        assert_eq!(status().await["epoch"]["store_fault"], word);
+        *link.waits.lock().unwrap() = String::new();
+        assert!(said(send(Some(&hub), false, message("finding", None, None, "Shelf two is whole.")).await).starts_with("sent: finding "));
+
+        let (leader, link) = hub_in_epoch(0);
+        *link.waits.lock().unwrap() = "the disk is gone".into();
+        for (kind, body, begins) in [
+            ("frame", r#"{"terms":[{"term":"K7","meaning":"The seventh archive."}]}"#, "the frame's change is written as entry "),
+            ("declare", "satisfied: the map is whole", "declared satisfied. "),
+        ] {
+            let kept = said(send(Some(&leader), false, message(kind, None, None, body)).await);
+            assert!(kept.starts_with(begins) && kept.contains("cannot store what it is handed now: the disk is gone.") && kept.ends_with(" It is not to be sent again."), "{kept}");
+        }
     }
 
     /// `swarm_send` in a swarm turn holds a message against the calls the

@@ -262,7 +262,19 @@ fn build_words(build: &str) -> String {
     }
 }
 
+/// What `/swarm` answers: where the swarm stands here, and whatever it
+/// stands at, why the service cannot store what it is handed, where it
+/// cannot: what this instance writes waits here then.
 pub(crate) fn standing_text(hub: &Hub, cards: &[Card]) -> String {
+    let mut text = stands(hub, cards);
+    if let Some(why) = hub.store_fault() {
+        text.push('\n');
+        text.push_str(&embra_tools_core::swarm_page::store_fault_word(&shown(&why, embra_tools_core::swarm::REASON_MAX)));
+    }
+    text
+}
+
+fn stands(hub: &Hub, cards: &[Card]) -> String {
     const WHAT: &str = "embraOS-Epoch-Swarm (experimental)";
     let standing = hub.standing();
     let now = std::time::Instant::now();
@@ -599,6 +611,9 @@ async fn set(db: &WardsonDbClient, change: impl FnOnce(&mut super::SwarmSettings
 pub(crate) async fn ask(hub: &Hub, form: &str, control: Control) -> Reply {
     let Some(link) = hub.link() else { return refusal(form, "the swarm service does not answer") };
     match link.control(wire::ControlRequest { control: Some(control) }).await {
+        Ok(reply) if reply.ok && !reply.waits.is_empty() => {
+            Reply::said(format!("{} {}", sentence(&reply.message), embra_tools_core::swarm_page::store_fault_word(&reply.waits)))
+        }
         Ok(reply) if reply.ok => Reply::said(sentence(&reply.message)),
         Ok(reply) => refusal(form, reply.message),
         Err(why) => refusal(form, why),
@@ -1155,6 +1170,29 @@ mod tests {
         hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(wire::Snapshot { seq: 10, phase: wire::Phase::Idle as i32, this: Some(this), ..Default::default() })) });
         assert!(rig.run(&hub, "").await.text.contains("It does not know its own build (its release stamp did not read): it forms and joins no epoch."));
         assert_eq!(embra_tools_core::swarm::BUILD_MAX, embra_swarm::builds::BUILD_MAX_BYTES, "the page holds a build to the protocol's own bound");
+    }
+
+    /// A service that cannot store what it is handed (DATA under its
+    /// reserve) is said by `/swarm`, whatever the swarm stands at, for as
+    /// long as the service says it: what this instance writes waits here,
+    /// and nothing but the service's log said so.
+    #[tokio::test]
+    async fn a_service_that_stores_nothing_is_said_wherever_the_swarm_stands() {
+        let rig = Rig::new("store-fault").await;
+        let (hub, _link) = idle_hub();
+        let says = |seq: u64, phase: wire::Phase, why: &str| {
+            let this = wire::ThisMachine { id: vec![1; 32], name: "atlas".into(), build: BUILD.into(), store_fault: why.into(), ..Default::default() };
+            event(seq, Change::Epoch(wire::EpochChange { phase: phase as i32, this: Some(this), epoch: None, charter: Vec::new(), note: String::new() }))
+        };
+        let word = "\nThe swarm service cannot store what it is handed now: DATA has less than 256 MiB free, and no entry is stored until it has more. What this instance writes goes to the other members once it is on the disk, and waits here until then.";
+        assert!(!rig.run(&hub, "").await.text.contains("cannot store"));
+        for (seq, phase) in [(20, wire::Phase::Idle), (21, wire::Phase::Forming)] {
+            hub.told(says(seq, phase, "DATA has less than 256 MiB free, and no entry is stored until it has more"));
+            let said = rig.run(&hub, "").await.text;
+            assert!(said.ends_with(word), "{phase:?}: {said}");
+        }
+        hub.told(says(22, wire::Phase::Idle, ""));
+        assert!(!rig.run(&hub, "").await.text.contains("cannot store"));
     }
 
     fn peer(id: u8, name: &str, last: u8) -> wire::FoundPeer {

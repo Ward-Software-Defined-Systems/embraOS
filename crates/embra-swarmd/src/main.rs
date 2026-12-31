@@ -1677,6 +1677,72 @@ mod tests {
         again.until("in its epoch again", |s| s.phase == Phase::Running as i32 && s.this.as_ref().is_some_and(|this| this.not_taken_up.is_empty())).await;
     }
 
+    /// A service whose store writes nothing says why on its stream, where
+    /// the brain and the page read it, and says it no more once what waited
+    /// is on the disk. Its health alone said it. Here what it keeps of the
+    /// epoch being formed has no place: a directory stands under its name.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_store_that_writes_nothing_is_said_to_the_watchers_until_it_writes_again() {
+        let fault = |s: &Snapshot| s.this.as_ref().is_some_and(|this| !this.store_fault.is_empty());
+        let cas = [Ca::new("Embra"), Ca::new("Aspen")];
+        let mut machines = vec![Machine::start("store-fault", "Embra", &cas[0]).await, Machine::start("store-fault", "Aspen", &cas[1]).await];
+        assert!(!fault(&machines[0].snapshot().await));
+        let in_the_way = machines[0].dir.join("pending");
+        std::fs::create_dir_all(in_the_way.join("something")).unwrap();
+        form(&mut machines).await;
+        let said = machines[0].until("why it writes nothing", fault).await;
+        assert_eq!(said.phase, Phase::Running as i32, "the epoch goes on: {said:?}");
+        assert!(!fault(&machines[1].snapshot().await), "it is this machine's alone");
+        std::fs::remove_dir_all(&in_the_way).unwrap();
+        machines[0].until("it writes again", |s| !fault(s)).await;
+    }
+
+    /// Whoever has a message written is answered once it is on the disk, or
+    /// with why it is not. The answer came before the store had tried, and
+    /// called a message sent that was on no disk.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_is_answered_when_the_store_has_it_or_says_why_it_waits() {
+        let cas = [Ca::new("Embra"), Ca::new("Aspen")];
+        let mut machines = vec![Machine::start("send-waits", "Embra", &cas[0]).await, Machine::start("send-waits", "Aspen", &cas[1]).await];
+        form(&mut machines).await;
+        let full = store::full_by_a_test(&machines[1].dir);
+        std::fs::write(&full, "").unwrap();
+        let ask = |text: &str| SendRequest { kind: "ask".to_string(), to: vec![0], re: None, payload: text.as_bytes().to_vec() };
+        let first = machines[1].client.send(ask("Which shelf is cold?")).await.unwrap().into_inner();
+        assert!(first.at.is_some() && first.refused.is_empty() && first.waits.starts_with("DATA has less than 256 MiB free"), "{first:?}");
+        // The next one waits behind it, and is told so as well.
+        let second = machines[1].client.send(ask("And is it whole?")).await.unwrap().into_inner();
+        assert_eq!(second.waits, first.waits);
+        std::fs::remove_file(&full).unwrap();
+        let delivery = machines[0].handed("what waited", |down| if let brain_down::Down::Delivery(delivery) = down { delivery.at } else { None }).await;
+        assert_eq!(Some(delivery), first.at);
+        let next = machines[1].client.send(ask("And the third?")).await.unwrap().into_inner();
+        assert!(next.at.is_some() && next.waits.is_empty(), "{next:?}");
+
+        // A disk that takes nothing and refuses nothing holds nobody up.
+        let hangs = store::hangs_in_a_test(&machines[1].dir);
+        std::fs::write(&hangs, "").unwrap();
+        let slow = tokio::time::timeout(WITHIN, machines[1].client.send(ask("And the fourth?"))).await.expect("an answer").unwrap().into_inner();
+        std::fs::remove_file(&hangs).unwrap();
+        assert!(slow.at.is_some() && slow.waits.contains("is slow"), "{slow:?}");
+    }
+
+    /// An end that the leader declares over an epoch with a ledger begins
+    /// with the pause of its work, and is answered by what became of that
+    /// entry. It was answered at once, as declared, by a leader whose DATA
+    /// was full, and reached nobody.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_end_that_waits_for_the_disk_is_said_to_wait() {
+        let net = crate::ledger::fake::Net::default();
+        let (_cas, mut machines) = formed_with_ledgers("declare-waits", &net).await;
+        let full = store::full_by_a_test(&machines[0].dir);
+        std::fs::write(&full, "").unwrap();
+        let declare = end("the map is whole");
+        let declared = machines[0].client.control(ControlRequest { control: Some(declare) }).await.unwrap().into_inner();
+        std::fs::remove_file(&full).unwrap();
+        assert!(declared.ok && declared.waits.starts_with("DATA has less than 256 MiB free"), "{declared:?}");
+    }
+
     /// The third machine's service stops and its swarm directory is gone.
     /// It starts again on its port with nothing, and its brain names the
     /// epoch its session goes on in (or names it only later): the others'

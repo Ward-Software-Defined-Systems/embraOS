@@ -139,6 +139,17 @@ fn read_log(path: &Path) -> io::Result<(Vec<Envelope>, Vec<u64>)> {
     Ok((entries, ends))
 }
 
+/// The files by which a test says that DATA is full for the store at `root`,
+/// or takes no write to its end.
+#[cfg(test)]
+pub(crate) fn full_by_a_test(root: &Path) -> PathBuf {
+    root.with_extension("full")
+}
+#[cfg(test)]
+pub(crate) fn hangs_in_a_test(root: &Path) -> PathBuf {
+    root.with_extension("hangs")
+}
+
 pub struct Store {
     root: PathBuf,
     /// The epoch this machine is in: its directory, and its logs as they
@@ -149,9 +160,6 @@ pub struct Store {
     /// place of an entry is the end of the one before it.
     ends: Vec<Vec<u64>>,
     inbox: Option<File>,
-    /// Whether DATA has room, when a test says so in the disk's place.
-    #[cfg(test)]
-    pub(crate) room: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Store {
@@ -171,8 +179,6 @@ impl Store {
             logs: Vec::new(),
             ends: Vec::new(),
             inbox: None,
-            #[cfg(test)]
-            room: None,
         };
         let mut stored = Stored::default();
         match fs::read(root.join("pending")) {
@@ -251,8 +257,8 @@ impl Store {
     /// Whether DATA has room for more.
     pub fn has_room(&self) -> bool {
         #[cfg(test)]
-        if let Some(room) = &self.room {
-            return room.load(std::sync::atomic::Ordering::SeqCst);
+        if full_by_a_test(&self.root).exists() {
+            return false;
         }
         free_bytes(&self.root).is_none_or(|free| free >= FREE_RESERVE)
     }
@@ -326,6 +332,10 @@ impl Store {
     /// never said to be held. An entry that could not be written whole is
     /// cut back to its place, so the same entry can be written again.
     pub fn append(&mut self, author: usize, seq: u64, envelope: &Envelope) -> Result<(), StoreError> {
+        #[cfg(test)]
+        while hangs_in_a_test(&self.root).exists() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let Some(dir) = &self.epoch else { return Err(StoreError::Corrupt("an entry for no epoch".to_string())) };
         let (Some(slot), Some(ends)) = (self.logs.get_mut(author), self.ends.get_mut(author)) else {
             return Err(StoreError::Corrupt(format!("an entry of machine {author}, which the charter does not name")));

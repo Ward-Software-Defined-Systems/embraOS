@@ -123,6 +123,13 @@ impl SwarmFeed {
         folded.live.then(|| embra_tools_core::swarm_page::Standing::of(&folded.state))
     }
 
+    /// Why the swarm service cannot store what it is handed, for its pill.
+    /// None while it stores, and while it does not answer.
+    pub fn store_fault(&self) -> Option<String> {
+        let folded = self.folded.read().unwrap_or_else(PoisonError::into_inner);
+        (folded.live && !folded.state.this.store_fault.text.is_empty()).then(|| folded.state.this.store_fault.text.clone())
+    }
+
     /// The whole state as one message: what a new socket is sent first,
     /// and a socket that fell behind again.
     pub fn whole(&self) -> String {

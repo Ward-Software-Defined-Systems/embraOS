@@ -359,7 +359,8 @@ pub struct SwarmReport {
     /// embrad's record.
     pub service: String,
     /// Why, where embrad says: the kernel line's switch, how the service
-    /// ended.
+    /// ended. And why a service that runs cannot store what it is handed,
+    /// by its own word.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// Where the swarm stands here: `off`, `idle`, `forming`, `invited`,
@@ -463,7 +464,7 @@ pub(crate) fn swarm_report(record: &std::path::Path, ledger: &std::path::Path, h
     let place = standing.as_ref().and_then(|standing| standing.place());
     Some(SwarmReport {
         service: status.as_ref().map_or("unknown", |status| status.state.as_str()).to_string(),
-        reason: status.and_then(|status| status.reason),
+        reason: status.and_then(|status| status.reason).or_else(|| hub?.store_fault().map(|why| embra_tools_core::swarm_page::store_fault_word(&why))),
         standing: standing.as_ref().map_or("off", crate::swarm::Standing::word),
         epoch: place.map(|place| place.epoch.clone()),
         role: place.map(|place| place.role),

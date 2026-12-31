@@ -27,6 +27,7 @@ use super::texts::{self, End};
 use super::view::{Asked, View};
 use super::{MsgId, Off, Pause, Place, Role, Standing, frame, kinds, standing_of};
 use embra_tools_core::swarm as page;
+use embra_tools_core::swarm_page::store_fault_word;
 
 /// The swarm service, as the brain asks it. The loop's implementation is
 /// the gRPC client on loopback; a test has its own.
@@ -638,6 +639,13 @@ impl Hub {
         let inner = self.lock();
         let view = inner.view.as_ref()?;
         (view.phase == wire::Phase::Idle && !view.this.not_taken_up.is_empty()).then(|| view.this.not_taken_up.clone())
+    }
+
+    /// Why the service cannot store what it is handed now, in its own
+    /// words: what this instance writes waits here until it can.
+    pub(crate) fn store_fault(&self) -> Option<String> {
+        let inner = self.lock();
+        inner.view.as_ref().map(|view| view.this.store_fault.clone()).filter(|why| !why.is_empty())
     }
 
     /// The epoch the service took back after its swarm directory was lost:
@@ -1605,17 +1613,21 @@ fn status_of(view: &View, standing: &Standing, used: u32, limit: usize) -> Value
         rows.reverse();
         rows
     };
+    let mut said = json!({
+        "id": super::epoch_id(&epoch.id),
+        "name": epoch.name,
+        "goal": epoch.goal,
+        "state": state_words(view, standing),
+        "role": view.role(),
+        "leader": view.name_of(epoch.leader),
+        "bound": epoch.bound,
+        "turns_this_hour": used,
+    });
+    if !view.this.store_fault.is_empty() {
+        said["store_fault"] = json!(store_fault_word(&view.this.store_fault));
+    }
     json!({
-        "epoch": {
-            "id": super::epoch_id(&epoch.id),
-            "name": epoch.name,
-            "goal": epoch.goal,
-            "state": state_words(view, standing),
-            "role": view.role(),
-            "leader": view.name_of(epoch.leader),
-            "bound": epoch.bound,
-            "turns_this_hour": used,
-        },
+        "epoch": said,
         "members": members,
         "tasks": tasks,
         "frame": frame::as_json(&view.frame, |member| view.name_of(member)),
@@ -1774,6 +1786,8 @@ pub(crate) mod test_support {
         pub told: Mutex<Vec<wire::BrainUp>>,
         /// What the next `send` is refused with, when it is.
         pub refuse: Mutex<Option<String>>,
+        /// Why what is written waits for the disk, when it does.
+        pub waits: Mutex<String>,
         /// The entries `read` answers with.
         pub entries: Mutex<Vec<wire::ReadEntry>>,
         /// What the ledger was asked, and what it answers, in order: with
@@ -1803,12 +1817,12 @@ pub(crate) mod test_support {
                 return Err("the swarm service does not answer".to_string());
             }
             if let Some(refused) = self.refuse.lock().unwrap().take() {
-                return Ok(wire::SendReply { at: None, refused });
+                return Ok(wire::SendReply { at: None, refused, waits: String::new() });
             }
             self.sent.lock().unwrap().push(request);
             let mut seq = self.next_seq.lock().unwrap();
             *seq += 1;
-            Ok(wire::SendReply { at: Some(wire::EntryRef { author: self.me, seq: *seq }), refused: String::new() })
+            Ok(wire::SendReply { at: Some(wire::EntryRef { author: self.me, seq: *seq }), refused: String::new(), waits: self.waits.lock().unwrap().clone() })
         }
 
         async fn control(&self, request: wire::ControlRequest) -> Result<wire::ControlReply, String> {
@@ -1816,12 +1830,12 @@ pub(crate) mod test_support {
                 return Err("the swarm service does not answer".to_string());
             }
             if let Some(refused) = self.refuse.lock().unwrap().take() {
-                return Ok(wire::ControlReply { ok: false, message: refused, at: None });
+                return Ok(wire::ControlReply { ok: false, message: refused, at: None, waits: String::new() });
             }
             self.controls.lock().unwrap().push(request);
             let mut seq = self.next_seq.lock().unwrap();
             *seq += 1;
-            Ok(wire::ControlReply { ok: true, message: "done".to_string(), at: Some(wire::EntryRef { author: self.me, seq: *seq }) })
+            Ok(wire::ControlReply { ok: true, message: "done".to_string(), at: Some(wire::EntryRef { author: self.me, seq: *seq }), waits: self.waits.lock().unwrap().clone() })
         }
 
         async fn read(&self, request: wire::ReadRequest) -> Result<wire::ReadReply, String> {

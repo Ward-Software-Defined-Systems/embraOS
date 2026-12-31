@@ -368,6 +368,9 @@ pub struct Node {
     /// not this machine's. The node is in no epoch and says so until that
     /// epoch is put away or another is begun here.
     not_taken_up: Option<String>,
+    /// Why the service cannot store what it is handed now
+    /// ([`Self::store_says`]).
+    store_fault: Option<String>,
 }
 
 impl Drop for Node {
@@ -487,6 +490,7 @@ impl Node {
             handed_back_after_ms: HANDED_BACK_AFTER_MS,
             said: None,
             not_taken_up: None,
+            store_fault: None,
         };
         let mut out = Vec::new();
         if let Some(sealed) = stored.sealed {
@@ -1656,7 +1660,16 @@ impl Node {
             forming_since_ms: self.brain.map_or(0, |report| report.forming_since_ms),
             build: self.machine.build.clone(),
             not_taken_up: if self.run.is_none() { self.not_taken_up.clone().unwrap_or_default() } else { String::new() },
+            store_fault: self.store_fault.clone().unwrap_or_default(),
         }
+    }
+
+    /// Why the service cannot store what it is handed now, or none once it
+    /// can again. Its watchers are told, since an entry of this machine is
+    /// sent once it is on the disk and waits until then.
+    pub fn store_says(&mut self, fault: Option<String>, now: Time, wall_ms: u64, out: &mut Vec<Do>) {
+        self.store_fault = fault;
+        self.tell(now, wall_ms, out);
     }
 
     /// Whether a machine heard says another build than this machine's:

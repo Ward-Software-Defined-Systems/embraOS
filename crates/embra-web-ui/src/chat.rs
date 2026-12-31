@@ -846,7 +846,7 @@ fn services_health(s: &StatusData) -> &'static str {
     }
     // `off` is a service the operator switched off on purpose (the provider
     // gateway); it counts against nothing.
-    let down = s.services.iter().filter(|svc| svc.state == "down").count();
+    let down = s.services.iter().filter(|svc| matches!(svc.state.as_str(), "down" | "fault")).count();
     match down {
         0 => "up",
         n if n < s.services.len() => "warn",
