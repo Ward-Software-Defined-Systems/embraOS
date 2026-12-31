@@ -1,0 +1,8 @@
+config BR2_PACKAGE_EMBRA_QNMD
+	bool "embra-qnmd"
+	help
+	  embraOS Quasi-Neural Mechanics co-processor: Lie-Poisson
+	  symplectic world model, 3-stratum Graph-JEPA shadow learner,
+	  and pre-flight safety evaluator on loopback TLS 1.3
+	  (127.0.0.1:50004). Supervised non-blockingly by embrad with
+	  state isolated under /embra/state/qnm/.

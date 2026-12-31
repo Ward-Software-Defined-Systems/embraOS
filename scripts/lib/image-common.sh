@@ -1356,6 +1356,10 @@ assert_rootfs_invariants() {
     # while the operator's setting says on. A dropped package symbol is silent.
     [ -x "$tgt/usr/bin/embra-swarmd" ] \
         || reject_image "/usr/bin/embra-swarmd is missing from the rootfs (BR2_PACKAGE_EMBRA_SWARMD)"
+    # The QNM co-processor: embrad supervises it non-blockingly when present.
+    # A dropped package symbol is silent.
+    [ -x "$tgt/usr/bin/embra-qnmd" ] \
+        || reject_image "/usr/bin/embra-qnmd is missing from the rootfs (BR2_PACKAGE_EMBRA_QNMD)"
     # The updater: embrad runs it in a maintenance boot, the brain for the
     # operator's commands. A dropped package symbol is silent.
     [ -x "$tgt/usr/bin/embra-update" ] || {

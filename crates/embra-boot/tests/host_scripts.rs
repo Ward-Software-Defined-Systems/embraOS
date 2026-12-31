@@ -721,3 +721,50 @@ fn a_copy_that_fails_ends_the_run_and_a_key_that_is_there_is_named() {
     assert!(ok, "{said}");
     assert!(said.contains("WARNING") && said.contains("earlier-key.pem") && said.contains("/ca remove"), "{said}");
 }
+
+/// Seeding initializes `/embra/state/qnm/checkpoints` with `0700` permissions,
+/// and `--wipe data` (without `--wipe state`) clears stale `STATE/qnm` files
+/// alongside `STATE/soul.sha256` when resetting an instance to Learning Mode.
+#[test]
+fn wiping_data_alone_clears_stale_qnm_state_and_reseeds_0700_qnm_dirs() {
+    let host = Host::new("qnm-seed");
+    host.program(
+        "mount",
+        "case \"$*\" in *offset=6291456,*) \
+            mkdir -p \"${@: -1}/qnm/checkpoints\"; \
+            printf 'deadbeef\\n' > \"${@: -1}/soul.sha256\"; \
+            printf 'stale-ckpt' > \"${@: -1}/qnm/checkpoints/active.cbor\"; \
+            printf 'stale-ring' > \"${@: -1}/qnm/replay.ring\"; \
+         ;; esac",
+    );
+    let (ok, said, _) = host.seed(&["--wipe", "data", "--yes"]);
+    assert!(ok, "{said}");
+    assert!(
+        said.contains("Removed STATE/soul.sha256") && said.contains("Removed STATE/qnm"),
+        "{said}"
+    );
+    assert_eq!(host.copied(), Vec::<String>::new(), "stale soul.sha256 and qnm files removed");
+
+    // Verify re-created qnm and qnm/checkpoints directories exist under the STATE mount with 0700
+    let mut saw_qnm = false;
+    let mut saw_ckpt = false;
+    for entry in std::fs::read_dir(host.root.join("tmp")).unwrap().flatten() {
+        let state_qnm = entry.path().join("state/qnm");
+        if state_qnm.exists() {
+            saw_qnm = true;
+            assert_eq!(
+                std::fs::metadata(&state_qnm).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            let ckpt = state_qnm.join("checkpoints");
+            if ckpt.exists() {
+                saw_ckpt = true;
+                assert_eq!(
+                    std::fs::metadata(&ckpt).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+            }
+        }
+    }
+    assert!(saw_qnm && saw_ckpt, "STATE/qnm/checkpoints initialized at 0700");
+}

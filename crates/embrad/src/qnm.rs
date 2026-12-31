@@ -367,16 +367,23 @@ fn now_ms() -> u64 {
 }
 
 fn ensure_state_dir(dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e),
+    for target in [dir.to_path_buf(), dir.join("checkpoints")] {
+        reject_symlink_if_present(&target)?;
+        use std::os::unix::fs::DirBuilderExt;
+        match std::fs::DirBuilder::new().mode(0o700).create(&target) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        if !std::fs::symlink_metadata(&target)?.is_dir() {
+            return Err(std::io::Error::other(format!(
+                "{} is not a directory",
+                target.display()
+            )));
+        }
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700))?;
     }
-    if !std::fs::symlink_metadata(dir)?.is_dir() {
-        return Err(std::io::Error::other("state_dir is not a directory"));
-    }
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    Ok(())
 }
 
 fn reject_symlink_if_present(path: &Path) -> std::io::Result<()> {
@@ -775,6 +782,38 @@ mod tests {
         );
         assert!(!ckpt.join("active.cbor").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_state_dir_initializes_0700_qnm_and_checkpoints_and_refuses_symlinks() {
+        let root = std::env::temp_dir().join(format!("embrad-qnm-init-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let qnm_dir = root.join("qnm");
+        ensure_state_dir(&qnm_dir).unwrap();
+        let qnm_mode = std::fs::symlink_metadata(&qnm_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let ckpt_mode = std::fs::symlink_metadata(qnm_dir.join("checkpoints"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(qnm_mode, 0o700);
+        assert_eq!(ckpt_mode, 0o700);
+        assert!(!root.join("soul.sha256").exists());
+
+        // Symlinked `checkpoints` directory is refused
+        std::fs::remove_dir_all(qnm_dir.join("checkpoints")).unwrap();
+        let decoy = root.join("decoy");
+        std::fs::create_dir_all(&decoy).unwrap();
+        std::os::unix::fs::symlink(&decoy, qnm_dir.join("checkpoints")).unwrap();
+        assert!(ensure_state_dir(&qnm_dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[derive(Clone)]

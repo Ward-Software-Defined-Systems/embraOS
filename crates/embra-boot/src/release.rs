@@ -747,7 +747,7 @@ mod tests {
             programs.push(name);
         }
         programs.sort();
-        assert_eq!(programs, ["embra-apid", "embra-brain", "embra-console", "embra-swarmd", "embra-trustd", "embra-update", "embra-web", "embrad", "wardsondb"], "the programs the image carries");
+        assert_eq!(programs, ["embra-apid", "embra-brain", "embra-console", "embra-qnmd", "embra-swarmd", "embra-trustd", "embra-update", "embra-web", "embrad", "wardsondb"], "the programs the image carries");
         assert_eq!(crate::swarm::PROGRAM, format!("/usr/bin/{}", crate::swarm::SERVICE_NAME), "the contract names the file the recipe installs");
         assert!(programs.iter().any(|program| program == crate::swarm::SERVICE_NAME));
 
@@ -791,7 +791,7 @@ mod tests {
             assert!(others.is_empty() || others == ["embra-init"], "CI checks a program the image does not carry: {others:?}");
         }
         let checks = read("scripts/lib/image-common.sh");
-        for program in ["embra-update", crate::swarm::SERVICE_NAME] {
+        for program in ["embra-update", crate::swarm::SERVICE_NAME, "embra-qnmd"] {
             assert!(checks.contains(&format!("\n    [ -x \"$tgt/usr/bin/{program}\" ] ")), "the image check refuses a root filesystem without {program}");
         }
     }

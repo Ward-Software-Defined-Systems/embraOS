@@ -9,8 +9,9 @@ use embra_common::tls;
 /// Default persistent directory exclusively owned by `embra-qnmd` (`GEMINI.md` Rule #3).
 pub const DEFAULT_STATE_DIR: &str = "/embra/state/qnm";
 
-/// Default maximum closed transitions retained in `replay.ring` and memory.
-pub const DEFAULT_REPLAY_CAPACITY: usize = 512;
+/// Default maximum closed transitions retained in `replay.ring` and memory
+/// (additionally bounded on disk by `storage::MAX_REPLAY_RING_BYTES` = 16 MiB).
+pub const DEFAULT_REPLAY_CAPACITY: usize = 64;
 
 /// Parsed configuration for an `embra-qnmd` daemon instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,7 +143,7 @@ mod tests {
         assert_eq!(cfg.tokens_dir, PathBuf::from("/run/embra/trust"));
         assert_eq!(cfg.state_dir, PathBuf::from("/embra/state/qnm"));
         assert_eq!(cfg.wardsondb_url, "https://wardsondb.localhost:8090");
-        assert_eq!(cfg.replay_capacity, 512);
+        assert_eq!(cfg.replay_capacity, 64);
     }
 
     #[test]

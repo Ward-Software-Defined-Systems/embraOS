@@ -27,6 +27,14 @@ const REPLAY_MAGIC: [u8; 4] = *b"QNR1";
 /// Maximum single serialized transition frame size (`4 MiB` guard against corrupt length headers).
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
+/// Hard byte ceiling (`16 MiB`) on `/embra/state/qnm/replay.ring` so QNM persistence (including
+/// temporary atomic compaction files and model checkpoints) remains comfortably bounded inside the
+/// `256 MiB` `STATE` partition (`layout.sh`).
+pub const MAX_REPLAY_RING_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Post-compaction target byte watermark (`12 MiB`) when byte-budget eviction triggers.
+const COMPACT_TARGET_RING_BYTES: usize = (MAX_REPLAY_RING_BYTES as usize * 3) / 4;
+
 /// Outcome of loading `/embra/state/qnm/checkpoints/` at daemon startup or rollback.
 pub enum CheckpointLoadOutcome<B: Backend> {
     LoadedActive {
@@ -52,6 +60,7 @@ pub struct QnmStore {
     replay_capacity: usize,
     next_seq: u64,
     records_on_disk: usize,
+    bytes_on_disk: u64,
     append_file: File,
 }
 
@@ -71,8 +80,9 @@ impl QnmStore {
         reject_symlink_if_present(&replay_path)?;
 
         let cap = replay_capacity.max(4);
-        let (recovered, max_seq, raw_count, had_corrupt_tail) =
+        let (mut recovered, max_seq, raw_count, had_corrupt_tail) =
             recover_replay_ring(&replay_path, cap, expected_n_anchors)?;
+        let initial_bytes = std::fs::metadata(&replay_path).map_or(0, |m| m.len());
 
         let mut store = Self {
             state_dir: state_dir.to_path_buf(),
@@ -81,11 +91,12 @@ impl QnmStore {
             replay_capacity: cap,
             next_seq: max_seq + 1,
             records_on_disk: raw_count,
+            bytes_on_disk: initial_bytes,
             append_file: open_append_secure(&replay_path)?,
         };
 
-        if had_corrupt_tail || raw_count > cap * 2 {
-            store.compact_replay_ring(&recovered)?;
+        if had_corrupt_tail || raw_count > cap * 2 || initial_bytes > MAX_REPLAY_RING_BYTES {
+            store.compact_replay_ring(&mut recovered)?;
         }
 
         Ok((store, recovered))
@@ -104,7 +115,8 @@ impl QnmStore {
     }
 
     /// Appends one closed [`TransitionSample`] to `replay.ring` and updates `in_memory_ring`,
-    /// compacting the on-disk file atomically whenever historical tombstones exceed `2 * capacity`.
+    /// compacting the on-disk file atomically whenever historical tombstones exceed `2 * capacity`
+    /// or total disk usage would exceed [`MAX_REPLAY_RING_BYTES`].
     pub fn append_transition(
         &mut self,
         in_memory_ring: &mut VecDeque<TransitionSample>,
@@ -114,6 +126,20 @@ impl QnmStore {
         self.next_seq += 1;
 
         let frame = encode_replay_frame(seq, &sample.to_dto())?;
+        let frame_bytes = frame.len() as u64;
+
+        if in_memory_ring.len() >= self.replay_capacity {
+            in_memory_ring.pop_front();
+        }
+        in_memory_ring.push_back(sample);
+
+        if self.records_on_disk + 1 > self.replay_capacity * 2
+            || self.bytes_on_disk.saturating_add(frame_bytes) > MAX_REPLAY_RING_BYTES
+        {
+            self.compact_replay_ring(in_memory_ring)?;
+            return Ok(in_memory_ring.len() as u64);
+        }
+
         self.append_file
             .write_all(&frame)
             .context("failed to append frame to replay.ring")?;
@@ -121,15 +147,7 @@ impl QnmStore {
             .flush()
             .context("failed to flush replay.ring")?;
         self.records_on_disk += 1;
-
-        if in_memory_ring.len() >= self.replay_capacity {
-            in_memory_ring.pop_front();
-        }
-        in_memory_ring.push_back(sample);
-
-        if self.records_on_disk > self.replay_capacity * 2 {
-            self.compact_replay_ring(in_memory_ring)?;
-        }
+        self.bytes_on_disk = self.bytes_on_disk.saturating_add(frame_bytes);
 
         Ok(in_memory_ring.len() as u64)
     }
@@ -248,20 +266,53 @@ impl QnmStore {
         }
     }
 
-    fn compact_replay_ring(&mut self, ring: &VecDeque<TransitionSample>) -> Result<()> {
-        let mut buf = Vec::new();
-        let base_seq = self
-            .next_seq
-            .saturating_sub(ring.len() as u64)
-            .max(1);
-        for (offset, sample) in ring.iter().enumerate() {
-            let frame = encode_replay_frame(base_seq + offset as u64, &sample.to_dto())?;
-            buf.extend_from_slice(&frame);
+    fn compact_replay_ring(&mut self, ring: &mut VecDeque<TransitionSample>) -> Result<()> {
+        // Encode newest-first so we retain the freshest transitions fitting under
+        // `COMPACT_TARGET_RING_BYTES` (always keeping at least 4 samples for mini-batching).
+        let mut newest_first_dtos: Vec<Vec<u8>> = Vec::with_capacity(ring.len());
+        let mut approx_bytes = 0usize;
+        for sample in ring.iter().rev() {
+            let mut payload = Vec::new();
+            ciborium::into_writer(&sample.to_dto(), &mut payload)
+                .map_err(|e| anyhow::anyhow!("failed to encode replay transition CBOR: {e}"))?;
+            let frame_len = 20 + payload.len();
+            if newest_first_dtos.len() >= 4 && approx_bytes + frame_len > COMPACT_TARGET_RING_BYTES
+            {
+                break;
+            }
+            approx_bytes += frame_len;
+            newest_first_dtos.push(payload);
         }
+
+        let keep_count = newest_first_dtos.len();
+        while ring.len() > keep_count {
+            ring.pop_front();
+        }
+        newest_first_dtos.reverse();
+
+        let base_seq = self.next_seq.saturating_sub(keep_count as u64).max(1);
+        let mut buf = Vec::with_capacity(approx_bytes);
+        for (offset, payload) in newest_first_dtos.into_iter().enumerate() {
+            let seq = base_seq + offset as u64;
+            let seq_bytes = seq.to_le_bytes();
+            let len_bytes = (payload.len() as u32).to_le_bytes();
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(&seq_bytes);
+            hasher.update(&payload);
+            let crc_bytes = hasher.finalize().to_le_bytes();
+
+            buf.extend_from_slice(&REPLAY_MAGIC);
+            buf.extend_from_slice(&seq_bytes);
+            buf.extend_from_slice(&len_bytes);
+            buf.extend_from_slice(&crc_bytes);
+            buf.extend_from_slice(&payload);
+        }
+
         write_atomic_secure(&self.replay_path, &buf)?;
         sync_dir(&self.state_dir)?;
         self.append_file = open_append_secure(&self.replay_path)?;
         self.records_on_disk = ring.len();
+        self.bytes_on_disk = buf.len() as u64;
         Ok(())
     }
 }
