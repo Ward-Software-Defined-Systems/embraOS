@@ -291,6 +291,10 @@ impl StorageBackend for FjallBackend {
         self.poisoned.load(Ordering::Relaxed)
     }
 
+    fn sequence(&self) -> u64 {
+        self.db.inner().instant()
+    }
+
     fn flush(&self) -> BackendResult<()> {
         self.db
             .persist(PersistMode::Buffer)

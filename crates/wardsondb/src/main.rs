@@ -148,11 +148,13 @@ async fn main() {
                 .set_max_memory_bytes(resolve_bitmap_memory_limit(config.bitmap_memory_mb));
 
             // Try loading from disk first — but a snapshot is only served if
-            // it agrees with storage on the document count. It is at most
-            // one persist-interval stale, and serving a stale one silently
-            // drops every doc written after the last persist from bitmap
-            // results (S2-2). On any disagreement, rebuild from storage.
-            let loaded = storage.scan_accelerator.load_from_disk(data_dir, "_all");
+            // nothing was written after it, and if it was made for these
+            // fields: a stale one answers without what came later. On any
+            // disagreement, rebuild from storage.
+            let loaded =
+                storage
+                    .scan_accelerator
+                    .load_from_disk(data_dir, "_all", storage.opened_at);
             let consistent = loaded && {
                 // Per-collection reconcile (F1 upgraded S2-2's total-count
                 // check): every collection's membership must match storage's
@@ -173,6 +175,7 @@ async fn main() {
             };
             if consistent {
                 storage.scan_accelerator.set_ready(true);
+                storage.scan_accelerator.hold_to_budget();
             } else {
                 // Sets ready itself once the rebuild (+ delta drain) is done.
                 rebuild_all_accelerators(&storage);
@@ -182,6 +185,7 @@ async fn main() {
         // With no explicit fields, the profiler samples inserts and logs a
         // --bitmap-fields recommendation; nothing activates without the flag.
     } else {
+        storage.scan_accelerator.turn_off();
         info!("Scan accelerator disabled (--no-bitmap)");
     }
 
@@ -206,34 +210,43 @@ async fn main() {
 
     // Spawn bitmap persistence + compaction task (every 60 seconds).
     //
-    // The persist call and `recompute_cached_memory` both do unbounded
-    // in-memory work plus blocking `fs::write`, so they run inside
-    // `spawn_blocking` to keep them off the async worker pool. The outer
-    // interval driver stays on the runtime so the 60s cadence is accurate.
+    // A snapshot is of a database at rest: it is written once the sequence
+    // is what it was a tick before, so every hook of a commit has run, and
+    // under a load that never rests no pass writes one that no start would
+    // take. The tick after a long pass comes a full minute later.
+    //
+    // The persist call and `hold_to_budget` both do unbounded in-memory
+    // work, the first with blocking `fs::write`, so they run inside
+    // `spawn_blocking` to keep them off the async worker pool.
     if !config.no_bitmap {
         let persist_state = state.clone();
         let data_dir_owned = config.data_dir.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(tokio::time::Duration::from_secs(60));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             tick.tick().await; // Skip first immediate tick
+            let mut a_tick_ago = None;
             loop {
                 tick.tick().await;
                 if !persist_state.storage.scan_accelerator.is_ready() {
                     continue;
                 }
 
+                let sequence = persist_state.storage.sequence();
+                let at_rest = a_tick_ago.replace(sequence) == Some(sequence);
                 let persist_task_state = persist_state.clone();
                 let dir = std::path::PathBuf::from(&data_dir_owned);
                 let persist_result = tokio::task::spawn_blocking(move || {
-                    let result = persist_task_state
-                        .storage
+                    let storage = &persist_task_state.storage;
+                    if storage.scan_accelerator.hold_to_budget()
+                        || !at_rest
+                        || storage.check_can_add().is_err()
+                    {
+                        return Ok(());
+                    }
+                    storage
                         .scan_accelerator
-                        .persist_to_disk(&dir, "_all");
-                    persist_task_state
-                        .storage
-                        .scan_accelerator
-                        .recompute_cached_memory();
-                    result
+                        .persist_to_disk(&dir, "_all", sequence)
                 })
                 .await;
 
@@ -474,16 +487,15 @@ fn rebuild_all_accelerators(storage: &Storage) {
     let mut total_docs: usize = 0;
 
     for col in &collections {
+        if storage.scan_accelerator.is_over_budget() {
+            break; // it holds nothing any more, and says so itself
+        }
         let docs_partition = match storage.get_docs_partition(&col.name) {
             Ok(p) => p,
-            Err(e) => {
-                warn!(collection = col.name, error = %e, "Skipping collection for rebuild");
-                continue;
-            }
+            Err(e) => return give_up_the_rebuild(storage, &col.name, &e.to_string()),
         };
         use engine::backend::StorageBackend;
         let mut batch: Vec<(String, serde_json::Value)> = Vec::with_capacity(BATCH_SIZE);
-        let mut over_budget = false;
 
         let scan = storage.engine.scan_full(&docs_partition, &mut |_, value| {
             if let Ok(doc) = serde_json::from_slice::<serde_json::Value>(value)
@@ -496,21 +508,13 @@ fn rebuild_all_accelerators(storage: &Storage) {
                 storage.scan_accelerator.rebuild_batch(&col.name, &batch);
                 batch.clear();
                 if storage.scan_accelerator.is_over_budget() {
-                    over_budget = true;
                     return std::ops::ControlFlow::Break(());
                 }
             }
             std::ops::ControlFlow::Continue(())
         });
         if let Err(e) = scan {
-            warn!(collection = col.name, error = ?e, "Skipping collection for rebuild");
-            continue;
-        }
-        if over_budget {
-            info!(
-                docs_indexed = total_docs,
-                "Bitmap rebuild stopped early: memory budget exceeded"
-            );
+            return give_up_the_rebuild(storage, &col.name, &e.to_string());
         }
         if !batch.is_empty() {
             total_docs += batch.len();
@@ -523,6 +527,19 @@ fn rebuild_all_accelerators(storage: &Storage) {
         elapsed_ms = start.elapsed().as_millis(),
         "Scan accelerator rebuilt (batched)"
     );
+    storage.scan_accelerator.finish_rebuild();
+}
+
+/// A collection could not be read for the rebuild. Without it the
+/// accelerator would answer as if it were empty: it is off until the next
+/// start.
+fn give_up_the_rebuild(storage: &Storage, collection: &str, why: &str) {
+    warn!(
+        collection,
+        error = why,
+        "The scan accelerator is off until the next start: this collection could not be read for its rebuild"
+    );
+    storage.scan_accelerator.turn_off();
     storage.scan_accelerator.finish_rebuild();
 }
 

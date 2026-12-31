@@ -117,8 +117,10 @@ async fn run_concurrent_workload(
         let accel = accel.clone();
         let tempdir = tempdir.clone();
         set.spawn(async move {
-            for _ in 0..persist_ticks {
-                let _ = accel.persist_to_disk(tempdir.path(), "_all");
+            for tick in 0..persist_ticks as u64 {
+                // Another sequence each time: a snapshot that is on the disk
+                // already is not written again.
+                let _ = accel.persist_to_disk(tempdir.path(), "_all", tick);
                 tokio::task::yield_now().await;
             }
         });

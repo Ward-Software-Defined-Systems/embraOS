@@ -55,10 +55,6 @@ impl Storage {
 
         self.persist()?;
 
-        if self.scan_accelerator.has_columns() {
-            self.scan_accelerator.set_ready(true);
-        }
-
         Ok(CollectionInfo {
             name: name.to_string(),
             doc_count: 0,
@@ -203,10 +199,8 @@ impl Storage {
         // Surgical: only this collection's positions and bits leave the
         // accelerator — every other collection stays accelerated (this used
         // to clear() the whole thing and delete the persisted snapshot,
-        // leaving bitmaps off until restart). The snapshot on disk is
-        // rewritten by the 60s persist task; a crash before that leaves a
-        // stale snapshot whose membership for this collection the
-        // per-collection load reconcile rejects — rebuild, not wrong data.
+        // leaving bitmaps off until restart). The snapshot on disk is of a
+        // state before this write, and no start takes it.
         self.scan_accelerator.on_drop_collection(name);
 
         self.persist()?;

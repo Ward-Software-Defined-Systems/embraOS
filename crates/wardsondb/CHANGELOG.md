@@ -34,6 +34,21 @@ Behavior changes an existing client could observe, most significant first.
   `0`: no floor). Reads, deletes, drops and TTL cleanup go on. With no room
   left, the fjall engine could answer a document of 8 KiB or more with `201`
   that was gone after a restart.
+- **The bitmap accelerator answers whole or not at all.** It left documents
+  out of counts, groups and pages, and no answer said so: those inserted
+  after its memory budget was reached, those with a value past
+  `--bitmap-max-cardinality`, and, after a restart, every value of a field
+  that was new in `--bitmap-fields` and every update since the last
+  snapshot. Now a field past the cap is answered without its column
+  (`disabled` in `/_stats`) until the bitmaps are rebuilt; over the budget
+  the accelerator lets go of its memory and is off until the next start; and
+  a snapshot is taken at a start only where nothing was written after it and
+  it was made for the same fields under the same cap. It is written once
+  nothing was written for a minute, and a database that is written to all the
+  time rebuilds at each start. **An instance over its budget has no
+  accelerator any more**: at the automatic 4 GiB that is one of about 37
+  million documents with generated ids, which needs a larger
+  `--bitmap-memory-mb`.
 - **A connection whose caller showed no key is closed after 30 seconds**,
   counted from its start and from each answer; one that sent nothing was
   kept for as long as its caller liked. A connection on which a request was
@@ -252,6 +267,17 @@ Behavior changes an existing client could observe, most significant first.
   collection no other database took the change. `_id` and the timestamps are
   kept as a replace keeps them, and a result over 16 MB is
   `413 DOCUMENT_TOO_LARGE`, as on every other write.
+- **`--no-bitmap` holds nothing, and neither does a server without
+  `--bitmap-fields`.** Every insert took a place in the accelerator's
+  position map all the same (about 116 bytes a document with a generated id,
+  16 of them for good), and with `--no-bitmap` the values of the first 10,000
+  inserts were sampled for a suggestion as well.
+- **Two collections that hold a document of the same id are two documents for
+  the bitmap accelerator.** It knew a document by its id alone: an update or a
+  delete in one collection changed the other's bits.
+- **A query that runs while the bitmap accelerator is rebuilt is planned
+  again**, where it could be answered from what the rebuild had got to; and a
+  collection made in that time does not switch the accelerator on early.
 - **A first start that was cut short no longer leaves a data directory that
   is refused.** The `.engine` marker is on the disk whole or not at all, and
   one that an earlier version left empty is written again.

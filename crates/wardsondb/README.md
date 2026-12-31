@@ -374,14 +374,15 @@ The bitmap scan accelerator eliminates full-collection scans for queries on low-
 - New inserts/updates automatically maintain the bitmaps after commit
 - The query planner uses bitmaps when all filter fields are bitmap-covered and the query is count-only or aggregation
 - Bitmap AND/OR/NOT operations run entirely in memory with zero document reads
-- Bitmaps are rebuilt from storage on restart — the storage engine (RocksDB or fjall) is always the source of truth
-- Dropping and recreating a collection re-arms the accelerator automatically — no restart needed
-- A **memory budget** (default: auto-sized to min(4GB, 10% system RAM)) prevents OOM — when exceeded, new inserts skip bitmap tracking and queries fall back to full scan for uncovered documents
+- A restart rebuilds the bitmaps from storage, which is always the source of truth. A snapshot of them (`<data-dir>/bitmap`), written once nothing was written for a minute, saves that where it is of the last write there is and was made for the same `--bitmap-fields` and `--bitmap-max-cardinality`
+- Dropping a collection takes its documents alone out of the bitmaps, and one made again under its name is accelerated at once
+- A **memory budget** (default: auto-sized to min(4GB, 10% system RAM)) prevents OOM — when exceeded, the accelerator lets go of its memory and is off until the next start, and queries use an index or a full scan
+- A field with more distinct values than `--bitmap-max-cardinality` is answered without its bitmaps, never from part of them
 - **Automatic compaction**: when TTL deletes create >25% holes in the position map, a background rebuild reclaims memory
 
 ### Memory Usage & Governance
 
-At 3.45M documents with 5 bitmap fields: **~6.4 MB total** (position map + bitmaps). Memory scales linearly with document count and number of distinct values per field.
+At 3.45M documents with 5 bitmap fields the bitmaps take **~6.4 MB**, and the position map about 116 bytes a document (generated ids; about 400 MB here). Memory scales linearly with document count and number of distinct values per field.
 
 The bitmap accelerator enforces a configurable memory ceiling to prevent unbounded growth at scale:
 
@@ -389,13 +390,13 @@ The bitmap accelerator enforces a configurable memory ceiling to prevent unbound
 |------|---------|-------------|
 | `--bitmap-memory-mb` | `0` (auto) | Memory budget in MiB. `0` = auto: min(4096, 10% of system RAM) |
 
-When the budget is exceeded, the accelerator stops tracking new documents in bitmap columns but continues to serve queries for already-indexed documents. Queries on untracked documents fall back to the normal index or full scan path. The `/_system` endpoint reports `scan_accelerator.over_budget` and `scan_accelerator.memory_bytes` for monitoring.
+When the budget is exceeded, the accelerator is off until the next start and queries take the normal index or full scan path: an answer from the documents there was room for would leave the others out. The automatic budget is a tenth of the machine's memory and 4 GiB at most, which about 37 million documents with generated ids reach; `--bitmap-memory-mb` gives a larger one. It is looked at after each batch of a rebuild and once a minute. `GET /_stats` reports `scan_accelerator.over_budget` and `scan_accelerator.memory_bytes` for monitoring.
 
 ### Changing Bitmap Fields
 
-To add, remove, or change bitmap fields, update the `--bitmap-fields` flag and restart WardSONDB. All bitmaps are rebuilt from storage on startup — there is no incremental migration. Rebuild time scales with document count (expect ~30-60 seconds per million documents depending on hardware).
+To add, remove, or change bitmap fields, update the `--bitmap-fields` flag and restart WardSONDB. All bitmaps are then rebuilt from storage — there is no incremental migration. Rebuild time scales with document count (expect ~30-60 seconds per million documents depending on hardware).
 
-**There is no warning when bitmap fields change between restarts.** Verify bitmaps loaded correctly by checking `GET /_stats` — the `scan_accelerator.bitmap_columns` array should list all expected fields with their cardinality and memory usage.
+Verify the result with `GET /_stats` — the `scan_accelerator.bitmap_columns` array lists every field with its cardinality, its memory usage and whether it is `disabled` (more distinct values than the cap).
 
 ### Limitations
 

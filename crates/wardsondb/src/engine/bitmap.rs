@@ -2,12 +2,12 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use parking_lot::RwLock;
+use parking_lot::{RwLock, RwLockReadGuard};
 use roaring::RoaringBitmap;
 use serde_json::Value;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::query::filter::{FilterNode, FilterOp, resolve_json_path};
 
@@ -15,7 +15,9 @@ use crate::query::filter::{FilterNode, FilterOp, resolve_json_path};
 /// `load_from_disk` refuses other formats, which routes startup through a
 /// storage rebuild instead of serving keys the query side can't match.
 /// v3: per-collection membership bitmaps (F1 — collection-scoped answers).
-const BITMAP_SNAPSHOT_FORMAT: u64 = 3;
+/// v4: one `snapshot.json` that says which write was the last it holds and
+/// what it was made under (the fields, the cap); a disabled column.
+const BITMAP_SNAPSHOT_FORMAT: u64 = 4;
 
 /// Collision-free, type-tagged string key for a value. One prefix byte
 /// keeps every JSON type in a disjoint key space — under the old untagged
@@ -52,7 +54,10 @@ pub fn string_key_to_value(key: &str) -> Value {
 
 /// Bidirectional mapping between document IDs and row positions (u32).
 pub struct RowPositionMap {
-    id_to_pos: RwLock<HashMap<Arc<str>, u32>>,
+    /// Collection -> document id -> position. An id names a document within
+    /// its collection: two collections may each hold one of the same id, and
+    /// a change of the one is none of the other.
+    id_to_pos: RwLock<HashMap<String, HashMap<Arc<str>, u32>>>,
     pos_to_id: RwLock<Vec<Option<Arc<str>>>>,
     /// Which positions belong to which collection. The position space and
     /// the value bitmaps are GLOBAL across collections, so every bitmap
@@ -65,6 +70,17 @@ pub struct RowPositionMap {
     by_collection: RwLock<HashMap<String, RoaringBitmap>>,
     next_pos: AtomicU32,
     hole_count: AtomicU32,
+    /// What the entries of `id_to_pos` take (`entry_bytes`), kept with them:
+    /// the budget is asked for in the middle of a rebuild, where counting
+    /// every id again each time would cost as much as the rebuild.
+    id_bytes: AtomicUsize,
+}
+
+/// What one id takes in `id_to_pos`: hash, bucket pointer, the key's Arc
+/// pointer and the u32 value (about 48 bytes), the Arc's header (16) and the
+/// id itself.
+fn entry_bytes(doc_id: &str) -> usize {
+    48 + 16 + doc_id.len()
 }
 
 impl Default for RowPositionMap {
@@ -81,6 +97,7 @@ impl RowPositionMap {
             by_collection: RwLock::new(HashMap::new()),
             next_pos: AtomicU32::new(0),
             hole_count: AtomicU32::new(0),
+            id_bytes: AtomicUsize::new(0),
         }
     }
 
@@ -88,10 +105,16 @@ impl RowPositionMap {
     /// last (sequential guards, never nested): a scan between the steps
     /// sees a position outside every collection, which simply doesn't
     /// match — the benign direction.
-    pub fn assign(&self, doc_id: &str, collection: &str) -> Option<u32> {
+    pub fn assign(&self, doc_id: &str, collection: &str) -> u32 {
         let pos = self.next_pos.fetch_add(1, Ordering::Relaxed);
         let shared: Arc<str> = Arc::from(doc_id);
-        self.id_to_pos.write().insert(Arc::clone(&shared), pos);
+        self.id_to_pos
+            .write()
+            .entry(collection.to_string())
+            .or_default()
+            .insert(Arc::clone(&shared), pos);
+        self.id_bytes
+            .fetch_add(entry_bytes(doc_id), Ordering::Relaxed);
         {
             let mut vec = self.pos_to_id.write();
             if pos as usize >= vec.len() {
@@ -104,12 +127,12 @@ impl RowPositionMap {
             .entry(collection.to_string())
             .or_default()
             .insert(pos);
-        Some(pos)
+        pos
     }
 
-    /// Lookup row position by document ID.
-    pub fn get_position(&self, doc_id: &str) -> Option<u32> {
-        self.id_to_pos.read().get(doc_id).copied()
+    /// The row position of a collection's document.
+    pub fn get_position(&self, doc_id: &str, collection: &str) -> Option<u32> {
+        self.id_to_pos.read().get(collection)?.get(doc_id).copied()
     }
 
     /// Lookup document ID by row position. Query paths batch through
@@ -122,8 +145,14 @@ impl RowPositionMap {
 
     /// Remove a document from id_to_pos (position stays allocated; bitmap handles the hole).
     pub fn remove(&self, doc_id: &str, collection: &str) {
-        let pos = self.id_to_pos.write().remove(doc_id);
+        let pos = self
+            .id_to_pos
+            .write()
+            .get_mut(collection)
+            .and_then(|ids| ids.remove(doc_id));
         if let Some(pos) = pos {
+            self.id_bytes
+                .fetch_sub(entry_bytes(doc_id), Ordering::Relaxed);
             {
                 let mut vec = self.pos_to_id.write();
                 if let Some(slot) = vec.get_mut(pos as usize) {
@@ -166,6 +195,13 @@ impl RowPositionMap {
             Some(m) => m,
             None => return RoaringBitmap::new(),
         };
+        let ids = self.id_to_pos.write().remove(collection);
+        let bytes: usize = ids
+            .iter()
+            .flat_map(HashMap::keys)
+            .map(|id| entry_bytes(id))
+            .sum();
+        self.id_bytes.fetch_sub(bytes, Ordering::Relaxed);
         let mut holes = 0u32;
         let mut iter = removed.iter();
         loop {
@@ -173,15 +209,11 @@ impl RowPositionMap {
             if chunk.is_empty() {
                 break;
             }
-            // id_to_pos then pos_to_id — the same acquisition order as
-            // assign/remove/persist (one global order, no ABBA).
-            let mut ids = self.id_to_pos.write();
             let mut vec = self.pos_to_id.write();
             for &pos in &chunk {
                 if let Some(slot) = vec.get_mut(pos as usize)
-                    && let Some(id) = slot.take()
+                    && slot.take().is_some()
                 {
-                    ids.remove(&*id);
                     holes += 1;
                 }
             }
@@ -192,20 +224,23 @@ impl RowPositionMap {
 
     /// Number of active mappings.
     pub fn len(&self) -> u32 {
-        self.id_to_pos.read().len() as u32
+        let ids = self.id_to_pos.read();
+        ids.values().map(|ids| ids.len() as u32).sum()
     }
 
     #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
-        self.id_to_pos.read().is_empty()
+        self.len() == 0
     }
 
+    /// Forget every position, and give back the memory they took.
     pub fn clear(&self) {
-        self.id_to_pos.write().clear();
-        self.pos_to_id.write().clear();
-        self.by_collection.write().clear();
+        *self.id_to_pos.write() = HashMap::new();
+        *self.pos_to_id.write() = Vec::new();
+        *self.by_collection.write() = HashMap::new();
         self.next_pos.store(0, Ordering::Relaxed);
         self.hole_count.store(0, Ordering::Relaxed);
+        self.id_bytes.store(0, Ordering::Relaxed);
     }
 
     /// Ratio of deleted (None) holes to total allocated positions.
@@ -241,25 +276,14 @@ impl RowPositionMap {
 
     /// Estimated memory usage in bytes, accounting for variable-length IDs.
     pub fn memory_bytes(&self) -> usize {
-        let id_map = self.id_to_pos.read();
-        let pos_vec = self.pos_to_id.read();
-        // HashMap per-entry overhead: hash + bucket pointer + key (Arc ptr 8 bytes) + u32 value ≈ 48 bytes
-        // Plus actual string bytes + Arc header (16 bytes) per unique ID
-        let mut id_bytes: usize = id_map.len() * 48;
-        for key in id_map.keys() {
-            id_bytes += key.len() + 16; // string bytes + Arc header
-        }
-        // Vec: each slot is Option<Arc<str>> = 8 bytes (pointer-sized)
-        let vec_bytes = pos_vec.len() * std::mem::size_of::<Option<Arc<str>>>();
-        drop(pos_vec);
-        drop(id_map);
+        let vec_bytes = self.pos_to_id.read().len() * std::mem::size_of::<Option<Arc<str>>>();
         let member_bytes: usize = self
             .by_collection
             .read()
             .iter()
             .map(|(name, bm)| name.len() + bm.serialized_size())
             .sum();
-        id_bytes + vec_bytes + member_bytes
+        self.id_bytes.load(Ordering::Relaxed) + vec_bytes + member_bytes
     }
 }
 
@@ -274,6 +298,11 @@ pub struct BitmapColumn {
     /// All positions that have this field (for $exists and $ne)
     pub exists_bitmap: RwLock<RoaringBitmap>,
     pub cardinality: AtomicU32,
+    /// The field had one value more than the cap. The column holds nothing
+    /// from then on and answers nothing, since an answer without that value
+    /// is a wrong one; the next rebuild starts it over. Set under the write
+    /// guard of `value_bitmaps`, and read under a guard of what is read.
+    disabled: AtomicBool,
 }
 
 impl BitmapColumn {
@@ -283,7 +312,93 @@ impl BitmapColumn {
             value_bitmaps: RwLock::new(HashMap::new()),
             exists_bitmap: RwLock::new(RoaringBitmap::new()),
             cardinality: AtomicU32::new(0),
+            disabled: AtomicBool::new(false),
         }
+    }
+
+    pub fn is_disabled(&self) -> bool {
+        self.disabled.load(Ordering::Acquire)
+    }
+
+    /// The column's bitmaps, one a value. `None` once it is disabled.
+    fn values(&self) -> Option<RwLockReadGuard<'_, HashMap<String, RoaringBitmap>>> {
+        let values = self.value_bitmaps.read();
+        (!self.is_disabled()).then_some(values)
+    }
+
+    /// The positions that have the field. `None` once it is disabled.
+    fn exists(&self) -> Option<RwLockReadGuard<'_, RoaringBitmap>> {
+        let exists = self.exists_bitmap.read();
+        (!self.is_disabled()).then_some(exists)
+    }
+
+    /// The document at `pos` goes from the value `old` to the value `new`,
+    /// where `None` is a document without the field: an insert has no `old`,
+    /// a delete no `new`. A value past the cap disables the column.
+    fn change(&self, pos: u32, old: Option<&str>, new: Option<String>, max_cardinality: u32) {
+        let mut bitmaps = self.value_bitmaps.write();
+        if self.is_disabled() {
+            return;
+        }
+        if let Some(old) = old
+            && let Some(bitmap) = bitmaps.get_mut(old)
+        {
+            bitmap.remove(pos);
+            if bitmap.is_empty() {
+                bitmaps.remove(old);
+            }
+        }
+        let (had, has) = (old.is_some(), new.is_some());
+        if let Some(new) = new {
+            if bitmaps.len() >= max_cardinality as usize && !bitmaps.contains_key(&new) {
+                self.disabled.store(true, Ordering::Release);
+                self.cardinality.store(max_cardinality, Ordering::Relaxed);
+                *bitmaps = HashMap::new();
+                drop(bitmaps);
+                *self.exists_bitmap.write() = RoaringBitmap::new();
+                warn!(
+                    field = %self.field_path,
+                    max_cardinality,
+                    "Bitmap column disabled: the field has more distinct values than \
+                     --bitmap-max-cardinality. Its queries are served without it"
+                );
+                return;
+            }
+            bitmaps.entry(new).or_default().insert(pos);
+        }
+        self.cardinality
+            .store(bitmaps.len() as u32, Ordering::Relaxed);
+        drop(bitmaps); // before the guard of the exists bitmap
+        if has && !had {
+            self.exists_bitmap.write().insert(pos);
+        } else if had && !has {
+            self.exists_bitmap.write().remove(pos);
+        }
+    }
+
+    /// Take the positions of a dropped collection out.
+    fn subtract(&self, removed: &RoaringBitmap) {
+        let mut bitmaps = self.value_bitmaps.write();
+        if self.is_disabled() {
+            return;
+        }
+        bitmaps.retain(|_, bitmap| {
+            *bitmap -= removed;
+            !bitmap.is_empty()
+        });
+        self.cardinality
+            .store(bitmaps.len() as u32, Ordering::Relaxed);
+        drop(bitmaps);
+        *self.exists_bitmap.write() -= removed;
+    }
+
+    /// Hold nothing, and start over.
+    fn clear(&self) {
+        let mut bitmaps = self.value_bitmaps.write();
+        *bitmaps = HashMap::new();
+        *self.exists_bitmap.write() = RoaringBitmap::new();
+        self.cardinality.store(0, Ordering::Relaxed);
+        self.disabled.store(false, Ordering::Release);
     }
 
     /// Estimated memory usage in bytes.
@@ -303,9 +418,17 @@ impl BitmapColumn {
 /// is already cloned out from under the locks.
 struct ColumnSnapshot {
     field_path: String,
-    cardinality: u32,
+    disabled: bool,
     value_bitmaps: HashMap<String, RoaringBitmap>,
     exists_bitmap: RoaringBitmap,
+}
+
+/// A snapshot as it was read from the disk, whole.
+struct Snapshot {
+    next_pos: u32,
+    pos_to_id: Vec<Option<Arc<str>>>,
+    by_collection: HashMap<String, RoaringBitmap>,
+    columns: Vec<ColumnSnapshot>,
 }
 
 // ── ScanAccelerator ─────────────────────────────────────────────────────────
@@ -375,14 +498,24 @@ pub struct ScanAccelerator {
     max_cardinality: AtomicU32,
     /// false during rebuild; queries fall back to full scan.
     ready: AtomicBool,
+    /// Grows each time the positions are emptied (a rebuild, the budget). A
+    /// query that finds another number after its answer than before it was
+    /// answered from positions that are gone, and is asked again.
+    generation: AtomicU64,
     /// Cardinality profiler for auto-detection.
     profiler: CardinalityProfiler,
-    /// true when memory budget is exceeded; skips bitmap column tracking.
+    /// The memory budget was exceeded (`hold_to_budget`): nothing is held and
+    /// nothing answered until the next start.
     over_budget: AtomicBool,
-    /// Cached total memory usage, refreshed by the background persist task.
-    /// Read on the `on_insert` hot path to avoid the 4-lock `total_memory_bytes()` chain.
-    cached_memory_bytes: AtomicU64,
+    /// Nothing is held, answered or profiled (`turn_off`).
+    off: AtomicBool,
+    /// The sequence of the snapshot on the disk (`persist_to_disk`), and
+    /// `NO_SNAPSHOT` where there is none of this accelerator.
+    snapshot_at: AtomicU64,
 }
+
+/// No sequence of an engine: it counts writes from 0.
+const NO_SNAPSHOT: u64 = u64::MAX;
 
 impl ScanAccelerator {
     pub fn new(config: AcceleratorConfig) -> Self {
@@ -404,10 +537,24 @@ impl ScanAccelerator {
             config: RwLock::new(config),
             max_cardinality,
             ready: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
             profiler: CardinalityProfiler::new(has_fields),
             over_budget: AtomicBool::new(false),
-            cached_memory_bytes: AtomicU64::new(0),
+            off: AtomicBool::new(false),
+            snapshot_at: AtomicU64::new(NO_SNAPSHOT),
         }
+    }
+
+    /// Hold nothing from here on, answer nothing and profile nothing:
+    /// `--no-bitmap`, and a rebuild that could not read what it has to hold.
+    pub fn turn_off(&self) {
+        self.off.store(true, Ordering::Release);
+        self.set_ready(false);
+        self.empty();
+    }
+
+    fn is_off(&self) -> bool {
+        self.off.load(Ordering::Acquire)
     }
 
     /// True when the hook must queue instead of applying live. The re-check
@@ -457,12 +604,33 @@ impl ScanAccelerator {
         total
     }
 
-    /// Refresh `cached_memory_bytes`. Called from the background persist task
-    /// (inside `spawn_blocking`) so the `on_insert` hot path can read a cached
-    /// value via a single atomic load instead of acquiring four RwLock guards.
-    pub fn recompute_cached_memory(&self) {
-        let bytes = self.total_memory_bytes() as u64;
-        self.cached_memory_bytes.store(bytes, Ordering::Relaxed);
+    /// Hold the accelerator to its budget: past it, it lets go of everything
+    /// it holds and answers nothing until the next start. To go on without
+    /// the documents there is no room for would answer without them, and no
+    /// answer would say so. Returns whether it is over.
+    ///
+    /// Asked after each batch of a rebuild and by the background task once a
+    /// minute, never on the way of an insert: it takes the guards of every
+    /// column.
+    pub fn hold_to_budget(&self) -> bool {
+        if self.is_over_budget() {
+            return true;
+        }
+        let budget = self.config.read().max_memory_bytes;
+        let used = self.total_memory_bytes() as u64;
+        if budget == 0 || used <= budget {
+            return false;
+        }
+        self.over_budget.store(true, Ordering::Release);
+        self.set_ready(false);
+        self.empty();
+        warn!(
+            used_mb = used / (1024 * 1024),
+            budget_mb = budget / (1024 * 1024),
+            "Bitmap memory budget exceeded: the scan accelerator is off until the next start \
+             (--bitmap-memory-mb)"
+        );
+        true
     }
 
     pub fn is_ready(&self) -> bool {
@@ -474,7 +642,12 @@ impl ScanAccelerator {
     }
 
     pub fn is_over_budget(&self) -> bool {
-        self.over_budget.load(Ordering::Relaxed)
+        self.over_budget.load(Ordering::Acquire)
+    }
+
+    /// See the field.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     /// Configure bitmap fields and create columns.
@@ -510,99 +683,56 @@ impl ScanAccelerator {
         self.insert_live(collection, doc_id, doc);
     }
 
+    /// A document takes a position only where there is a column for it to be
+    /// in: without one it would be held for nothing.
     fn insert_live(&self, collection: &str, doc_id: &str, doc: &Value) {
-        let pos = match self.positions.assign(doc_id, collection) {
-            Some(p) => p,
-            None => return,
-        };
-
-        // Feed the profiler during sampling phase
-        if !self.profiler.is_done() {
-            self.profiler.observe(doc);
-            // Check if profiling just completed (we hit sample_target)
-            if self.profiler.is_done() && self.columns.read().is_empty() {
-                let max_card = self.max_cardinality.load(Ordering::Relaxed);
-                let detected = self.profiler.analyze(max_card);
-                if !detected.is_empty() {
-                    let field_info: Vec<String> = detected
-                        .iter()
-                        .map(|(f, c)| format!("{f} ({c} values)"))
-                        .collect();
-                    let flag_value: Vec<String> = detected.iter().map(|(f, _)| f.clone()).collect();
-                    // Recommendation ONLY — never create columns here. Docs
-                    // inserted before detection were only profiled, so columns
-                    // born now would be missing them forever (no safe live
-                    // rebuild exists yet), and create_collection's re-arm
-                    // (set_ready on has_columns) would start serving those
-                    // incomplete bitmaps: silent false negatives. Activation
-                    // requires --bitmap-fields at startup, which rebuilds from
-                    // storage before serving.
-                    info!(
-                        fields = %field_info.join(", "),
-                        flag = %format!("--bitmap-fields {}", flag_value.join(",")),
-                        "Scan accelerator: low-cardinality fields detected — \
-                         inactive; restart with the suggested flag to enable"
-                    );
-                }
-                self.profiler.finish();
-            }
-        }
-
-        // Check memory budget every 1000 inserts.
-        // Reads `cached_memory_bytes` (a single atomic) instead of calling
-        // `total_memory_bytes()` — the latter takes four RwLock reader guards
-        // (config + columns + positions.id_to_pos + positions.pos_to_id) and
-        // contributed to a write-halt deadlock against `persist_to_disk`.
-        // The cache is refreshed by the background persist task every 60 s.
-        if pos % 1000 == 0 {
-            let budget = self.config.read().max_memory_bytes;
-            if budget > 0 {
-                let used = self.cached_memory_bytes.load(Ordering::Relaxed) as usize;
-                let was_over = self.over_budget.load(Ordering::Relaxed);
-                let is_over = used as u64 > budget;
-                if is_over != was_over {
-                    self.over_budget.store(is_over, Ordering::Relaxed);
-                    if is_over {
-                        tracing::warn!(
-                            used_mb = used / (1024 * 1024),
-                            budget_mb = budget / (1024 * 1024),
-                            "Bitmap memory budget exceeded, pausing column tracking"
-                        );
-                    }
-                }
-            }
-        }
-
-        if self.over_budget.load(Ordering::Relaxed) {
+        if self.is_off() || self.is_over_budget() {
             return;
         }
-
-        let columns = self.columns.read();
+        if !self.has_columns() {
+            self.profile(doc);
+            return;
+        }
+        let pos = self.positions.assign(doc_id, collection);
         let max_card = self.max_cardinality.load(Ordering::Relaxed);
-
-        for (field_path, column) in columns.iter() {
+        for (field_path, column) in self.columns.read().iter() {
             if let Some(value) = resolve_json_path(doc, field_path) {
-                let value_key = value_to_string_key(value);
-
-                if column.cardinality.load(Ordering::Relaxed) < max_card
-                    || column.value_bitmaps.read().contains_key(&value_key)
-                {
-                    let mut bitmaps = column.value_bitmaps.write();
-                    let is_new = !bitmaps.contains_key(&value_key);
-                    bitmaps
-                        .entry(value_key)
-                        .or_insert_with(RoaringBitmap::new)
-                        .insert(pos);
-                    if is_new {
-                        column
-                            .cardinality
-                            .store(bitmaps.len() as u32, Ordering::Relaxed);
-                    }
-                }
-
-                column.exists_bitmap.write().insert(pos);
+                column.change(pos, None, Some(value_to_string_key(value)), max_card);
             }
         }
+    }
+
+    /// Feed the profiler while it samples, and say what it found once it is
+    /// done.
+    fn profile(&self, doc: &Value) {
+        if self.profiler.is_done() {
+            return;
+        }
+        self.profiler.observe(doc);
+        if !self.profiler.is_done() {
+            return;
+        }
+        let max_card = self.max_cardinality.load(Ordering::Relaxed);
+        let detected = self.profiler.analyze(max_card);
+        if !detected.is_empty() {
+            let field_info: Vec<String> = detected
+                .iter()
+                .map(|(f, c)| format!("{f} ({c} values)"))
+                .collect();
+            let flag_value: Vec<String> = detected.iter().map(|(f, _)| f.clone()).collect();
+            // Recommendation ONLY — never create columns here. Docs inserted
+            // before detection were only profiled, so columns born now would
+            // be missing them forever: silent false negatives. Activation
+            // requires --bitmap-fields at startup, which rebuilds from
+            // storage before serving.
+            info!(
+                fields = %field_info.join(", "),
+                flag = %format!("--bitmap-fields {}", flag_value.join(",")),
+                "Scan accelerator: low-cardinality fields detected — \
+                 inactive; restart with the suggested flag to enable"
+            );
+        }
+        self.profiler.finish();
     }
 
     /// Called after a document delete transaction commits.
@@ -616,7 +746,7 @@ impl ScanAccelerator {
     }
 
     fn delete_live(&self, collection: &str, doc_id: &str, doc: &Value) {
-        let pos = match self.positions.get_position(doc_id) {
+        let pos = match self.positions.get_position(doc_id, collection) {
             Some(p) => p,
             None => return,
         };
@@ -629,36 +759,19 @@ impl ScanAccelerator {
         // benign direction.
         self.positions.remove(doc_id, collection);
 
-        let columns = self.columns.read();
-        for (field_path, column) in columns.iter() {
+        let max_card = self.max_cardinality.load(Ordering::Relaxed);
+        for (field_path, column) in self.columns.read().iter() {
+            // Only a column whose field the document had is touched: the
+            // exists bitmap holds no position of a document without it.
             if let Some(value) = resolve_json_path(doc, field_path) {
-                let value_key = value_to_string_key(value);
-                let mut bitmaps = column.value_bitmaps.write();
-                let mut remove_key = false;
-                if let Some(bitmap) = bitmaps.get_mut(&value_key) {
-                    bitmap.remove(pos);
-                    if bitmap.is_empty() {
-                        remove_key = true;
-                    }
-                }
-                if remove_key {
-                    bitmaps.remove(&value_key);
-                    column.cardinality.fetch_sub(1, Ordering::Relaxed);
-                }
-                drop(bitmaps);
-                // Inside the field-present guard (symmetric with on_insert):
-                // exists_bitmap only ever holds positions whose doc had the
-                // field, so absent fields need no write lock here.
-                column.exists_bitmap.write().remove(pos);
+                column.change(pos, Some(&value_to_string_key(value)), None, max_card);
             }
         }
     }
 
-    /// Called after a document update transaction commits.
-    /// Uses a single write lock acquisition per column. `collection` rides
-    /// along for the rebuild queue (an update whose doc the rebuild scan
-    /// never saw drains as an insert, which needs the membership home);
-    /// a live in-place update never moves a position between collections.
+    /// Called after a document update transaction commits. An update keeps
+    /// the document's position; one whose document the rebuild scan never saw
+    /// drains as an insert.
     pub fn on_update(&self, collection: &str, doc_id: &str, old_doc: &Value, new_doc: &Value) {
         if self.queue_if_rebuilding(|| {
             PendingOp::Update(
@@ -670,24 +783,21 @@ impl ScanAccelerator {
         }) {
             return;
         }
-        self.update_live(doc_id, old_doc, new_doc);
+        self.update_live(collection, doc_id, old_doc, new_doc);
     }
 
-    fn update_live(&self, doc_id: &str, old_doc: &Value, new_doc: &Value) {
-        let pos = match self.positions.get_position(doc_id) {
+    fn update_live(&self, collection: &str, doc_id: &str, old_doc: &Value, new_doc: &Value) {
+        let pos = match self.positions.get_position(doc_id, collection) {
             Some(p) => p,
             None => return,
         };
 
-        let columns = self.columns.read();
         let max_card = self.max_cardinality.load(Ordering::Relaxed);
-
-        for (field_path, column) in columns.iter() {
+        for (field_path, column) in self.columns.read().iter() {
             // Compare the resolved values first: an update that doesn't touch
             // this column costs zero allocations. Only genuine changes pay
-            // for the string keys (whose comparison stays authoritative —
-            // distinct Values can share a key, e.g. null vs "__null__", and
-            // must keep no-oping).
+            // for the string keys (whose comparison stays authoritative:
+            // equal keys must keep no-oping).
             let old_ref = resolve_json_path(old_doc, field_path);
             let new_ref = resolve_json_path(new_doc, field_path);
             if old_ref == new_ref {
@@ -695,52 +805,8 @@ impl ScanAccelerator {
             }
             let old_val = old_ref.map(value_to_string_key);
             let new_val = new_ref.map(value_to_string_key);
-
             if old_val != new_val {
-                // Single write lock for both remove and insert
-                let mut bitmaps = column.value_bitmaps.write();
-
-                // Remove from old bitmap
-                if let Some(old_key) = &old_val {
-                    let mut remove_key = false;
-                    if let Some(bitmap) = bitmaps.get_mut(old_key) {
-                        bitmap.remove(pos);
-                        if bitmap.is_empty() {
-                            remove_key = true;
-                        }
-                    }
-                    if remove_key {
-                        bitmaps.remove(old_key);
-                        column.cardinality.fetch_sub(1, Ordering::Relaxed);
-                    }
-                }
-
-                // Add to new bitmap
-                if let Some(new_key) = &new_val {
-                    let card = column.cardinality.load(Ordering::Relaxed);
-                    if card < max_card || bitmaps.contains_key(new_key) {
-                        let is_new = !bitmaps.contains_key(new_key);
-                        bitmaps
-                            .entry(new_key.clone())
-                            .or_insert_with(RoaringBitmap::new)
-                            .insert(pos);
-                        if is_new {
-                            column
-                                .cardinality
-                                .store(bitmaps.len() as u32, Ordering::Relaxed);
-                        }
-                    }
-                }
-
-                drop(bitmaps); // Release write lock before exists_bitmap lock
-
-                // Update exists bitmap
-                let mut exists = column.exists_bitmap.write();
-                if old_val.is_some() && new_val.is_none() {
-                    exists.remove(pos);
-                } else if old_val.is_none() && new_val.is_some() {
-                    exists.insert(pos);
-                }
+                column.change(pos, old_val.as_deref(), new_val, max_card);
             }
         }
     }
@@ -765,39 +831,33 @@ impl ScanAccelerator {
         if removed.is_empty() {
             return;
         }
-        let columns = self.columns.read();
-        for column in columns.values() {
-            let mut bitmaps = column.value_bitmaps.write();
-            bitmaps.retain(|_, bm| {
-                *bm -= &removed;
-                !bm.is_empty()
-            });
-            column
-                .cardinality
-                .store(bitmaps.len() as u32, Ordering::Relaxed);
-            drop(bitmaps);
-            *column.exists_bitmap.write() -= &removed;
+        for column in self.columns.read().values() {
+            column.subtract(&removed);
         }
-        // over_budget may now read stale-high; the 60s persist task's
-        // recompute corrects it. hole_count rose by the removed count, so
-        // a large drop naturally schedules the >25%-holes compaction
-        // rebuild, which reclaims the position space.
+        // hole_count rose by the removed count, so a large drop naturally
+        // schedules the >25%-holes compaction rebuild, which reclaims the
+        // position space.
     }
 
     /// Reset ALL accelerator state. Only the rebuild protocol
     /// (`begin_rebuild`) uses this — collection drops go through the
     /// surgical `on_drop_collection` and never disable acceleration.
     pub fn clear(&self) {
-        self.positions.clear();
-        let mut cols = self.columns.write();
-        for column in cols.values_mut() {
-            column.value_bitmaps.write().clear();
-            *column.exists_bitmap.write() = RoaringBitmap::new();
-            column.cardinality.store(0, Ordering::Relaxed);
-        }
-        self.ready.store(false, Ordering::Release);
-        self.over_budget.store(false, Ordering::Relaxed);
+        self.set_ready(false);
+        self.empty();
+        self.over_budget.store(false, Ordering::Release);
         self.profiler.reset();
+    }
+
+    /// Let go of every position and every bitmap. `ready` is false by now:
+    /// a query that asks from here on is told no, and one that asked before
+    /// sees the generation move.
+    fn empty(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.positions.clear();
+        for column in self.columns.read().values() {
+            column.clear();
+        }
     }
 
     /// Enter rebuild mode: queries already fall back (ready flips false),
@@ -826,17 +886,17 @@ impl ScanAccelerator {
                 PendingOp::Insert(coll, id, doc) => {
                     // The scan indexes any doc committed before it visited
                     // the doc's key — insert-if-absent keeps one position.
-                    if self.positions.get_position(&id).is_none() {
+                    if self.positions.get_position(&id, &coll).is_none() {
                         self.insert_live(&coll, &id, &doc);
                     }
                 }
                 // delete_live no-ops when the scan never saw the doc.
                 PendingOp::Delete(coll, id, doc) => self.delete_live(&coll, &id, &doc),
                 PendingOp::Update(coll, id, old, new) => {
-                    if self.positions.get_position(&id).is_some() {
+                    if self.positions.get_position(&id, &coll).is_some() {
                         // Bitmap ops are idempotent, so this is safe whether
                         // the scan saw the old or the new value.
-                        self.update_live(&id, &old, &new);
+                        self.update_live(&coll, &id, &old, &new);
                     } else {
                         // The scan never saw the doc (inserted mid-scan past
                         // its region, then updated) — index its new state.
@@ -849,7 +909,7 @@ impl ScanAccelerator {
         }
         self.rebuild_active.store(false, Ordering::Release);
         drop(q);
-        self.set_ready(true);
+        self.set_ready(!self.is_off() && !self.is_over_budget());
     }
 
     /// Rebuild the accelerator from one collection's documents (used by
@@ -879,14 +939,13 @@ impl ScanAccelerator {
 
     /// Process one collection's batch during incremental rebuild. Applies
     /// LIVE (this is the rebuild's own feed — it must not queue against
-    /// itself). Stops early if the memory budget is exceeded.
+    /// itself), and holds what there is by then to the budget: over it, the
+    /// caller ends the rebuild (`is_over_budget`).
     pub fn rebuild_batch(&self, collection: &str, docs: &[(String, Value)]) {
         for (doc_id, doc) in docs {
-            if self.over_budget.load(Ordering::Relaxed) {
-                return;
-            }
             self.insert_live(collection, doc_id, doc);
         }
+        self.hold_to_budget();
     }
 
     // ── Query (bitmap_scan) ─────────────────────────────────────────────
@@ -917,8 +976,7 @@ impl ScanAccelerator {
                 let columns = self.columns.read();
                 let column = columns.get(field)?;
                 let key = value_to_string_key(value);
-                let bitmaps = column.value_bitmaps.read();
-                let bitmap = bitmaps.get(&key).cloned().unwrap_or_default();
+                let bitmap = column.values()?.get(&key).cloned().unwrap_or_default();
                 Some(BitmapScanResult {
                     bitmap,
                     residual_filter: None,
@@ -933,7 +991,7 @@ impl ScanAccelerator {
                 let columns = self.columns.read();
                 let column = columns.get(field)?;
                 let key = value_to_string_key(value);
-                let bitmaps = column.value_bitmaps.read();
+                let bitmaps = column.values()?;
                 // The difference is a fresh bitmap, so the exists bitmap is
                 // read in place; only the no-such-value arm needs its own
                 // copy (the exists bitmap can be the column's largest).
@@ -955,7 +1013,7 @@ impl ScanAccelerator {
                 let columns = self.columns.read();
                 let column = columns.get(field)?;
                 let values = value.as_array()?;
-                let bitmaps = column.value_bitmaps.read();
+                let bitmaps = column.values()?;
                 let mut result = RoaringBitmap::new();
                 for v in values {
                     let key = value_to_string_key(v);
@@ -977,7 +1035,7 @@ impl ScanAccelerator {
                 let should_exist = value.as_bool().unwrap_or(true);
                 let columns = self.columns.read();
                 let column = columns.get(field)?;
-                let exists = column.exists_bitmap.read().clone();
+                let exists = column.exists()?.clone();
                 if should_exist {
                     Some(BitmapScanResult {
                         bitmap: exists,
@@ -1066,11 +1124,10 @@ impl ScanAccelerator {
     /// Count documents per value for a bitmap field within `collection`
     /// (for $group + $count aggregation). Values with no documents in this
     /// collection are omitted — their bits belong to other collections.
-    /// Returns None if the field doesn't have a bitmap column.
+    /// Returns None if the field doesn't have a bitmap column that answers.
     pub fn count_by_field(&self, collection: &str, field: &str) -> Option<Vec<(String, u64)>> {
         let columns = self.columns.read();
-        let column = columns.get(field)?;
-        let bitmaps = column.value_bitmaps.read();
+        let bitmaps = columns.get(field)?.values()?;
         let mut result = Vec::new();
         for (value, bitmap) in bitmaps.iter() {
             let count = self.positions.scoped_len(bitmap, collection);
@@ -1091,8 +1148,7 @@ impl ScanAccelerator {
         match_bitmap: &RoaringBitmap,
     ) -> Option<Vec<(String, u64)>> {
         let columns = self.columns.read();
-        let column = columns.get(field)?;
-        let bitmaps = column.value_bitmaps.read();
+        let bitmaps = columns.get(field)?.values()?;
         let mut result = Vec::new();
         for (value, bitmap) in bitmaps.iter() {
             let count = (bitmap & match_bitmap).len();
@@ -1103,9 +1159,12 @@ impl ScanAccelerator {
         Some(result)
     }
 
-    /// Get a column reference for a field (checks if it exists).
+    /// Whether the field has a bitmap column that answers.
     pub fn has_column(&self, field: &str) -> bool {
-        self.columns.read().contains_key(field)
+        self.columns
+            .read()
+            .get(field)
+            .is_some_and(|column| !column.is_disabled())
     }
 
     // ── Stats ───────────────────────────────────────────────────────────
@@ -1128,6 +1187,7 @@ impl ScanAccelerator {
                     field: field.clone(),
                     cardinality: column.cardinality.load(Ordering::Relaxed),
                     memory_bytes,
+                    disabled: column.is_disabled(),
                 });
             }
         }
@@ -1149,7 +1209,7 @@ impl ScanAccelerator {
             columns: column_stats,
             memory_bytes: columns_memory + self.positions.memory_bytes(),
             memory_budget_bytes: self.config.read().max_memory_bytes,
-            over_budget: self.over_budget.load(Ordering::Relaxed),
+            over_budget: self.is_over_budget(),
         }
     }
 
@@ -1160,14 +1220,23 @@ impl ScanAccelerator {
 
     // ── Disk Persistence ────────────────────────────────────────────────
 
-    /// Persist all bitmaps and position map to disk.
-    pub fn persist_to_disk(&self, data_dir: &Path, collection: &str) -> Result<(), std::io::Error> {
-        if !self.is_ready() || !self.has_columns() {
+    /// Write what the accelerator holds beside the data, for the next start.
+    /// `sequence` is the last write it holds (`Storage::sequence`), and a
+    /// start takes the snapshot only where that is still the last write there
+    /// is (`load_from_disk`). So the caller asks for one when nothing was
+    /// written for a while: every hook of those writes has run by then.
+    pub fn persist_to_disk(
+        &self,
+        data_dir: &Path,
+        name: &str,
+        sequence: u64,
+    ) -> Result<(), std::io::Error> {
+        if !self.is_ready()
+            || !self.has_columns()
+            || self.snapshot_at.load(Ordering::Relaxed) == sequence
+        {
             return Ok(());
         }
-
-        let bitmap_dir = data_dir.join("bitmap").join(collection);
-        fs::create_dir_all(&bitmap_dir)?;
 
         // Snapshot everything we need under the shortest possible guard scopes,
         // then drop all guards before any blocking I/O. Earlier revisions held
@@ -1178,146 +1247,87 @@ impl ScanAccelerator {
         // block, producing a hard process-wide deadlock under sustained ingest.
         //
         // Peak transient allocation at 2M docs × ~11 fields: ~300-400 MB
-        // (dominated by the positions Vec + HashMap clones). Budget for this
-        // if pushing past 10M docs on small hosts.
-        // Both position guards held TOGETHER (S2-3): the id↔position pair is
-        // cloned at one instant and can never disagree with itself on disk.
-        // Acquisition order matches `assign`/`remove`/`clear`/`memory_bytes`
-        // (id_to_pos first, then pos_to_id) — one global order, no ABBA.
-        // Column bits are cloned after the pair drops: a position added in
-        // the gap lacks bits in the snapshot (benign — resolve skips it);
-        // the reverse direction can't happen because every hook takes
-        // positions before columns.
-        let (id_map_snapshot, pos_vec_snapshot, next_pos) = {
-            let id_guard = self.positions.id_to_pos.read();
-            let pos_guard = self.positions.pos_to_id.read();
-            (
-                id_guard.clone(),
-                pos_guard.clone(),
-                self.positions.next_pos.load(Ordering::Relaxed),
-            )
-        };
-
-        // Membership snapshots after the pair drops (same benign-skew
-        // analysis as columns: a doc inserted in the gap is in membership
-        // but has no id/bits — resolve skips it and no value bitmap counts
-        // it; a doc deleted in the gap is correctly absent from membership).
-        let membership_snapshot: Vec<(String, RoaringBitmap)> = {
-            let members = self.positions.by_collection.read();
-            members
-                .iter()
-                .map(|(name, bm)| (name.clone(), bm.clone()))
-                .collect()
-        };
-
-        let columns_snapshot: Vec<ColumnSnapshot> = {
-            let cols = self.columns.read();
-            cols.iter()
-                .map(|(field, col)| ColumnSnapshot {
-                    field_path: field.clone(),
-                    cardinality: col.cardinality.load(Ordering::Relaxed),
-                    value_bitmaps: col.value_bitmaps.read().clone(),
-                    exists_bitmap: col.exists_bitmap.read().clone(),
-                })
-                .collect()
-        };
+        // (dominated by the positions Vec clone). Budget for this if pushing
+        // past 10M docs on small hosts.
+        let before = self.generation();
+        let pos_to_id = self.positions.pos_to_id.read().clone();
+        let next_pos = self.positions.next_pos.load(Ordering::Relaxed);
+        let by_collection = self.positions.by_collection.read().clone();
+        let columns: Vec<ColumnSnapshot> = self
+            .columns
+            .read()
+            .iter()
+            .map(|(field, column)| ColumnSnapshot {
+                field_path: field.clone(),
+                disabled: column.is_disabled(),
+                value_bitmaps: column.value_bitmaps.read().clone(),
+                exists_bitmap: column.exists_bitmap.read().clone(),
+            })
+            .collect();
+        if !self.is_ready() || self.generation() != before {
+            return Ok(());
+        }
 
         // From here on, no RwLock guards are held. All I/O runs lock-free.
 
-        let mut membership_meta = Vec::new();
-        for (i, (coll, bm)) in membership_snapshot.iter().enumerate() {
-            let mut bytes = Vec::new();
-            bm.serialize_into(&mut bytes)
-                .map_err(std::io::Error::other)?;
-            let filename = format!("membership_{i}.roaring");
-            fs::write(bitmap_dir.join(&filename), &bytes)?;
-            membership_meta.push(serde_json::json!({"collection": coll, "file": filename}));
+        // Beside the one there is, and in its place once it is whole.
+        let dir = data_dir.join("bitmap").join(name);
+        let making = data_dir.join("bitmap").join(format!("{name}.new"));
+        remove_if_there(&making)?;
+        fs::create_dir_all(&making)?;
+        let write = |file: String, bitmap: &RoaringBitmap| -> Result<Value, std::io::Error> {
+            let mut bytes = Vec::with_capacity(bitmap.serialized_size());
+            bitmap.serialize_into(&mut bytes)?;
+            fs::write(making.join(&file), &bytes)?;
+            Ok(serde_json::json!({"file": file, "len": bitmap.len()}))
+        };
+
+        let mut memberships = Vec::new();
+        for (i, (collection, members)) in by_collection.iter().enumerate() {
+            let bitmap = write(format!("membership_{i}.roaring"), members)?;
+            memberships.push(serde_json::json!({"collection": collection, "bitmap": bitmap}));
         }
-
-        let meta = serde_json::json!({
-            "format": BITMAP_SNAPSHOT_FORMAT,
-            "next_pos": next_pos,
-            "count": pos_vec_snapshot.len(),
-            "memberships": membership_meta,
-        });
-        fs::write(
-            bitmap_dir.join("positions.meta.json"),
-            serde_json::to_string_pretty(&meta).unwrap_or_default(),
-        )?;
-
-        // Serde's `Arc<T>` Serialize impl is gated behind the `rc` feature,
-        // which we don't enable. Convert to borrowed `&str` references at
-        // serialize time — cheap, no allocations, and produces the same
-        // JSON bytes as the previous implementation.
-        let pos_entries: Vec<Option<&str>> = pos_vec_snapshot
-            .iter()
-            .map(|slot| slot.as_deref())
-            .collect();
-        fs::write(
-            bitmap_dir.join("positions.map.json"),
-            serde_json::to_string(&pos_entries).unwrap_or_default(),
-        )?;
-
-        let id_entries: HashMap<&str, u32> =
-            id_map_snapshot.iter().map(|(k, v)| (&**k, *v)).collect();
-        fs::write(
-            bitmap_dir.join("positions.ids.json"),
-            serde_json::to_string(&id_entries).unwrap_or_default(),
-        )?;
-
         let mut columns_meta = Vec::new();
-        for snapshot in &columns_snapshot {
-            let safe_field = snapshot.field_path.replace('.', "_DOT_");
-
-            // Write exists bitmap
-            let mut exists_bytes = Vec::new();
-            snapshot
-                .exists_bitmap
-                .serialize_into(&mut exists_bytes)
-                .map_err(std::io::Error::other)?;
-            fs::write(
-                bitmap_dir.join(format!("{safe_field}.exists.roaring")),
-                &exists_bytes,
-            )?;
-
-            // Write each value bitmap
-            let mut value_keys = Vec::new();
-            for (i, (value_key, bitmap)) in snapshot.value_bitmaps.iter().enumerate() {
-                let mut bitmap_bytes = Vec::new();
-                bitmap
-                    .serialize_into(&mut bitmap_bytes)
-                    .map_err(std::io::Error::other)?;
-                let filename = format!("{safe_field}_v{i}.roaring");
-                fs::write(bitmap_dir.join(&filename), &bitmap_bytes)?;
-                value_keys.push((value_key.clone(), filename));
+        for (i, column) in columns.iter().enumerate() {
+            let mut values = Vec::new();
+            for (v, (key, bitmap)) in column.value_bitmaps.iter().enumerate() {
+                let bitmap = write(format!("column_{i}_value_{v}.roaring"), bitmap)?;
+                values.push(serde_json::json!({"key": key, "bitmap": bitmap}));
             }
-
             columns_meta.push(serde_json::json!({
-                "field_path": &snapshot.field_path,
-                "safe_field": safe_field,
-                "cardinality": snapshot.cardinality,
-                "values": value_keys.iter().map(|(k, f)| serde_json::json!({"key": k, "file": f})).collect::<Vec<_>>(),
+                "field": column.field_path,
+                "disabled": column.disabled,
+                "exists": write(format!("column_{i}_exists.roaring"), &column.exists_bitmap)?,
+                "values": values,
             }));
         }
+        // Serde's `Arc<T>` Serialize impl is gated behind the `rc` feature,
+        // which we don't enable: borrowed `&str` references instead.
+        let ids: Vec<Option<&str>> = pos_to_id.iter().map(|slot| slot.as_deref()).collect();
+        let meta = serde_json::json!({
+            "format": BITMAP_SNAPSHOT_FORMAT,
+            "sequence": sequence,
+            "max_cardinality": self.max_cardinality.load(Ordering::Relaxed),
+            "next_pos": next_pos,
+            "ids": ids,
+            "memberships": memberships,
+            "columns": columns_meta,
+        });
+        fs::write(making.join("snapshot.json"), serde_json::to_vec(&meta)?)?;
 
-        let columns_meta_json = serde_json::json!({ "columns": columns_meta });
-        fs::write(
-            bitmap_dir.join("columns.meta.json"),
-            serde_json::to_string_pretty(&columns_meta_json).unwrap_or_default(),
-        )?;
-
+        self.snapshot_at.store(NO_SNAPSHOT, Ordering::Relaxed);
+        remove_if_there(&dir)?;
+        fs::rename(&making, &dir)?;
+        self.snapshot_at.store(sequence, Ordering::Relaxed);
         Ok(())
     }
 
-    /// S2-2 restart reconciliation: a persisted snapshot is at most one
-    /// persist-interval stale, so docs written after the last persist are
-    /// silently absent from it — serving it unreconciled means
-    /// false-negative query results until an unrelated >25%-hole rebuild.
-    /// Checked PER COLLECTION against storage's counts (F1 made the
-    /// per-collection grain available): a total that happens to balance
-    /// across collections can no longer mask skew, and a snapshot carrying
-    /// membership for a since-dropped collection is rejected too. On any
-    /// mismatch the caller must rebuild from storage instead of serving.
+    /// S2-2 restart reconciliation, beside the sequence a snapshot is held
+    /// to (`load_from_disk`): what was loaded agrees with storage's counts,
+    /// checked PER COLLECTION (a total that happens to balance across
+    /// collections would mask a skew), and it carries no membership for a
+    /// collection that is gone. On any mismatch the caller must rebuild from
+    /// storage instead of serving.
     pub fn snapshot_matches(&self, expected: &HashMap<String, u64>) -> bool {
         let members = self.positions.by_collection.read();
         for (coll, want) in expected {
@@ -1331,181 +1341,177 @@ impl ScanAccelerator {
             .all(|(coll, m)| m.is_empty() || expected.contains_key(coll))
     }
 
-    /// Try to load bitmaps from disk. Returns true on success.
-    pub fn load_from_disk(&self, data_dir: &Path, collection: &str) -> bool {
-        let bitmap_dir = data_dir.join("bitmap").join(collection);
-        if !bitmap_dir.exists() {
+    /// Take the snapshot that an earlier run left, if it is of this very
+    /// state: `sequence` is the last write there is, so nothing was written
+    /// after the snapshot (an update would show in no count), and it was made
+    /// for the same fields under the same cap. Returns whether it was taken.
+    /// One that is not is removed, and the caller rebuilds from storage.
+    pub fn load_from_disk(&self, data_dir: &Path, name: &str, sequence: u64) -> bool {
+        let dir = data_dir.join("bitmap").join(name);
+        if !dir.exists() {
             return false;
         }
-
-        // Load position metadata
-        let meta_path = bitmap_dir.join("positions.meta.json");
-        let meta_str = match fs::read_to_string(&meta_path) {
-            Ok(s) => s,
-            Err(_) => return false,
-        };
-        let meta: Value = match serde_json::from_str(&meta_str) {
-            Ok(v) => v,
-            Err(_) => return false,
-        };
-        // Reject other formats (pre-format snapshots default to 1): their
-        // value keys don't match what the query side now produces, so
-        // serving them would silently return wrong results. The caller
-        // rebuilds from storage instead.
-        let format = meta.get("format").and_then(|v| v.as_u64()).unwrap_or(1);
-        if format != BITMAP_SNAPSHOT_FORMAT {
-            info!(
-                found = format,
-                expected = BITMAP_SNAPSHOT_FORMAT,
-                "Bitmap snapshot format outdated; rebuilding from storage"
-            );
-            return false;
-        }
-        let next_pos = meta.get("next_pos").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-
-        // Load position map (JSON — variable-length string IDs). The
-        // pre-format binary fallback died with the v2 gate: any snapshot
-        // old enough to carry .bin files reports format 1 and was refused
-        // above.
-        let json_data = match fs::read_to_string(bitmap_dir.join("positions.map.json")) {
-            Ok(d) => d,
-            Err(_) => return false,
-        };
-        let pos_vec: Vec<Option<String>> = match serde_json::from_str(&json_data) {
-            Ok(v) => v,
-            Err(_) => return false,
-        };
-        let id_json = match fs::read_to_string(bitmap_dir.join("positions.ids.json")) {
-            Ok(d) => d,
-            Err(_) => return false,
-        };
-        let id_map: HashMap<String, u32> = match serde_json::from_str(&id_json) {
-            Ok(v) => v,
-            Err(_) => return false,
-        };
-
-        // Membership map (v3): refuse a snapshot without it — serving one
-        // would leave every collection scoped to empty.
-        let mut memberships: HashMap<String, RoaringBitmap> = HashMap::new();
-        let entries = match meta.get("memberships").and_then(|v| v.as_array()) {
-            Some(a) => a,
-            None => return false,
-        };
-        for entry in entries {
-            let (Some(coll), Some(file)) = (
-                entry.get("collection").and_then(|v| v.as_str()),
-                entry.get("file").and_then(|v| v.as_str()),
-            ) else {
-                return false;
-            };
-            let bytes = match fs::read(bitmap_dir.join(file)) {
-                Ok(d) => d,
-                Err(_) => return false,
-            };
-            let bm = match RoaringBitmap::deserialize_from(&bytes[..]) {
-                Ok(b) => b,
-                Err(_) => return false,
-            };
-            memberships.insert(coll.to_string(), bm);
-        }
-
-        // Install position data (convert String → Arc<str>)
-        *self.positions.id_to_pos.write() = id_map
-            .into_iter()
-            .map(|(k, v)| (Arc::from(k.as_str()), v))
-            .collect();
-        *self.positions.pos_to_id.write() = pos_vec
-            .into_iter()
-            .map(|opt| opt.map(|s| Arc::from(s.as_str())))
-            .collect();
-        *self.positions.by_collection.write() = memberships;
-        self.positions.next_pos.store(next_pos, Ordering::Relaxed);
-
-        // Load columns metadata
-        let cols_meta_str = match fs::read_to_string(bitmap_dir.join("columns.meta.json")) {
-            Ok(s) => s,
-            Err(_) => return false,
-        };
-        let cols_meta: Value = match serde_json::from_str(&cols_meta_str) {
-            Ok(v) => v,
-            Err(_) => return false,
-        };
-
-        let cols_arr = match cols_meta.get("columns").and_then(|v| v.as_array()) {
-            Some(a) => a,
-            None => return false,
-        };
-
-        let mut columns = self.columns.write();
-
-        for col_meta in cols_arr {
-            let field_path = match col_meta.get("field_path").and_then(|v| v.as_str()) {
-                Some(s) => s.to_string(),
-                None => continue,
-            };
-            let safe_field = match col_meta.get("safe_field").and_then(|v| v.as_str()) {
-                Some(s) => s.to_string(),
-                None => continue,
-            };
-            let cardinality = col_meta
-                .get("cardinality")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as u32;
-
-            // Load exists bitmap
-            let exists_bytes =
-                match fs::read(bitmap_dir.join(format!("{safe_field}.exists.roaring"))) {
-                    Ok(d) => d,
-                    Err(_) => continue,
-                };
-            let exists_bitmap = match RoaringBitmap::deserialize_from(&exists_bytes[..]) {
-                Ok(b) => b,
-                Err(_) => continue,
-            };
-
-            // Load value bitmaps
-            let values = match col_meta.get("values").and_then(|v| v.as_array()) {
-                Some(a) => a,
-                None => continue,
-            };
-
-            let mut value_bitmaps = HashMap::new();
-            for val_entry in values {
-                let key = match val_entry.get("key").and_then(|v| v.as_str()) {
-                    Some(s) => s.to_string(),
-                    None => continue,
-                };
-                let file = match val_entry.get("file").and_then(|v| v.as_str()) {
-                    Some(s) => s,
-                    None => continue,
-                };
-                let bitmap_bytes = match fs::read(bitmap_dir.join(file)) {
-                    Ok(d) => d,
-                    Err(_) => continue,
-                };
-                let bitmap = match RoaringBitmap::deserialize_from(&bitmap_bytes[..]) {
-                    Ok(b) => b,
-                    Err(_) => continue,
-                };
-                value_bitmaps.insert(key, bitmap);
+        match self.read_snapshot(&dir, sequence) {
+            Ok(snapshot) => {
+                info!(
+                    positions = snapshot.next_pos,
+                    columns = snapshot.columns.len(),
+                    "Scan accelerator loaded from disk"
+                );
+                self.install(snapshot);
+                self.snapshot_at.store(sequence, Ordering::Relaxed);
+                true
             }
+            Err(why) => {
+                info!(%why, "The scan accelerator's snapshot is not taken; rebuilding from storage");
+                if let Err(e) = remove_if_there(&dir) {
+                    warn!(error = %e, "The scan accelerator's snapshot could not be removed");
+                }
+                false
+            }
+        }
+    }
 
-            let column = columns
-                .entry(field_path.clone())
-                .or_insert_with(|| BitmapColumn::new(field_path));
-            *column.value_bitmaps.write() = value_bitmaps;
-            *column.exists_bitmap.write() = exists_bitmap;
-            column.cardinality.store(cardinality, Ordering::Relaxed);
+    /// The snapshot in `dir`, whole, or why it is not taken.
+    fn read_snapshot(&self, dir: &Path, sequence: u64) -> Result<Snapshot, String> {
+        // An older format has no such file.
+        let text =
+            fs::read(dir.join("snapshot.json")).map_err(|e| format!("it is not read: {e}"))?;
+        let meta: Value =
+            serde_json::from_slice(&text).map_err(|e| format!("it is not read: {e}"))?;
+        let number = |name: &str| meta.get(name).and_then(Value::as_u64);
+        if number("format") != Some(BITMAP_SNAPSHOT_FORMAT) {
+            return Err("it is of another format".to_string());
+        }
+        if number("sequence") != Some(sequence) {
+            return Err("it is of another state of the data".to_string());
+        }
+        if number("max_cardinality") != Some(self.max_cardinality.load(Ordering::Relaxed).into()) {
+            return Err("it was made under another --bitmap-max-cardinality".to_string());
         }
 
-        info!(
-            collection = collection,
-            positions = next_pos,
-            columns = cols_arr.len(),
-            "Scan accelerator loaded from disk"
-        );
+        let part = |of: &Value, name: &str| {
+            of.get(name)
+                .cloned()
+                .ok_or_else(|| format!("it lacks '{name}'"))
+        };
+        let list = |of: &Value, name: &str| match part(of, name)? {
+            Value::Array(items) => Ok(items),
+            _ => Err(format!("its '{name}' is no list")),
+        };
+        let text = |of: &Value, name: &str| match part(of, name)? {
+            Value::String(text) => Ok(text),
+            _ => Err(format!("its '{name}' is no text")),
+        };
+        let bitmap = |of: &Value, name: &str| -> Result<RoaringBitmap, String> {
+            let entry = part(of, name)?;
+            let file = text(&entry, "file")?;
+            let bytes = fs::read(dir.join(&file)).map_err(|e| format!("{file}: {e}"))?;
+            let bitmap =
+                RoaringBitmap::deserialize_from(&bytes[..]).map_err(|e| format!("{file}: {e}"))?;
+            if entry.get("len").and_then(Value::as_u64) != Some(bitmap.len()) {
+                return Err(format!("{file} is not the one that was written"));
+            }
+            Ok(bitmap)
+        };
 
-        true
+        let mut columns = Vec::new();
+        for column in list(&meta, "columns")? {
+            let mut value_bitmaps = HashMap::new();
+            for value in list(&column, "values")? {
+                value_bitmaps.insert(text(&value, "key")?, bitmap(&value, "bitmap")?);
+            }
+            columns.push(ColumnSnapshot {
+                field_path: text(&column, "field")?,
+                disabled: part(&column, "disabled")? == Value::Bool(true),
+                value_bitmaps,
+                exists_bitmap: bitmap(&column, "exists")?,
+            });
+        }
+        let made_for: HashSet<&str> = columns.iter().map(|c| c.field_path.as_str()).collect();
+        let asked: HashSet<String> = self.columns.read().keys().cloned().collect();
+        if made_for.len() != asked.len() || !made_for.iter().all(|field| asked.contains(*field)) {
+            return Err("it was made for other --bitmap-fields".to_string());
+        }
+
+        let mut by_collection = HashMap::new();
+        for membership in list(&meta, "memberships")? {
+            by_collection.insert(
+                text(&membership, "collection")?,
+                bitmap(&membership, "bitmap")?,
+            );
+        }
+        let pos_to_id: Vec<Option<Arc<str>>> = list(&meta, "ids")?
+            .into_iter()
+            .map(|id| match id {
+                Value::String(id) => Some(Arc::from(id)),
+                _ => None,
+            })
+            .collect();
+        let has_id = |pos: u32| matches!(pos_to_id.get(pos as usize), Some(Some(_)));
+        if !by_collection
+            .values()
+            .all(|members| members.iter().all(has_id))
+        {
+            return Err("it lacks the id of a document it holds".to_string());
+        }
+        Ok(Snapshot {
+            next_pos: number("next_pos").ok_or("it lacks 'next_pos'")? as u32,
+            pos_to_id,
+            by_collection,
+            columns,
+        })
+    }
+
+    /// Put a snapshot in place of what the accelerator holds (nothing yet:
+    /// this runs before anything is served).
+    fn install(&self, snapshot: Snapshot) {
+        let mut ids: HashMap<String, HashMap<Arc<str>, u32>> = HashMap::new();
+        let mut id_bytes = 0;
+        for (collection, members) in &snapshot.by_collection {
+            let of = ids.entry(collection.clone()).or_default();
+            for pos in members {
+                if let Some(Some(id)) = snapshot.pos_to_id.get(pos as usize) {
+                    id_bytes += entry_bytes(id);
+                    of.insert(Arc::clone(id), pos);
+                }
+            }
+        }
+        let held: usize = ids.values().map(HashMap::len).sum();
+        let holes = (snapshot.next_pos as usize).saturating_sub(held);
+        self.positions.id_bytes.store(id_bytes, Ordering::Relaxed);
+        self.positions
+            .hole_count
+            .store(holes as u32, Ordering::Relaxed);
+        self.positions
+            .next_pos
+            .store(snapshot.next_pos, Ordering::Relaxed);
+        *self.positions.id_to_pos.write() = ids;
+        *self.positions.pos_to_id.write() = snapshot.pos_to_id;
+        *self.positions.by_collection.write() = snapshot.by_collection;
+
+        let columns = self.columns.read();
+        for from in snapshot.columns {
+            let Some(column) = columns.get(&from.field_path) else {
+                continue; // `read_snapshot` compared the fields
+            };
+            let cardinality = match from.disabled {
+                true => self.max_cardinality.load(Ordering::Relaxed),
+                false => from.value_bitmaps.len() as u32,
+            };
+            *column.value_bitmaps.write() = from.value_bitmaps;
+            *column.exists_bitmap.write() = from.exists_bitmap;
+            column.cardinality.store(cardinality, Ordering::Relaxed);
+            column.disabled.store(from.disabled, Ordering::Release);
+        }
+    }
+}
+
+/// Remove a directory of the snapshot's, which may not be there.
+fn remove_if_there(dir: &Path) -> std::io::Result<()> {
+    match fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -1532,6 +1538,8 @@ pub struct ColumnStat {
     pub field: String,
     pub cardinality: u32,
     pub memory_bytes: usize,
+    /// More distinct values than the cap: the column answers nothing.
+    pub disabled: bool,
 }
 
 // ── CardinalityProfiler ─────────────────────────────────────────────────────
@@ -1725,9 +1733,9 @@ mod tests {
         // a: seen by scan, update drained idempotently (stays at z, once).
         // b: drained delete removed it. c: drained insert added it.
         assert_eq!(a.positions.len(), 2);
-        assert!(a.positions.get_position("a").is_some());
-        assert!(a.positions.get_position("b").is_none());
-        assert!(a.positions.get_position("c").is_some());
+        assert!(a.positions.get_position("a", "c1").is_some());
+        assert!(a.positions.get_position("b", "c1").is_none());
+        assert!(a.positions.get_position("c", "c1").is_some());
 
         let z = a.bitmap_scan("c1", &eq_filter("f", json!("z"))).unwrap();
         assert_eq!(z.bitmap.len(), 1, "a counted exactly once under z");
@@ -1806,21 +1814,20 @@ mod tests {
         );
     }
 
-    /// S2-2: a reloaded snapshot only passes reconciliation when its
-    /// position count matches storage's document count — a doc written
-    /// after the last persist makes the snapshot detectably stale.
+    /// S2-2: beside its sequence, a reloaded snapshot is held to storage's
+    /// count of each collection's documents.
     #[test]
     fn stale_snapshot_fails_reconciliation_on_load() {
         let tmp = tempfile::TempDir::new().unwrap();
         let a = accel(&["f"]);
         a.on_insert("c1", "a", &json!({"f": "x"}));
         a.on_insert("c1", "b", &json!({"f": "y"}));
-        a.persist_to_disk(tmp.path(), "_all").unwrap();
+        a.persist_to_disk(tmp.path(), "_all", 7).unwrap();
         // Written after the persist — the snapshot no longer covers storage.
         a.on_insert("c1", "c", &json!({"f": "x"}));
 
         let restarted = accel(&["f"]);
-        assert!(restarted.load_from_disk(tmp.path(), "_all"));
+        assert!(restarted.load_from_disk(tmp.path(), "_all", 7));
         let expect = |n: u64| HashMap::from([("c1".to_string(), n)]);
         assert!(
             restarted.snapshot_matches(&expect(2)),
@@ -1878,24 +1885,6 @@ mod tests {
         assert!(!tiers.contains_key(&key("x")));
         assert_eq!(tiers.get(&key("z")).unwrap().len(), 1);
         assert_eq!(tiers.get(&key("y")).unwrap().len(), 1);
-    }
-
-    /// set_max_cardinality must be visible to subsequent inserts (the hot
-    /// path reads the atomic cache, not the config lock).
-    #[test]
-    fn set_max_cardinality_applies_to_next_insert() {
-        let a = accel(&["kind"]);
-        a.set_max_cardinality(2);
-        a.on_insert("c1", "d1", &json!({"kind": "a"}));
-        a.on_insert("c1", "d2", &json!({"kind": "b"}));
-        a.on_insert("c1", "d3", &json!({"kind": "c"})); // over the cap — not tracked
-
-        let cols = a.columns.read();
-        let kind = cols.get("kind").unwrap();
-        assert_eq!(kind.cardinality.load(Ordering::Relaxed), 2);
-        assert!(!kind.value_bitmaps.read().contains_key("c"));
-        // Presence is still tracked past the cap.
-        assert_eq!(kind.exists_bitmap.read().len(), 3);
     }
 
     /// resolve_window windows over resolved ids (holes from deletes are
@@ -1981,7 +1970,7 @@ mod tests {
 
         assert!(a.is_ready(), "drop must not disable acceleration");
         assert_eq!(a.positions.len(), 1, "only c1's position survives");
-        assert!(a.positions.get_position("b1").is_none());
+        assert!(a.positions.get_position("b1", "c2").is_none());
         let c2 = a.bitmap_scan("c2", &eq_filter("kind", json!("x"))).unwrap();
         assert_eq!(c2.bitmap.len(), 0, "dropped collection scans empty");
         let c1 = a.bitmap_scan("c1", &eq_filter("kind", json!("x"))).unwrap();
@@ -2014,24 +2003,24 @@ mod tests {
 
         assert!(a.is_ready());
         assert_eq!(a.positions.len(), 1);
-        assert!(a.positions.get_position("a1").is_none());
+        assert!(a.positions.get_position("a1", "c1").is_none());
         let c2 = a.bitmap_scan("c2", &eq_filter("kind", json!("x"))).unwrap();
         assert_eq!(c2.bitmap.len(), 1);
     }
 
-    /// v3 snapshots round-trip the membership map: scoped answers and the
+    /// A snapshot round-trips the membership map: scoped answers and the
     /// per-collection reconcile both work on a freshly loaded accelerator.
     #[test]
-    fn membership_persists_and_reloads_v3() {
+    fn membership_persists_and_reloads() {
         let tmp = tempfile::TempDir::new().unwrap();
         let a = accel(&["kind"]);
         a.on_insert("c1", "a1", &json!({"kind": "x"}));
         a.on_insert("c2", "b1", &json!({"kind": "x"}));
         a.on_insert("c2", "b2", &json!({"kind": "y"}));
-        a.persist_to_disk(tmp.path(), "_all").unwrap();
+        a.persist_to_disk(tmp.path(), "_all", 7).unwrap();
 
         let r = accel(&["kind"]);
-        assert!(r.load_from_disk(tmp.path(), "_all"));
+        assert!(r.load_from_disk(tmp.path(), "_all", 7));
         let c1 = r.bitmap_scan("c1", &eq_filter("kind", json!("x"))).unwrap();
         assert_eq!(c1.bitmap.len(), 1);
         let c2 = r.bitmap_scan("c2", &eq_filter("kind", json!("x"))).unwrap();
@@ -2040,29 +2029,246 @@ mod tests {
         assert!(r.snapshot_matches(&expected));
     }
 
-    /// Pre-v3 snapshots (no membership map) are refused on load, routing
-    /// startup through a storage rebuild — the S2-4 format-gate precedent.
+    /// A snapshot of another format is refused on load, and removed: startup
+    /// goes through a storage rebuild. The formats before the fourth have no
+    /// `snapshot.json` at all.
     #[test]
-    fn pre_v3_snapshot_is_refused() {
+    fn a_snapshot_of_another_format_is_refused() {
         let tmp = tempfile::TempDir::new().unwrap();
         let a = accel(&["kind"]);
         a.on_insert("c1", "a1", &json!({"kind": "x"}));
-        a.persist_to_disk(tmp.path(), "_all").unwrap();
+        a.persist_to_disk(tmp.path(), "_all", 7).unwrap();
 
-        let meta_path = tmp
-            .path()
-            .join("bitmap")
-            .join("_all")
-            .join("positions.meta.json");
+        let dir = tmp.path().join("bitmap").join("_all");
+        let meta_path = dir.join("snapshot.json");
         let mut meta: Value =
             serde_json::from_str(&fs::read_to_string(&meta_path).unwrap()).unwrap();
-        meta["format"] = json!(2);
+        meta["format"] = json!(3);
         fs::write(&meta_path, serde_json::to_string(&meta).unwrap()).unwrap();
 
         let r = accel(&["kind"]);
-        assert!(
-            !r.load_from_disk(tmp.path(), "_all"),
-            "v2 snapshots must route to a rebuild"
+        assert!(!r.load_from_disk(tmp.path(), "_all", 7), "it is rebuilt");
+        assert!(!dir.exists(), "and of no use to a later start");
+
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("positions.meta.json"), r#"{"format": 3}"#).unwrap();
+        assert!(!r.load_from_disk(tmp.path(), "_all", 7));
+        assert!(!dir.exists());
+    }
+
+    /// A snapshot is taken only where it is of this very state: an update
+    /// after it shows in no count, a field it was not made for would be a
+    /// column that answers nothing, and another cap another set of values.
+    #[test]
+    fn a_snapshot_is_of_one_state_one_set_of_fields_and_one_cap() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("bitmap").join("_all");
+        let a = accel(&["kind"]);
+        a.set_max_cardinality(3);
+        a.on_insert("c1", "a1", &json!({"kind": "x", "tier": 1}));
+        a.on_insert("c1", "a2", &json!({"kind": "x"}));
+        a.on_delete("c1", "a2", &json!({"kind": "x"}));
+        let written = |sequence| {
+            a.persist_to_disk(tmp.path(), "_all", sequence).unwrap();
+            dir.exists()
+        };
+        let restarted = |fields: &[&str], cap| {
+            let r = ScanAccelerator::new(AcceleratorConfig {
+                bitmap_fields: fields.iter().map(|f| f.to_string()).collect(),
+                max_cardinality: cap,
+                max_memory_bytes: 0,
+            });
+            (r.load_from_disk(tmp.path(), "_all", 7), r)
+        };
+
+        assert!(written(7));
+        let (taken, r) = restarted(&["kind"], 3);
+        assert!(taken);
+        r.set_ready(true);
+        let x = r.bitmap_scan("c1", &eq_filter("kind", json!("x"))).unwrap();
+        assert_eq!(x.bitmap.len(), 1);
+        assert_eq!(r.positions.memory_bytes(), a.positions.memory_bytes());
+        assert_eq!(r.positions.hole_ratio(), a.positions.hole_ratio());
+        // It is on the disk already: nothing is written again.
+        fs::remove_dir_all(&dir).unwrap();
+        r.persist_to_disk(tmp.path(), "_all", 7).unwrap();
+        assert!(!dir.exists());
+
+        for (sequence, fields, cap, why) in [
+            (8, &["kind"][..], 3, "written after"),
+            (7, &["kind", "tier"][..], 3, "a field more"),
+            (7, &["tier"][..], 3, "another field"),
+            (7, &["kind"][..], 4, "another cap"),
+        ] {
+            assert!(written(6) && written(sequence), "{why}");
+            assert!(!restarted(fields, cap).0, "{why}");
+            assert!(!dir.exists(), "{why}: it is removed");
+        }
+
+        // And a file of it that is not the one that was written.
+        assert!(written(5) && written(7));
+        let other = {
+            let mut bytes = Vec::new();
+            RoaringBitmap::from_iter([0u32, 1])
+                .serialize_into(&mut bytes)
+                .unwrap();
+            bytes
+        };
+        fs::write(dir.join("column_0_value_0.roaring"), other).unwrap();
+        assert!(!restarted(&["kind"], 3).0);
+    }
+
+    /// A field with more values than the cap answers nothing from then on:
+    /// not for the values it had, not for "every other one", not in groups.
+    /// The other columns go on, and a rebuild starts it over.
+    #[test]
+    fn a_column_past_its_cap_answers_nothing() {
+        let a = accel(&["kind", "tier"]);
+        a.set_max_cardinality(2);
+        let ask = |op, value| {
+            let filter = FilterNode::Comparison {
+                field: "kind".to_string(),
+                op,
+                value,
+            };
+            a.bitmap_scan("c1", &filter).map(|r| r.bitmap.len())
+        };
+        a.on_insert("c1", "d1", &json!({"kind": "a", "tier": 1}));
+        a.on_insert("c1", "d2", &json!({"kind": "b", "tier": 1}));
+        assert_eq!(ask(FilterOp::Ne, json!("a")), Some(1));
+        assert!(a.has_column("kind"));
+
+        a.on_insert("c1", "d3", &json!({"kind": "c", "tier": 1}));
+        assert!(!a.has_column("kind"));
+        for (op, value) in [
+            (FilterOp::Eq, json!("a")),
+            (FilterOp::Ne, json!("a")),
+            (FilterOp::In, json!(["a", "c"])),
+            (FilterOp::Exists, json!(true)),
+        ] {
+            assert_eq!(ask(op, value), None);
+        }
+        assert!(a.count_by_field("c1", "kind").is_none());
+        assert_eq!(
+            a.count_by_field("c1", "tier"),
+            Some(vec![("n1".to_string(), 3)])
         );
+        let kind = |a: &ScanAccelerator| {
+            let stats = a.stats();
+            let kind = stats.columns.iter().find(|c| c.field == "kind").unwrap();
+            (kind.disabled, kind.cardinality)
+        };
+        assert_eq!(kind(&a), (true, 2));
+
+        // Room again under the cap brings none of what was left out.
+        a.on_delete("c1", "d3", &json!({"kind": "c", "tier": 1}));
+        a.on_update("c1", "d2", &json!({"kind": "b"}), &json!({"kind": "a"}));
+        assert_eq!(ask(FilterOp::Eq, json!("a")), None);
+
+        // It stays so over a restart, until a rebuild.
+        let tmp = tempfile::TempDir::new().unwrap();
+        a.persist_to_disk(tmp.path(), "_all", 1).unwrap();
+        let r = accel(&["kind", "tier"]);
+        r.set_max_cardinality(2);
+        assert!(r.load_from_disk(tmp.path(), "_all", 1));
+        assert_eq!(kind(&r), (true, 2));
+        a.begin_rebuild();
+        a.rebuild_batch("c1", &[("d1".to_string(), json!({"kind": "a"}))]);
+        a.finish_rebuild();
+        assert_eq!(ask(FilterOp::Eq, json!("a")), Some(1));
+        assert_eq!(kind(&a), (false, 1));
+    }
+
+    /// Over its budget the accelerator holds nothing and answers nothing,
+    /// for an insert after it as well, and in the middle of a rebuild: an
+    /// answer from what there was room for would leave the rest out.
+    #[test]
+    fn over_its_budget_the_accelerator_lets_go_of_everything() {
+        let docs: Vec<(String, Value)> = (0..100)
+            .map(|i| (format!("doc-{i:03}"), json!({"kind": "a"})))
+            .collect();
+        let whole = accel(&["kind"]);
+        whole.rebuild_from_storage("c1", &docs);
+        let used = whole.total_memory_bytes() as u64;
+        whole.set_max_memory_bytes(used);
+        assert!(!whole.hold_to_budget(), "at the budget is within it");
+
+        let ask = |a: &ScanAccelerator| a.bitmap_scan("c1", &eq_filter("kind", json!("a")));
+        whole.set_max_memory_bytes(used - 1);
+        let before = whole.generation();
+        assert!(whole.hold_to_budget() && whole.is_over_budget());
+        let during = accel(&["kind"]);
+        during.set_max_memory_bytes(used - 1);
+        during.rebuild_from_storage("c1", &docs);
+        assert_ne!(whole.generation(), before, "a query under way asks again");
+        for a in [&whole, &during] {
+            a.on_insert("c1", "late", &json!({"kind": "a"}));
+            assert!(!a.is_ready() && ask(a).is_none());
+            assert_eq!((a.positions.len(), a.positions.memory_bytes()), (0, 0));
+            assert!(a.stats().over_budget);
+        }
+    }
+
+    /// Without a column no document takes a place, and turned off the
+    /// accelerator does not look at one either.
+    #[test]
+    fn without_a_column_nothing_is_held() {
+        let a = accel(&[]);
+        a.set_sample_size(2);
+        a.on_insert("c1", "d1", &json!({"kind": "a"}));
+        assert_eq!((a.positions.len(), a.positions.memory_bytes()), (0, 0));
+        assert_eq!(a.profiler().sample_count(), 1);
+        a.on_insert("c1", "d2", &json!({"kind": "a"}));
+        assert!(
+            a.profiler().is_done(),
+            "the recommendation is made as before"
+        );
+        assert!(!a.has_columns());
+
+        let off = accel(&[]);
+        off.turn_off();
+        off.on_insert("c1", "d1", &json!({"kind": "a"}));
+        off.on_update("c1", "d1", &json!({"kind": "a"}), &json!({"kind": "b"}));
+        off.on_delete("c1", "d1", &json!({"kind": "b"}));
+        assert_eq!((off.positions.len(), off.profiler().sample_count()), (0, 0));
+
+        // Turned off by a rebuild that could not read a collection: it does
+        // not go on with the ones it had read.
+        let half = accel(&["kind"]);
+        half.begin_rebuild();
+        half.rebuild_batch("c1", &[("d1".to_string(), json!({"kind": "a"}))]);
+        half.on_insert("c1", "d2", &json!({"kind": "a"}));
+        half.turn_off();
+        half.finish_rebuild();
+        assert!(!half.is_ready());
+        assert_eq!(
+            (half.positions.len(), half.positions.memory_bytes()),
+            (0, 0)
+        );
+    }
+
+    /// An id names a document within its collection: two collections may
+    /// each hold one of the same id, and a change of the one is none of the
+    /// other's.
+    #[test]
+    fn two_collections_may_hold_a_document_of_the_same_id() {
+        let a = accel(&["kind"]);
+        let ask = |collection, value| {
+            let found = a.bitmap_scan(collection, &eq_filter("kind", json!(value)));
+            found.unwrap().bitmap.len()
+        };
+        a.on_insert("c1", "same", &json!({"kind": "x"}));
+        a.on_insert("c2", "same", &json!({"kind": "x"}));
+        a.on_update("c1", "same", &json!({"kind": "x"}), &json!({"kind": "y"}));
+        assert_eq!((ask("c1", "x"), ask("c1", "y")), (0, 1));
+        assert_eq!((ask("c2", "x"), ask("c2", "y")), (1, 0));
+        a.on_delete("c1", "same", &json!({"kind": "y"}));
+        assert_eq!(
+            (ask("c1", "y"), ask("c2", "x"), a.positions.len()),
+            (0, 1, 1)
+        );
+        a.on_drop_collection("c2");
+        assert_eq!((ask("c2", "x"), a.positions.len()), (0, 0));
+        assert!(a.positions.is_empty());
     }
 }

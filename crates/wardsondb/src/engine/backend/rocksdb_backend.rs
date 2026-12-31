@@ -356,6 +356,10 @@ impl StorageBackend for RocksDbBackend {
         self.poisoned.load(Ordering::Relaxed)
     }
 
+    fn sequence(&self) -> u64 {
+        self.db.latest_sequence_number()
+    }
+
     fn flush(&self) -> BackendResult<()> {
         // flush_wal(false) syncs the WAL buffer; equivalent to fjall's
         // PersistMode::Buffer — durability up to this point, without fsync cost.

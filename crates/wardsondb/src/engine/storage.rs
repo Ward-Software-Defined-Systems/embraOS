@@ -139,6 +139,9 @@ pub struct Storage {
     /// The replicated collections (`replication`): empty unless one was
     /// enabled, and then what every write to such a collection goes through.
     pub replication: Replication,
+    /// The engine's sequence as the database was opened, before anything of
+    /// this run was written: what a snapshot of an earlier run is held to.
+    pub opened_at: u64,
     /// Where the data lies, and how much room its filesystem has to have
     /// for a write that adds to it (`check_can_add`), in bytes. 0: any.
     data_dir: PathBuf,
@@ -181,6 +184,7 @@ impl Storage {
 
         let engine = Engine::open(engine_type, data_dir, &engine_config)?;
         let engine_name = engine.engine_name();
+        let opened_at = engine.sequence();
 
         write_engine_marker(data_dir, engine_name)?;
 
@@ -202,6 +206,7 @@ impl Storage {
             partitions: RwLock::new(HashMap::new()),
             write_shards: (0..WRITE_SHARDS).map(|_| Mutex::new(())).collect(),
             replication: Replication::new(),
+            opened_at,
             data_dir: data_dir.to_path_buf(),
             min_free: AtomicU64::new(0),
             syncs: AtomicU64::new(0),
@@ -214,6 +219,11 @@ impl Storage {
         storage.load_replication()?;
 
         Ok(storage)
+    }
+
+    /// The sequence of the last write (`StorageBackend::sequence`).
+    pub fn sequence(&self) -> u64 {
+        self.engine.sequence()
     }
 
     /// Check if the storage engine is in a poisoned state.
@@ -523,6 +533,52 @@ mod tests {
         check_engine_marker(tmp.path(), "rocksdb").unwrap();
         write_engine_marker(tmp.path(), "rocksdb").unwrap();
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), "rocksdb");
+    }
+
+    /// A start takes the accelerator's snapshot where nothing was written
+    /// after it. One more write, an update that changes no count among them,
+    /// and it is rebuilt from the documents.
+    #[test]
+    fn a_start_takes_the_accelerators_snapshot_of_the_last_write_alone() {
+        for engine in ["rocksdb", "fjall"] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let open = || {
+                let storage =
+                    Storage::open_with_config(tmp.path(), engine, MemoryConfig::default()).unwrap();
+                let fields = vec!["kind".to_string()];
+                storage.scan_accelerator.configure_fields(fields);
+                let taken =
+                    storage
+                        .scan_accelerator
+                        .load_from_disk(tmp.path(), "_all", storage.opened_at);
+                storage.scan_accelerator.set_ready(true);
+                (taken, storage)
+            };
+            let snapshot = |storage: &Storage| {
+                storage
+                    .scan_accelerator
+                    .persist_to_disk(tmp.path(), "_all", storage.sequence())
+                    .unwrap()
+            };
+            let doc = |kind: &str| serde_json::json!({"_id": "d", "kind": kind});
+
+            let (taken, storage) = open();
+            assert!(!taken, "{engine}: there is none yet");
+            storage.create_collection("c").unwrap();
+            storage.insert_document("c", doc("a")).unwrap();
+            snapshot(&storage);
+            drop(storage);
+
+            let (taken, storage) = open();
+            assert!(taken, "{engine}: nothing was written after it");
+            assert_eq!(storage.scan_accelerator.positions.len(), 1);
+            storage.replace_document("c", "d", doc("b")).unwrap();
+            drop(storage);
+
+            let (taken, _storage) = open();
+            assert!(!taken, "{engine}: an update came after it");
+            assert!(!tmp.path().join("bitmap").join("_all").exists());
+        }
     }
 
     /// Below the floor a write that adds is refused, whatever it adds, and

@@ -61,10 +61,10 @@ wardsondb [OPTIONS]
 | `--flush-workers <N>` | | `2` | Background threads for flushing memtables to disk |
 | `--compaction-workers <N>` | | `2` | Background threads for LSM-tree compaction |
 | `--min-free-mb <N>` | | `256` | Free space in MiB that the data directory's filesystem must have for a write that adds to it. Below it such a write is `507 INSUFFICIENT_STORAGE`; reads, deletes, drops and TTL cleanup go on (`0` = no floor) |
-| `--bitmap-fields <CSV>` | | `""` | Comma-separated fields for bitmap scan accelerator (skip auto-detection) |
-| `--bitmap-max-cardinality <N>` | | `1000` | Max distinct values per bitmap column before disabling |
-| `--bitmap-sample-size <N>` | | `10000` | Number of inserts to sample for auto-detection |
-| `--bitmap-memory-mb <N>` | | `0` | Bitmap memory budget in MiB (`0` = auto: min(4096, 10% system RAM)) |
+| `--bitmap-fields <CSV>` | | `""` | Comma-separated fields for the bitmap scan accelerator. Without it the accelerator holds nothing, and the log suggests fields |
+| `--bitmap-max-cardinality <N>` | | `1000` | Max distinct values per bitmap column. A field that has more is answered without its column until the bitmaps are rebuilt |
+| `--bitmap-sample-size <N>` | | `10000` | Number of inserts to sample for the suggested fields |
+| `--bitmap-memory-mb <N>` | | `0` | Bitmap memory budget in MiB (`0` = auto: min(4096, 10% system RAM)). Over it the accelerator is off until the next start |
 | `--no-bitmap` | | `false` | Disable the bitmap scan accelerator entirely |
 | `--replication` | | `false` | Enable replication: a collection can be replicated, and the replication routes answer (see [Replication](#replication)). Without it they answer 404, and a collection that was replicated takes no write (it can still be dropped, its journal and its stream's key with it) |
 | `--replication-cert <PATH>` | | | PEM certificate this database shows to its peers (see [Peers](#peers)). Needs `--replication` and `--replication-key` |
@@ -304,8 +304,8 @@ curl http://localhost:8080/_stats
       "memory_budget_bytes": 4294967296,
       "over_budget": false,
       "bitmap_columns": [
-        {"field": "event_type", "cardinality": 5, "memory_bytes": 65536},
-        {"field": "severity", "cardinality": 4, "memory_bytes": 32768}
+        {"field": "event_type", "cardinality": 5, "memory_bytes": 65536, "disabled": false},
+        {"field": "severity", "cardinality": 4, "memory_bytes": 32768, "disabled": false}
       ]
     }
   },
@@ -961,9 +961,9 @@ For queries on low-cardinality fields (e.g., `event_type`, `severity`, `network.
 **Bitmap-accelerated aggregation** — `$group` by a bitmap field with only `$count` accumulators returns results with zero doc reads (`scan_strategy: "bitmap_aggregate"`). A `$match` + `$group` pipeline where both fields have bitmaps uses `scan_strategy: "bitmap_filtered_aggregate"`.
 
 **When it activates:**
-- The bitmap scan accelerator must be enabled and ready (not `--no-bitmap`)
-- The filtered field(s) must have bitmap columns (configured via `--bitmap-fields` or auto-detected)
-- The field's cardinality must be below `--bitmap-max-cardinality` (default: 1000)
+- The bitmap scan accelerator must be enabled and ready (not `--no-bitmap`), and within its memory budget: over it (`over_budget` in `GET /_stats`) it is off until the next start
+- The filtered field(s) must be named in `--bitmap-fields` (the sampling only suggests the flag in the log)
+- The field must have at most `--bitmap-max-cardinality` distinct values (default: 1000): with one more its column is `disabled` until the bitmaps are rebuilt
 - For `count_only` queries: bitmap is preferred over indexes when all filter fields have bitmap columns (~2500x faster than index counting at scale)
 - For document-returning queries: indexes take priority over bitmaps
 
@@ -1865,8 +1865,8 @@ curl http://localhost:8080/events/storage
     "scan_accelerator": {
       "total_positions": 2118648,
       "bitmap_columns": [
-        {"field": "event_type", "cardinality": 9, "memory_bytes": 1835008},
-        {"field": "severity", "cardinality": 4, "memory_bytes": 524288}
+        {"field": "event_type", "cardinality": 9, "memory_bytes": 1835008, "disabled": false},
+        {"field": "severity", "cardinality": 4, "memory_bytes": 524288, "disabled": false}
       ]
     }
   },

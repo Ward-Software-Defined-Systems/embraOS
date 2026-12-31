@@ -91,6 +91,7 @@ pub async fn stats(State(state): State<Arc<AppState>>) -> Result<Json<ApiRespons
                 "field": c.field,
                 "cardinality": c.cardinality,
                 "memory_bytes": c.memory_bytes,
+                "disabled": c.disabled,
             })).collect::<Vec<_>>(),
         }
     });

@@ -258,6 +258,10 @@ pub trait StorageBackend: Send + Sync {
     fn write_batch(&self) -> WriteBatchWrapper;
     fn commit_batch(&self, batch: WriteBatchWrapper) -> BackendResult<()>;
     fn is_poisoned(&self) -> bool;
+    /// A number that grows with every commit and with nothing else, and is
+    /// after a restart what it was before it, unless commits were lost or
+    /// made since: two equal numbers are one state of the data.
+    fn sequence(&self) -> u64;
     fn flush(&self) -> BackendResult<()>;
     /// Put every commit made so far on the disk: when this returns, a power
     /// cut loses none of them. `flush` hands them to the operating system
@@ -437,6 +441,14 @@ impl StorageBackend for Engine {
             Engine::RocksDb(b) => b.is_poisoned(),
         }
     }
+    fn sequence(&self) -> u64 {
+        match self {
+            #[cfg(feature = "fjall")]
+            Engine::Fjall(b) => b.sequence(),
+            #[cfg(feature = "rocksdb")]
+            Engine::RocksDb(b) => b.sequence(),
+        }
+    }
     fn flush(&self) -> BackendResult<()> {
         match self {
             #[cfg(feature = "fjall")]
@@ -485,6 +497,32 @@ mod tests {
             let tmp = tempfile::TempDir::new().unwrap();
             let engine = Engine::open(name, tmp.path(), &test_engine_config()).unwrap();
             f(&engine);
+        }
+    }
+
+    /// The sequence grows with a commit, stands still over reads, and is the
+    /// same after a restart: what a snapshot of the data is held to.
+    #[test]
+    fn an_engines_sequence_is_one_state_of_its_data_across_a_restart() {
+        for name in ["rocksdb", "fjall"] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let engine = Engine::open(name, tmp.path(), &test_engine_config()).unwrap();
+            let empty = engine.sequence();
+            let written = seed(&engine);
+            let full = engine.sequence();
+            assert!(full > empty, "{name}: {full} after {empty}");
+            assert_eq!(engine.count_prefix(&written, b"").unwrap(), 20);
+            engine.create_or_open_partition("another").unwrap();
+            assert_eq!(engine.sequence(), full, "{name}");
+            drop((written, engine));
+
+            let engine = Engine::open(name, tmp.path(), &test_engine_config()).unwrap();
+            assert_eq!(engine.sequence(), full, "{name}: after a restart");
+            let mut batch = engine.write_batch();
+            let written = engine.create_or_open_partition("scan_test").unwrap();
+            batch.remove(&written, b"a:00").unwrap();
+            engine.commit_batch(batch).unwrap();
+            assert!(engine.sequence() > full, "{name}: a delete is a write");
         }
     }
 

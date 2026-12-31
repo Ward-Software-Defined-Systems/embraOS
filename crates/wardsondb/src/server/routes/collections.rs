@@ -194,6 +194,7 @@ pub async fn get_storage_info(
                     "field": c.field,
                     "cardinality": c.cardinality,
                     "memory_bytes": c.memory_bytes,
+                    "disabled": c.disabled,
                 })
             })
             .collect();

@@ -670,6 +670,7 @@ fn try_bitmap_aggregate(
     pipeline: &[Value],
 ) -> Result<Option<AggregateResult>, AppError> {
     let accelerator = &storage.scan_accelerator;
+    let generation = accelerator.generation();
     if !accelerator.is_ready() {
         return Ok(None);
     }
@@ -749,6 +750,12 @@ fn try_bitmap_aggregate(
         }
     };
 
+    // Counted while the accelerator was emptied (a rebuild, its budget): the
+    // documents are read instead.
+    if accelerator.generation() != generation {
+        return Ok(None);
+    }
+
     // Build result documents
     let mut docs: Vec<Value> = counts
         .iter()
@@ -821,6 +828,7 @@ mod tests {
     use super::*;
     use crate::engine::storage::MemoryConfig;
     use serde_json::json;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     fn storage_with(docs: usize) -> (tempfile::TempDir, Storage) {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -839,6 +847,80 @@ mod tests {
             .collect();
         storage.bulk_insert_documents("c", docs).unwrap();
         (tmp, storage)
+    }
+
+    /// While a rebuild empties the accelerator and fills it again, a count, a
+    /// page and a group say what the collection holds: none is answered from
+    /// what the rebuild has got to. Each asks for many values, so that the
+    /// emptying falls into the middle of an answer.
+    #[test]
+    fn an_answer_is_whole_while_the_accelerator_is_rebuilt() {
+        const VALUES: usize = 900;
+        let (_tmp, storage) = storage_with(VALUES);
+        let accelerator = &storage.scan_accelerator;
+        accelerator.configure_fields(vec!["tag".to_string()]);
+        let mut docs = Vec::new();
+        storage
+            .for_each_document("c", &mut |doc| {
+                docs.push((doc["_id"].as_str().unwrap().to_string(), doc));
+                std::ops::ControlFlow::Continue(())
+            })
+            .unwrap();
+        accelerator.rebuild_from_storage("c", &docs);
+
+        let tags: Vec<String> = (0..VALUES).map(|i| format!("t{i}")).collect();
+        let ask = |count_only| {
+            let parsed = ParsedQuery {
+                filter: Some(parse_filter(&json!({"tag": {"$in": tags}})).unwrap()),
+                sort: vec![],
+                limit: 1000,
+                offset: 0,
+                fields: None,
+                count_only,
+                cursor: None,
+            };
+            let result = execute_query(&storage, "c", &parsed).unwrap();
+            let found = match count_only {
+                true => result.total_count.unwrap() as usize,
+                false => result.docs.len(),
+            };
+            assert_eq!(found, VALUES, "count_only {count_only}");
+            result.scan_strategy
+        };
+        let group = json!({"$group": {"_id": "tag", "count": {"$count": {}}}});
+        let grouped = || {
+            let result = aggregate(&storage, vec![group.clone()]);
+            assert_eq!(result.docs.len(), VALUES);
+            result.scan_strategy
+        };
+        // A rebuild begins once a few questions were answered after the one
+        // before it, so that it meets the next ones under way, and there is
+        // none any more once every question was asked (or one failed).
+        let asked = AtomicU32::new(0);
+        let accelerated = AtomicU32::new(0);
+        let questions = |ask: &dyn Fn() -> Option<String>| {
+            for _ in 0..120 {
+                let by = ask().is_some_and(|by| by.starts_with("bitmap"));
+                accelerated.fetch_add(u32::from(by), Ordering::Relaxed);
+                asked.fetch_add(1, Ordering::Release);
+            }
+        };
+        std::thread::scope(|scope| {
+            let asking = [
+                scope.spawn(|| questions(&|| ask(true))),
+                scope.spawn(|| questions(&|| ask(false))),
+                scope.spawn(|| questions(&grouped)),
+            ];
+            let over = || asking.iter().all(|thread| thread.is_finished());
+            while !over() {
+                accelerator.rebuild_from_storage("c", &docs);
+                let after = asked.load(Ordering::Acquire) + 4;
+                while asked.load(Ordering::Acquire) < after && !over() {
+                    std::hint::spin_loop();
+                }
+            }
+        });
+        assert!(accelerated.load(Ordering::Relaxed) > 0);
     }
 
     fn aggregate(storage: &Storage, pipeline: Vec<Value>) -> AggregateResult {
