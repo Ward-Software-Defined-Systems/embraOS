@@ -972,7 +972,7 @@ For queries on low-cardinality fields (e.g., `event_type`, `severity`, `network.
 }
 ```
 
-**Bitmap-accelerated aggregation** — `$group` by a bitmap field with only `$count` accumulators returns results with zero doc reads (`scan_strategy: "bitmap_aggregate"`). A `$match` + `$group` pipeline where both fields have bitmaps uses `scan_strategy: "bitmap_filtered_aggregate"`.
+**Bitmap-accelerated aggregation** — `$group` by a bitmap field with only `$count` accumulators returns results with zero doc reads (`scan_strategy: "bitmap_aggregate"`). A `$match` + `$group` pipeline where both fields have bitmaps uses `scan_strategy: "bitmap_filtered_aggregate"`. A document without the field is counted in the group `null`, as it is where the documents are read.
 
 **When it activates:**
 - The bitmap scan accelerator must be enabled and ready (not `--no-bitmap`), and within its memory budget: over it (`over_budget` in `GET /_stats`) it is off until the next start
@@ -1106,6 +1106,8 @@ Stages execute sequentially — the output of one stage feeds the input of the n
 // Group all documents into one result
 "_id": null
 ```
+
+A document that lacks the field of a single-field key is in the group `null`, with those that hold `null` there. An index holds no entry for such a document, so it answers a `$group` alone (`index_only_aggregate`) only where every document has the field; otherwise the documents are read.
 
 **Accumulators:**
 

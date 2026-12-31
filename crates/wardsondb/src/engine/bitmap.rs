@@ -1,3 +1,4 @@
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
@@ -101,18 +102,23 @@ impl RowPositionMap {
         }
     }
 
-    /// Assign the next row position to a document ID. Membership is set
-    /// last (sequential guards, never nested): a scan between the steps
-    /// sees a position outside every collection, which simply doesn't
-    /// match — the benign direction.
-    pub fn assign(&self, doc_id: &str, collection: &str) -> u32 {
-        let pos = self.next_pos.fetch_add(1, Ordering::Relaxed);
+    /// Give a document the next row position, or `None` where it has one: a
+    /// rebuild that began and ended between a write and its hook found the
+    /// document in the storage. No answer sees the position before
+    /// [`Self::publish`]: until then it is outside every collection, and
+    /// every answer is scoped to one.
+    pub fn assign(&self, doc_id: &str, collection: &str) -> Option<u32> {
         let shared: Arc<str> = Arc::from(doc_id);
-        self.id_to_pos
-            .write()
-            .entry(collection.to_string())
-            .or_default()
-            .insert(Arc::clone(&shared), pos);
+        let pos = {
+            let mut ids = self.id_to_pos.write();
+            let ids = ids.entry(collection.to_string()).or_default();
+            match ids.entry(Arc::clone(&shared)) {
+                Entry::Occupied(_) => return None,
+                Entry::Vacant(place) => {
+                    *place.insert(self.next_pos.fetch_add(1, Ordering::Relaxed))
+                }
+            }
+        };
         self.id_bytes
             .fetch_add(entry_bytes(doc_id), Ordering::Relaxed);
         {
@@ -122,12 +128,24 @@ impl RowPositionMap {
             }
             vec[pos as usize] = Some(shared);
         }
+        Some(pos)
+    }
+
+    /// The document at `pos` is one of `collection` from here on. Its bits
+    /// are in every column by then, so that no answer takes it for a document
+    /// without their fields.
+    pub fn publish(&self, pos: u32, collection: &str) {
         self.by_collection
             .write()
             .entry(collection.to_string())
             .or_default()
             .insert(pos);
-        pos
+    }
+
+    /// The positions of a collection's documents.
+    pub fn members(&self, collection: &str) -> RoaringBitmap {
+        let by_collection = self.by_collection.read();
+        by_collection.get(collection).cloned().unwrap_or_default()
     }
 
     /// The row position of a collection's document.
@@ -174,15 +192,6 @@ impl RowPositionMap {
             Some(members) => *bitmap &= members,
             None => bitmap.clear(),
         }
-    }
-
-    /// `len(bitmap ∩ collection membership)` without materializing.
-    pub fn scoped_len(&self, bitmap: &RoaringBitmap, collection: &str) -> u64 {
-        self.by_collection
-            .read()
-            .get(collection)
-            .map(|m| bitmap.intersection_len(m))
-            .unwrap_or(0)
     }
 
     /// Remove every position belonging to `collection` (drop_collection).
@@ -487,6 +496,12 @@ pub struct ScanAccelerator {
     /// positions for the whole rebuild window). Only `finish_rebuild` clears
     /// the flag, under the `pending` lock.
     rebuild_active: AtomicBool,
+    /// Held for reading by a hook that changes the maps, from its look at
+    /// `rebuild_active` to its last change, and for writing where a rebuild
+    /// begins: a hook that was under way there would give its document a
+    /// position in the maps the rebuild has just emptied, and the rebuild's
+    /// scan another one.
+    hooks: RwLock<()>,
     /// Deltas that arrived during the rebuild window, drained idempotently
     /// by `finish_rebuild` before the accelerator serves again.
     pending: parking_lot::Mutex<Vec<PendingOp>>,
@@ -533,6 +548,7 @@ impl ScanAccelerator {
             columns,
             positions: RowPositionMap::new(),
             rebuild_active: AtomicBool::new(false),
+            hooks: RwLock::new(()),
             pending: parking_lot::Mutex::new(Vec::new()),
             config: RwLock::new(config),
             max_cardinality,
@@ -557,20 +573,25 @@ impl ScanAccelerator {
         self.off.load(Ordering::Acquire)
     }
 
-    /// True when the hook must queue instead of applying live. The re-check
-    /// under the queue lock closes the drain boundary: `finish_rebuild`
-    /// drains and clears the flag while holding `pending`, so an op can
-    /// neither land in a drained queue nor race the flag.
-    fn queue_if_rebuilding(&self, op: impl FnOnce() -> PendingOp) -> bool {
-        if !self.rebuild_active.load(Ordering::Acquire) {
-            return false;
+    /// The guard a hook changes the maps under, or `None` where a rebuild
+    /// owns them and the change is queued for its end. The re-check under
+    /// the queue lock closes the drain boundary: `finish_rebuild` drains and
+    /// clears the flag while holding `pending`, so an op can neither land in
+    /// a drained queue nor race the flag.
+    fn change_live(&self, op: impl FnOnce() -> PendingOp) -> Option<RwLockReadGuard<'_, ()>> {
+        loop {
+            let live = self.hooks.read();
+            if !self.rebuild_active.load(Ordering::Acquire) {
+                return Some(live);
+            }
+            drop(live); // before the queue's lock, which a drain holds
+            let mut q = self.pending.lock();
+            if self.rebuild_active.load(Ordering::Acquire) {
+                q.push(op());
+                return None;
+            }
+            // The rebuild ended in between: the change is made live.
         }
-        let mut q = self.pending.lock();
-        if self.rebuild_active.load(Ordering::Acquire) {
-            q.push(op());
-            return true;
-        }
-        false
     }
 
     /// Set the per-column cardinality cap, keeping the hot-path atomic cache
@@ -675,11 +696,11 @@ impl ScanAccelerator {
 
     /// Called after a document insert transaction commits.
     pub fn on_insert(&self, collection: &str, doc_id: &str, doc: &Value) {
-        if self.queue_if_rebuilding(|| {
+        let Some(_live) = self.change_live(|| {
             PendingOp::Insert(collection.to_string(), doc_id.to_string(), doc.clone())
-        }) {
+        }) else {
             return;
-        }
+        };
         self.insert_live(collection, doc_id, doc);
     }
 
@@ -693,13 +714,16 @@ impl ScanAccelerator {
             self.profile(doc);
             return;
         }
-        let pos = self.positions.assign(doc_id, collection);
+        let Some(pos) = self.positions.assign(doc_id, collection) else {
+            return;
+        };
         let max_card = self.max_cardinality.load(Ordering::Relaxed);
         for (field_path, column) in self.columns.read().iter() {
             if let Some(value) = resolve_json_path(doc, field_path) {
                 column.change(pos, None, Some(value_to_string_key(value)), max_card);
             }
         }
+        self.positions.publish(pos, collection);
     }
 
     /// Feed the profiler while it samples, and say what it found once it is
@@ -737,11 +761,11 @@ impl ScanAccelerator {
 
     /// Called after a document delete transaction commits.
     pub fn on_delete(&self, collection: &str, doc_id: &str, doc: &Value) {
-        if self.queue_if_rebuilding(|| {
+        let Some(_live) = self.change_live(|| {
             PendingOp::Delete(collection.to_string(), doc_id.to_string(), doc.clone())
-        }) {
+        }) else {
             return;
-        }
+        };
         self.delete_live(collection, doc_id, doc);
     }
 
@@ -773,16 +797,16 @@ impl ScanAccelerator {
     /// the document's position; one whose document the rebuild scan never saw
     /// drains as an insert.
     pub fn on_update(&self, collection: &str, doc_id: &str, old_doc: &Value, new_doc: &Value) {
-        if self.queue_if_rebuilding(|| {
+        let Some(_live) = self.change_live(|| {
             PendingOp::Update(
                 collection.to_string(),
                 doc_id.to_string(),
                 old_doc.clone(),
                 new_doc.clone(),
             )
-        }) {
+        }) else {
             return;
-        }
+        };
         self.update_live(collection, doc_id, old_doc, new_doc);
     }
 
@@ -817,9 +841,10 @@ impl ScanAccelerator {
     /// off with nothing to re-arm it until restart (F1d). During a rebuild
     /// the drop queues like any other delta.
     pub fn on_drop_collection(&self, collection: &str) {
-        if self.queue_if_rebuilding(|| PendingOp::DropCollection(collection.to_string())) {
+        let Some(_live) = self.change_live(|| PendingOp::DropCollection(collection.to_string()))
+        else {
             return;
-        }
+        };
         self.drop_collection_live(collection);
     }
 
@@ -861,12 +886,13 @@ impl ScanAccelerator {
     }
 
     /// Enter rebuild mode: queries already fall back (ready flips false),
-    /// CRUD hooks switch to the pending queue, and only then are the maps
-    /// cleared — nothing can assign a position against a counter that is
-    /// about to reset (S2-1).
+    /// CRUD hooks switch to the pending queue once those under way are
+    /// through, and only then are the maps cleared — nothing can assign a
+    /// position against a counter that is about to reset (S2-1).
     pub fn begin_rebuild(&self) {
         self.set_ready(false);
         {
+            let _hooks = self.hooks.write();
             let mut q = self.pending.lock();
             q.clear();
             self.rebuild_active.store(true, Ordering::Release);
@@ -885,10 +911,8 @@ impl ScanAccelerator {
             match op {
                 PendingOp::Insert(coll, id, doc) => {
                     // The scan indexes any doc committed before it visited
-                    // the doc's key — insert-if-absent keeps one position.
-                    if self.positions.get_position(&id, &coll).is_none() {
-                        self.insert_live(&coll, &id, &doc);
-                    }
+                    // the doc's key; one that has a position keeps it.
+                    self.insert_live(&coll, &id, &doc);
                 }
                 // delete_live no-ops when the scan never saw the doc.
                 PendingOp::Delete(coll, id, doc) => self.delete_live(&coll, &id, &doc),
@@ -1121,39 +1145,40 @@ impl ScanAccelerator {
 
     // ── Aggregation helpers ─────────────────────────────────────────────
 
-    /// Count documents per value for a bitmap field within `collection`
-    /// (for $group + $count aggregation). Values with no documents in this
-    /// collection are omitted — their bits belong to other collections.
+    /// Count the documents of `collection` per value of a bitmap field, or
+    /// those of them in `matched` (for $group + $count aggregation, without
+    /// and with a $match). A value none of them has is left out: its bits
+    /// are other collections'. One without the field is counted under
+    /// `null`, where the group stage puts it when it reads the document.
     /// Returns None if the field doesn't have a bitmap column that answers.
-    pub fn count_by_field(&self, collection: &str, field: &str) -> Option<Vec<(String, u64)>> {
+    pub fn count_by_field(
+        &self,
+        collection: &str,
+        field: &str,
+        matched: Option<&RoaringBitmap>,
+    ) -> Option<Vec<(String, u64)>> {
         let columns = self.columns.read();
+        // Held until everything is counted: a document that is a member by
+        // now has its bit in this column, or lacks the field.
         let bitmaps = columns.get(field)?.values()?;
+        let mut members = self.positions.members(collection);
+        if let Some(matched) = matched {
+            members &= matched;
+        }
+        let mut without = members.len();
         let mut result = Vec::new();
         for (value, bitmap) in bitmaps.iter() {
-            let count = self.positions.scoped_len(bitmap, collection);
+            let count = bitmap.intersection_len(&members);
             if count > 0 {
+                without = without.saturating_sub(count);
                 result.push((value.clone(), count));
             }
         }
-        Some(result)
-    }
-
-    /// Count documents per value for a bitmap field, filtered by a match bitmap.
-    /// For $match + $group + $count aggregation. The caller must pass a
-    /// bitmap that is already collection-scoped (i.e. one produced by
-    /// `bitmap_scan`) — the per-value intersections inherit its scope.
-    pub fn count_by_field_filtered(
-        &self,
-        field: &str,
-        match_bitmap: &RoaringBitmap,
-    ) -> Option<Vec<(String, u64)>> {
-        let columns = self.columns.read();
-        let bitmaps = columns.get(field)?.values()?;
-        let mut result = Vec::new();
-        for (value, bitmap) in bitmaps.iter() {
-            let count = (bitmap & match_bitmap).len();
-            if count > 0 {
-                result.push((value.clone(), count));
+        if without > 0 {
+            let null = value_to_string_key(&Value::Null);
+            match result.iter_mut().find(|(value, _)| *value == null) {
+                Some((_, count)) => *count += without,
+                None => result.push((null, without)),
             }
         }
         Some(result)
@@ -1693,6 +1718,77 @@ mod tests {
         }
     }
 
+    /// A document is a member of its collection once its bits are in every
+    /// column. It was one before, and a group asked in between found a
+    /// document without a field that every document has.
+    #[test]
+    fn a_document_is_seen_with_all_of_its_fields_or_not_at_all() {
+        const DOCS: usize = 40_000;
+        let a = accel(&["kind"]);
+        let null = value_to_string_key(&Value::Null);
+        let inserted = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                for i in 0..DOCS {
+                    a.on_insert("c", &format!("d{i}"), &json!({"kind": "x"}));
+                }
+                inserted.store(true, Ordering::Release);
+            });
+            let mut without = 0;
+            while !inserted.load(Ordering::Acquire) && !writer.is_finished() {
+                let groups = a.count_by_field("c", "kind", None).unwrap();
+                without += groups.iter().filter(|(value, _)| *value == null).count();
+            }
+            assert_eq!(without, 0, "answers with a document that lacks the field");
+        });
+        let groups = a.count_by_field("c", "kind", None).unwrap();
+        assert_eq!(groups.iter().map(|(_, n)| n).sum::<u64>(), DOCS as u64);
+    }
+
+    /// A write's hook gives its document no second position, wherever a
+    /// rebuild that finds the document in the storage falls: the rebuild
+    /// begins behind a hook that is under way, and one that comes once the
+    /// rebuild is over finds the position there. The document was counted
+    /// twice until the next rebuild.
+    #[test]
+    fn a_hook_beside_a_rebuild_leaves_its_document_one_position() {
+        const ROUNDS: usize = 3_000;
+        let fields: Vec<String> = (0..40).map(|i| format!("f{i}")).collect();
+        let doc = Value::Object(fields.iter().map(|f| (f.clone(), json!(1))).collect());
+        let a = accel(&fields.iter().map(String::as_str).collect::<Vec<_>>());
+        let (written, hooked) = (AtomicU32::new(0), AtomicU32::new(0));
+        let wait_for = |what: &AtomicU32, round: usize| {
+            while (what.load(Ordering::Acquire) as usize) < round {
+                std::hint::spin_loop();
+            }
+        };
+        // Counted, and asserted once both threads are through.
+        let mut other_than_one = 0;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for round in 1..=ROUNDS {
+                    wait_for(&written, round);
+                    a.on_insert("c", &format!("d{round}"), &doc);
+                    hooked.store(round as u32, Ordering::Release);
+                }
+            });
+            for round in 1..=ROUNDS {
+                let stored = [(format!("d{round}"), doc.clone())];
+                written.store(round as u32, Ordering::Release);
+                for _ in 0..round % 300 {
+                    std::hint::spin_loop();
+                }
+                a.begin_rebuild();
+                a.rebuild_batch("c", &stored);
+                a.finish_rebuild();
+                wait_for(&hooked, round);
+                let held = (a.positions.len(), a.positions.members("c").len());
+                other_than_one += u32::from(held != (1, 1));
+            }
+        });
+        assert_eq!(other_than_one, 0, "rounds of {ROUNDS}");
+    }
+
     /// S2-1: CRUD hooks firing during a rebuild land in the pending queue —
     /// never in the maps the rebuild is clearing — and the drain applies
     /// them idempotently before the accelerator serves again.
@@ -1946,10 +2042,10 @@ mod tests {
         a.on_insert("c2", "b1", &json!({"kind": "x"}));
         a.on_insert("c2", "b2", &json!({"kind": "y"}));
 
-        let mut c2 = a.count_by_field("c2", "kind").unwrap();
+        let mut c2 = a.count_by_field("c2", "kind", None).unwrap();
         c2.sort();
         assert_eq!(c2, vec![("sx".to_string(), 1), ("sy".to_string(), 1)]);
-        let c1 = a.count_by_field("c1", "kind").unwrap();
+        let c1 = a.count_by_field("c1", "kind", None).unwrap();
         assert_eq!(
             c1,
             vec![("sx".to_string(), 1)],
@@ -2148,9 +2244,9 @@ mod tests {
         ] {
             assert_eq!(ask(op, value), None);
         }
-        assert!(a.count_by_field("c1", "kind").is_none());
+        assert!(a.count_by_field("c1", "kind", None).is_none());
         assert_eq!(
-            a.count_by_field("c1", "tier"),
+            a.count_by_field("c1", "tier", None),
             Some(vec![("n1".to_string(), 3)])
         );
         let kind = |a: &ScanAccelerator| {

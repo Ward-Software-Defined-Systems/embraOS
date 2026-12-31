@@ -34,6 +34,11 @@ Behavior changes an existing client could observe, most significant first.
   `0`: no floor). Reads, deletes, drops and TTL cleanup go on. With no room
   left, the fjall engine could answer a document of 8 KiB or more with `201`
   that was gone after a restart.
+- **A `$group` counts the documents without its field, whoever answers.** They
+  are the group `null` where the documents are read; an index
+  (`index_only_aggregate`) and a bitmap column (`bitmap_aggregate`,
+  `bitmap_filtered_aggregate`) left them out. A column counts them now, and an
+  index answers alone only where every document has the field.
 - **The bitmap accelerator answers whole or not at all.** It left documents
   out of counts, groups and pages, and no answer said so: those inserted
   after its memory budget was reached, those with a value past
@@ -45,7 +50,8 @@ Behavior changes an existing client could observe, most significant first.
   a snapshot is taken at a start only where nothing was written after it and
   it was made for the same fields under the same cap. It is written once
   nothing was written for a minute, and a database that is written to all the
-  time rebuilds at each start. **An instance over its budget has no
+  time rebuilds at each start. A write that met the beginning or the end of a
+  rebuild is no longer counted twice. **An instance over its budget has no
   accelerator any more**: at the automatic 4 GiB that is one of about 37
   million documents with generated ids, which needs a larger
   `--bitmap-memory-mb`.

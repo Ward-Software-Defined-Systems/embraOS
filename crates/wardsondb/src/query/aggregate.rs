@@ -585,6 +585,7 @@ fn try_index_only_aggregate(
     }
 
     // Execute index-only aggregation: iterate index keys, group by value bytes
+    let documents_before = storage.doc_counts.get(collection);
     let mut group_counts: Vec<(Vec<u8>, u64)> = Vec::new();
     let mut current_value: Option<Vec<u8>> = None;
     let mut current_count: u64 = 0;
@@ -629,6 +630,16 @@ fn try_index_only_aggregate(
     }
     if let Some(cv) = current_value {
         group_counts.push((cv, current_count));
+    }
+
+    // A document without the field has no entry in its index, and is one of
+    // the group `null`: where the index holds fewer entries than there are
+    // documents, the documents are read. Fewer than at either end of the
+    // scan, since one that is written meanwhile lacks nothing.
+    let documents = documents_before.min(storage.doc_counts.get(collection));
+    let entries: u64 = group_counts.iter().map(|(_, count)| count).sum();
+    if (entries as i64) < documents {
+        return Ok(None);
     }
 
     // Build result documents
@@ -738,13 +749,13 @@ fn try_bitmap_aggregate(
             Some(r) if r.residual_filter.is_none() => r,
             _ => return Ok(None), // Can't fully resolve $match via bitmaps
         };
-        match accelerator.count_by_field_filtered(group_field, &bitmap_result.bitmap) {
+        match accelerator.count_by_field(collection, group_field, Some(&bitmap_result.bitmap)) {
             Some(c) => c,
             None => return Ok(None),
         }
     } else {
         // Pattern 1: $group only
-        match accelerator.count_by_field(collection, group_field) {
+        match accelerator.count_by_field(collection, group_field, None) {
             Some(c) => c,
             None => return Ok(None),
         }
@@ -921,6 +932,72 @@ mod tests {
             }
         });
         assert!(accelerated.load(Ordering::Relaxed) > 0);
+    }
+
+    /// A document without the group's field is one of the group `null`,
+    /// whoever answers. An index and a bitmap column left it out, so the same
+    /// pipeline had another answer with one of them than without.
+    #[test]
+    fn a_document_without_the_field_is_in_the_group_null_whoever_answers() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let storage =
+            Storage::open_with_config(tmp.path(), "fjall", MemoryConfig::default()).unwrap();
+        storage.create_collection("c").unwrap();
+        storage.create_collection("other").unwrap();
+        let docs: Vec<_> = (0..60)
+            .map(|i| match i % 6 {
+                0 | 1 => json!({"kind": "a", "level": "high", "all": i % 2}),
+                2 => json!({"kind": null, "level": "high", "all": i % 2}),
+                3 => json!({"level": "low", "all": i % 2}),
+                _ => json!({"level": "high", "all": i % 2}),
+            })
+            .collect();
+        storage
+            .bulk_insert_documents("other", docs.clone())
+            .unwrap();
+        storage.bulk_insert_documents("c", docs).unwrap();
+
+        let group = |field: &str| json!({"$group": {"_id": field, "n": {"$count": {}}}});
+        let sorted = |mut result: AggregateResult| {
+            result.docs.sort_by_key(|doc| doc["_id"].to_string());
+            (result.docs, result.scan_strategy)
+        };
+        let ask = |pipeline: Vec<Value>| sorted(aggregate(&storage, pipeline));
+        let high = json!({"$match": {"level": "high"}});
+        let all = vec![json!({"_id": "a", "n": 20}), json!({"_id": null, "n": 40})];
+        let matched = vec![json!({"_id": "a", "n": 20}), json!({"_id": null, "n": 30})];
+        assert_eq!(ask(vec![group("kind")]), (all.clone(), None));
+        assert_eq!(
+            ask(vec![high.clone(), group("kind")]),
+            (matched.clone(), None)
+        );
+
+        // By an index: alone where every document has the field.
+        storage
+            .create_index("c", "kind_idx", &["kind".to_string()])
+            .unwrap();
+        storage
+            .create_index("c", "all_idx", &["all".to_string()])
+            .unwrap();
+        assert_eq!(ask(vec![group("kind")]), (all.clone(), None));
+        let by_index = Some("index_only_aggregate".to_string());
+        assert_eq!(ask(vec![group("all")]).1, by_index);
+
+        // By bitmaps: with the documents that lack the field counted.
+        let accelerator = &storage.scan_accelerator;
+        accelerator.configure_fields(vec!["kind".into(), "level".into()]);
+        let mut held = Vec::new();
+        storage
+            .for_each_document("c", &mut |doc| {
+                held.push((doc["_id"].as_str().unwrap().to_string(), doc));
+                std::ops::ControlFlow::Continue(())
+            })
+            .unwrap();
+        accelerator.rebuild_from_storage("c", &held);
+        let by_bitmaps = Some("bitmap_aggregate".to_string());
+        assert_eq!(ask(vec![group("kind")]), (all, by_bitmaps));
+        let by_both = Some("bitmap_filtered_aggregate".to_string());
+        assert_eq!(ask(vec![high, group("kind")]), (matched, by_both));
     }
 
     fn aggregate(storage: &Storage, pipeline: Vec<Value>) -> AggregateResult {
