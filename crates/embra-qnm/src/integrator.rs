@@ -212,7 +212,7 @@ impl Hamiltonian for FrozenMlpPotential {
                 .zip(self.w3.iter())
                 .map(|(&h2i, &w3i)| (1.0 - h2i * h2i) * w3i),
         );
-        let w2_t_u2 = self.w2.transpose() * u2;
+        let w2_t_u2 = self.w2.tr_mul(&u2);
         let u1 = DVector::from_iterator(
             h1.len(),
             w2_t_u2
@@ -220,7 +220,7 @@ impl Hamiltonian for FrozenMlpPotential {
                 .zip(h1.iter())
                 .map(|(&wi, &h1i)| wi * (1.0 - h1i * h1i)),
         );
-        sig * (self.w1.transpose() * u1)
+        sig * self.w1.tr_mul(&u1)
     }
 }
 
@@ -463,7 +463,7 @@ impl MidpointIntegrator {
         let rhs = |p_cand: &DVector<f64>| -> DVector<f64> {
             let mid = 0.5 * (p_t + p_cand);
             let g = hamiltonian.grad(&mid);
-            p_t + dt * alg.apply_j_seal(&g)
+            p_t + dt * alg.apply_j_seal_sparse(&g)
         };
 
         let (mut next, iterations, residual, used_newton) = self.solve_fixed_point(p_t, &rhs)?;

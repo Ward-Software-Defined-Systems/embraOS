@@ -1,7 +1,8 @@
-//! `embra-qnm` — Portable Lie–Poisson algebra and symplectic midpoint core.
+//! `embra-qnm` — Portable Lie–Poisson algebra, symplectic midpoint core, 3-stratum
+//! relational temporal GNN, generator cross-attention, Graph-JEPA, and trajectory readout.
 //!
-//! This crate implements the host-portable mathematical core of the `phase2-qnm`
-//! Neuro-Geometric World-State co-processor:
+//! This crate implements the host-portable mathematical and neuro-geometric core of the
+//! `phase2-qnm` World-State co-processor:
 //! - [`algebra`]: Dani–Mainkar sealed identity-graph coalgebra $\mathfrak{g}(G_{\text{core}})^* \cong \mathbb{R}^n_p \oplus \mathbb{R}^m_w$,
 //!   dual-format `.graph.json` / `graph.v1` + `embraos.weights/1` loading (with deterministic
 //!   triple-count / unit-inertia fallback), SVD vertex-nullspace Casimir projector, holonomy
@@ -11,12 +12,26 @@
 //!   stepper, Newton-orthogonal Casimir leaf projection, `FrozenMlpPotential` (`H_theta`),
 //!   driven `EffectiveHamiltonian`, and pre-projection coalgebra/manifold boundary stress
 //!   probes $\sigma_{\text{stress}}$.
+//! - [`multigraph`]: Bounded 3-stratum (`Cognitive`, `Somatic`, `Collective`) temporal multigraph
+//!   with stratum-aware pinning/eviction and canonical $L$-hop active ego-subgraph extraction.
+//! - [`coupling`]: Edge-list relation-typed temporal GNN, generator-aligned cross-attention,
+//!   conditioned potential $U_\theta(x, Z_t)$ (`burn` `f32` $\leftrightarrow$ `nalgebra` `f64` bridge),
+//!   tangential impulse lift $\xi_t$, and counterfactual coalgebra force probe $\tilde{f}_\phi$.
+//! - [`jepa`]: Graph-JEPA latent predictor $f_\phi$, 5-metric operational cost head $g_\phi$,
+//!   EMA target encoder ($\tau_{\text{EMA}} = 0.996$), non-collapsing variance-floor + contrastive
+//!   Hamiltonian shadow trainer, and 3-stage `InvariantGate`.
+//! - [`readout`]: Non-mutating counterfactual pre-flight rollout, foresight cognitive frame +
+//!   `SESSION CONTEXT` structured readout formatter, and `PI_SIDE` affine event-map readout $\pi$.
 //!
 //! All Linux scheduling (`SCHED_IDLE`), `/embra/state/qnm/` persistence, and internal mTLS
 //! gRPC wiring belong exclusively to `embra-qnmd`.
 
 pub mod algebra;
+pub mod coupling;
 pub mod integrator;
+pub mod jepa;
+pub mod multigraph;
+pub mod readout;
 
 use thiserror::Error;
 
@@ -24,11 +39,32 @@ pub use algebra::{
     GraphPoissonAlgebra, IdentityDistance, LiePoissonManifold, RawGraphEdge, RawGraphNode,
     RawIdentityGraph, So3Algebra, StructureConstantAlgebra, WeightTable,
 };
+pub use coupling::{
+    AnchorCrossAttention, ConditionedPotential, CouplingConfig, CouplingEncoder, DeterministicRng,
+    EncodedEgoState, ForceProbeHead, ImpulseLiftHead, RelationalGnnLayer,
+};
 pub use integrator::{
     BoundaryStressReport, CoalgebraForceProbe, EffectiveHamiltonian, FrozenMlpPotential,
     Hamiltonian, MidpointConfig, MidpointIntegrator, QuadraticSymbolHamiltonian, StepOutcome,
     boundary_stress_coalgebra, boundary_stress_manifold, project_coalgebra_vertex_leaf,
     project_manifold_leaf,
+};
+pub use jepa::{
+    ActionEncoder, ActionKind, AnchorRolloutCase, AnchorValidationSet, CandidateActionSpec,
+    DEFAULT_EMA_TAU, EmaTargetEncoder, GateRejection, GateVerdict, InvariantGate,
+    InvariantGateConfig, LatentWorldPredictor, ObservedOutcomeSpec, OperationalCostHead,
+    OperationalCostMetrics, QnmWorldModel, ShadowLossBreakdown, ShadowLossConfig, ShadowTrainer,
+    TransitionSample, evaluate_shadow_loss,
+};
+pub use multigraph::{
+    DeltaIngestStats, EdgeDeltaSpec, EgoSubgraph, MultigraphConfig, MultigraphEdge, MultigraphNode,
+    NodeDeltaSpec, NodeKind, RelationKind, Stratum, TemporalMultigraph,
+};
+pub use readout::{
+    AttributionAnchor, CandidateEvaluationResult, CognitiveFrameOutput, CognitiveFrameQuery,
+    DecodedWindow, EpochGateState, EventMapClassCert, EventMapReadout, ForesightNodeResult,
+    GateDecision, PreFlightBatchOutput, PreFlightPolicy, evaluate_preflight,
+    query_cognitive_frame,
 };
 
 /// Numerical floor added to denominators in normalized stress probes (`QNM-BRIDGE-SPEC.md` §3.3.5).
@@ -84,7 +120,15 @@ mod purity_tests {
     fn embra_qnm_sources_contain_no_os_syscalls_io_or_daemon_plumbing() {
         let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut checked = 0usize;
-        for file_name in ["lib.rs", "algebra.rs", "integrator.rs"] {
+        for file_name in [
+            "lib.rs",
+            "algebra.rs",
+            "integrator.rs",
+            "multigraph.rs",
+            "coupling.rs",
+            "jepa.rs",
+            "readout.rs",
+        ] {
             let path = src_dir.join(file_name);
             let raw = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
@@ -120,7 +164,7 @@ mod purity_tests {
             }
             checked += 1;
         }
-        assert_eq!(checked, 3);
+        assert_eq!(checked, 7);
     }
 
     #[test]
@@ -145,6 +189,10 @@ mod purity_tests {
             "wardsondb",
             "embra-common",
             "embra-boot",
+            "burn",
+            "burn-core",
+            "burn-dispatch",
+            "burn-tch",
         ] {
             assert!(
                 !dep_names.contains(&forbidden),
@@ -152,5 +200,8 @@ mod purity_tests {
             );
         }
         assert!(dep_names.contains(&"nalgebra"));
+        assert!(dep_names.contains(&"burn-tensor"));
+        assert!(dep_names.contains(&"burn-autodiff"));
+        assert!(dep_names.contains(&"burn-ndarray"));
     }
 }

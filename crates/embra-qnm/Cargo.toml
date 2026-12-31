@@ -8,7 +8,22 @@ license-file.workspace = true
 # multigraph encoding, and Graph-JEPA core. Free of OS/daemon syscalls,
 # filesystem paths, async runtimes, and mTLS plumbing so it compiles and
 # tests standalone on any host and extracts cleanly into embraOS-QNM-Core.
+#
+# Depends directly on burn-tensor / burn-ndarray / burn-autodiff (+ optional
+# burn-wgpu / burn-cuda) rather than the umbrella burn/burn-core crates so
+# unused burn-tch and dataset trees never enter Cargo.lock.
+[features]
+default = ["ndarray"]
+ndarray = ["dep:burn-ndarray"]
+wgpu = ["dep:burn-wgpu"]
+cuda = ["dep:burn-cuda"]
+
 [dependencies]
+burn-tensor = { workspace = true }
+burn-autodiff = { workspace = true }
+burn-ndarray = { workspace = true, optional = true }
+burn-wgpu = { workspace = true, optional = true }
+burn-cuda = { workspace = true, optional = true }
 nalgebra = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

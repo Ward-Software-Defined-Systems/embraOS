@@ -97,8 +97,13 @@ schemars = "0.8"
 inventory = "0.3"
 once_cell = "1"
 
-# Linear algebra / QNM core
+# Linear algebra / QNM core (direct burn-* subcrates avoid burn-core's unused burn-tch/dataset lockfile entries)
 nalgebra = { version = "0.33", default-features = false, features = ["std"] }
+burn-tensor = { version = "0.21.0", default-features = false, features = ["std"] }
+burn-ndarray = { version = "0.21.0", default-features = false, features = ["std"] }
+burn-autodiff = { version = "0.21.0", default-features = false, features = ["std"] }
+burn-wgpu = { version = "0.21.0", default-features = false, features = ["std"] }
+burn-cuda = { version = "0.21.0", default-features = false, features = ["std"] }
 approx = "0.5"
 
 # Shared crate
