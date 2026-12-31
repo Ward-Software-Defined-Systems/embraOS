@@ -246,6 +246,12 @@ Behavior changes an existing client could observe, most significant first.
   missing: "No such file or directory" at every start. Nothing was ever
   written to such a partition, and the start removes it. One that holds data
   and has no `levels` is refused as before.
+- **`_update_by_query` leaves a document's own fields alone and keeps to its
+  size limit.** `$set` could put another `_id` into a stored document: it
+  then named another id than the one it is found under, and in a replicated
+  collection no other database took the change. `_id` and the timestamps are
+  kept as a replace keeps them, and a result over 16 MB is
+  `413 DOCUMENT_TOO_LARGE`, as on every other write.
 - **A first start that was cut short no longer leaves a data directory that
   is refused.** The `.engine` marker is on the disk whole or not at all, and
   one that an earlier version left empty is written again.

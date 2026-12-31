@@ -1483,11 +1483,12 @@ curl -X POST http://localhost:8080/events/docs/_update_by_query \
 }
 ```
 
-Each updated document gets `_rev` incremented and `_updated_at` refreshed. The update commits in chunks of 256 documents like `_delete_by_query` — each chunk one atomic batch of documents and index entries under the chunk's write shards, every document re-read and re-matched under its shard with the `$set` applied to the stored revision — and `updated` counts the documents changed at commit.
+Each updated document gets `_rev` incremented and `_updated_at` refreshed. The update commits in chunks of 256 documents like `_delete_by_query` — each chunk one atomic batch of documents and index entries under the chunk's write shards, every document re-read and re-matched under its shard with the `$set` applied to the stored revision — and `updated` counts the documents changed at commit. `_id`, `_rev` and the timestamps are the server's: a `$set` of one of them changes nothing.
 
 **Errors:**
 - `404 COLLECTION_NOT_FOUND`
 - `400 INVALID_QUERY` — malformed filter or missing `$set`
+- `413 DOCUMENT_TOO_LARGE` — a document would exceed 16 MB; the chunks before it stay applied
 
 ---
 

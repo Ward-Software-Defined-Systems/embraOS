@@ -745,6 +745,15 @@ impl Storage {
                     for (path, value) in &set_fields {
                         set_nested_field(obj, path, value.clone());
                     }
+                    // What is the server's stays the server's, as in a
+                    // replace: a document under another id than its key is
+                    // one that no replica takes.
+                    for name in ["_id", "_created_at", "_received_at"] {
+                        match old_doc.get(name) {
+                            Some(held) => obj.insert(name.to_string(), held.clone()),
+                            None => obj.remove(name),
+                        };
+                    }
                     obj.insert("_rev".to_string(), Value::Number((old_rev + 1).into()));
                     obj.insert("_updated_at".to_string(), Value::String(now.clone()));
                 }
@@ -754,7 +763,7 @@ impl Storage {
                         let base = stored_version(id, &old_doc)?;
                         journal.local_put(&mut batch, id, &mut new_doc, Some(base), false)?
                     }
-                    None => serde_json::to_vec(&new_doc)?,
+                    None => stored_bytes(&new_doc)?,
                 };
                 batch.insert(&docs_partition, id.as_bytes(), bytes.as_slice())?;
 
@@ -1155,6 +1164,33 @@ mod tests {
         assert_eq!(deleted, expected);
         assert_eq!(storage.doc_counts.get("c") as u64, total as u64 - expected);
         assert!(storage.matching_ids("c", &filter).unwrap().is_empty());
+    }
+
+    /// `$set` writes what a client may write, as a replace does: a document
+    /// stays under the id it is stored under, keeps its stamps, and grows
+    /// no larger than a document may be.
+    #[test]
+    fn an_update_by_a_filter_keeps_a_documents_id_its_stamps_and_its_size() {
+        let (_tmp, storage) = open();
+        storage
+            .insert_document("c", json!({"_id": "a", "kind": "x"}))
+            .unwrap();
+        let before = storage.get_document("c", "a").unwrap();
+        let filter = parse_filter(&json!({"kind": "x"})).unwrap();
+        let set = json!({"$set": {
+            "n": 1, "_id": "b", "_rev": 40, "_created_at": "never", "_received_at.deep": 1
+        }});
+        assert_eq!(storage.update_by_query("c", &filter, &set).unwrap(), 1);
+        let after = storage.get_document("c", "a").unwrap();
+        for name in ["_id", "_created_at", "_received_at"] {
+            assert_eq!(after[name], before[name], "{name}");
+        }
+        assert_eq!((&after["n"], &after["_rev"]), (&json!(1), &json!(2)));
+
+        let large = json!({"$set": {"text": "x".repeat(MAX_DOCUMENT_SIZE)}});
+        let refused = storage.update_by_query("c", &filter, &large).unwrap_err();
+        assert!(matches!(refused, AppError::DocumentTooLarge), "{refused}");
+        assert_eq!(storage.get_document("c", "a").unwrap(), after);
     }
 
     /// A bulk insert reports its faults in document order whichever pass
