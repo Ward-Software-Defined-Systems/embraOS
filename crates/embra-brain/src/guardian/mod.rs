@@ -189,7 +189,11 @@ fn availability_now(doc: &ToolDoc) -> Availability {
 /// `web_search` capability then degrades to a structured "not configured"
 /// envelope rather than failing the call.
 pub(crate) fn read_brave_key() -> Option<String> {
-    std::fs::read_to_string(BRAVE_KEY_PATH)
+    read_key_at(Path::new(BRAVE_KEY_PATH))
+}
+
+fn read_key_at(stored: &Path) -> Option<String> {
+    std::fs::read_to_string(stored)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -429,6 +433,10 @@ pub async fn handle_guardian_slash(
 /// STATE 0600 like the other provider keys and is **never echoed back** —
 /// status replies only ever say SET / NOT set. v1 provider: `brave`.
 fn key_cmd(rest: &str) -> String {
+    key_cmd_at(rest, Path::new(BRAVE_KEY_PATH))
+}
+
+fn key_cmd_at(rest: &str, stored: &Path) -> String {
     let (provider, token) = match rest.split_once(char::is_whitespace) {
         Some((p, t)) => (p.trim(), t.trim()),
         None => (rest.trim(), ""),
@@ -436,10 +444,10 @@ fn key_cmd(rest: &str) -> String {
     match provider {
         "brave" => {
             if token.is_empty() {
-                return if read_brave_key().is_some() {
+                return if read_key_at(stored).is_some() {
                     "guardian: Brave Search API key is SET — web_search-capable \
                      tools can search. Re-run `/guardian key brave <token>` to \
-                     replace it."
+                     replace it, or `/guardian key brave remove` to remove it."
                         .to_string()
                 } else {
                     "guardian: Brave Search API key is NOT set. Set it with \
@@ -451,7 +459,18 @@ fn key_cmd(rest: &str) -> String {
             if !crate::grpc_service::one_word(token) {
                 return format!("guardian: not stored: {} The stored key, if there is one, is as it was.", crate::grpc_service::NOT_ONE_WORD);
             }
-            match crate::config::write_credential_state(BRAVE_KEY_PATH, token) {
+            if token == "remove" {
+                return match std::fs::remove_file(stored) {
+                    Ok(()) => "guardian: Brave Search API key removed from STATE. \
+                               web_search-capable tools return a 'not configured' result."
+                        .to_string(),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        "guardian: no Brave Search API key is set, so there is none to remove.".to_string()
+                    }
+                    Err(e) => format!("guardian: the Brave key was not removed — {e}"),
+                };
+            }
+            match crate::config::write_credential_state(&stored.to_string_lossy(), token) {
                 Ok(()) => "guardian: Brave Search API key saved (STATE, 0600). \
                            web_search-capable tools can now search."
                     .to_string(),
@@ -459,8 +478,8 @@ fn key_cmd(rest: &str) -> String {
             }
         }
         "" => "Usage: /guardian key brave <token>  (sets the Brave Search API \
-               key; omit the token to check status). Brave is the only v1 \
-               search provider."
+               key; omit the token to check status) | /guardian key brave \
+               remove. Brave is the only v1 search provider."
             .to_string(),
         other => {
             format!("guardian: unknown key provider '{other}'. v1 supports: brave.")
@@ -3373,6 +3392,22 @@ mod replicant_gate_tests {
         assert_eq!(made.status, ToolStatus::Proposed);
         made.status = ToolStatus::Failed;
         assert!(proposal_is_blocked_by(&made).is_none());
+    }
+
+    /// `remove` takes the search key away, as it does a host's secret and a
+    /// git token: it was stored as the key.
+    #[test]
+    fn the_search_key_can_be_removed() {
+        let dir = std::env::temp_dir().join(format!("embra-brave-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stored = dir.join("api_key_brave");
+        let run = |rest: &str| super::key_cmd_at(rest, &stored);
+        assert!(run("brave remove").contains("there is none to remove"));
+        assert!(run("brave made-up-key").contains("saved") && run("brave").contains("is SET"));
+        assert_eq!(super::read_key_at(&stored).as_deref(), Some("made-up-key"));
+        assert!(run("brave remove").contains("removed from STATE") && run("brave").contains("NOT set"));
+        assert!(!stored.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The search key is one word, as every token is.
