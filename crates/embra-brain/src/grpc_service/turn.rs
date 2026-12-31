@@ -2880,8 +2880,9 @@ pub(super) const CONTINUE_HINT: &str =
 /// a native model's server no `max_tokens`, and llama.cpp's server stops an
 /// answer once the prompt and the answer have filled the context window (its
 /// context shift is off): there the length is the window, and the ways on
-/// are those of a request over the window. Every other provider's is the
-/// output-token limit.
+/// are those of a request over the window. Ollama and LM Studio are sent
+/// none either, and which limit of theirs it was they do not say. Every
+/// other provider's is the output-token limit.
 fn at_the_length(provider: ProviderKind) -> &'static str {
     use crate::provider::Wire;
     use crate::provider::openai_compat::OpenAiCompatPreset;
@@ -2891,10 +2892,11 @@ fn at_the_length(provider: ProviderKind) -> &'static str {
              may be cut off. /native context <tokens> loads it with a larger one, which takes more memory; or \
              continue in a new session (/new <name>)."
         }
-        Wire::Anthropic
-        | Wire::Gemini
-        | Wire::OpenAi
-        | Wire::OpenAiCompat(OpenAiCompatPreset::Ollama | OpenAiCompatPreset::LmStudio) => {
+        Wire::OpenAiCompat(OpenAiCompatPreset::Ollama | OpenAiCompatPreset::LmStudio) => {
+            "The model's server ended the answer at a length limit of its own — the reply above may be cut off. \
+             embraOS sets none: it is the context window the model is loaded with there, or a limit set on that server."
+        }
+        Wire::Anthropic | Wire::Gemini | Wire::OpenAi => {
             "Response hit the output-token limit (max_tokens) — the reply above may be truncated mid-thought."
         }
     }

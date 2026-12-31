@@ -3604,8 +3604,9 @@ mod terminal_outcome_tests {
     /// server stops an answer once the prompt and the answer have filled the
     /// context window: a turn that ends at its length there is told so, with
     /// the ways on of a request over the window, and never of an output-token
-    /// limit nothing set. Every other provider keeps the output-token limit's
-    /// words, and the provider changes no other notice.
+    /// limit nothing set. Ollama and LM Studio are sent none either, and
+    /// their notice says so. Every other provider keeps the output-token
+    /// limit's words, and the provider changes no other notice.
     #[test]
     fn on_a_native_model_a_turn_that_ends_at_its_length_is_told_the_context_window_and_the_ways_on() {
         let (kind, msg) = terminal_outcome_notice(TurnOutcome::MaxTokens, None, ProviderKind::Native).expect("frame");
@@ -3614,7 +3615,16 @@ mod terminal_outcome_tests {
             msg,
             "The answer stopped at the end of the context window the native model is loaded with — the reply above may be cut off. /native context <tokens> loads it with a larger one, which takes more memory; or continue in a new session (/new <name>)."
         );
-        for provider in [ProviderKind::Anthropic, ProviderKind::Gemini, ProviderKind::Ollama, ProviderKind::LmStudio] {
+        for provider in [ProviderKind::Ollama, ProviderKind::LmStudio] {
+            let (kind, msg) = terminal_outcome_notice(TurnOutcome::MaxTokens, None, provider).expect("frame");
+            assert_eq!(kind, SystemMessageType::Warning);
+            assert_eq!(
+                msg,
+                "The model's server ended the answer at a length limit of its own — the reply above may be cut off. embraOS sets none: it is the context window the model is loaded with there, or a limit set on that server.",
+                "{provider:?}"
+            );
+        }
+        for provider in [ProviderKind::Anthropic, ProviderKind::Gemini, ProviderKind::OpenAi] {
             let (kind, msg) = terminal_outcome_notice(TurnOutcome::MaxTokens, None, provider).expect("frame");
             assert_eq!(kind, SystemMessageType::Warning);
             assert_eq!(msg, "Response hit the output-token limit (max_tokens) — the reply above may be truncated mid-thought.", "{provider:?}");
