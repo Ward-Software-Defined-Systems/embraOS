@@ -499,7 +499,7 @@ container as root.
 
 #### Usage
 
-Same interface as the original — all commands work identically:
+Same commands as the original; each of them, `list` and `self-test` too, needs Docker running and no embraOS VM:
 
 ```bash
 ./scripts/embraos-backup-mac.sh backup --label pre-rebuild

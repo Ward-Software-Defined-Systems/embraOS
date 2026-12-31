@@ -36,9 +36,11 @@ lives on the host:
    history. A header a tool sets itself is sent as given; the record of the
    call (the turn trace, the Tools tab, the `ToolExecution` frame, and the
    turn as the session keeps it, which the model reads again at later turns)
-   masks, in an input that is an object, the value of a credential-shaped one (`Authorization`, `Proxy-Authorization`, `Cookie`, `X-API-Key`,
-   `Api-Key`, `X-Auth-Token`, `Private-Token`) as `[masked]`, and a stored
-   secret anywhere in an input is replaced by its kind.
+   masks as `[masked]` the value of a credential-shaped one (`Authorization`,
+   `Proxy-Authorization`, `Cookie`, `X-API-Key`, `Api-Key`, `X-Auth-Token`,
+   `Private-Token`, and any other whose name ends in `-api-key`, `-token` or
+   `-authorization`), whether the input came as an object or as JSON text, and
+   a stored secret anywhere in an input is replaced by its kind.
    What the operator takes away while a call runs, the host's entry on the
    allowlist, a secret of it or the tool, holds for the call's next request
    to that host as well, a redirect's included: it is not sent, and the call
@@ -163,7 +165,8 @@ admit it, and a credential header in the input names `/guardian secret`. A
 request that carries one of the operator's stored secrets — in its URL, a
 header or its body, as stored or encoded — is refused before any network,
 naming the kind (`the GitHub token`) and never the value; a credential
-reaches a host through `/guardian secret` alone.
+reaches a host through `/guardian secret` alone. A stored value shorter than
+eight bytes is not searched for: it would match ordinary text.
 
 ### `save_to`
 

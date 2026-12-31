@@ -72,7 +72,7 @@
       "id": "seed_kg_windows_observable",
       "kind": "semantic",
       "category": "fact",
-      "content": "The search and traversal windows are bounded and observable: system_status flags search_window_saturated when a memory collection outgrows the ten-thousand-document window, and traversal logs when a hub's edge window prunes. The newest-fifty list of the session's own entries that each turn's retrieval reads is a ranked cut-off by design: it is full in any long session, and nothing reports it.",
+      "content": "The search and traversal windows are bounded and observable: system_status flags search_window_saturated when a memory collection outgrows the ten-thousand-document window, and a traversal warns in the brain's log (system_logs; the tool's answer does not say it) when a hub has more meaningful edges than their window takes; the window of the automatic edges fills on most dense hubs, by design, and is logged at debug alone. The newest-fifty list of the session's own entries that each turn's retrieval reads is a ranked cut-off by design: it is full in any long session, and nothing reports it.",
       "tags": ["retrieval", "observability", "memory"]
     },
     { "_comment": "── curation practice ─────────────────────────────────" },

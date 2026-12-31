@@ -12,7 +12,7 @@
 #
 # Usage:
 #   ./scripts/seed-state-mac.sh --ca-dir /path/to/dir-with-rootCA.pem
-#   ./scripts/seed-state-mac.sh output/images/embraos.img --seed-dir Seed_Knowledge
+#   ./scripts/seed-state-mac.sh output/images/embraos.img --seed-dir ~/my-packs
 #   ./scripts/seed-state-mac.sh --dry-run --ca-dir ~/certs      # print, run nothing
 #
 # Requires: Docker (OrbStack or Docker Desktop). No apt packages are installed
@@ -52,7 +52,8 @@ Options:
   --phase0-data <dir>     Copy <dir>/wardsondb/ into DATA
   --soul-hash <hash>      Write <hash> to STATE/soul.sha256
   --import-dir <dir>      Copy *.graph.json into STATE/imported-intelligence/
-  --seed-dir <dir>        Copy *.knowledge.json into STATE/seed-knowledge/
+  --seed-dir <dir>        Copy *.knowledge.json (your own packs) into STATE/seed-knowledge/;
+                          a copy of a pack the OS ships is ignored at boot
   --ca-dir <dir>          Copy *.pem / *.crt into STATE/ca-certificates/ (certificates alone:
                           a file that holds a private key is refused; at most 1 MiB a
                           file, its name letters, digits, dots, dashes and underscores)

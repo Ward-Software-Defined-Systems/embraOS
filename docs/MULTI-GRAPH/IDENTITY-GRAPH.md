@@ -187,7 +187,9 @@ and the next message takes Learning Mode up again at the beginning of the phase
 it was in. Where another console seals the soul meanwhile, that message goes to
 no model: the console says so and goes into the session. Behind the seal, in the
 confirmation phase, `/provider` ends Learning Mode and is answered in the
-session. While a seal is being finished it waits like any other command.
+session. While a seal is being finished it is not run, like every command that is
+not answered before a session: the console says so, and it is typed again
+afterwards.
 
 ## Migration ceremony — re-sealing a pre-existing instance
 
@@ -196,8 +198,15 @@ Moves a production text-soul instance onto a graph identity (e.g.
 **with all memories preserved and no re-answered questions**. The
 operator profile survives and is graph-ified during the import. The
 shipped graphs name no operator (`the_shipped_identities_name_no_operator`):
-an `operator` node describes the role, and the profile's `user_operator`
-node links to it.
+Embra's has an `operator` node that describes the role, and the profile's
+`user_operator` node links to it; Meridian's has none, and no such link is
+written.
+
+The steps are for a text soul. An instance whose soul is already a graph
+keeps, after these steps, the nodes and edges of its former graph in
+`identity.graph` and `memory.edges` beside the new ones, and a node whose id both graphs have keeps its former text
+there: the projection adds nodes and changes none. The system
+prompt is rendered from the sealed document and has the new text alone.
 
 Do a **dry-run on a copy of DATA first**. The QEMU port forwards do not
 include WardSONDB and the OS has no shell, so the edits happen offline
@@ -208,8 +217,9 @@ disk converted for a hypervisor have no image file to loop-mount: these
 steps do not cover them. Nor do they cover an image whose STATE and DATA are
 encrypted: a LUKS2 partition is not mounted from the host.
 
-1. **Back up** (`scripts/embraos-backup.sh` or a raw image copy).
-2. Stop the instance.
+1. Stop the instance.
+2. **Back up** (`scripts/embraos-backup.sh`, which refuses while the VM runs, or a
+   raw image copy).
 3. Loop-mount DATA by byte offset, found by its GPT name (the `seed-state.sh`
    pattern; the offset form works on both layouts — a Phase 1 image's GPT
    starts at sector 34, which `losetup --partscan` mishandles):

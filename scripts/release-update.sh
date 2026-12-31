@@ -9,7 +9,7 @@
 #   embraos-<tag>-<arch>-<engine>.rootfs.squashfs   the slot image the build produced
 #   embraos-<arch>-<engine>.manifest.json            update.v1: version, tag, build id, arch,
 #                                                     engine, schema, kernel, the rootfs's size and
-#                                                     sha256, when the manifest was made, the
+#                                                     sha256, when the image was built, the
 #                                                     notes URL
 #   embraos-<arch>-<engine>.manifest.json.sig        a raw Ed25519 signature over the manifest
 #                                                     bytes, base64, made with the operator's key

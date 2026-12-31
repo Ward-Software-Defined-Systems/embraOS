@@ -41,7 +41,7 @@ The operating manual for embraOS. The project landing page is [../README.md](../
 
 Dynamic tools and the replicant check.
 
-- [GUARDIAN/REPLICANT-CHECK.md](GUARDIAN/REPLICANT-CHECK.md) — The soul-spec gate every dynamic tool passes before it compiles: how it works, both authoring paths, how to test it, the same judgment for an epoch's charter, and its limits.
+- [GUARDIAN/REPLICANT-CHECK.md](GUARDIAN/REPLICANT-CHECK.md) — The soul-spec gate every proposed or pasted dynamic tool passes before it compiles: how it works, both authoring paths, how to test it, the same judgment for an epoch's charter, and its limits.
 - [GUARDIAN/GUARDIAN-TOOL-EXAMPLES.md](GUARDIAN/GUARDIAN-TOOL-EXAMPLES.md) — Paste-ready dynamic-tool modules (embra-guardian-v1).
 - [GUARDIAN/GUARDIAN-ADVANCED-EXAMPLE.md](GUARDIAN/GUARDIAN-ADVANCED-EXAMPLE.md) — The shipped flagship: a worked, prompt-injection-hardened end-to-end Guardian tool.
 - [GUARDIAN/GUARDIAN-HTTP-REQUEST-EXAMPLE.md](GUARDIAN/GUARDIAN-HTTP-REQUEST-EXAMPLE.md) — The second shipped tool: `http_request`, a guarded curl for pages, resources and API work; credentials host-side, private hosts by allowlist, `save_to` for a file into the workspace.

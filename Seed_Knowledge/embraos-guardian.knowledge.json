@@ -134,7 +134,7 @@
       ],
       "outcomes": {
         "success": "The tool reads ready and returns its expected JSON on a test invocation.",
-        "failure": "Validation or build errors name the exact rule and line; runtime traps surface as tool errors — fix the draft and re-propose rather than working around the sandbox."
+        "failure": "A validation error names its rule, and the line where the fault has one; a build error is cargo's, and its line is one of the assembled lib.rs, not of the draft; runtime traps surface as tool errors — fix the draft and propose it again rather than working around the sandbox: under the same name where its build failed, under another one where the tool was built, since that name is free only once the operator deleted it."
       },
       "tags": ["guardian", "authoring", "lifecycle"]
     }

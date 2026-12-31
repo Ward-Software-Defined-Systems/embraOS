@@ -232,7 +232,8 @@ of one `guardian_call` to `websocket`. `<id>` is what `open` answered,
 
 - One `http_request` has a 10 s budget; `"timeout_ms": 45000` raises it, up
   to 60 s. Browserless's own `TIMEOUT` is 60 s in the compose.
-- A page as text is cut at 64 KiB; a body over 12 MiB is not saved. A save
+- A page as text is made of the first 256 KiB of its HTML (`max_bytes` raises
+  that, up to 1 MiB) and cut at 64 KiB; a body over 12 MiB is not saved. A save
   is a 2xx only, whole or nothing, never over an existing file, never under
   `MEDIA/`, `.guardian/`, a `.git` directory, `.ssh` or `.config/git`.
 - The guard checks the service host and injects the bearer there. The URLs
