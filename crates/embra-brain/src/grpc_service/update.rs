@@ -245,6 +245,20 @@ impl UpdaterRun {
     }
 }
 
+/// What follows the updater's own lines once an apply has ended. After an
+/// exit 3, nothing to do, that is nothing: why stands in the last of those
+/// lines, and its stderr is empty.
+fn apply_ended(code: Option<i32>, stderr: &str) -> Option<(String, SystemMessageType)> {
+    match code {
+        Some(0) => Some(("Staged. /reboot now boots the staged release; if it does not come up, GRUB falls back to this one.".to_string(), SystemMessageType::Info)),
+        Some(3) => None,
+        code => {
+            let reason = UpdaterRun { code, stdout: String::new(), stderr: stderr.to_string() }.reason();
+            Some((format!("The update was not staged: {reason}"), SystemMessageType::Error))
+        }
+    }
+}
+
 pub(crate) async fn run_updater(args: &[&str]) -> Result<UpdaterRun, String> {
     let mut cmd = crate::tools::subprocess(UPDATER);
     cmd.args(args).stdin(std::process::Stdio::null());
@@ -1735,13 +1749,12 @@ pub(super) async fn handle_update_command(args: &str, tx: &mpsc::Sender<Result<C
                     text
                 };
                 let ((), stderr_text) = tokio::join!(reader, errs);
-                let reason = stderr_text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no reason given").trim().to_string();
                 match child.wait().await {
-                    Ok(status) if status.code() == Some(0) => {
-                        forward("Staged. /reboot now boots the staged release; if it does not come up, GRUB falls back to this one.".to_string(), SystemMessageType::Info).await
+                    Ok(status) => {
+                        if let Some((said, kind)) = apply_ended(status.code(), &stderr_text) {
+                            forward(said, kind).await;
+                        }
                     }
-                    Ok(status) if status.code() == Some(3) => forward(reason, SystemMessageType::Info).await,
-                    Ok(_) => forward(format!("The update was not staged: {reason}"), SystemMessageType::Error).await,
                     Err(e) => forward(format!("The updater could not be waited for: {e}"), SystemMessageType::Error).await,
                 }
             });
@@ -1885,6 +1898,16 @@ mod update_tests {
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600, "{name}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An apply of the build that runs says "this build is running; nothing
+    /// to do", and nothing after it: "no reason given" stood behind it.
+    #[test]
+    fn an_apply_that_had_nothing_to_do_is_told_in_the_updaters_line_alone() {
+        assert_eq!(apply_ended(Some(3), ""), None);
+        assert_eq!(apply_ended(Some(0), "").unwrap().1, SystemMessageType::Info);
+        assert_eq!(apply_ended(Some(2), "fetching\nrefused: no source\n"), Some(("The update was not staged: refused: no source".to_string(), SystemMessageType::Error)));
+        assert_eq!(apply_ended(None, "").unwrap().0, "The update was not staged: no reason given");
     }
 
     /// `--tag` and `--allow-downgrade` were on the updater's command line
