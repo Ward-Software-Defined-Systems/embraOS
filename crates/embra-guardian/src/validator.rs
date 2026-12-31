@@ -375,10 +375,26 @@ impl<'ast> Visit<'ast> for Deny {
         }
         syn::visit::visit_item_impl(self, i);
     }
-    fn visit_item_fn(&mut self, i: &'ast syn::ItemFn) {
-        if i.sig.unsafety.is_some() {
-            self.flag(err_at("unsafe", "`unsafe fn` is not allowed", i.sig.span()));
+    fn visit_item_trait(&mut self, i: &'ast syn::ItemTrait) {
+        if i.unsafety.is_some() {
+            self.flag(err_at("unsafe", "`unsafe trait` is not allowed", i.ident.span()));
         }
+        syn::visit::visit_item_trait(self, i);
+    }
+    /// Every function's, a method's in an `impl` or a trait among them.
+    fn visit_signature(&mut self, i: &'ast syn::Signature) {
+        if i.unsafety.is_some() {
+            self.flag(err_at("unsafe", "`unsafe fn` is not allowed", i.span()));
+        }
+        syn::visit::visit_signature(self, i);
+    }
+    fn visit_type_bare_fn(&mut self, i: &'ast syn::TypeBareFn) {
+        if i.unsafety.is_some() {
+            self.flag(err_at("unsafe", "`unsafe fn` is not allowed", i.span()));
+        }
+        syn::visit::visit_type_bare_fn(self, i);
+    }
+    fn visit_item_fn(&mut self, i: &'ast syn::ItemFn) {
         if i.sig.ident != "run" && !matches!(i.vis, syn::Visibility::Inherited) {
             self.flag(err_at("visibility", "free items must not be `pub`", i.sig.span()));
         }
@@ -764,6 +780,15 @@ fn run(input: &str) -> String {
     fn denies_unsafe_ffi_std_macros_use_attrs() {
         let cases = [
             ("unsafe", "fn run(input: &str) -> String { unsafe { } String::new() }"),
+            // The word on an item of any kind: calling such a function needs
+            // a block, which is refused, and the word alone is as well.
+            ("unsafe", "unsafe fn f() {}\nfn run(input: &str) -> String { String::new() }"),
+            ("unsafe", "struct S;\nimpl S { unsafe fn f(&self) {} }\nfn run(input: &str) -> String { String::new() }"),
+            ("unsafe", "trait T { unsafe fn f(&self); }\nfn run(input: &str) -> String { String::new() }"),
+            ("unsafe", "unsafe trait T {}\nfn run(input: &str) -> String { String::new() }"),
+            ("unsafe", "type F = unsafe fn();\nfn run(input: &str) -> String { String::new() }"),
+            ("unsafe", "fn run(input: &str) -> String { let _: Option<unsafe extern \"C\" fn(u8)> = None; String::new() }"),
+            ("unsafe", "struct S;\nunsafe impl Send for S {}\nfn run(input: &str) -> String { String::new() }"),
             ("ffi", "extern \"C\" { fn syscall(); }\nfn run(input: &str) -> String { String::new() }"),
             ("forbidden_path", "fn run(input: &str) -> String { std::fs::read(\"/x\"); String::new() }"),
             ("use", "use serde::Serialize;\nfn run(input: &str) -> String { String::new() }"),
