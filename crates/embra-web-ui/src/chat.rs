@@ -1107,7 +1107,7 @@ impl Chat {
     /// as its mask, and marked as one on the wire. The form goes with the
     /// answer: one that is held back leaves it, since the question stands.
     fn send_text(self, text: String, secret: bool) {
-        let Chat { messages, reasoning, current_setup, writes, held, takeover_open, outbound, .. } = self;
+        let Chat { messages, reasoning, writes, held, takeover_open, outbound, .. } = self;
         if text.is_empty() {
             return;
         }
@@ -1123,6 +1123,17 @@ impl Chat {
             let _ = tx.unbounded_send(ClientMsg::Msg { text, attachment_ids: Vec::new(), file_paths: Vec::new(), secret });
         }
         reasoning.set(String::new());
+        self.end_question();
+    }
+
+    /// The question this page was asked is over, or was answered by its
+    /// form. What stands in the composer under its mask goes with it, as at
+    /// the terminal: the next Send would carry it as a message, in clear.
+    fn end_question(self) {
+        let Chat { input, current_setup, .. } = self;
+        if current_setup.with_untracked(|asked| input.with_untracked(|text| answers_a_mask(asked.as_ref(), text.trim()))) {
+            input.set(String::new());
+        }
         current_setup.set(None);
     }
 
@@ -1600,7 +1611,7 @@ fn PaneBody(reading: bool) -> impl IntoView {
 /// page. The reasoning text stays its own signal so it can never reach the
 /// timeline.
 async fn run_ws_forever(chat: Chat, seat: Seat, mut stop: Stop) {
-    let Chat { outbound, connected, thinking, streaming, reasoning, current_setup, mode, .. } = chat;
+    let Chat { outbound, connected, thinking, streaming, reasoning, mode, .. } = chat;
     let mut backoff_ms: u32 = 1000;
     loop {
         if stop.is_set() {
@@ -1626,7 +1637,7 @@ async fn run_ws_forever(chat: Chat, seat: Seat, mut stop: Stop) {
         streaming.set(String::new());
         // A stale in-flight wizard step belongs to the dead connection, and
         // so does the mode it named: the next connection names its own.
-        current_setup.set(None);
+        chat.end_question();
         mode.set_value(String::new());
 
         match exit {
@@ -1898,7 +1909,7 @@ fn handle_server_msg(srv: ServerMsg, chat: Chat) {
             // the page's next message as its answer.
             reasoning.set(String::new());
             if mode.with_value(|was| moves_the_mode(was, &to)) {
-                current_setup.set(None);
+                chat.end_question();
             }
             mode.set_value(to);
             messages.update(|m| {
@@ -1914,6 +1925,11 @@ fn handle_server_msg(srv: ServerMsg, chat: Chat) {
             options,
             default_value,
         } => {
+            // What was typed for a masked question is no answer to an open
+            // one that takes its place.
+            if field_type != "secret" {
+                chat.end_question();
+            }
             current_setup.set(Some(SetupData {
                 field_type,
                 prompt: prompt.clone(),
@@ -1922,7 +1938,7 @@ fn handle_server_msg(srv: ServerMsg, chat: Chat) {
             }));
             messages.update(|m| m.push(Arc::new(Bubble::Setup { prompt })));
         }
-        ServerMsg::SetupEnded => current_setup.set(None),
+        ServerMsg::SetupEnded => chat.end_question(),
         // Into its own signal, for the side sheet. Never a `Bubble` in
         // `messages`, and never sent back over the socket.
         ServerMsg::Reasoning { text } => {
@@ -2697,6 +2713,44 @@ mod secret_tests {
         assert!(chat.current_setup.get_untracked().is_some(), "the form stands while its answer waits");
         chat.keep_observing();
         assert!(chat.current_setup.get_untracked().is_some(), "and once it was not sent");
+    }
+
+    /// What was typed into the composer under a mask goes with the question,
+    /// however that ends: the next Send carried a key as a message of the
+    /// conversation, once the phone had slept or the brain had ended the
+    /// setup. Under an open question, and with a command, the text stays.
+    #[test]
+    fn what_was_typed_under_a_mask_goes_with_its_question() {
+        let owner = Owner::new();
+        owner.set();
+        let left = |field_type: &str, text: &str, end: &dyn Fn(Chat)| {
+            let chat = Chat::new(true);
+            chat.mode.set_value("setup".into());
+            chat.current_setup.set(Some(SetupData { field_type: field_type.into(), prompt: "?".into(), options: vec![], default_value: String::new() }));
+            chat.input.set(text.to_string());
+            end(chat);
+            (chat.input.get_untracked(), chat.current_setup.get_untracked().map(|asked| asked.field_type))
+        };
+        let asks = |field_type: &'static str| move |chat: Chat| handle_server_msg(ServerMsg::Setup { field_type: field_type.into(), prompt: "next".into(), options: vec![], default_value: String::new() }, chat);
+        let ends: [(&str, &dyn Fn(Chat)); 4] = [
+            ("the brain ended it", &|chat| handle_server_msg(ServerMsg::SetupEnded, chat)),
+            ("another console finished the setup", &|chat| handle_server_msg(ServerMsg::Mode { from: "setup".into(), to: "operational".into(), message: String::new() }, chat)),
+            ("it was answered in the form", &|chat| chat.send_text("made-up-key".into(), true)),
+            ("the connection went", &|chat| chat.end_question()),
+        ];
+        for (how, end) in ends {
+            assert_eq!(left("secret", " made-up-key", end), (String::new(), None), "{how}");
+            assert_eq!(left("text", "a sentence begun", end), ("a sentence begun".to_string(), None), "{how}");
+            assert_eq!(left("secret", "/status", end), ("/status".to_string(), None), "{how}");
+        }
+        assert_eq!(left("secret", "made-up-key", &asks("text")), (String::new(), Some("text".to_string())));
+        assert_eq!(left("secret", "made-up-key", &asks("secret")), ("made-up-key".to_string(), Some("secret".to_string())), "asked again, it is still the answer");
+        // The loop around the socket runs in a browser alone.
+        let source = include_str!("chat.rs");
+        let gone = source.split("// A stale in-flight wizard step belongs to the dead connection").nth(1).and_then(|rest| rest.split("match exit").next()).expect("what a lost connection takes with it");
+        assert!(gone.contains("chat.end_question();"), "{gone}");
+        let set = ["current_setup", ".set(None)"].concat();
+        assert_eq!(source.matches(&set).count(), 1, "and no other place ends a question past it");
     }
 
     /// Enter is a line break in the composer: a command ends there as it
