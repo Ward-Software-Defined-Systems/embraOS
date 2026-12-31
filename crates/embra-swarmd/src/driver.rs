@@ -457,6 +457,8 @@ struct Driver {
     ledger_looked: Instant,
     /// Why sealed ledgers' statements were refused: each reason is said once.
     ledger_refused: Vec<String>,
+    /// Non-blocking `STRATUM_COLLECTIVE` delta streamer to `embra-qnmd` (`127.0.0.1:50004`).
+    qnm: Option<crate::qnm::QnmSender>,
 }
 
 /// How often the ledger's keeper is told the epoch anew when it changed.
@@ -709,6 +711,15 @@ impl Driver {
                 Do::Settled { term, mark } => self.store(StoreCmd::Settled { term, mark }),
                 Do::KeepEnd(statement) => self.store(StoreCmd::End(Box::new(statement))),
                 Do::Closed => {
+                    if let Some(qnm) = &self.qnm
+                        && let Some(ep) = self
+                            .node
+                            .as_ref()
+                            .and_then(Node::ledger_epoch)
+                            .map(|e| crate::store::hex(&e.id))
+                    {
+                        qnm.observe_epoch_closed(&ep);
+                    }
                     self.another_epoch();
                     self.store(StoreCmd::Close);
                 }
@@ -724,6 +735,14 @@ impl Driver {
                 Do::Watch(event) => {
                     let event = *event;
                     self.mirror(&event);
+                    if let Some(qnm) = &self.qnm {
+                        let ep = self
+                            .node
+                            .as_ref()
+                            .and_then(Node::ledger_epoch)
+                            .map(|e| crate::store::hex(&e.id));
+                        qnm.observe_watch(ep.as_deref(), &event);
+                    }
                     if let Some(view) = self.node.as_ref().and_then(Node::member).map(|member| &member.sealed().view) {
                         self.epoch_log.know((0..view.len()).map(|member| (member as u32, view.name(member).to_string())));
                     }
@@ -1462,6 +1481,11 @@ pub async fn run(sources: Sources) -> anyhow::Result<()> {
     let (link_events, mut link_arriving) = mpsc::channel(1024);
     let (watch, _) = broadcast::channel(1024);
 
+    let qnm = match (&leaf, config.qnm_addr) {
+        (LeafFrom::Trustd(link), Some(addr)) => Some(crate::qnm::spawn(link.clone(), addr)),
+        _ => None,
+    };
+
     match leaf {
         LeafFrom::Given(leaf) => {
             let _ = inputs.send(Input::Leaf(leaf, None)).await;
@@ -1505,6 +1529,7 @@ pub async fn run(sources: Sources) -> anyhow::Result<()> {
         ledger_told: None,
         ledger_looked: Instant::now(),
         ledger_refused: Vec::new(),
+        qnm,
     };
     let mut tick = tokio::time::interval(Duration::from_millis(TICK_MS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

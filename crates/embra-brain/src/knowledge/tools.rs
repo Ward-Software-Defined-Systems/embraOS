@@ -485,9 +485,18 @@ pub(crate) async fn write_link(
         "metadata": metadata,
         "created_at": chrono::Utc::now().to_rfc3339(),
     });
-    db.write("memory.edges", &edge_doc)
+    let edge_id = db
+        .write("memory.edges", &edge_doc)
         .await
-        .map_err(|e| format!("Error: failed to create edge: {}", e))
+        .map_err(|e| format!("Error: failed to create edge: {}", e))?;
+    crate::qnm::emit_kg_edge(
+        (src_coll, src_id),
+        edge_type.as_str(),
+        (tgt_coll, tgt_id),
+        weight as f32,
+        false,
+    );
+    Ok(edge_id)
 }
 
 /// Triple-form endpoint: `<collection>:<id>` → (collection, id); a bare
@@ -717,6 +726,7 @@ pub async fn knowledge_unlink_node_at(params: &str, db: &WardsonDbClient, dry_ru
     // (Embra#16).
     crate::embedding::write::forget_node(coll, id).await;
     removal::log_removal("knowledge_unlink_node", &format!("{coll}:{id}"), &summary, &record);
+    crate::qnm::emit_kg_node(coll, id, "", &[], true, None);
 
     format!(
         "{}{}",
@@ -1391,6 +1401,7 @@ pub async fn knowledge_update(params: &str, db: &WardsonDbClient, config: &Syste
         .and_then(|v| v.as_str())
         .unwrap_or("(no preview)");
     let preview = content_preview(preview_src, 60);
+    crate::qnm::emit_kg_node(coll, id, preview_src, &[], false, None);
 
     format!(
         "Updated {}:{} (\"{}\") — {} field(s): {}",

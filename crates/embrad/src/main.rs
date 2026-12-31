@@ -44,6 +44,7 @@ mod gpu;
 mod modes;
 mod mount;
 mod native_model;
+mod qnm;
 mod reconcile;
 mod net;
 mod wifi;

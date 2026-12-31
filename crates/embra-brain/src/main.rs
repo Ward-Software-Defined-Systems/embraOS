@@ -40,6 +40,7 @@ mod native_model;
 mod net;
 mod network;
 mod network_wifi;
+mod qnm;
 mod secrets;
 mod swarm;
 mod update_check;
@@ -170,7 +171,7 @@ async fn serve(boot_key: Option<String>) -> anyhow::Result<()> {
     // (`embra_common::args`, #41); a flag without its value stops the brain.
     let flags = embra_common::args::Flags::parse(
         std::env::args().skip(1),
-        &["--bind", "--port", "--wardsondb-url", "--api-provider", "--swarmd-addr"],
+        &["--bind", "--port", "--wardsondb-url", "--api-provider", "--swarmd-addr", "--qnm-addr"],
     )
     .unwrap_or_else(|e| panic!("{e}"));
     let port: u16 = flags.value("--port").map_or(50002, |v| v.parse().expect("Invalid port"));
@@ -340,6 +341,7 @@ async fn serve(boot_key: Option<String>) -> anyhow::Result<()> {
     // service runs. `--swarmd-addr` names another service than this
     // machine's own (a development run).
     swarm::start(&db, flags.value("--swarmd-addr"));
+    qnm::start(flags.value("--qnm-addr"));
 
     // Create the gRPC service
     let service = BrainGrpcService::new(db, config_tz, api_key, proactive_rx);

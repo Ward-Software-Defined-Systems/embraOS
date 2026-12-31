@@ -14,6 +14,7 @@ mod epoch_log;
 mod ledger;
 mod link;
 mod mdns;
+mod qnm;
 mod service;
 mod store;
 mod tls;
@@ -363,6 +364,7 @@ mod tests {
                     handed_back_after_ms: 2_000,
                     ledger: None,
                     build,
+                    qnm_addr: None,
                 };
                 let inputs = mpsc::channel(1024);
                 let keeper = ledger.map(|db| crate::ledger::spawn(db, LEDGER_PORT, inputs.0.clone(), driver::Input::Ledger));
@@ -1921,6 +1923,7 @@ mod tests {
             handed_back_after_ms: 2_000,
             ledger: None,
             build: BUILD.to_string(),
+            qnm_addr: None,
         };
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let running = tokio::spawn(run(config, grpc, LeafFrom::Trustd(trust::Link::at("127.0.0.1:1".parse().unwrap())), async move {

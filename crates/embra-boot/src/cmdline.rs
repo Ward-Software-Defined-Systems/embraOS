@@ -473,6 +473,22 @@ impl Cmdline {
         swarm
     }
 
+    /// `embra.qnm=0`: no `embra-qnmd` world-state co-processor is started in
+    /// this boot (`phase2-qnm`), leaving `embra-brain` on its Simplex fallback
+    /// envelope. The last `1` or `0` wins, any other value is ignored, and
+    /// without one the co-processor is started.
+    pub fn qnm(&self) -> bool {
+        let mut qnm = true;
+        for t in &self.tokens {
+            match t.as_str() {
+                "embra.qnm=1" => qnm = true,
+                "embra.qnm=0" => qnm = false,
+                _ => {}
+            }
+        }
+        qnm
+    }
+
     /// `embra.nativegpu=off`: the model server runs a model on the processor
     /// in this boot, never on a GPU, the way out when a GPU's driver or its
     /// memory fails a native model. `on`, or no word, lets embrad take the
@@ -644,6 +660,15 @@ mod tests {
         assert!(Cmdline::parse("embra.wifi=0 embra.wifi=1").wifi());
         assert!(!Cmdline::parse("embra.wifi=1 quiet embra.wifi=0").wifi());
         assert!(Cmdline::parse("embra.wifi=no embra.wifi=").wifi(), "any other value is ignored");
+    }
+
+    #[test]
+    fn embra_qnm_0_starts_no_qnm_service_and_the_last_word_wins() {
+        assert!(Cmdline::parse("console=ttyS0 quiet").qnm(), "enabled by default");
+        assert!(!Cmdline::parse("embra.qnm=0").qnm());
+        assert!(Cmdline::parse("embra.qnm=0 embra.qnm=1").qnm());
+        assert!(!Cmdline::parse("embra.qnm=1 quiet embra.qnm=0").qnm());
+        assert!(Cmdline::parse("embra.qnm=no embra.qnm=").qnm(), "any other value is ignored");
     }
 
     #[test]

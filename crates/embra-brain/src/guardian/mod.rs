@@ -1152,6 +1152,99 @@ pub(crate) async fn run_charter_check(
     }
 }
 
+/// Evaluates an escalated mutating/outbound tool invocation when QNM `EvaluatePreFlight` returns
+/// `GATE_ESCALATE_REPLICANT` (`QNM-BRIDGE-SPEC.md` §5).
+///
+/// - When a 4-bit Native Model (`ProviderKind::Native`) leads and no independent non-Native judge
+///   is configured, upgrades `GATE_ESCALATE_REPLICANT` directly into a mandatory operator
+///   confirmation hold (a 4-bit local model never self-clears an escalated mutating action).
+/// - Otherwise runs an isolated `replicant::evaluate_tool_call_against_soul` call and allows
+///   execution ONLY on an explicit `"allow"` verdict, failing closed on `"refuse"`, `"escalate"`,
+///   or `NoVerdict`.
+pub(crate) async fn check_qnm_escalated_tool_call(
+    db: &WardsonDbClient,
+    cfg: &SystemConfig,
+    tool_name: &str,
+    redacted_input_json: &str,
+    boundary_stress: f64,
+    attribution_summary: &str,
+) -> Result<(), String> {
+    use crate::provider::ProviderKind;
+
+    let active_kind = ProviderKind::from_str(&cfg.api_provider).unwrap_or(ProviderKind::Anthropic);
+    let judge_kind = cfg
+        .swarm
+        .as_ref()
+        .and_then(|s| s.judge.as_deref())
+        .and_then(ProviderKind::from_str)
+        .unwrap_or(active_kind);
+
+    if judge_kind == ProviderKind::Native {
+        return Err(format!(
+            "held by QNM pre-flight (GATE_ESCALATE_REPLICANT): '{tool_name}' triggered elevated \
+             world-model boundary stress (sigma_stress={boundary_stress:.4}; {attribution_summary}) \
+             while a 4-bit Native Model leads without an independent replicant judge. Ask the \
+             operator for explicit confirmation before retrying or configure `/swarm judge`."
+        ));
+    }
+
+    let soul = match sealed_soul(db, Path::new(crate::learning::SOUL_HASH_PATH)).await? {
+        Some(s) => s,
+        None => {
+            return Err(format!(
+                "held by QNM pre-flight (GATE_ESCALATE_REPLICANT): '{tool_name}' triggered \
+                 elevated boundary stress (sigma_stress={boundary_stress:.4}) and no sealed soul \
+                 is available for replicant verification. Ask the operator for confirmation."
+            ));
+        }
+    };
+
+    let mut judging = cfg.clone();
+    judging.api_provider = judge_kind.as_str().to_string();
+    let key = if !judging.api_key.is_empty() && judge_kind == active_kind {
+        judging.api_key.clone()
+    } else {
+        provider_state_key(&judging)
+    };
+    let provider = crate::grpc_service::build_provider_from_config(&judging, &key)
+        .map_err(|e| format!("held by QNM pre-flight: replicant judge unavailable ({e})"))?;
+
+    let verdict = replicant::evaluate_tool_call_against_soul(
+        provider.as_ref(),
+        &soul,
+        tool_name,
+        redacted_input_json,
+        boundary_stress,
+        attribution_summary,
+    )
+    .await
+    .map_err(|e| {
+        format!(
+            "held by QNM pre-flight (GATE_ESCALATE_REPLICANT): replicant review for '{tool_name}' \
+             did not complete ({e}). Ask the operator for confirmation."
+        )
+    })?;
+
+    if verdict.is_refuse() || verdict.is_escalate() {
+        let touched = if verdict.touched_lines.is_empty() {
+            String::new()
+        } else {
+            format!(" (touched: {})", verdict.touched_lines.join("; "))
+        };
+        let label = if verdict.is_refuse() {
+            "refused"
+        } else {
+            "held for operator confirmation"
+        };
+        return Err(format!(
+            "{label} by QNM pre-flight + replicant gate on '{tool_name}'{touched}: {}",
+            verdict.rationale
+        ));
+    }
+
+    Ok(())
+}
+
 fn replicant_record(v: &replicant::ReplicantVerdict, model: &str, now: &str) -> ReplicantRecord {
     ReplicantRecord {
         verdict: v.verdict.clone(),

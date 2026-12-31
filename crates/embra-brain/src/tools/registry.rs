@@ -306,9 +306,125 @@ async fn dispatch_with(
         span.finish(true);
         return Err(DispatchError::Handler(refusal));
     }
+
+    // QNM Pre-Flight Safety Gate (`QNM-BRIDGE-SPEC.md` §5): evaluate counterfactual rollout prior
+    // to mutating, dynamic-WASM, or outbound/swarm tools, degrading cleanly to Simplex fallback
+    // when `embra-qnmd` is offline, warming up, or in standby.
+    let requires_preflight = desc.is_side_effectful
+        || OUTBOUND_TOOLS.contains(&name)
+        || crate::swarm::ALSO_REFUSED.contains(&name);
+    let qnm_active = crate::qnm::current();
+    let guardian_caps = crate::tool_calls::guardian_caps_for_call(name, &input);
+    let dispatch_started = std::time::Instant::now();
+    let qnm_action_id = if qnm_active.is_some() {
+        Some(crate::tool_calls::next_qnm_action_id())
+    } else {
+        None
+    };
+
+    if requires_preflight
+        && let (Some(qnm_client), Some(action_id)) = (&qnm_active, qnm_action_id.as_deref())
+    {
+        use embra_common::proto::qnm::v1::{GateDecision, PreFlightRequest};
+        let redacted_input = crate::tool_calls::input_for_record(&input, secrets);
+        let candidate =
+            crate::qnm::build_candidate_action(action_id, name, &redacted_input, true);
+        if let Some(resp) = qnm_client
+            .evaluate_pre_flight(PreFlightRequest {
+                session_id: ctx.session_name.to_string(),
+                horizon_steps: 2,
+                candidates: vec![candidate],
+            })
+            .await
+            && let Some(ev) = resp.evaluations.first()
+        {
+            let attributions = format_preflight_attributions(&ev.top_attributions);
+            match GateDecision::try_from(ev.decision).unwrap_or(GateDecision::Unspecified) {
+                GateDecision::GateHardHold => {
+                    let elapsed = dispatch_started.elapsed().as_millis() as u64;
+                    crate::qnm::record_tool_outcome(
+                        ctx.session_name,
+                        ctx.turn_index,
+                        action_id,
+                        name,
+                        &guardian_caps,
+                        false,
+                        true,
+                        elapsed,
+                        ctx.swarm_turn.is_some(),
+                    );
+                    span.finish(true);
+                    return Err(DispatchError::Handler(format!(
+                        "refused by QNM pre-flight (GATE_HARD_HOLD): '{name}' exceeded sealed \
+                         Casimir boundary stress (sigma_stress={:.4}, delta_H={:.4}; \
+                         {attributions}). Choose a lower-stress soul-consistent action or ask the \
+                         operator.",
+                        ev.boundary_stress, ev.hamiltonian_delta
+                    )));
+                }
+                GateDecision::GateEscalateReplicant => {
+                    if let Err(refusal) = crate::guardian::check_qnm_escalated_tool_call(
+                        ctx.db,
+                        ctx.config,
+                        name,
+                        &redacted_input,
+                        ev.boundary_stress,
+                        &attributions,
+                    )
+                    .await
+                    {
+                        let elapsed = dispatch_started.elapsed().as_millis() as u64;
+                        crate::qnm::record_tool_outcome(
+                            ctx.session_name,
+                            ctx.turn_index,
+                            action_id,
+                            name,
+                            &guardian_caps,
+                            false,
+                            true,
+                            elapsed,
+                            ctx.swarm_turn.is_some(),
+                        );
+                        span.finish(true);
+                        return Err(DispatchError::Handler(refusal));
+                    }
+                }
+                GateDecision::GatePreferAlternative => {
+                    tracing::debug!(
+                        target: "qnm::preflight",
+                        tool = %name,
+                        sigma_stress = ev.boundary_stress,
+                        failure_prob = ev.predicted_failure_prob,
+                        "QNM pre-flight suggested lower-cost alternative; proceeding for single candidate"
+                    );
+                }
+                GateDecision::GateProceed | GateDecision::Unspecified => {}
+            }
+        }
+    }
+
     let hub = ctx.swarm_turn.and(ctx.swarm);
+    let qnm_session = ctx.session_name;
+    let qnm_turn_index = ctx.turn_index;
+    let qnm_is_swarm = ctx.swarm_turn.is_some();
     let raw = enforce_timeout((desc.handler)(input, ctx), name, MAX_TOOL_DURATION).await;
     span.finish(raw.is_err());
+
+    if let Some(action_id) = qnm_action_id.as_deref() {
+        let elapsed = dispatch_started.elapsed().as_millis() as u64;
+        crate::qnm::record_tool_outcome(
+            qnm_session,
+            qnm_turn_index,
+            action_id,
+            name,
+            &guardian_caps,
+            raw.is_ok(),
+            false,
+            elapsed,
+            qnm_is_swarm,
+        );
+    }
+
     // A member's swarm turn hears of a frame that moved on since it began
     // at its next tool result, whatever the tool (`Hub::frame_news`): first
     // in the text, so that no cap takes it.
@@ -322,6 +438,25 @@ async fn dispatch_with(
         (raw, _) => raw,
     };
     Ok(apply_caps(scrub_output(name, raw, secrets)?))
+}
+
+fn format_preflight_attributions(
+    attrs: &[embra_common::proto::qnm::v1::AttributionAnchor],
+) -> String {
+    if attrs.is_empty() {
+        return "attributions: none".to_string();
+    }
+    let parts: Vec<String> = attrs
+        .iter()
+        .take(3)
+        .map(|a| {
+            format!(
+                "{}->{}({:.2})",
+                a.identity_anchor_id, a.world_node_id, a.attention_weight
+            )
+        })
+        .collect();
+    format!("attributions: {}", parts.join(", "))
 }
 
 #[cfg(test)]

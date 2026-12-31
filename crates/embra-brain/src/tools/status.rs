@@ -1066,7 +1066,7 @@ const KERNEL_LOG: &str = "kernel";
 /// `/embra/ephemeral/<name>.log`; embrad's own post-UI redirect writes
 /// `embrad.log`), and the kernel's log. The tool validates against this
 /// list and NEVER takes a path, so the carve-out below cannot traverse.
-const SYSTEM_LOG_SERVICES: [&str; 10] = [
+const SYSTEM_LOG_SERVICES: [&str; 11] = [
     "embra-brain",
     "embrad",
     "wardsondb",
@@ -1074,6 +1074,9 @@ const SYSTEM_LOG_SERVICES: [&str; 10] = [
     "embra-apid",
     "embra-web",
     "embra-console",
+    // The QNM world-state co-processor (`phase2-qnm`): embrad captures its
+    // log at `/embra/ephemeral/embra-qnmd.log`.
+    embra_common::tls::QNM_SERVICE,
     // The swarm service's (embraOS-Epoch-Swarm, experimental): embrad
     // opens its log under the same name as a service's
     // (`embra_boot::swarm::LOG_PATH`).

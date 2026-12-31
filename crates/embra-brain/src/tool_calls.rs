@@ -36,9 +36,35 @@ pub const STOPPED_RESULT: &str = "(stopped by operator)";
 
 static BUS: OnceLock<broadcast::Sender<Arc<ToolCallRecord>>> = OnceLock::new();
 static SEQ: AtomicU64 = AtomicU64::new(0);
+static QNM_ACTION_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn bus() -> &'static broadcast::Sender<Arc<ToolCallRecord>> {
     BUS.get_or_init(|| broadcast::channel(CHANNEL_CAPACITY).0)
+}
+
+/// Monotonic action identifier for pairing QNM `EvaluatePreFlight` and `RecordOutcome` calls
+/// without disturbing the UI-visible `SEQ` counter.
+pub(crate) fn next_qnm_action_id() -> String {
+    let n = QNM_ACTION_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    format!("qnm-act-{n}")
+}
+
+/// Extracts declared Guardian WASM capability names when `name == "guardian_call"` invokes a loaded
+/// dynamic tool, for `STRATUM_COGNITIVE` `GuardianCap` + `requires_cap` graph attribution.
+pub(crate) fn guardian_caps_for_call(name: &str, args: &serde_json::Value) -> Vec<String> {
+    if name != "guardian_call" {
+        return Vec::new();
+    }
+    if args.get("action").and_then(serde_json::Value::as_str) != Some("invoke") {
+        return Vec::new();
+    }
+    let Some(tool_name) = args.get("tool").and_then(serde_json::Value::as_str) else {
+        return Vec::new();
+    };
+    embra_guardian::runtime()
+        .and_then(|rt| rt.get(tool_name))
+        .map(|compiled| compiled.caps.clone())
+        .unwrap_or_default()
 }
 
 /// The next call number, per brain process. Taken once per call, before the

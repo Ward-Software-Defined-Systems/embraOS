@@ -310,6 +310,132 @@ pub(crate) fn render(digest: &AwayDigest, since: DateTime<Utc>, tz: &str) -> Opt
     Some(out)
 }
 
+// ── Idle / Away Sleep Consolidation for `embra-qnmd` (`QNM-BRIDGE-SPEC.md` §5) ──
+
+/// Default minimum session idle window before background QNM sleep consolidation fires (5 min).
+pub(crate) const IDLE_CONSOLIDATION_MIN_SECS: i64 = 5 * 60;
+/// Maximum awake GPU utilization percentage permitted for background QNM consolidation.
+pub(crate) const CONSOLIDATION_MAX_GPU_BUSY_PCT: f64 = 50.0;
+/// Minimum free VRAM share required on every awake GPU that reports VRAM totals.
+pub(crate) const CONSOLIDATION_MIN_FREE_VRAM_RATIO: f64 = 0.15;
+/// Maximum Linux thermal-zone reading in millidegrees Celsius (`80.0 °C`).
+pub(crate) const CONSOLIDATION_MAX_THERMAL_MILLIC: i64 = 80_000;
+/// Standard Linux sysfs thermal class directory.
+pub(crate) const SYSFS_THERMAL: &str = "/sys/class/thermal";
+
+/// Pure hardware headroom check over `embra_boot::gpu_meter::Reading` samples and optional Linux
+/// thermal-zone millidegrees:
+/// - Suspended (`asleep == true`) GPUs are untouched and pass.
+/// - Any awake GPU at `busy_pct >= 50%` or `< 15%` free VRAM blocks consolidation.
+/// - Any thermal zone at `>= 80 °C` (`80_000` m°C) blocks consolidation.
+pub(crate) fn consolidation_headroom_ok(
+    gpus: &[embra_boot::gpu_meter::Reading],
+    max_thermal_millic: Option<i64>,
+) -> bool {
+    if max_thermal_millic.is_some_and(|temp| temp >= CONSOLIDATION_MAX_THERMAL_MILLIC) {
+        return false;
+    }
+    for gpu in gpus {
+        if gpu.asleep {
+            continue;
+        }
+        if gpu
+            .busy_pct
+            .is_some_and(|busy| busy >= CONSOLIDATION_MAX_GPU_BUSY_PCT)
+        {
+            return false;
+        }
+        if let (Some(used), Some(total)) = (gpu.vram_used_bytes, gpu.vram_total_bytes)
+            && total > 0
+        {
+            let free_ratio = (total.saturating_sub(used) as f64) / (total as f64);
+            if free_ratio < CONSOLIDATION_MIN_FREE_VRAM_RATIO {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Reads the highest reported temperature (in millidegrees Celsius) across
+/// `/sys/class/thermal/thermal_zone*/temp`, ignoring unreadable or negative sentinel entries.
+pub(crate) fn read_max_thermal_millic(sysfs_thermal: &std::path::Path) -> Option<i64> {
+    let entries = std::fs::read_dir(sysfs_thermal).ok()?;
+    entries
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("thermal_zone")
+        })
+        .filter_map(|e| {
+            std::fs::read_to_string(e.path().join("temp"))
+                .ok()?
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .filter(|&t| t > 0)
+        })
+        .max()
+}
+
+/// Invokes `embra-qnmd`'s `TriggerConsolidation` during away/idle windows when:
+/// 1. `embra-qnmd` client is configured,
+/// 2. the soul is sealed and no turn or swarm epoch work is running,
+/// 3. every live session has been idle for at least `min_idle_secs`, and
+/// 4. sleep-safe `gpu_meter` + thermal headroom pass (`consolidation_headroom_ok`).
+pub(crate) async fn maybe_consolidate_qnm_on_idle(
+    db: &WardsonDbClient,
+    sampler: &mut embra_boot::gpu_meter::Sampler,
+    sysfs_thermal: &std::path::Path,
+    now: DateTime<Utc>,
+    min_idle_secs: i64,
+) -> Option<embra_common::proto::qnm::v1::ConsolidationResponse> {
+    let qnm_client = crate::qnm::current()?;
+    if !crate::learning::is_soul_sealed(db).await.unwrap_or(false) {
+        return None;
+    }
+    if let Some(hub) = crate::swarm::hub::hub()
+        && (hub.in_turn() || matches!(hub.standing(), crate::swarm::Standing::Running(_)))
+    {
+        return None;
+    }
+
+    let store = super::SessionManager::new(db.clone()).store();
+    if let Ok(metas) = store.list().await {
+        let any_recently_active = metas
+            .iter()
+            .filter(|m| m.state != SessionState::Deleted)
+            .any(|m| now.signed_duration_since(m.last_active).num_seconds() < min_idle_secs);
+        if any_recently_active {
+            return None;
+        }
+    }
+
+    let gpus = sampler.sample(std::time::Instant::now());
+    let max_temp = read_max_thermal_millic(sysfs_thermal);
+    if !consolidation_headroom_ok(&gpus, max_temp) {
+        tracing::debug!(
+            target: "qnm::consolidation",
+            max_temp = ?max_temp,
+            gpu_count = gpus.len(),
+            "skipping idle QNM consolidation: thermal or GPU/VRAM headroom tight"
+        );
+        return None;
+    }
+
+    let resp = qnm_client.trigger_consolidation(16, 500).await?;
+    tracing::debug!(
+        target: "qnm::consolidation",
+        promoted = resp.promoted_new_generation,
+        generation = resp.active_model_generation,
+        val_loss = resp.validation_jepa_loss,
+        val_psi_residual = resp.validation_max_psi_residual,
+        "idle QNM consolidation pass finished"
+    );
+    Some(resp)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -459,5 +585,48 @@ mod tests {
         };
         let block = render(&digest, t(SINCE), "UTC").unwrap();
         assert!(block.contains("New memory entries (at least 3, newest first):"), "{block}");
+    }
+
+    #[test]
+    fn consolidation_headroom_gates_on_gpu_busy_vram_and_thermal_without_waking_asleep_gpus() {
+        use embra_boot::gpu_meter::Reading;
+
+        let gpu = |asleep: bool, busy: Option<f64>, used_mib: u64, total_mib: u64| Reading {
+            id: "0000:01:00.0".into(),
+            driver: "amdgpu".into(),
+            name: Some("Test GPU".into()),
+            busy_pct: busy,
+            asleep,
+            vram_used_bytes: Some(used_mib << 20),
+            vram_total_bytes: Some(total_mib << 20),
+            gtt_used_bytes: None,
+            gtt_total_bytes: None,
+        };
+
+        // Cool host + idle GPU with ample VRAM -> allowed
+        assert!(consolidation_headroom_ok(
+            &[gpu(false, Some(12.0), 2048, 16384)],
+            Some(58_000)
+        ));
+        // Suspended GPU is asleep -> allowed
+        assert!(consolidation_headroom_ok(
+            &[gpu(true, Some(99.0), 16000, 16384)],
+            Some(60_000)
+        ));
+        // Hot thermal zone (>= 80 °C) -> blocked
+        assert!(!consolidation_headroom_ok(
+            &[gpu(false, Some(5.0), 1024, 16384)],
+            Some(80_000)
+        ));
+        // Awake GPU >= 50% busy -> blocked
+        assert!(!consolidation_headroom_ok(
+            &[gpu(false, Some(52.0), 1024, 16384)],
+            Some(55_000)
+        ));
+        // Awake GPU < 15% free VRAM -> blocked
+        assert!(!consolidation_headroom_ok(
+            &[gpu(false, Some(10.0), 14500, 16384)],
+            Some(55_000)
+        ));
     }
 }

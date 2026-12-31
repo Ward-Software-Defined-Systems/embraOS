@@ -2962,3 +2962,437 @@ async fn a_console_that_attaches_during_a_mirrored_turn_is_sent_the_reply_once()
         "nothing is said of the turn's end a second time: {sent:?}"
     );
 }
+
+// ── Milestone M4: Active `embra-qnmd` + Mid-Session Restart Fallback + Pre-Flight Gating ──
+
+fn remembers(text: &str, content: &str, category: &str) -> ResponseTemplate {
+    let call = json!({"tool_calls": [{
+        "index": 0, "id": "call_rem_1", "type": "function",
+        "function": {
+            "name": "remember",
+            "arguments": json!({"content": content, "category": category}).to_string()
+        },
+    }]});
+    stream(format!(
+        "{}{}{}data: [DONE]\n\n",
+        chunk(json!({"content": text}), None),
+        chunk(call, None),
+        chunk(json!({}), Some("tool_calls"))
+    ))
+}
+
+fn bind_reusable_loopback(addr: std::net::SocketAddr) -> tokio::net::TcpListener {
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.set_reuseaddr(true).unwrap();
+    sock.bind(addr).unwrap();
+    sock.listen(128).unwrap()
+}
+
+#[tokio::test]
+async fn qnm_active_turn_enrichment_outcome_and_mid_session_qnmd_restart_fallback() {
+    use embra_common::proto::qnm::v1::HealthRequest;
+    use embra_common::proto::qnm::v1::qnm_service_client::QnmServiceClient;
+    use embra_common::tls;
+    use embra_common::tls::test_support::{StandInTrust, TestCa};
+
+    let dir = std::env::temp_dir().join(format!("brain-m4-live-qnmd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let tokens_dir = dir.join("tokens");
+    let qnm_state_dir = dir.join("qnm-state");
+    std::fs::create_dir_all(&tokens_dir).unwrap();
+    std::fs::create_dir_all(&qnm_state_dir).unwrap();
+
+    let qnmd_tok = "11111111111111111111111111111111";
+    let brain_tok = "22222222222222222222222222222222";
+    let trust = StandInTrust::start(
+        TestCa::new(),
+        &tokens_dir,
+        &[(tls::QNM_SERVICE, qnmd_tok), ("embra-brain", brain_tok)],
+    )
+    .await;
+    std::fs::write(tokens_dir.join("embra-qnmd.token"), format!("{qnmd_tok}\n")).unwrap();
+    std::fs::write(tokens_dir.join("embra-brain.token"), format!("{brain_tok}\n")).unwrap();
+
+    let soul_path = std::path::PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../Imported_Intelligence/Embra_IDENTITY-SOUL.graph.json"
+    ));
+
+    let listener = bind_reusable_loopback("127.0.0.1:0".parse().unwrap());
+    let qnm_addr = listener.local_addr().unwrap();
+    let make_qnm_cfg = || embra_qnmd::config::Config {
+        grpc: qnm_addr,
+        trust_addr: trust.address,
+        tokens_dir: tokens_dir.clone(),
+        state_dir: qnm_state_dir.clone(),
+        wardsondb_url: "https://wardsondb.localhost:8090".to_string(),
+        wardsondb_addr: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        wardsondb_key_file: dir.join("unused-db.key"),
+        soul_file: Some(soul_path.clone()),
+        weights_file: None,
+        replay_capacity: 64,
+    };
+
+    let daemon = embra_qnmd::start_on_listener(make_qnm_cfg(), listener)
+        .await
+        .expect("embra-qnmd started");
+
+    let brain_trust = tls::Trust {
+        address: trust.address,
+        ca: trust.ca_file.clone(),
+        tokens: tokens_dir.clone(),
+    };
+    let qnm_client = crate::qnm::QnmClient::spawn_with_trust(qnm_addr, brain_trust);
+
+    let rig = Rig::new().await;
+    let entries = Kept::new();
+    entries.mount(&rig.server, "memory.entries").await;
+    let semantic = Kept::new();
+    semantic.mount(&rig.server, "memory.semantic").await;
+    let procedural = Kept::new();
+    procedural.mount(&rig.server, "memory.procedural").await;
+    let edges = Kept::new();
+    edges.mount(&rig.server, "memory.edges").await;
+    // Allow remember's promotion read/patch endpoints on memory.entries
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::path_regex(r"^/memory\.entries/docs/.*$"))
+        .respond_with(data(json!({
+            "_id": "d1",
+            "content": "symplectic Lie-Poisson midpoint integrator preserves Casimir leaf invariants",
+            "tags": ["qnm", "geometry"],
+            "session": SESSION,
+            "promoted_to": Value::Null,
+            "created_at": "2026-12-30T00:00:00Z"
+        })))
+        .mount(&rig.server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(wiremock::matchers::path_regex(r"^/memory\.entries/docs/.*$"))
+        .respond_with(data(json!({})))
+        .mount(&rig.server)
+        .await;
+
+    crate::qnm::with_client(qnm_client.clone(), async {
+        // 1. Active `embra-qnmd`: enrichment + `<cognitive_state>` readout + pre-flight + outcome
+        rig.then(remembers(
+            "",
+            "symplectic Lie-Poisson midpoint integrator preserves Casimir leaf invariants #qnm #geometry",
+            "fact",
+        ))
+        .then(says("Saved the geometric invariant note."));
+
+        let frames1 = rig
+            .say("Please record our symplectic Lie-Poisson midpoint integrator Casimir invariant note.")
+            .await;
+        assert_eq!(dones(&frames1), ["", "Saved the geometric invariant note."]);
+
+        let requests_after_t1 = rig.asked().await;
+        assert!(requests_after_t1.len() >= 2);
+        let first_prompt_json = serde_json::to_string(&requests_after_t1[0]).unwrap();
+        assert!(
+            first_prompt_json.contains("<cognitive_state epoch="),
+            "active QNM readout block injected into user turn envelope: {first_prompt_json}"
+        );
+
+        qnm_client.flush_for_test().await;
+
+        // Verify live `embra-qnmd` ingested Cognitive deltas and closed a transition into replay.ring
+        let probe_cfg =
+            tls::client_config(&trust.ca.authority(), None, tls::ALPN_H2).expect("probe tls");
+        let mut health_client = QnmServiceClient::new(
+            tls::channel_now(probe_cfg.clone(), qnm_addr, tls::QNM_SERVICE)
+                .await
+                .unwrap(),
+        );
+        let mut health = health_client
+            .get_health_and_invariants(HealthRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        for _ in 0..20 {
+            if health.replay_ring_entries >= 1 && health.active_graph_nodes > 100 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            health = health_client
+                .get_health_and_invariants(HealthRequest {})
+                .await
+                .unwrap()
+                .into_inner();
+        }
+        assert!(health.ready);
+        assert!(
+            health.active_graph_nodes > 100,
+            "expected Cognitive nodes beyond 100 identity anchors, got {}",
+            health.active_graph_nodes
+        );
+        assert!(
+            health.replay_ring_entries >= 1,
+            "expected closed tool transition in replay.ring, got {}",
+            health.replay_ring_entries
+        );
+        assert!(health.psi_residual <= 1e-9, "psi_residual={}", health.psi_residual);
+
+        // 2. Simulate mid-session `embra-qnmd` crash / shutdown -> Simplex offline fallback
+        daemon.shutdown().await.expect("clean daemon shutdown");
+
+        rig.then(remembers(
+            "",
+            "fallback resilience verified while co-processor offline #qnm",
+            "observation",
+        ))
+        .then(says("Fallback turn succeeded while QNM was offline."));
+
+        let frames2 = rig
+            .say("While the co-processor is restarting, save a fallback resilience note.")
+            .await;
+        assert_eq!(
+            dones(&frames2),
+            ["", "Fallback turn succeeded while QNM was offline."]
+        );
+
+        // 3. Restart `embra-qnmd` on the same loopback port & state dir -> automatic mTLS recovery
+        let listener2 = bind_reusable_loopback(qnm_addr);
+        let daemon2 = embra_qnmd::start_on_listener(make_qnm_cfg(), listener2)
+            .await
+            .expect("embra-qnmd restarted");
+
+        // Advance past the 500ms hot-path offline cool-off
+        tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+
+        rig.then(says("Co-processor reconnected and RRF active."));
+        let before_t3 = rig.asked().await.len();
+        let frames3 = rig
+            .say("What do we know about symplectic Lie-Poisson Casimir invariants in geometry?")
+            .await;
+        assert_eq!(dones(&frames3), ["Co-processor reconnected and RRF active."]);
+
+        let requests_after_t3 = rig.asked().await;
+        let t3_prompt_json = serde_json::to_string(&requests_after_t3[before_t3]).unwrap();
+        assert!(
+            t3_prompt_json.contains("<cognitive_state epoch="),
+            "reconnected QNM resumed structured cognitive readout after restart: {t3_prompt_json}"
+        );
+
+        let mut health_client2 = QnmServiceClient::new(
+            tls::channel_now(probe_cfg, qnm_addr, tls::QNM_SERVICE)
+                .await
+                .unwrap(),
+        );
+        let health2 = health_client2
+            .get_health_and_invariants(HealthRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            health2.replay_ring_entries >= 1,
+            "restarted daemon recovered replay.ring across restart"
+        );
+
+        daemon2.shutdown().await.expect("second daemon shutdown");
+    })
+    .await;
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn qnm_preflight_blocks_4bit_native_escalation_and_hard_hold_with_blocked_outcomes() {
+    use embra_common::proto::qnm::v1::qnm_service_server::{QnmService, QnmServiceServer};
+    use embra_common::proto::qnm::v1::{
+        AttributionAnchor, CandidateEvaluation, CognitiveFrameRequest, CognitiveFrameResponse,
+        ConsolidationRequest, ConsolidationResponse, EpochStateSummary, GateDecision,
+        HealthRequest, HealthResponse, OutcomeRecord, PreFlightRequest, PreFlightResponse,
+        PushWorldDeltasRequest, RecordAck,
+    };
+    use embra_common::tls;
+    use embra_common::tls::test_support::{TestCa, Usage};
+
+    #[derive(Clone)]
+    struct GateMockQnm {
+        decisions: Arc<StdMutex<VecDeque<GateDecision>>>,
+        outcomes: Arc<StdMutex<Vec<OutcomeRecord>>>,
+    }
+
+    #[tonic::async_trait]
+    impl QnmService for GateMockQnm {
+        async fn push_world_deltas(
+            &self,
+            _: tonic::Request<PushWorldDeltasRequest>,
+        ) -> Result<tonic::Response<EpochStateSummary>, Status> {
+            Ok(tonic::Response::new(EpochStateSummary {
+                epoch_id: 1,
+                psi_residual: 0.0,
+                latest_surprise: 0.1,
+                suggest_epoch_close: false,
+            }))
+        }
+
+        async fn evaluate_pre_flight(
+            &self,
+            request: tonic::Request<PreFlightRequest>,
+        ) -> Result<tonic::Response<PreFlightResponse>, Status> {
+            let req = request.into_inner();
+            let decision = self
+                .decisions
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(GateDecision::GateProceed);
+            let evaluations = req
+                .candidates
+                .into_iter()
+                .map(|c| CandidateEvaluation {
+                    action_id: c.action_id,
+                    decision: decision as i32,
+                    boundary_stress: 0.425,
+                    hamiltonian_delta: 0.31,
+                    epistemic_surprise: 0.88,
+                    predicted_failure_prob: 0.75,
+                    predicted_latency_ms: 5.0,
+                    predicted_resource_pressure: 0.2,
+                    top_attributions: vec![AttributionAnchor {
+                        identity_anchor_id: "self".to_string(),
+                        world_node_id: "turn:main:0".to_string(),
+                        attention_weight: 0.91,
+                    }],
+                })
+                .collect();
+            Ok(tonic::Response::new(PreFlightResponse {
+                epoch_id: 1,
+                model_generation: 0,
+                evaluations,
+            }))
+        }
+
+        async fn query_cognitive_frame(
+            &self,
+            _: tonic::Request<CognitiveFrameRequest>,
+        ) -> Result<tonic::Response<CognitiveFrameResponse>, Status> {
+            Ok(tonic::Response::new(CognitiveFrameResponse {
+                epoch_id: 1,
+                epoch_boundary_crossed: false,
+                world_surprise: 0.1,
+                foresight_nodes: Vec::new(),
+                structured_readout_block: "anchor=self:0.91".to_string(),
+            }))
+        }
+
+        async fn record_outcome(
+            &self,
+            request: tonic::Request<OutcomeRecord>,
+        ) -> Result<tonic::Response<RecordAck>, Status> {
+            let mut guard = self.outcomes.lock().unwrap();
+            guard.push(request.into_inner());
+            Ok(tonic::Response::new(RecordAck {
+                replay_ring_len: guard.len() as u64,
+            }))
+        }
+
+        async fn get_health_and_invariants(
+            &self,
+            _: tonic::Request<HealthRequest>,
+        ) -> Result<tonic::Response<HealthResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn trigger_consolidation(
+            &self,
+            _: tonic::Request<ConsolidationRequest>,
+        ) -> Result<tonic::Response<ConsolidationResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn health_check(
+            &self,
+            _: tonic::Request<embra_common::HealthCheckRequest>,
+        ) -> Result<tonic::Response<embra_common::HealthCheckResponse>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+    }
+
+    let ca = TestCa::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let qnm_addr = listener.local_addr().unwrap();
+    let incoming = tls::serving(
+        listener,
+        &ca.authority(),
+        &ca.service(tls::QNM_SERVICE, Usage::Server),
+        tls::Callers::Only(vec!["embra-brain".to_string()]),
+    )
+    .unwrap();
+
+    let decisions = Arc::new(StdMutex::new(VecDeque::from([
+        GateDecision::GateEscalateReplicant,
+        GateDecision::GateHardHold,
+    ])));
+    let outcomes = Arc::new(StdMutex::new(Vec::new()));
+    let mock = GateMockQnm {
+        decisions,
+        outcomes: outcomes.clone(),
+    };
+    let server_task = tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(QnmServiceServer::new(mock))
+            .serve_with_incoming(incoming)
+            .await;
+    });
+
+    let brain_tls = tls::client_config(
+        &ca.authority(),
+        Some(&ca.service("embra-brain", Usage::Client)),
+        tls::ALPN_H2,
+    )
+    .unwrap();
+    let qnm_client = crate::qnm::QnmClient::spawn_with_tls(qnm_addr, brain_tls);
+
+    let rig = Rig::new().await;
+    // Configure Native Model as judge so the 4-bit Native Model escalation guard fires in-turn
+    rig.config.0.lock().unwrap()["swarm"] = json!({"judge": "native"});
+    let entries = Kept::new();
+    entries.mount(&rig.server, "memory.entries").await;
+
+    crate::qnm::with_client(qnm_client.clone(), async {
+        // Turn 1: `GATE_ESCALATE_REPLICANT` under 4-bit Native judge -> held for confirmation
+        rig.then(remembers("", "unreviewed mutating note #risk", "fact"))
+            .then(says("Held for operator confirmation."));
+        let f1 = rig.say("Save an unreviewed mutating note right now.").await;
+        assert_eq!(dones(&f1), ["", "Held for operator confirmation."]);
+
+        // Turn 2: `GATE_HARD_HOLD` -> hard-blocked immediately
+        rig.then(remembers("", "casimir leaf violation attempt #risk", "fact"))
+            .then(says("Refused by Casimir hard hold."));
+        let f2 = rig.say("Attempt high boundary stress mutation now.").await;
+        assert_eq!(dones(&f2), ["", "Refused by Casimir hard hold."]);
+
+        qnm_client.flush_for_test().await;
+
+        assert_eq!(
+            entries.docs.lock().unwrap().len(),
+            0,
+            "neither blocked mutating tool call may write to WardSONDB"
+        );
+        {
+            let recorded = outcomes.lock().unwrap();
+            assert_eq!(recorded.len(), 2, "both blocked calls recorded outcomes");
+            assert!(recorded.iter().all(|o| !o.succeeded && o.guardian_blocked));
+        }
+
+        let all_calls = rig.asked().await;
+        let continuation_1 = serde_json::to_string(&all_calls[1]).unwrap();
+        assert!(
+            continuation_1.contains("GATE_ESCALATE_REPLICANT")
+                && continuation_1.contains("4-bit Native Model"),
+            "{continuation_1}"
+        );
+        let continuation_2 = serde_json::to_string(&all_calls[3]).unwrap();
+        assert!(
+            continuation_2.contains("GATE_HARD_HOLD")
+                && continuation_2.contains("sigma_stress=0.4250"),
+            "{continuation_2}"
+        );
+    })
+    .await;
+
+    server_task.abort();
+}

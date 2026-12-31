@@ -104,19 +104,23 @@ fn cosine_field(cosine: Option<f32>) -> String {
 }
 
 /// Build the turn's Brain-facing user message. If retrieval yields qualifying
-/// results, returns the raw message prefixed with a `<retrieved_context>` block.
-/// Otherwise returns the raw message unchanged.
-pub async fn build_turn_context(
+/// results (or active QNM cognitive telemetry), returns the raw message prefixed
+/// with `<cognitive_state>` / `<retrieved_context>` plus whether `embra-qnmd`
+/// reported an epoch boundary crossing (`QNM-BRIDGE-SPEC.md` §5).
+pub async fn build_turn_context_with_qnm(
     db: &WardsonDbClient,
     user_message: &str,
     session_name: &str,
     history: &[Message],
     config: &SystemConfig,
-) -> String {
-    match retrieved_block(db, user_message, session_name, history, config).await {
+) -> (String, bool) {
+    let (block, crossed) =
+        retrieved_block_with_qnm(db, user_message, session_name, history, config).await;
+    let text = match block {
         Some(block) => format!("{block}{user_message}"),
         None => user_message.to_string(),
-    }
+    };
+    (text, crossed)
 }
 
 /// The `<retrieved_context>` block for `query` alone, with nothing after
@@ -131,6 +135,18 @@ pub async fn retrieved_block(
     history: &[Message],
     config: &SystemConfig,
 ) -> Option<String> {
+    retrieved_block_with_qnm(db, query, session_name, history, config)
+        .await
+        .0
+}
+
+async fn retrieved_block_with_qnm(
+    db: &WardsonDbClient,
+    query: &str,
+    session_name: &str,
+    history: &[Message],
+    config: &SystemConfig,
+) -> (Option<String>, bool) {
     let user_message = query;
     let trimmed = user_message.trim();
     // Post-NATIVE-TOOLS-01 the user-message channel is plain prose only —
@@ -138,7 +154,9 @@ pub async fn retrieved_block(
     // strings. The legacy guard against a "[TOOL:" prefix is deleted with
     // the parser.
     if trimmed.len() < MIN_MESSAGE_LEN || is_chatty_filler(trimmed) {
-        return None;
+        crate::qnm::emit_session_turn(session_name, history.len() / 2, trimmed, &[]);
+        let crossed = crate::qnm::current().is_some_and(|c| c.take_suggest_epoch_close());
+        return (None, crossed);
     }
 
     // Shared rule (knowledge/text.rs): punctuation-trimmed, deduped —
@@ -161,7 +179,7 @@ pub async fn retrieved_block(
         Ok(r) => r,
         Err(e) => {
             tracing::debug!("auto-enrichment retrieval failed: {}", e);
-            return None;
+            return (None, false);
         }
     };
 
@@ -178,6 +196,21 @@ pub async fn retrieved_block(
     let recalled = qualifying.len();
     let qualifying = not_in_view(qualifying, history, &superseders);
     let in_view = recalled - qualifying.len();
+
+    let cited_pairs: Vec<(String, String)> = qualifying
+        .iter()
+        .map(|r| (r.node.collection.clone(), r.node.id.clone()))
+        .collect();
+    crate::qnm::emit_session_turn(session_name, history.len() / 2, trimmed, &cited_pairs);
+    let epoch_crossed = stats.qnm_epoch_boundary_crossed
+        || crate::qnm::current().is_some_and(|c| c.take_suggest_epoch_close());
+    let readout_block = stats.qnm_readout_block.as_deref().and_then(|raw| {
+        crate::brain::render_cognitive_readout_block(
+            raw,
+            stats.qnm_epoch_id.unwrap_or(0),
+            stats.qnm_world_surprise.unwrap_or(0.0),
+        )
+    });
 
     // Funnel observability (2026-07-31): the candidates_* fields are
     // PRE-threshold counts across the whole retrieval funnel — the journal
@@ -200,6 +233,7 @@ pub async fn retrieved_block(
         candidates_session = stats.session_based,
         candidates_other = stats.graph_expansion,
         candidates_embedding = stats.embedding,
+        candidates_qnm_foresight = stats.qnm_foresight,
         query_expanded = stats.query_expanded,
         expansion_terms = %stats.expansion_terms.join(" "),
         top_cosine_raw = %cosine_field(stats.top_cosine_raw),
@@ -212,16 +246,25 @@ pub async fn retrieved_block(
         "auto-enrichment"
     );
 
-    // Nothing to inject and nothing that failed: the message as typed. A
-    // read that failed is said even with nothing retrieved (#57), so the
+    // Nothing to inject and nothing that failed: the message as typed (or
+    // prefixed only with compact QNM `<cognitive_state>` telemetry when active).
+    // A read that failed is said even with nothing retrieved (#57), so the
     // model does not take an outage for an empty graph.
     if qualifying.is_empty() && stats.failed_reads.is_empty() {
-        return None;
+        return (
+            readout_block.map(|readout| format!("{readout}\n\n")),
+            epoch_crossed,
+        );
     }
 
     // A superseded node is still injected, with its successor named: the
     // ranking is unchanged and the mark tells the model which claim stands.
-    Some(retrieved_context_block(&qualifying, &superseders, "", &stats.failed_reads))
+    let retrieved = retrieved_context_block(&qualifying, &superseders, "", &stats.failed_reads);
+    let combined = match readout_block {
+        Some(readout) => format!("{readout}\n\n{retrieved}"),
+        None => retrieved,
+    };
+    (Some(combined), epoch_crossed)
 }
 
 /// What a block's line says of a node, its score aside: the part an

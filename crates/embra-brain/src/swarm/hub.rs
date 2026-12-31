@@ -802,7 +802,20 @@ impl Hub {
 
     /// Counts a swarm turn that starts now, when the hour has room.
     pub(crate) fn take_turn(&self, now: Instant) -> bool {
-        self.lock().budget.take(now)
+        let mut inner = self.lock();
+        let allowed = inner.budget.take(now);
+        if allowed {
+            let used = inner.budget.used(now);
+            let max = inner.budget.max();
+            let ep = inner
+                .seat
+                .as_ref()
+                .map(|s| s.epoch.clone())
+                .unwrap_or_default();
+            drop(inner);
+            crate::qnm::emit_collective_budget(&ep, used, max);
+        }
+        allowed
     }
 
     /// When the next swarm turn may start; `None` when one may now.
@@ -1207,6 +1220,21 @@ impl Hub {
     /// accept typed while the soul was asked: the operator reads it on the
     /// consoles, and a stop of theirs is not undone by a word before it.
     pub(crate) fn set_clearance(&self, sha256: String, checked: Checked) {
+        let (verdict_word, judge_word) = match &checked {
+            Checked::Judged {
+                verdict, judge, ..
+            } => (
+                match verdict {
+                    super::clearance::Verdict::Allow => "allow",
+                    super::clearance::Verdict::Escalate => "escalate",
+                    super::clearance::Verdict::Refuse => "refuse",
+                },
+                judge.as_str(),
+            ),
+            Checked::NoVerdict { judge, .. } => ("unjudged", judge.as_str()),
+            Checked::Failed(_) => ("failed", "none"),
+        };
+        crate::qnm::emit_collective_clearance(&sha256, verdict_word, judge_word);
         let mut inner = self.lock();
         if inner.to_judge.as_ref().is_some_and(|held| sha256_of(&held.before.charter) == sha256) {
             inner.to_judge = None;

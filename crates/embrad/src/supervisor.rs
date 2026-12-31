@@ -195,6 +195,9 @@ pub struct Supervisor {
     /// of the list above either, kept by the reconcile loop's tick while
     /// the operator's setting on STATE says on (`swarm.rs`).
     swarm: crate::swarm::Keeper,
+    /// The QNM neuro-geometric world-state co-processor (`phase2-qnm`):
+    /// kept non-blockingly by the reconcile loop's tick (`qnm.rs`).
+    qnm: crate::qnm::Keeper,
 }
 
 impl Supervisor {
@@ -219,6 +222,7 @@ impl Supervisor {
             services: Vec::new(),
             model_server: crate::native_model::Keeper::new(cmdline.native(), cmdline.native_gpu()).drafting(cmdline.native_draft()),
             swarm: crate::swarm::Keeper::new(cmdline.swarm()),
+            qnm: crate::qnm::Keeper::new(cmdline.qnm()),
             cmdline,
             kiosk: false,
             kiosk_card: None,
@@ -257,6 +261,27 @@ impl Supervisor {
     /// (`swarm::Keeper::announce`).
     pub fn announce_swarm(&mut self) {
         self.swarm.announce();
+    }
+
+    /// One tick of the QNM world-state service's keeper: supervises
+    /// `embra-qnmd`, checks Casimir conservation (`psi_residual <= 1e-7`),
+    /// and emits `STRATUM_SOMATIC` service/GPU/network deltas.
+    pub async fn keep_qnm(&mut self) {
+        let mut somatic: Vec<crate::qnm::SomaticService> = self
+            .services
+            .iter()
+            .map(|s| crate::qnm::SomaticService {
+                name: s.def.name.clone(),
+                running: s.status == ServiceStatus::Running,
+                restarts: s.restart_count,
+            })
+            .collect();
+        somatic.push(crate::qnm::SomaticService {
+            name: embra_common::tls::QNM_SERVICE.to_string(),
+            running: self.qnm.is_running(),
+            restarts: 0,
+        });
+        self.qnm.tick(&somatic).await;
     }
 
     /// Register all embraOS services in dependency order: `start_all`
@@ -1100,6 +1125,8 @@ impl Supervisor {
         // The swarm service after the brain and the web console, its two
         // clients.
         self.swarm.stop().await;
+        // The QNM co-processor after the brain and the swarm service.
+        self.qnm.stop().await;
     }
 
     /// The pids of the supervised children that are running: what the
@@ -1111,6 +1138,7 @@ impl Supervisor {
             .filter_map(|s| s.child.as_ref().and_then(|c| c.id()))
             .chain(self.model_server.pids())
             .chain(self.swarm.pids())
+            .chain(self.qnm.pids())
             .collect()
     }
 
@@ -2880,6 +2908,12 @@ mod web_token_tests {
         for pair in ledger.windows(2) {
             if matches!(pair[0].as_str(), "--port" | "--replication-port") {
                 ports.insert(pair[1].parse().unwrap_or_else(|_| panic!("wardsondb-ledger: {} {}", pair[0], pair[1])));
+            }
+        }
+        let qnm = crate::qnm::qnm_args(&crate::qnm::Paths::os());
+        for pair in qnm.windows(2) {
+            if pair[0] == "--grpc" {
+                ports.insert(pair[1].parse::<std::net::SocketAddr>().unwrap_or_else(|_| panic!("embra-qnmd: --grpc {}", pair[1])).port());
             }
         }
         assert_eq!(embra_boot::web::SWARM_PORT, embra_boot::swarm::BUS_PORT, "the swarm page's port is the bus's number");
@@ -4899,7 +4933,7 @@ mod display_console_tests {
             read.push(name);
         }
         read.sort();
-        assert_eq!(read, ["embra-apid", "embra-brain", "embra-console", "embra-swarmd", "embra-trustd", "embra-web", "embrad"]);
+        assert_eq!(read, ["embra-apid", "embra-brain", "embra-console", "embra-qnmd", "embra-swarmd", "embra-trustd", "embra-web", "embrad"]);
     }
 
     /// A service that is started again keeps the log of the run before it,

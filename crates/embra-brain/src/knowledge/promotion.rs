@@ -283,6 +283,7 @@ async fn write_node_to_the_end(
 
     // Directed derived_from edge.
     insert_derived_from_edge(db, &new_id, collection, entry_id, "memory.entries", provenance, &now).await;
+    crate::qnm::emit_kg_node(collection, &new_id, &source.content, &source.tags, false, Some(entry_id));
 
     Ok(NewNode { collection, id: new_id, label, session: source.session, tags: source.tags, created_at: now })
 }

@@ -92,6 +92,7 @@ async fn tick(supervisor: &mut Supervisor) {
     supervisor.trim_logs();
     supervisor.keep_model_server().await;
     supervisor.keep_swarm().await;
+    supervisor.keep_qnm().await;
 }
 
 /// One pass over the services: a service that exited is restarted under

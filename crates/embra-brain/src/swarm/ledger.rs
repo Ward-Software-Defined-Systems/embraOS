@@ -36,9 +36,15 @@ pub(crate) const LIMIT_MAX: u32 = 100;
 /// One question to the service about the ledger. What it refuses is said
 /// in its own sentence.
 pub(crate) async fn ask(link: &dyn Link, ask: wire::ledger_ask::Ask) -> Result<wire::LedgerAnswer, String> {
+    let is_append = matches!(&ask, wire::ledger_ask::Ask::Append(_));
     let answer = link.ledger(wire::LedgerAsk { ask: Some(ask) }).await?;
     match answer.ok {
-        true => Ok(answer),
+        true => {
+            if is_append {
+                crate::qnm::emit_collective_ledger("active", "open");
+            }
+            Ok(answer)
+        }
         false if answer.said.is_empty() => Err("the swarm service took the question and did not say why not".to_string()),
         false => Err(answer.said),
     }

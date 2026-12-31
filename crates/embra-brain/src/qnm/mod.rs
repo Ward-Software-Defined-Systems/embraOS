@@ -1,0 +1,937 @@
+//! Loopback mTLS client and Simplex fallback envelope for `embra-qnmd` (`127.0.0.1:50004`).
+//!
+//! - Authenticates over TLS 1.3 as `CN=embra-brain.localhost` (`CertRole::Client`) issued by
+//!   `embra-trustd`.
+//! - Streams `STRATUM_COGNITIVE` and brain-side `STRATUM_COLLECTIVE` graph mutations plus
+//!   post-tool `RecordOutcome` tuples over a bounded background queue (`try_send`, never blocking
+//!   any tool dispatch, database write, or conversation turn).
+//! - Executes hot-path `QueryCognitiveFrame` and `EvaluatePreFlight` RPCs under tight per-call
+//!   timeouts with a short disconnect cool-off so offline, warming-up, or restarting `embra-qnmd`
+//!   instances fall back in microseconds to baseline retrieval and deterministic Guardian checks.
+
+use std::collections::{HashMap, HashSet};
+#[cfg(test)]
+use std::future::Future;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use embra_common::proto::qnm::v1::qnm_service_client::QnmServiceClient;
+use embra_common::proto::qnm::v1::{
+    CandidateAction, CognitiveFrameRequest, CognitiveFrameResponse, ConsolidationRequest,
+    ConsolidationResponse, EdgeDelta, NodeDelta, OutcomeRecord, PreFlightRequest,
+    PreFlightResponse, PushWorldDeltasRequest, Stratum,
+};
+use embra_common::proto::trust::CertRole;
+use embra_common::tls;
+use sha2::{Digest, Sha256};
+#[cfg(test)]
+use tokio::sync::oneshot;
+use tokio::sync::{Mutex, mpsc};
+use tonic::transport::Channel;
+use tracing::{debug, info};
+
+use crate::config::SystemConfig;
+use crate::db::WardsonDbClient;
+
+const BG_QUEUE_CAPACITY: usize = 512;
+const HOT_DIAL_TIMEOUT: Duration =
+    Duration::from_millis(if cfg!(debug_assertions) { 2500 } else { 250 });
+const HOT_RPC_TIMEOUT: Duration =
+    Duration::from_millis(if cfg!(debug_assertions) { 1500 } else { 40 });
+const CONSOLIDATION_TIMEOUT: Duration = Duration::from_millis(3000);
+const BG_RPC_TIMEOUT: Duration =
+    Duration::from_millis(if cfg!(debug_assertions) { 3000 } else { 1500 });
+/// Cool-off after a failed hot-path connection attempt so multi-tool turns pay zero latency while
+/// `embra-qnmd` is offline or restarting.
+const OFFLINE_COOLOFF_MS: u64 = 500;
+
+static GLOBAL_QNM: OnceLock<Arc<QnmClient>> = OnceLock::new();
+
+tokio::task_local! {
+    static SCOPED_QNM: Arc<QnmClient>;
+}
+
+/// Active `QnmClient` for the current task (test-scoped override first, then process-wide client).
+pub(crate) fn current() -> Option<Arc<QnmClient>> {
+    SCOPED_QNM
+        .try_with(Clone::clone)
+        .ok()
+        .or_else(|| GLOBAL_QNM.get().cloned())
+}
+
+/// Runs `fut` with an isolated `QnmClient` bound to the current task scope (used by M4 tests so
+/// parallel tests never interfere with each other).
+#[cfg(test)]
+pub(crate) async fn with_client<F, T>(client: Arc<QnmClient>, fut: F) -> T
+where
+    F: Future<Output = T>,
+{
+    SCOPED_QNM.scope(client, fut).await
+}
+
+enum BgItem {
+    Deltas(PushWorldDeltasRequest),
+    Outcome(OutcomeRecord),
+    #[cfg(test)]
+    Flush(oneshot::Sender<()>),
+}
+
+#[derive(Clone)]
+enum TlsSource {
+    Trustd(tls::Trust),
+    #[cfg(test)]
+    Fixed(Arc<tls::ClientTls>),
+}
+
+/// Thread-safe non-blocking client to `embra-qnmd`.
+pub(crate) struct QnmClient {
+    addr: SocketAddr,
+    tls_source: TlsSource,
+    cached_tls: Mutex<Option<Arc<tls::ClientTls>>>,
+    hot_client: Mutex<Option<QnmServiceClient<Channel>>>,
+    started_at: Instant,
+    cooloff_until_ms: AtomicU64,
+    suggest_epoch_close: AtomicBool,
+    bg_tx: mpsc::Sender<BgItem>,
+}
+
+impl QnmClient {
+    /// Creates a `QnmClient` authenticated via `trust` and spawns its background delta/outcome
+    /// drainer.
+    pub(crate) fn spawn_with_trust(addr: SocketAddr, trust: tls::Trust) -> Arc<Self> {
+        Self::build(addr, TlsSource::Trustd(trust))
+    }
+
+    /// Creates a `QnmClient` with a pre-built `ClientTls` (used by unit/turn tests).
+    #[cfg(test)]
+    pub(crate) fn spawn_with_tls(addr: SocketAddr, client_tls: Arc<tls::ClientTls>) -> Arc<Self> {
+        Self::build(addr, TlsSource::Fixed(client_tls))
+    }
+
+    fn build(addr: SocketAddr, tls_source: TlsSource) -> Arc<Self> {
+        let (bg_tx, bg_rx) = mpsc::channel(BG_QUEUE_CAPACITY);
+        let client = Arc::new(Self {
+            addr,
+            tls_source,
+            cached_tls: Mutex::new(None),
+            hot_client: Mutex::new(None),
+            started_at: Instant::now(),
+            cooloff_until_ms: AtomicU64::new(0),
+            suggest_epoch_close: AtomicBool::new(false),
+            bg_tx,
+        });
+        let worker_client = client.clone();
+        tokio::spawn(async move {
+            worker_client.run_bg_worker(bg_rx).await;
+        });
+        client
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        self.started_at.elapsed().as_millis() as u64
+    }
+
+    fn in_cooloff(&self) -> bool {
+        self.elapsed_ms() < self.cooloff_until_ms.load(Ordering::Relaxed)
+    }
+
+    fn trip_cooloff(&self) {
+        self.cooloff_until_ms
+            .store(self.elapsed_ms().saturating_add(OFFLINE_COOLOFF_MS), Ordering::Relaxed);
+    }
+
+    fn clear_cooloff(&self) {
+        self.cooloff_until_ms.store(0, Ordering::Relaxed);
+    }
+
+    /// Takes and clears any `suggest_epoch_close` signal returned by recent `PushWorldDeltas` calls.
+    pub(crate) fn take_suggest_epoch_close(&self) -> bool {
+        self.suggest_epoch_close.swap(false, Ordering::AcqRel)
+    }
+
+    /// Enqueues a graph delta burst without awaiting or blocking.
+    pub(crate) fn enqueue_deltas(&self, nodes: Vec<NodeDelta>, edges: Vec<EdgeDelta>) {
+        if nodes.is_empty() && edges.is_empty() {
+            return;
+        }
+        let _ = self.bg_tx.try_send(BgItem::Deltas(PushWorldDeltasRequest {
+            emitter_service: "embra-brain".to_string(),
+            nodes,
+            edges,
+        }));
+    }
+
+    /// Enqueues a closed action outcome for `replay.ring` without awaiting or blocking.
+    pub(crate) fn enqueue_outcome(&self, outcome: OutcomeRecord) {
+        let _ = self.bg_tx.try_send(BgItem::Outcome(outcome));
+    }
+
+    /// Waits for all previously enqueued background deltas and outcomes to be processed.
+    #[cfg(test)]
+    pub(crate) async fn flush_for_test(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.bg_tx.send(BgItem::Flush(tx)).await.is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), rx).await;
+        }
+    }
+
+    async fn resolve_tls(&self, timeout: Duration) -> Option<Arc<tls::ClientTls>> {
+        if let Some(existing) = self.cached_tls.lock().await.clone() {
+            return Some(existing);
+        }
+        let built = match &self.tls_source {
+            TlsSource::Trustd(trust) => {
+                let id = tokio::time::timeout(
+                    timeout,
+                    tls::own_identity(trust, "embra-brain", CertRole::Client),
+                )
+                .await
+                .ok()?
+                .ok()?;
+                tls::client_config(&trust.authority().ok()?, Some(&id), tls::ALPN_H2).ok()?
+            }
+            #[cfg(test)]
+            TlsSource::Fixed(cfg) => cfg.clone(),
+        };
+        *self.cached_tls.lock().await = Some(built.clone());
+        Some(built)
+    }
+
+    async fn hot_rpc_client(&self) -> Option<QnmServiceClient<Channel>> {
+        if self.in_cooloff() {
+            return None;
+        }
+        if let Some(c) = self.hot_client.lock().await.clone() {
+            return Some(c);
+        }
+        let tls_cfg = match self.resolve_tls(HOT_DIAL_TIMEOUT).await {
+            Some(c) => c,
+            None => {
+                self.trip_cooloff();
+                return None;
+            }
+        };
+        match tokio::time::timeout(
+            HOT_DIAL_TIMEOUT,
+            tls::channel_now(tls_cfg, self.addr, tls::QNM_SERVICE),
+        )
+        .await
+        {
+            Ok(Ok(ch)) => {
+                self.clear_cooloff();
+                let client = QnmServiceClient::new(ch)
+                    .max_decoding_message_size(embra_common::GRPC_MAX_MESSAGE_BYTES);
+                *self.hot_client.lock().await = Some(client.clone());
+                Some(client)
+            }
+            _ => {
+                self.trip_cooloff();
+                None
+            }
+        }
+    }
+
+    async fn handle_hot_error(&self, status: &tonic::Status) {
+        if status.code() != tonic::Code::FailedPrecondition {
+            *self.hot_client.lock().await = None;
+            self.trip_cooloff();
+        }
+    }
+
+    /// Queries foresight KG nodes and structured cognitive telemetry (`QueryCognitiveFrame`),
+    /// returning `None` immediately on offline/standby fallback.
+    pub(crate) async fn query_cognitive_frame(
+        &self,
+        req: CognitiveFrameRequest,
+    ) -> Option<CognitiveFrameResponse> {
+        let mut client = self.hot_rpc_client().await?;
+        let mut rpc_req = tonic::Request::new(req);
+        rpc_req.set_timeout(HOT_RPC_TIMEOUT);
+        match tokio::time::timeout(HOT_RPC_TIMEOUT, client.query_cognitive_frame(rpc_req)).await {
+            Ok(Ok(resp)) => Some(resp.into_inner()),
+            Ok(Err(status)) => {
+                self.handle_hot_error(&status).await;
+                None
+            }
+            Err(_) => {
+                *self.hot_client.lock().await = None;
+                self.trip_cooloff();
+                None
+            }
+        }
+    }
+
+    /// Evaluates counterfactual rollout before mutating/outbound/dynamic tools (`EvaluatePreFlight`),
+    /// returning `None` on offline/standby Simplex fallback.
+    pub(crate) async fn evaluate_pre_flight(
+        &self,
+        req: PreFlightRequest,
+    ) -> Option<PreFlightResponse> {
+        let mut client = self.hot_rpc_client().await?;
+        let mut rpc_req = tonic::Request::new(req);
+        rpc_req.set_timeout(HOT_RPC_TIMEOUT);
+        match tokio::time::timeout(HOT_RPC_TIMEOUT, client.evaluate_pre_flight(rpc_req)).await {
+            Ok(Ok(resp)) => Some(resp.into_inner()),
+            Ok(Err(status)) => {
+                self.handle_hot_error(&status).await;
+                None
+            }
+            Err(_) => {
+                *self.hot_client.lock().await = None;
+                self.trip_cooloff();
+                None
+            }
+        }
+    }
+
+    /// Triggers bounded shadow-learner gradient consolidation during idle/away windows.
+    pub(crate) async fn trigger_consolidation(
+        &self,
+        max_gradient_steps: u32,
+        time_budget_ms: u32,
+    ) -> Option<ConsolidationResponse> {
+        let tls_cfg = self.resolve_tls(BG_RPC_TIMEOUT).await?;
+        let ch = tokio::time::timeout(
+            BG_RPC_TIMEOUT,
+            tls::channel_now(tls_cfg, self.addr, tls::QNM_SERVICE),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let mut client = QnmServiceClient::new(ch).max_decoding_message_size(64 * 1024);
+        let mut req = tonic::Request::new(ConsolidationRequest {
+            max_gradient_steps,
+            time_budget_ms,
+        });
+        req.set_timeout(CONSOLIDATION_TIMEOUT);
+        tokio::time::timeout(CONSOLIDATION_TIMEOUT, client.trigger_consolidation(req))
+            .await
+            .ok()?
+            .ok()
+            .map(tonic::Response::into_inner)
+    }
+
+    async fn run_bg_worker(self: Arc<Self>, mut rx: mpsc::Receiver<BgItem>) {
+        let mut bg_client: Option<QnmServiceClient<Channel>> = None;
+        let mut stashed: Option<BgItem> = None;
+
+        loop {
+            let item = match stashed.take() {
+                Some(pending) => pending,
+                None => match rx.recv().await {
+                    Some(next) => next,
+                    None => break,
+                },
+            };
+            match item {
+                #[cfg(test)]
+                BgItem::Flush(done) => {
+                    let _ = done.send(());
+                }
+                BgItem::Deltas(mut batch) => {
+                    while batch.nodes.len() + batch.edges.len() < 128 {
+                        match rx.try_recv() {
+                            Ok(BgItem::Deltas(more)) => {
+                                batch.nodes.extend(more.nodes);
+                                batch.edges.extend(more.edges);
+                            }
+                            Ok(other) => {
+                                stashed = Some(other);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if let Some(c) = self.ensure_bg_client(&mut bg_client).await {
+                        let mut req = tonic::Request::new(batch);
+                        req.set_timeout(BG_RPC_TIMEOUT);
+                        match tokio::time::timeout(BG_RPC_TIMEOUT, c.push_world_deltas(req)).await {
+                            Ok(Ok(resp)) => {
+                                self.clear_cooloff();
+                                if resp.into_inner().suggest_epoch_close {
+                                    self.suggest_epoch_close.store(true, Ordering::Release);
+                                }
+                            }
+                            Ok(Err(status)) if status.code() == tonic::Code::FailedPrecondition => {}
+                            _ => {
+                                bg_client = None;
+                            }
+                        }
+                    }
+                }
+                BgItem::Outcome(record) => {
+                    if let Some(c) = self.ensure_bg_client(&mut bg_client).await {
+                        let mut req = tonic::Request::new(record);
+                        req.set_timeout(BG_RPC_TIMEOUT);
+                        match tokio::time::timeout(BG_RPC_TIMEOUT, c.record_outcome(req)).await {
+                            Ok(Ok(_)) => {
+                                self.clear_cooloff();
+                            }
+                            Ok(Err(status)) if status.code() == tonic::Code::FailedPrecondition => {}
+                            _ => {
+                                bg_client = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn ensure_bg_client<'a>(
+        &self,
+        slot: &'a mut Option<QnmServiceClient<Channel>>,
+    ) -> Option<&'a mut QnmServiceClient<Channel>> {
+        if slot.is_none() {
+            let tls_cfg = self.resolve_tls(BG_RPC_TIMEOUT).await?;
+            if let Ok(Ok(ch)) = tokio::time::timeout(
+                BG_RPC_TIMEOUT,
+                tls::channel_now(tls_cfg, self.addr, tls::QNM_SERVICE),
+            )
+            .await
+            {
+                self.clear_cooloff();
+                *slot = Some(QnmServiceClient::new(ch).max_decoding_message_size(64 * 1024));
+            }
+        }
+        slot.as_mut()
+    }
+}
+
+/// Initializes the process-wide `QnmClient` (called from `main::serve`). Pass `Some("off")` to
+/// disable QNM integration explicitly.
+pub(crate) fn start(addr_flag: Option<&str>) {
+    if matches!(addr_flag, Some("off")) {
+        info!("qnm: disabled via --qnm-addr off");
+        return;
+    }
+    let addr: SocketAddr = addr_flag.map_or(tls::QNM_ADDRESS, |raw| {
+        raw.parse()
+            .expect("--qnm-addr must be a loopback address:port or 'off'")
+    });
+    assert!(
+        addr.ip().is_loopback(),
+        "--qnm-addr must target loopback, got {addr}"
+    );
+    let client = QnmClient::spawn_with_trust(addr, tls::Trust::os());
+    let _ = GLOBAL_QNM.set(client);
+    info!("qnm: loopback mTLS client configured for {addr}");
+}
+
+pub(crate) fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Deterministic unit-norm 16-dimensional hashed feature vector for fast sub-microsecond node and
+/// candidate-action encoding when a full BGE embedding is unnecessary.
+pub(crate) fn compact_text_features(primary: &str, tags: &[String]) -> Vec<f32> {
+    let mut vec = [0.0f32; 16];
+    for (idx, tok) in primary
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .take(64)
+        .enumerate()
+    {
+        let digest = Sha256::digest(tok.to_ascii_lowercase().as_bytes());
+        let slot = (digest[0] as usize + idx) % 16;
+        let sign = if digest[1] & 1 == 0 { 1.0 } else { -1.0 };
+        vec[slot] += sign;
+    }
+    for tag in tags {
+        let digest = Sha256::digest(tag.to_ascii_lowercase().as_bytes());
+        let slot = (digest[2] as usize) % 16;
+        let sign = if digest[3] & 1 == 0 { 1.5 } else { -1.5 };
+        vec[slot] += sign;
+    }
+    let norm = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if norm > 1e-6 {
+        for v in &mut vec {
+            *v /= norm;
+        }
+    }
+    vec.to_vec()
+}
+
+fn kg_node_kind(collection: &str) -> Option<&'static str> {
+    match collection {
+        "memory.entries" => Some("KgEntry"),
+        "memory.semantic" => Some("KgSemantic"),
+        "memory.procedural" => Some("KgProcedural"),
+        "identity.graph" => Some("IdentityAnchor"),
+        _ => None,
+    }
+}
+
+/// Emits a `STRATUM_COGNITIVE` knowledge-graph node mutation (and optional `projected_from` edge).
+pub(crate) fn emit_kg_node(
+    collection: &str,
+    id: &str,
+    text_or_label: &str,
+    tags: &[String],
+    removed: bool,
+    source_entry_id: Option<&str>,
+) {
+    let Some(client) = current() else {
+        return;
+    };
+    let Some(kind) = kg_node_kind(collection) else {
+        return;
+    };
+    let ts_ms = now_ms();
+    let node_id = format!("{collection}:{id}");
+    let feature_vec = if removed {
+        Vec::new()
+    } else {
+        compact_text_features(text_or_label, tags)
+    };
+    let mut attrs = HashMap::from([("collection".to_string(), collection.to_string())]);
+    if !tags.is_empty() {
+        attrs.insert("tags".to_string(), tags.join(","));
+    }
+    let mut edges = Vec::new();
+    if !removed && let Some(entry_id) = source_entry_id.filter(|s| !s.is_empty()) {
+        edges.push(EdgeDelta {
+            src_id: node_id.clone(),
+            dst_id: format!("memory.entries:{entry_id}"),
+            relation: "projected_from".to_string(),
+            removed: false,
+            weight: 1.0,
+            timestamp_ms: ts_ms,
+        });
+    }
+    client.enqueue_deltas(
+        vec![NodeDelta {
+            node_id,
+            stratum: Stratum::Cognitive as i32,
+            node_kind: kind.to_string(),
+            removed,
+            feature_vec,
+            attrs,
+            timestamp_ms: ts_ms,
+        }],
+        edges,
+    );
+}
+
+/// Emits a `STRATUM_COGNITIVE` knowledge-graph edge mutation (e.g., `supersedes`).
+pub(crate) fn emit_kg_edge(
+    src: (&str, &str),
+    relation: &str,
+    dst: (&str, &str),
+    weight: f32,
+    removed: bool,
+) {
+    let Some(client) = current() else {
+        return;
+    };
+    let ts_ms = now_ms();
+    client.enqueue_deltas(
+        Vec::new(),
+        vec![EdgeDelta {
+            src_id: format!("{}:{}", src.0, src.1),
+            dst_id: format!("{}:{}", dst.0, dst.1),
+            relation: relation.to_string(),
+            removed,
+            weight,
+            timestamp_ms: ts_ms,
+        }],
+    );
+}
+
+/// Emits a `SessionTurn` node and `cites_memory` edges for retrieved knowledge nodes injected into
+/// the turn context.
+pub(crate) fn emit_session_turn(
+    session: &str,
+    turn_index: usize,
+    query_preview: &str,
+    cited_nodes: &[(String, String)],
+) {
+    let Some(client) = current() else {
+        return;
+    };
+    let ts_ms = now_ms();
+    let turn_id = format!("turn:{session}:{turn_index}");
+    let node = NodeDelta {
+        node_id: turn_id.clone(),
+        stratum: Stratum::Cognitive as i32,
+        node_kind: "SessionTurn".to_string(),
+        removed: false,
+        feature_vec: compact_text_features(query_preview, &[]),
+        attrs: HashMap::from([
+            ("session".to_string(), session.to_string()),
+            ("turn_index".to_string(), turn_index.to_string()),
+        ]),
+        timestamp_ms: ts_ms,
+    };
+    let edges = cited_nodes
+        .iter()
+        .map(|(coll, id)| EdgeDelta {
+            src_id: turn_id.clone(),
+            dst_id: format!("{coll}:{id}"),
+            relation: "cites_memory".to_string(),
+            removed: false,
+            weight: 1.0,
+            timestamp_ms: ts_ms,
+        })
+        .collect();
+    client.enqueue_deltas(vec![node], edges);
+}
+
+/// Emits `ToolCall` (+ optional `GuardianCap`) `STRATUM_COGNITIVE` deltas and closes the transition
+/// tuple via `RecordOutcome` into `replay.ring`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "captures complete tool-dispatch telemetry and replay.ring outcome fields at one site"
+)]
+pub(crate) fn record_tool_outcome(
+    session: &str,
+    turn_index: usize,
+    action_id: &str,
+    tool_name: &str,
+    guardian_caps: &[String],
+    succeeded: bool,
+    guardian_blocked: bool,
+    elapsed_ms: u64,
+    swarm_turn: bool,
+) {
+    let Some(client) = current() else {
+        return;
+    };
+    let ts_ms = now_ms();
+    let turn_id = format!("turn:{session}:{turn_index}");
+    let tool_node_id = format!("tool:{session}:{action_id}");
+
+    let mut nodes = vec![NodeDelta {
+        node_id: tool_node_id.clone(),
+        stratum: Stratum::Cognitive as i32,
+        node_kind: "ToolCall".to_string(),
+        removed: false,
+        feature_vec: compact_text_features(tool_name, guardian_caps),
+        attrs: HashMap::from([
+            ("tool".to_string(), tool_name.to_string()),
+            ("succeeded".to_string(), succeeded.to_string()),
+            ("blocked".to_string(), guardian_blocked.to_string()),
+        ]),
+        timestamp_ms: ts_ms,
+    }];
+    let mut edges = vec![EdgeDelta {
+        src_id: turn_id,
+        dst_id: tool_node_id.clone(),
+        relation: "invokes_tool".to_string(),
+        removed: false,
+        weight: 1.0,
+        timestamp_ms: ts_ms,
+    }];
+
+    for cap in guardian_caps {
+        let cap_id = format!("cap:{cap}");
+        nodes.push(NodeDelta {
+            node_id: cap_id.clone(),
+            stratum: Stratum::Cognitive as i32,
+            node_kind: "GuardianCap".to_string(),
+            removed: false,
+            feature_vec: compact_text_features(cap, &[]),
+            attrs: HashMap::from([("cap".to_string(), cap.clone())]),
+            timestamp_ms: ts_ms,
+        });
+        edges.push(EdgeDelta {
+            src_id: tool_node_id.clone(),
+            dst_id: cap_id,
+            relation: "requires_cap".to_string(),
+            removed: false,
+            weight: 1.0,
+            timestamp_ms: ts_ms,
+        });
+    }
+
+    client.enqueue_deltas(nodes, edges);
+    client.enqueue_outcome(OutcomeRecord {
+        session_id: session.to_string(),
+        action_id: action_id.to_string(),
+        succeeded,
+        guardian_blocked,
+        observed_latency_ms: elapsed_ms as f32,
+        resource_delta: (elapsed_ms as f32 / 10_000.0).clamp(0.0, 1.0),
+        swarm_budget_delta: if swarm_turn { 1.0 } else { 0.0 },
+        timestamp_ms: ts_ms,
+    });
+}
+
+/// Emits a brain-side `STRATUM_COLLECTIVE` `ClearanceGrant` delta when the soul judges a charter.
+pub(crate) fn emit_collective_clearance(charter_sha256: &str, verdict: &str, judge: &str) {
+    let Some(client) = current() else {
+        return;
+    };
+    let ts_ms = now_ms();
+    let short = &charter_sha256[..charter_sha256.len().min(12)];
+    let grant_id = format!("swarm:clearance:{short}");
+    let charter_id = format!("swarm:charter:{short}");
+    let score = match verdict {
+        "allow" => 1.0,
+        "escalate" => 0.5,
+        _ => 0.0,
+    };
+    client.enqueue_deltas(
+        vec![NodeDelta {
+            node_id: grant_id.clone(),
+            stratum: Stratum::Collective as i32,
+            node_kind: "ClearanceGrant".to_string(),
+            removed: false,
+            feature_vec: vec![score],
+            attrs: HashMap::from([
+                ("verdict".to_string(), verdict.to_string()),
+                ("judge".to_string(), judge.to_string()),
+            ]),
+            timestamp_ms: ts_ms,
+        }],
+        vec![EdgeDelta {
+            src_id: grant_id,
+            dst_id: charter_id,
+            relation: "governed_by_charter".to_string(),
+            removed: false,
+            weight: 1.0,
+            timestamp_ms: ts_ms,
+        }],
+    );
+}
+
+/// Emits a brain-side `STRATUM_COLLECTIVE` `SwarmBudget` delta when a swarm turn consumes hourly
+/// budget.
+pub(crate) fn emit_collective_budget(epoch_id: &str, used: u32, max: u32) {
+    let Some(client) = current() else {
+        return;
+    };
+    let ts_ms = now_ms();
+    let ep = if epoch_id.is_empty() { "active" } else { epoch_id };
+    let budget_id = format!("swarm:budget:{ep}");
+    let charter_id = format!("swarm:charter:{ep}");
+    let ratio = if max > 0 {
+        (used as f32 / max as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    client.enqueue_deltas(
+        vec![NodeDelta {
+            node_id: budget_id.clone(),
+            stratum: Stratum::Collective as i32,
+            node_kind: "SwarmBudget".to_string(),
+            removed: false,
+            feature_vec: vec![ratio, used as f32],
+            attrs: HashMap::from([
+                ("used".to_string(), used.to_string()),
+                ("bound".to_string(), max.to_string()),
+            ]),
+            timestamp_ms: ts_ms,
+        }],
+        vec![EdgeDelta {
+            src_id: charter_id,
+            dst_id: budget_id,
+            relation: "consumes_budget".to_string(),
+            removed: false,
+            weight: ratio.max(0.1),
+            timestamp_ms: ts_ms,
+        }],
+    );
+}
+
+/// Emits a brain-side `STRATUM_COLLECTIVE` `LedgerHead` delta on ledger append/query events.
+pub(crate) fn emit_collective_ledger(epoch_id: &str, stand: &str) {
+    let Some(client) = current() else {
+        return;
+    };
+    let ts_ms = now_ms();
+    let ep = if epoch_id.is_empty() { "active" } else { epoch_id };
+    let ledger_id = format!("swarm:ledger:{ep}");
+    let charter_id = format!("swarm:charter:{ep}");
+    client.enqueue_deltas(
+        vec![NodeDelta {
+            node_id: ledger_id.clone(),
+            stratum: Stratum::Collective as i32,
+            node_kind: "LedgerHead".to_string(),
+            removed: false,
+            feature_vec: compact_text_features(stand, &[]),
+            attrs: HashMap::from([("stand".to_string(), stand.to_string())]),
+            timestamp_ms: ts_ms,
+        }],
+        vec![EdgeDelta {
+            src_id: charter_id,
+            dst_id: ledger_id,
+            relation: "commits_ledger".to_string(),
+            removed: false,
+            weight: 1.0,
+            timestamp_ms: ts_ms,
+        }],
+    );
+}
+
+/// Builds a `CandidateAction` descriptor for `EvaluatePreFlight`.
+pub(crate) fn build_candidate_action(
+    action_id: &str,
+    tool_name: &str,
+    redacted_input_json: &str,
+    mutates_state: bool,
+) -> CandidateAction {
+    let action_kind = if matches!(tool_name, "swarm_send" | "ledger_append") {
+        "swarm_delegate"
+    } else {
+        "tool_call"
+    };
+    CandidateAction {
+        action_id: action_id.to_string(),
+        action_kind: action_kind.to_string(),
+        target_name: tool_name.to_string(),
+        arg_embedding: compact_text_features(redacted_input_json, &[tool_name.to_string()]),
+        touched_node_ids: Vec::new(),
+        mutates_state,
+    }
+}
+
+/// Runs post-turn task-quiescent knowledge promotion & supersession hygiene whenever an epoch
+/// boundary crossed during the turn (`QNM-BRIDGE-SPEC.md` §5).
+pub(crate) fn spawn_quiescent_epoch_hygiene(
+    db: Arc<WardsonDbClient>,
+    session_name: String,
+    config: SystemConfig,
+) {
+    let inherited = current();
+    tokio::spawn(async move {
+        match inherited {
+            Some(client) => {
+                SCOPED_QNM
+                    .scope(client, run_quiescent_epoch_hygiene(&db, &session_name, &config))
+                    .await
+            }
+            None => run_quiescent_epoch_hygiene(&db, &session_name, &config).await,
+        }
+    });
+}
+
+pub(crate) async fn run_quiescent_epoch_hygiene(
+    db: &WardsonDbClient,
+    session_name: &str,
+    config: &SystemConfig,
+) {
+    use crate::knowledge::promotion::promote_to_semantic;
+    use crate::knowledge::supersession::superseders;
+    use crate::knowledge::text::{content_tokens, string_array};
+    use crate::knowledge::tools::write_link;
+    use crate::knowledge::types::{EdgeType, SemanticCategory};
+
+    let unpromoted_body = serde_json::json!({
+        "filter": {
+            "session": session_name,
+            "promoted_to": serde_json::Value::Null,
+        },
+        "sort": [{"created_at": "desc"}],
+        "limit": 8,
+    });
+    let Ok(entries) = db.query("memory.entries", &unpromoted_body).await else {
+        return;
+    };
+
+    let mut newly_promoted: Vec<(String, HashSet<String>, Vec<String>)> = Vec::new();
+    for doc in &entries {
+        let Some(entry_id) = doc.get("_id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let content = doc
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        // Promote only substantive notes (>= 24 chars), skipping short transient chatter
+        if content.len() < 24 {
+            continue;
+        }
+        let tags = string_array(doc, "tags");
+        if let Ok(new_id) =
+            promote_to_semantic(db, entry_id, SemanticCategory::Observation, config).await
+        {
+            debug!(
+                target: "qnm::epoch",
+                session = %session_name,
+                entry_id,
+                semantic_id = %new_id,
+                "quiescent epoch boundary promoted episodic entry"
+            );
+            newly_promoted.push((new_id, content_tokens(content), tags));
+        }
+    }
+
+    if newly_promoted.is_empty() {
+        return;
+    }
+
+    // Check whether any newly promoted node clearly supersedes an older live semantic observation
+    // from the same session (shared tag + >= 80% token containment of the older note).
+    let existing_superseders = superseders(db).await;
+    let session_sem_body = serde_json::json!({
+        "filter": { "source_session": session_name },
+        "sort": [{"created_at": "desc"}],
+        "limit": 32,
+    });
+    let Ok(candidates) = db.query("memory.semantic", &session_sem_body).await else {
+        return;
+    };
+
+    let new_ids: HashSet<&str> = newly_promoted.iter().map(|(id, _, _)| id.as_str()).collect();
+    for (new_id, new_tokens, new_tags) in &newly_promoted {
+        if new_tokens.len() < 3 || new_tags.is_empty() {
+            continue;
+        }
+        for old_doc in &candidates {
+            let Some(old_id) = old_doc.get("_id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if new_ids.contains(old_id)
+                || existing_superseders
+                    .contains_key(&("memory.semantic".to_string(), old_id.to_string()))
+            {
+                continue;
+            }
+            let old_tags = string_array(old_doc, "tags");
+            if !old_tags
+                .iter()
+                .any(|ot| new_tags.iter().any(|nt| nt.eq_ignore_ascii_case(ot)))
+            {
+                continue;
+            }
+            let old_content = old_doc
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let old_tokens = content_tokens(old_content);
+            if old_tokens.len() < 3 || old_tokens == *new_tokens {
+                continue;
+            }
+            let shared = old_tokens.intersection(new_tokens).count();
+            let containment = shared as f64 / old_tokens.len() as f64;
+            if containment >= 0.80 && new_tokens.len() >= old_tokens.len() {
+                if write_link(
+                    db,
+                    ("memory.semantic", new_id.as_str()),
+                    &EdgeType::Supersedes,
+                    ("memory.semantic", old_id),
+                    0.90,
+                )
+                .await
+                .is_ok()
+                {
+                    debug!(
+                        target: "qnm::epoch",
+                        session = %session_name,
+                        newer = %new_id,
+                        older = %old_id,
+                        "quiescent epoch boundary linked supersedes edge"
+                    );
+                }
+                break;
+            }
+        }
+    }
+}

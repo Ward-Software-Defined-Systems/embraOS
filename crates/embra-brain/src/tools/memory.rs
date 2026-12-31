@@ -619,6 +619,7 @@ async fn save_memory(
         .write("memory.entries", &entry_doc(text, &tags, session, &created_at))
         .await
         .map_err(|e| e.to_string())?;
+    crate::qnm::emit_kg_node("memory.entries", &entry_id, text, &tags, false, None);
 
     let node = match promotion {
         Promotion::Semantic(category) => {
@@ -1263,6 +1264,8 @@ async fn forget_entry(db: &WardsonDbClient, id: &str, entry: &serde_json::Value,
             );
         }
         removal::log_removal("forget", &target, &summary, &record);
+        crate::qnm::emit_kg_node(collection, node_id, "", &[], true, None);
+        crate::qnm::emit_kg_node("memory.entries", id, "", &[], true, None);
         let preview_src = doc
             .get("content")
             .or_else(|| doc.get("title"))
@@ -1301,6 +1304,7 @@ async fn forget_entry(db: &WardsonDbClient, id: &str, entry: &serde_json::Value,
         return format!("Failed to remove entry: {}. The record is {}.", e, record.describe());
     }
     removal::log_removal("forget", &target, &summary, &record);
+    crate::qnm::emit_kg_node("memory.entries", id, "", &[], true, None);
     let note = match &pointer {
         Some((collection, node_id)) => kept_node_note(collection, node_id, &fate),
         None => String::new(),

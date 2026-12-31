@@ -291,6 +291,30 @@ pub fn start_proactive_engine(
         }
     });
 
+    // QNM idle sleep consolidation (`QNM-BRIDGE-SPEC.md` §5): checks every 60s
+    // during quiet windows, gated on `embra_boot::gpu_meter::Sampler` VRAM/busy
+    // and sysfs thermal headroom without waking suspended GPUs.
+    let db_qnm = db;
+    supervise("qnm-consolidation", move || {
+        let db_qnm = db_qnm.clone();
+        async move {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let mut sampler = embra_boot::gpu_meter::Sampler::of_this_machine();
+            let thermal_dir = std::path::Path::new(crate::sessions::away::SYSFS_THERMAL);
+            loop {
+                let _ = crate::sessions::away::maybe_consolidate_qnm_on_idle(
+                    &db_qnm,
+                    &mut sampler,
+                    thermal_dir,
+                    chrono::Utc::now(),
+                    crate::sessions::away::IDLE_CONSOLIDATION_MIN_SECS,
+                )
+                .await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        }
+    });
+
     rx
 }
 

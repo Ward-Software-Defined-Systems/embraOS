@@ -360,6 +360,55 @@ Session commands the user may use:
     )
 }
 
+/// Formats `QueryCognitiveFrame.structured_readout_block` ($\pi(x_t, Z_t)$) as a compact
+/// per-turn cognitive telemetry block (`<cognitive_state>`) for injection into the model-facing
+/// user message (`Message::sent`), keeping `operational_mode` and `operational_mode_graph`
+/// byte-identical so provider KV prefix caches remain warm across turns.
+pub fn render_cognitive_readout_block(
+    structured_readout_block: &str,
+    epoch_id: u64,
+    world_surprise: f32,
+) -> Option<String> {
+    let cleaned: String = structured_readout_block
+        .chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .take(2048)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let surprise = if world_surprise.is_finite() {
+        world_surprise.max(0.0)
+    } else {
+        0.0
+    };
+    Some(format!(
+        "<cognitive_state epoch=\"{epoch_id}\" surprise=\"{surprise:.3}\">\n{trimmed}\n</cognitive_state>"
+    ))
+}
+
+#[cfg(test)]
+mod cognitive_readout_tests {
+    use super::render_cognitive_readout_block;
+
+    #[test]
+    fn empty_or_whitespace_readout_emits_none() {
+        assert_eq!(render_cognitive_readout_block("", 1, 0.1), None);
+        assert_eq!(render_cognitive_readout_block("   \n\t ", 1, 0.1), None);
+    }
+
+    #[test]
+    fn readout_strips_control_chars_and_wraps_compact_telemetry() {
+        let block = render_cognitive_readout_block("anchor=self:0.84\x07\nstress=0.001", 7, 0.125)
+            .expect("rendered");
+        assert_eq!(
+            block,
+            "<cognitive_state epoch=\"7\" surprise=\"0.125\">\nanchor=self:0.84\nstress=0.001\n</cognitive_state>"
+        );
+    }
+}
+
 #[cfg(test)]
 mod prompt_cleanup_tests {
     use super::*;

@@ -162,6 +162,16 @@ pub struct RetrievalStats {
     /// edges`). An empty candidate set beside a name here is an outage, not
     /// an empty graph, and every reader says so (#57).
     pub failed_reads: Vec<&'static str>,
+    /// Multi-hop foresight candidates hydrated from `embra-qnmd` (`QueryCognitiveFrame`).
+    pub qnm_foresight: usize,
+    /// Active QNM epoch ID when `embra-qnmd` answered this retrieval.
+    pub qnm_epoch_id: Option<u64>,
+    /// Whether `embra-qnmd` reported an epoch boundary crossing on this frame.
+    pub qnm_epoch_boundary_crossed: bool,
+    /// World-model epistemic surprise scalar returned by `QueryCognitiveFrame`.
+    pub qnm_world_surprise: Option<f32>,
+    /// Compact structured readout $\pi(x_t, Z_t)$ for per-turn conditioning.
+    pub qnm_readout_block: Option<String>,
 }
 
 /// `context` is the recent user turns, newest first, that a weak query may
@@ -355,6 +365,7 @@ pub async fn retrieve_relevant_knowledge(
     let mut top_cosine_raw: Option<f32> = None;
     let mut top_cosine_expanded: Option<f32> = None;
     let mut expansion_terms_used: Vec<String> = Vec::new();
+    let mut qnm_query_vector: Option<Vec<f32>> = None;
     if !query_text.trim().is_empty()
         && let Some(provider) = crate::embedding::provider(config).await
     {
@@ -441,6 +452,7 @@ pub async fn retrieve_relevant_knowledge(
                             c.similarity = Some(similarity_strength(cos));
                         }
                     }
+                    qnm_query_vector = Some(qv);
                 }
                 Err(e) => {
                     tracing::debug!(target: "kg::embedding", "query embedding failed: {e}");
@@ -464,9 +476,72 @@ pub async fn retrieve_relevant_knowledge(
     stats.top_cosine_raw = top_cosine_raw;
     stats.top_cosine_expanded = top_cosine_expanded;
 
-    // Score and rank; access-touch ONLY what is returned (the 2026-07-04
-    // semantics change: access_count = retrieval hits, not BFS sweeps).
-    let ranked = score_and_rank(collected.into_values().collect(), tags, max_results);
+    // Step 3d: QNM foresight subgraph activation + Reciprocal Rank Fusion (`QNM-BRIDGE-SPEC.md` §5).
+    // If `embra-qnmd` is offline, warming up, or reporting high epistemic uncertainty, falls back
+    // cleanly to exact baseline multi-signal ranking.
+    let mut ranked = if let Some(qnm_client) = crate::qnm::current()
+        && !query_text.trim().is_empty()
+    {
+        let baseline_full = score_and_rank(collected.values().cloned().collect(), tags, usize::MAX);
+        let seed_kg_node_ids: Vec<String> = baseline_full
+            .iter()
+            .take(8)
+            .map(|r| format!("{}:{}", r.node.collection, r.node.id))
+            .collect();
+        let turn_embedding = qnm_query_vector
+            .unwrap_or_else(|| crate::qnm::compact_text_features(query_text, tags));
+        let frame_opt = qnm_client
+            .query_cognitive_frame(embra_common::proto::qnm::v1::CognitiveFrameRequest {
+                session_id: session_name.to_string(),
+                turn_embedding,
+                seed_kg_node_ids,
+                max_foresight_nodes: 16,
+            })
+            .await;
+
+        if let Some(frame) = frame_opt {
+            stats.qnm_epoch_id = Some(frame.epoch_id);
+            stats.qnm_epoch_boundary_crossed = frame.epoch_boundary_crossed;
+            stats.qnm_world_surprise = Some(frame.world_surprise);
+            if !frame.structured_readout_block.trim().is_empty() {
+                stats.qnm_readout_block = Some(frame.structured_readout_block);
+            }
+
+            let confident = frame.world_surprise.is_finite() && frame.world_surprise <= 2.5;
+            if confident && !frame.foresight_nodes.is_empty() {
+                let mut foresight_signals: Vec<((String, String), f64)> = Vec::new();
+                for fnode in &frame.foresight_nodes {
+                    if !fnode.activation_score.is_finite() || fnode.activation_score <= 0.05 {
+                        continue;
+                    }
+                    let discount = 1.0 + 0.25 * (fnode.predicted_step_offset as f64);
+                    let discounted = ((fnode.activation_score as f64) / discount).clamp(0.0, 1.0);
+                    if let Some((coll, id)) =
+                        resolve_foresight_kg_node(&mut store, db, &fnode.kg_node_id, &mut collected, discounted).await
+                    {
+                        stats.qnm_foresight += usize::from(coll.1);
+                        foresight_signals.push(((coll.0, id), discounted));
+                    }
+                }
+                stats.candidates_total = collected.len();
+                let pool = score_and_rank(collected.into_values().collect(), tags, usize::MAX);
+                reciprocal_rank_fusion(pool, &foresight_signals, max_results)
+            } else {
+                let mut truncated = baseline_full;
+                truncated.truncate(max_results);
+                truncated
+            }
+        } else {
+            let mut truncated = baseline_full;
+            truncated.truncate(max_results);
+            truncated
+        }
+    } else {
+        // Score and rank; access-touch ONLY what is returned (the 2026-07-04
+        // semantics change: access_count = retrieval hits, not BFS sweeps).
+        score_and_rank(collected.into_values().collect(), tags, max_results)
+    };
+    ranked.truncate(max_results);
     crate::activity::emit(crate::activity::Event::Retrieval {
         candidates: u32::try_from(stats.candidates_total).unwrap_or(u32::MAX),
         results: u32::try_from(ranked.len()).unwrap_or(u32::MAX),
@@ -927,6 +1002,183 @@ fn score_and_rank(
     });
     scored.truncate(max_results);
     scored
+}
+
+/// Standard Reciprocal Rank Fusion smoothing constant ($k = 60$).
+const RRF_K: f64 = 60.0;
+/// Minimum discounted foresight activation required to boost relevance into the enrichment window.
+const FORESIGHT_RELEVANCE_FLOOR: f64 = 0.40;
+
+/// Resolves a foresight node identifier (`"<collection>:<id>"` or bare `"<id>"`) against
+/// `NodeStore` / `WardsonDbClient`, hydrating unseen promoted knowledge nodes into `collected`.
+/// Returns `Some(((collection, was_newly_inserted), id))`.
+async fn resolve_foresight_kg_node(
+    store: &mut NodeStore,
+    db: &WardsonDbClient,
+    raw_id: &str,
+    collected: &mut HashMap<(String, String), Collected>,
+    discounted_activation: f64,
+) -> Option<((String, bool), String)> {
+    let candidates: [(&str, &str); 2] = match raw_id.split_once(':') {
+        Some((coll @ ("memory.semantic" | "memory.procedural"), id)) if !id.is_empty() => {
+            [(coll, id), ("", "")]
+        }
+        Some(_) => return None,
+        None if !raw_id.trim().is_empty() => [
+            ("memory.semantic", raw_id.trim()),
+            ("memory.procedural", raw_id.trim()),
+        ],
+        None => return None,
+    };
+
+    for (coll, id) in candidates {
+        if coll.is_empty() {
+            continue;
+        }
+        let key = (coll.to_string(), id.to_string());
+        if collected.contains_key(&key) {
+            return Some(((coll.to_string(), false), id.to_string()));
+        }
+        if let Some(doc) = store.get_or_fetch(db, coll, id).await {
+            let before = collected.len();
+            let strength = if discounted_activation >= FORESIGHT_RELEVANCE_FLOOR {
+                discounted_activation
+            } else {
+                0.0
+            };
+            insert_collected(collected, &doc, coll, "direct_query", strength);
+            let added = collected.len() > before;
+            return Some(((coll.to_string(), added), id.to_string()));
+        }
+    }
+    None
+}
+
+/// Fuses the baseline multi-signal ranking with `embra-qnmd`'s horizon-discounted foresight list
+/// via Reciprocal Rank Fusion ($k = 60$). When `foresight` is empty, preserves `baseline`
+/// byte-for-byte.
+pub(crate) fn reciprocal_rank_fusion(
+    baseline: Vec<RankedNode>,
+    foresight: &[((String, String), f64)],
+    max_results: usize,
+) -> Vec<RankedNode> {
+    if baseline.is_empty() || foresight.is_empty() {
+        let mut out = baseline;
+        out.truncate(max_results);
+        return out;
+    }
+
+    // Deduplicate foresight entries (keeping max activation) and rank descending by activation
+    let mut best_activation: HashMap<(String, String), f64> = HashMap::new();
+    for (key, act) in foresight {
+        let entry = best_activation.entry(key.clone()).or_insert(0.0);
+        if *act > *entry {
+            *entry = *act;
+        }
+    }
+    let mut ordered_foresight: Vec<((String, String), f64)> = best_activation.into_iter().collect();
+    ordered_foresight.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let foresight_ranks: HashMap<(String, String), (usize, f64)> = ordered_foresight
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (k, act))| (k, (idx + 1, act.clamp(0.0, 1.0))))
+        .collect();
+
+    let mut fused: Vec<(f64, RankedNode)> = baseline
+        .into_iter()
+        .enumerate()
+        .map(|(idx, mut item)| {
+            let base_rank = idx + 1;
+            let key = (item.node.collection.clone(), item.node.id.clone());
+            let mut rrf = 1.0 / (RRF_K + base_rank as f64);
+            if let Some(&(q_rank, act)) = foresight_ranks.get(&key) {
+                rrf += act / (RRF_K + q_rank as f64);
+                if act >= FORESIGHT_RELEVANCE_FLOOR {
+                    item.score = item.score.max((0.30 + 0.45 * act).min(1.0));
+                    item.relevance = item.relevance.max((0.40 + 0.40 * act).min(1.0));
+                }
+            }
+            (rrf, item)
+        })
+        .collect();
+
+    fused.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                b.1.score
+                    .partial_cmp(&a.1.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| {
+                (a.1.node.collection.as_str(), a.1.node.id.as_str())
+                    .cmp(&(b.1.node.collection.as_str(), b.1.node.id.as_str()))
+            })
+    });
+    fused
+        .into_iter()
+        .take(max_results)
+        .map(|(_, node)| node)
+        .collect()
+}
+
+#[cfg(test)]
+mod rrf_tests {
+    use super::*;
+
+    fn ranked_node(id: &str, score: f64, relevance: f64) -> RankedNode {
+        RankedNode {
+            node: GraphNode {
+                id: id.to_string(),
+                collection: "memory.semantic".to_string(),
+                content_preview: format!("preview {id}"),
+                node_type: NodeType::Episodic,
+                depth: 0,
+            },
+            score,
+            source: "direct_query".to_string(),
+            relevance,
+        }
+    }
+
+    #[test]
+    fn empty_foresight_preserves_baseline_order_and_scores() {
+        let base = vec![
+            ranked_node("n1", 0.72, 0.80),
+            ranked_node("n2", 0.55, 0.60),
+        ];
+        let out = reciprocal_rank_fusion(base.clone(), &[], 5);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].node.id, "n1");
+        assert_eq!(out[0].score, 0.72);
+        assert_eq!(out[1].node.id, "n2");
+    }
+
+    #[test]
+    fn high_activation_foresight_promotes_candidate_via_rrf_and_weak_stays_below_gate() {
+        let base = vec![
+            ranked_node("n1", 0.62, 0.65),
+            ranked_node("n2", 0.58, 0.60),
+            ranked_node("n3", 0.25, 0.10),
+            ranked_node("n4", 0.20, 0.00),
+        ];
+        let foresight = vec![
+            (("memory.semantic".to_string(), "n3".to_string()), 0.92),
+            (("memory.semantic".to_string(), "n4".to_string()), 0.15),
+        ];
+        let out = reciprocal_rank_fusion(base, &foresight, 4);
+        assert_eq!(out[0].node.id, "n3", "strong foresight node rises via RRF");
+        assert!(out[0].score >= 0.30 && out[0].relevance >= 0.40);
+        let n4 = out.iter().find(|r| r.node.id == "n4").unwrap();
+        assert!(
+            n4.relevance < 0.40,
+            "weak foresight activation must not clear enrichment MIN_RELEVANCE"
+        );
+    }
 }
 
 #[cfg(test)]

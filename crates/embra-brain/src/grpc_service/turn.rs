@@ -911,6 +911,7 @@ async fn run_request(
                 );
             }
 
+            let mut qnm_epoch_crossed = false;
             let enriched = if continuing {
                 // Never sent: the model gets the cut call's messages.
                 msg.content.clone()
@@ -962,14 +963,16 @@ async fn run_request(
                 // File-only message, for the same reasons.
                 media::text::FILE_ONLY_PLACEHOLDER.to_string()
             } else {
-                crate::knowledge::enrichment::build_turn_context(
+                let (ctx_text, crossed) = crate::knowledge::enrichment::build_turn_context_with_qnm(
                     db.as_ref(),
                     &msg.content,
                     &session_name,
                     &history,
                     &loaded_config,
                 )
-                .await
+                .await;
+                qnm_epoch_crossed = crossed;
+                ctx_text
             };
 
             // Build neutral-IR message history. Persistence is role+String
@@ -2028,6 +2031,19 @@ async fn run_request(
                             swarm.note_shown(shows);
                         }
                         send_history_length(tx, &session_name, len).await;
+                        if !cut
+                            && !stopped
+                            && delete_exec.is_none()
+                            && (qnm_epoch_crossed
+                                || crate::qnm::current()
+                                    .is_some_and(|c| c.take_suggest_epoch_close()))
+                        {
+                            crate::qnm::spawn_quiescent_epoch_hygiene(
+                                db.clone(),
+                                session_name.clone(),
+                                loaded_config.clone(),
+                            );
+                        }
                     }
                     Err(crate::sessions::SessionError::LegacyReadOnly(sess)) => {
                         if let Some(id) = open_turn.as_deref() {

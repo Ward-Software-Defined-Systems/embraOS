@@ -86,6 +86,9 @@ pub struct Config {
     /// (`embra_swarm::builds`). Empty without the flag: the service then
     /// forms, joins and takes up no epoch.
     pub build: String,
+    /// Loopback address of `embra-qnmd` (`127.0.0.1:50004` by default, or
+    /// `None` when `--qnm-addr off`).
+    pub qnm_addr: Option<SocketAddr>,
 }
 
 impl Config {
@@ -99,7 +102,7 @@ impl Config {
     /// flag without its value, or with one that does not read, is a
     /// configuration error, and the service stops there rather than guess.
     pub fn from_args_iter<I: IntoIterator<Item = String>>(args: I) -> Self {
-        let known = ["--data-dir", "--trust-addr", "--link-bind", "--link-port", "--grpc", "--bus", "--bus-group", "--bus-group-v6", "--bus-port", "--swarm", "--mdns-name", "--mdns-port", "--consoles", "--ledger", "--ledger-addr", "--ledger-key-file", "--ledger-replication-port", "--build"];
+        let known = ["--data-dir", "--trust-addr", "--link-bind", "--link-port", "--grpc", "--bus", "--bus-group", "--bus-group-v6", "--bus-port", "--swarm", "--mdns-name", "--mdns-port", "--consoles", "--ledger", "--ledger-addr", "--ledger-key-file", "--ledger-replication-port", "--build", "--qnm-addr"];
         let flags = Flags::parse(args.into_iter().skip(1), &known).unwrap_or_else(|e| panic!("{e}"));
         let bus = match flags.value("--bus") {
             None | Some("cards") => BusCards::Leased,
@@ -122,6 +125,15 @@ impl Config {
         };
         let build = flags.value("--build").unwrap_or_default().to_string();
         assert!(embra_swarm::builds::build_ok(&build), "--build is printable text of {} bytes at most, not {build:?}", embra_swarm::builds::BUILD_MAX_BYTES);
+        let qnm_addr = match flags.value("--qnm-addr") {
+            None => Some(embra_common::tls::QNM_ADDRESS),
+            Some("off") => None,
+            Some(v) => {
+                let addr: SocketAddr = v.parse().expect("--qnm-addr is an address and a port, or off");
+                assert!(addr.ip().is_loopback(), "--qnm-addr is a loopback address, not {addr}");
+                Some(addr)
+            }
+        };
         let mdns = flags.value("--mdns-name").map(|name| {
             assert!(embra_boot::names::local_name_ok(name), "--mdns-name is a name under .local, not {name}");
             Mdns {
@@ -145,6 +157,7 @@ impl Config {
             handed_back_after_ms: embra_swarm::time::HANDED_BACK_AFTER_MS,
             ledger,
             build,
+            qnm_addr,
         }
     }
 }
