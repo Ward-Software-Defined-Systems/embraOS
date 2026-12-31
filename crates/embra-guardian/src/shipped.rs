@@ -84,6 +84,8 @@ pub const KNOWN_WEB_SEARCH_SHA256: &[&str] = &[
     "e1a54d65d20ca9954987f2d00fbc0b55ff6d4cccbbf8e2350a2630bc26e91ad0",
     // 2026-10-31 (Embra #24): the inject helper's ingestion class; the source names the build
     "9bb9214731e28f71f65f017874f38257585e5cd468ba0be7823ea61425a01305",
+    // 2026-12-31: a result's address is scrubbed and capped like every other field
+    "1f41dd967c12608270ff15d9eb5a55ef4926c2dae2f26a86569cf0dd2f9da413",
 ];
 
 /// The hashes of every version ever shipped under `name`, oldest first.

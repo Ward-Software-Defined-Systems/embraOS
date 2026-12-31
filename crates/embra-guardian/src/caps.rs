@@ -970,9 +970,8 @@ pub fn guarded_http_request(caps: &Capabilities, input: &str) -> String {
             // the cap, so a body over it is refused before anything lands.
             // Any content type may land in a file; nothing is read.
             if resp.body.len() > req.max_bytes {
-                return err_json(&format!(
-                    "the body is larger than the save cap of {HTTP_SAVE_MAX_BYTES} bytes; nothing written"
-                ));
+                let whose = if req.max_bytes < HTTP_SAVE_MAX_BYTES { "max_bytes" } else { "save cap" };
+                return err_json(&format!("the body is larger than the {whose} of {} bytes; nothing written", req.max_bytes));
             }
             let saved = match files.save(dest, &resp.body, &resp.content_type) {
                 Ok(s) => s,
@@ -2935,8 +2934,13 @@ mod save_tests {
             r#"{"url":"https://1.1.1.1/big","save_to":"files/big.pdf"}"#,
         ));
         assert_eq!(v["ok"], false, "{v}");
-        let err = v["error"].as_str().unwrap();
-        assert!(err.contains("save cap") && err.contains("nothing written"), "{err}");
+        assert_eq!(v["error"], format!("the body is larger than the save cap of {HTTP_SAVE_MAX_BYTES} bytes; nothing written"));
+        // The cap the request asked for is the one that is named.
+        let v = parse(&guarded_http_request(
+            &caps(&rec, &sink),
+            r#"{"url":"https://1.1.1.1/big","save_to":"files/big.pdf","max_bytes":1000}"#,
+        ));
+        assert_eq!(v["error"], "the body is larger than the max_bytes of 1000 bytes; nothing written");
         assert!(sink.saved.lock().unwrap().is_empty());
     }
 

@@ -146,7 +146,10 @@ const GUARDIAN_CAPS: &[&str] = &["web_search", "http_get"];
 
 struct Entry {
     title: String,
+    // The result's address as the search gave it, which is fetched, and as
+    // it is shown: scrubbed and capped like every other field.
     url: String,
+    shown_url: String,
     description: String,
     age: Option<String>,
     snippets: Vec<String>,
@@ -289,8 +292,13 @@ fn scrub_entry(query: &str, r: &json::Json) -> Entry {
     if dc {
         truncated.push(("description", 1000));
     }
+    let (shown_url, url_found, uc) = sanitize(&url, 2000);
+    if uc {
+        truncated.push(("url", 2000));
+    }
     let mut signals: Vec<String> = vec![];
     add_signals(&mut signals, title_found);
+    add_signals(&mut signals, url_found);
     add_signals(&mut signals, desc_found);
     let mut snippets: Vec<String> = vec![];
     let mut snippets_cut = false;
@@ -316,6 +324,7 @@ fn scrub_entry(query: &str, r: &json::Json) -> Entry {
     Entry {
         title,
         url,
+        shown_url,
         description: desc,
         age,
         snippets,
@@ -333,7 +342,7 @@ fn scrub_entry(query: &str, r: &json::Json) -> Entry {
 fn entry_json(e: &Entry) -> json::Json {
     let mut o: Vec<(&str, json::Json)> = vec![
         ("title", json::s(&e.title)),
-        ("url", json::s(&e.url)),
+        ("url", json::s(&e.shown_url)),
         ("description", json::s(&e.description)),
         ("score", json::n(e.score)),
         // False unless the scan matched, and then the names say what.
@@ -489,8 +498,8 @@ fn overlap_score(query: &str, title: &str, description: &str) -> f64 {
   not make hostile markup safe; the scrubber still runs on its output.
 - **Structured truncation (#7):** a cut field reports `truncated:
   {"<field>": <cap>}` instead of an opaque inline marker — `title` 200,
-  `description` 1000, `text` 4000, and `snippets` 500 as one marker for
-  the array. The caps are bytes; a cut never splits a character.
+  `url` 2000, `description` 1000, `text` 4000, and `snippets` 500 as one
+  marker for the array. The caps are bytes; a cut never splits a character.
 - **Scored before the scrubber runs:** `score` counts the query's words
   (quotes and punctuation trimmed) in the title and description as Brave
   sent them, so a redacted directive still ranks for the security query
