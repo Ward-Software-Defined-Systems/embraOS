@@ -861,7 +861,7 @@ impl SetNameArgs {
         let new_name = crate::config::validate_intelligence_name(&self.new_name)
             .map_err(|e| DispatchError::Handler(format!("set_name rejected: {e}")))?;
 
-        let (_, old_name) = crate::config::update(ctx.db, |cfg| std::mem::replace(&mut cfg.name, new_name.clone()))
+        let (_, old_name) = crate::config::update(ctx.db, |cfg| cfg.is_called(new_name.clone()))
             .await
             .map_err(|e| DispatchError::Handler(format!("set_name: {e}")))?;
         if old_name == new_name {

@@ -339,6 +339,23 @@ where
     S: tokio_stream::Stream<Item = Result<ConversationRequest, Status>> + Unpin,
 {
     let (candidates, issues) = scan_import_dirs();
+    offer(tx, incoming, stage_rx, db, config, state, commands, (candidates, issues)).await
+}
+
+#[expect(clippy::too_many_arguments, reason = "the inputs of `offer_import`, and what its scan found, each used once")]
+async fn offer<S>(
+    tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
+    incoming: &mut S,
+    stage_rx: &mut watch::Receiver<i32>,
+    db: &WardsonDbClient,
+    config: &SystemConfig,
+    state: &mut LearningState,
+    commands: &crate::grpc_service::SetupCommands,
+    (candidates, issues): (Vec<ImportCandidate>, Vec<String>),
+) -> anyhow::Result<ImportOutcome>
+where
+    S: tokio_stream::Stream<Item = Result<ConversationRequest, Status>> + Unpin,
+{
     if !issues.is_empty() {
         send_system(
             tx,
@@ -435,6 +452,7 @@ where
                 }
             };
         let canonical = candidate.graph.canonicalize(&canonical_name);
+        super::project::note_the_name(db, &canonical_name).await;
 
         let mut there = true;
         let sealed = loop {
@@ -473,8 +491,8 @@ where
             "identity graph imported and sealed"
         );
 
-        // Post-seal: projection + memory.user graph transition —
-        // best-effort, and the boot reconciles the projection.
+        // Post-seal: projection + memory.user graph transition, and the
+        // name — best-effort, and the next start does what is left of it.
         super::project::complete_graph_transition(db, &candidate.graph, ORIGIN_IMPORT)
             .await;
 
@@ -502,6 +520,51 @@ where
 mod import_flow_tests {
     use super::*;
     use crate::identity_graph::format::{GraphEdge, GraphNode};
+
+    /// The name an imported graph brings is noted ahead of its seal: the
+    /// power can go between the two, and the next start gives the instance
+    /// its name by that note. A seal that is refused leaves it, for a soul
+    /// that may stand all the same, and one that is made has it taken.
+    #[tokio::test]
+    async fn an_imported_name_is_noted_ahead_of_its_seal() {
+        let _seals = crate::learning::tests_support::SealsIn::a_scratch("imported-name");
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        for collection in ["soul.invariant", "memory.edges"] {
+            mem.make(collection);
+        }
+        let mut stored = serde_json::to_value(crate::config::tests_support::minimal_cfg()).unwrap();
+        stored["_id"] = serde_json::json!("config");
+        mem.put("config.system", stored);
+        let config = crate::config::load_config(&db).await.unwrap();
+        let (tx, mut shown) = mpsc::channel(256);
+        tokio::spawn(async move { while shown.recv().await.is_some() {} });
+        let commands = crate::grpc_service::SetupCommands::for_a_test(&tx);
+        let stage = watch::channel(0);
+        for refused in [true, false] {
+            mem.fail_writes("soul.invariant", refused);
+            let brings = || candidate(Some("Meridian"), "meridian.graph.json");
+            let mut says = vec![candidate_label(&brings()), CONFIRM_YES.to_string()];
+            if refused {
+                says.push(BUILD_CONVERSATIONALLY.to_string());
+            }
+            let message = |content: String| {
+                Ok(ConversationRequest {
+                    request_type: Some(conversation_request::RequestType::UserMessage(embra_common::proto::brain::UserMessage { content, ..Default::default() })),
+                })
+            };
+            let mut incoming = tokio_stream::iter(says.into_iter().map(message));
+            let mut state = LearningState::new();
+            let outcome = offer(&tx, &mut incoming, &mut stage.1.clone(), &db, &config, &mut state, &commands, (vec![brings()], vec![])).await.unwrap();
+            let held = crate::config::load_config(&db).await.unwrap();
+            if refused {
+                assert!(matches!(outcome, ImportOutcome::Conversational));
+                assert_eq!((held.name.as_str(), held.name_with_the_seal.as_deref()), (config.name.as_str(), Some("Meridian")));
+            } else {
+                assert!(matches!(outcome, ImportOutcome::Imported { .. }));
+                assert_eq!((held.name.as_str(), held.name_with_the_seal), ("Meridian", None));
+            }
+        }
+    }
 
     fn candidate(name: Option<&str>, file: &str) -> ImportCandidate {
         ImportCandidate {

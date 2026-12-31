@@ -226,6 +226,12 @@ pub struct SystemConfig {
     /// schema bump; one more field on every `SystemConfig` literal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swarm: Option<crate::swarm::SwarmSettings>,
+    /// The name of an identity graph that is being imported, from ahead of
+    /// its seal until it is `name` (`identity_graph::project::note_the_name`):
+    /// a start takes it where the console did not get to that behind its
+    /// seal. Serde-additive `Option`, as the ones above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_with_the_seal: Option<String>,
 }
 
 impl SystemConfig {
@@ -272,7 +278,16 @@ impl SystemConfig {
             provider_gateway: None,
             openai_compat: OpenAiCompatConfig::default(),
             swarm: None,
+            name_with_the_seal: None,
         }
+    }
+
+    /// The one way to name the instance, and the name it had: a name that
+    /// waited for its seal (`name_with_the_seal`) is settled by it, or the
+    /// next start would put it over this one.
+    pub fn is_called(&mut self, name: String) -> String {
+        self.name_with_the_seal = None;
+        std::mem::replace(&mut self.name, name)
     }
 
     /// Effective `show_reasoning` decision: default-on when unset,
@@ -1567,6 +1582,7 @@ pub(crate) async fn run_config_wizard_with(
         provider_gateway: gateway.map(|(g, _)| g),
         openai_compat,
         swarm: None,
+        name_with_the_seal: None,
     };
     save_config(db, &config).await?;
     info!("Config wizard complete, saved to WardSONDB");
@@ -1878,6 +1894,7 @@ pub(crate) mod tests_support {
             provider_gateway: None,
             openai_compat: crate::config::OpenAiCompatConfig::default(),
             swarm: None,
+            name_with_the_seal: None,
         }
     }
 }

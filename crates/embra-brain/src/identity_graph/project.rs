@@ -120,8 +120,7 @@ pub async fn project_to_kg(
 /// 3. project the operator subgraph.
 ///
 /// Best-effort throughout: the seal already happened (the irreversible
-/// step). The boot heals the projection; a profile that stayed flat is
-/// written again by nothing.
+/// step). A start does what is left of it (`ensure_identity_projection`).
 pub async fn complete_graph_transition(
     db: &WardsonDbClient,
     sealed_graph: &IdentityGraph,
@@ -129,15 +128,18 @@ pub async fn complete_graph_transition(
 ) {
     project_to_kg(db, sealed_graph, node_origin, EDGE_ORIGIN_IDENTITY).await;
 
-    let user_doc = match db.read("memory.user", "user").await {
-        Ok(doc) => doc,
-        Err(e) => {
-            warn!(target: "identity_graph", "user transition skipped: memory.user unreadable: {e}");
-            return;
-        }
-    };
+    match db.read("memory.user", "user").await {
+        Ok(doc) => graph_the_profile(db, sealed_graph, &doc).await,
+        Err(e) => warn!(target: "identity_graph", "user transition skipped: memory.user unreadable: {e}"),
+    }
+}
+
+/// The steps 2 and 3 of [`complete_graph_transition`]. The second leaves a
+/// flat profile where its write failed, and a start then does both again: an
+/// edge has no id to conflict on, so what is missing is written and no more.
+async fn graph_the_profile(db: &WardsonDbClient, sealed_graph: &IdentityGraph, user_doc: &Value) {
     let link = sealed_graph.nodes.iter().any(|n| n.id == "operator");
-    let Some(user_graph) = super::transform::user_to_graph(&user_doc, link) else {
+    let Some(user_graph) = super::transform::user_to_graph(user_doc, link) else {
         warn!(target: "identity_graph", "user transition skipped: memory.user is not an object");
         return;
     };
@@ -151,16 +153,49 @@ pub async fn complete_graph_transition(
     }
     match db.update("memory.user", "user", &new_doc).await {
         Ok(_) => info!(target: "identity_graph", "memory.user rewritten in graph shape ({} nodes)", user_graph.nodes.len()),
-        Err(e) => warn!(target: "identity_graph", "memory.user graph rewrite failed: {e} — the profile stays flat"),
+        Err(e) => warn!(target: "identity_graph", "memory.user graph rewrite failed: {e} — the profile stays flat until the next start"),
     }
 
-    project_to_kg(db, &user_graph, ORIGIN_USER, EDGE_ORIGIN_USER).await;
+    reconcile_graph(db, &user_graph, ORIGIN_USER, EDGE_ORIGIN_USER, "user").await;
+}
+
+/// Note the name that an imported graph brings, ahead of its seal: the seal
+/// is made in the database and the name is the configuration's, and the
+/// machine can stop between the two. The seal writes DATA out, this with it.
+pub async fn note_the_name(db: &WardsonDbClient, name: &str) {
+    let noted = crate::config::update(db, |config| config.name_with_the_seal = Some(name.to_string())).await;
+    if let Err(e) = noted {
+        warn!(target: "identity_graph", error = %e, "the imported name was not noted ahead of the seal");
+    }
+}
+
+/// Take the noted name into the configuration, where it is the one of the
+/// soul that stands. Another console can have sealed another graph, and the
+/// note is then of a seal that never was. A machine without the note has
+/// taken its name, or was given another since (`set_name`), and keeps it.
+async fn take_the_noted_name(db: &WardsonDbClient, sealed_graph: &IdentityGraph) {
+    let Ok(config) = crate::config::load_config(db).await else {
+        return; // it was said where the brain reads it for itself
+    };
+    let Some(noted) = config.name_with_the_seal else { return };
+    let is_sealed = sealed_graph.name.as_deref() == Some(noted.as_str());
+    let taken = crate::config::update(db, |config| {
+        let name = if is_sealed { noted.clone() } else { config.name.clone() };
+        config.is_called(name)
+    });
+    match taken.await {
+        Ok(_) if is_sealed => info!(target: "identity_graph", name = %noted, "the imported graph's name is the configuration's, behind a seal that was cut short"),
+        Ok(_) => {}
+        Err(e) => warn!(target: "identity_graph", error = %e, "the imported graph's name could not be taken into the configuration"),
+    }
 }
 
 /// Every-boot reconcile (called from the run_migrations tail, beside
 /// `ensure_hot_path_indexes` — unversioned on purpose: it must re-run
 /// forever). Insert-missing-only against BOTH sources of truth:
-/// the sealed graph and, when graph-shaped, `memory.user`.
+/// the sealed graph and `memory.user`. What a console does behind its seal
+/// (`complete_graph_transition`, the imported name) is done here where it
+/// did not get to it: the power went, or the database did.
 ///
 /// Cost of a healthy boot: one soul read, one user read, the ids of the
 /// projection's nodes and the ends of its edges. Existing docs are never
@@ -175,15 +210,17 @@ pub async fn ensure_identity_projection(db: &WardsonDbClient) {
     };
 
     reconcile_graph(db, &sealed_graph, super::ORIGIN_IMPORT, EDGE_ORIGIN_IDENTITY, "sealed").await;
+    take_the_noted_name(db, &sealed_graph).await;
 
-    let user_graph = db
-        .read("memory.user", "user")
-        .await
-        .ok()
-        .filter(super::is_graph_soul)
-        .and_then(|d| super::format::parse_sealed(&d));
-    if let Some(user_graph) = user_graph {
-        reconcile_graph(db, &user_graph, ORIGIN_USER, EDGE_ORIGIN_USER, "user").await;
+    match db.read("memory.user", "user").await {
+        Ok(doc) if super::is_graph_soul(&doc) => {
+            if let Some(user_graph) = super::format::parse_sealed(&doc) {
+                reconcile_graph(db, &user_graph, ORIGIN_USER, EDGE_ORIGIN_USER, "user").await;
+            }
+        }
+        Ok(flat) => graph_the_profile(db, &sealed_graph, &flat).await,
+        Err(e) if crate::db::error::is_not_found(&e) => {}
+        Err(e) => warn!(target: "identity_graph", "the operator's profile could not be read, and is left as it is this boot: {e}"),
     }
 }
 
@@ -306,6 +343,74 @@ mod reconcile_tests {
         assert_eq!((ids().len(), mem.docs("memory.edges").len()), (8, 2));
         ensure_identity_projection(&db).await;
         assert_eq!((ids().len(), mem.docs("memory.edges").len()), (8, 2), "each once");
+    }
+}
+
+#[cfg(test)]
+mod cut_seal_tests {
+    use super::*;
+    use crate::db::mem::MemDb;
+
+    fn sealed(name: &str) -> Value {
+        json!({
+            "format": "graph.v1", "name": name,
+            "nodes": [{"id": "aster", "type": "self", "text": "Aster."}],
+            "edges": [{"src": "aster", "dst": "aster", "relation": "reflects"}],
+        })
+    }
+
+    /// The machine stopped right behind the seal of an imported graph. The
+    /// next start gives the instance the graph's name and turns the
+    /// operator's profile into a graph; the start after it changes nothing,
+    /// a name the instance was given since among it.
+    #[tokio::test]
+    async fn a_start_does_what_a_console_did_not_get_to_behind_its_seal() {
+        let (_server, mem, db) = MemDb::start().await;
+        for collection in [IDENTITY_COLLECTION, "memory.edges"] {
+            mem.make(collection);
+        }
+        let mut config = serde_json::to_value(crate::config::tests_support::minimal_cfg()).unwrap();
+        config["_id"] = json!("config");
+        config["name"] = json!("Typed In The Wizard");
+        mem.put("config.system", config);
+        mem.put("memory.user", json!({"_id": "user", "name": "Operator", "role": "developer"}));
+        note_the_name(&db, "Aster").await;
+        let name = || {
+            let config = mem.docs("config.system").remove(0);
+            (config["name"].as_str().unwrap().to_string(), config.get("name_with_the_seal").cloned())
+        };
+        assert_eq!(name(), ("Typed In The Wizard".to_string(), Some(json!("Aster"))), "noted, and not taken before there is a seal");
+        ensure_identity_projection(&db).await;
+        assert_eq!(name().1, Some(json!("Aster")), "no soul stands yet");
+
+        mem.put("soul.invariant", json!({"_id": "soul", "soul": sealed("Aster")}));
+        ensure_identity_projection(&db).await;
+        assert_eq!(name(), ("Aster".to_string(), None));
+        let profile = mem.docs("memory.user").remove(0);
+        assert_eq!((profile["format"].as_str(), profile["name"].as_str()), (Some("graph.v1"), Some("Operator")));
+        let nodes = mem.docs(IDENTITY_COLLECTION).len();
+        assert!(nodes > 1, "the profile's nodes stand beside the sealed graph's");
+
+        crate::config::update(&db, |config| config.is_called("Renamed Since".to_string())).await.unwrap();
+        ensure_identity_projection(&db).await;
+        assert_eq!(name(), ("Renamed Since".to_string(), None));
+        assert_eq!((mem.docs(IDENTITY_COLLECTION).len(), mem.docs("memory.user").remove(0)["nodes"].clone()), (nodes, profile["nodes"].clone()));
+
+        // A profile whose rewrite is refused stays flat, and each start
+        // takes it up again: its edges are there once.
+        let edges = mem.docs("memory.edges").len();
+        mem.put("memory.user", json!({"_id": "user", "name": "Operator", "role": "developer", "background": "a lighthouse"}));
+        mem.fail_writes("memory.user", true);
+        ensure_identity_projection(&db).await;
+        assert_eq!(mem.docs("memory.edges").len(), edges + 1, "what is new in it");
+        ensure_identity_projection(&db).await;
+        assert_eq!(mem.docs("memory.edges").len(), edges + 1);
+        mem.fail_writes("memory.user", false);
+
+        // A note of a graph that another console's seal came before.
+        note_the_name(&db, "Another").await;
+        ensure_identity_projection(&db).await;
+        assert_eq!(name(), ("Renamed Since".to_string(), None));
     }
 }
 

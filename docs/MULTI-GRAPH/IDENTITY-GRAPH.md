@@ -168,10 +168,11 @@ Where the database does not say whether it took the soul, the console is told
 so, and the same seal is tried again until that is known. Commands are answered
 between two tries, `/reboot` among them, and a message goes to no model. A
 machine that starts again in that time is sealed if the soul had reached the
-disk, and goes on with Learning Mode if it had not. Of what a console does
-behind its seal a start makes up for the graph's projection alone: an imported
-graph's name is not taken into the configuration (the intelligence can be asked
-to set it), and the operator's profile stays the flat document it was.
+disk, and goes on with Learning Mode if it had not. What a console does behind
+its seal and did not get to, the next start does: the graph's projection, the
+operator's profile as a graph, and an imported graph's name, which is noted in
+the configuration ahead of the seal
+(`identity_graph/project.rs::ensure_identity_projection`).
 
 No turn runs on a machine without a soul, and a console that attaches there
 makes no session. Where Learning Mode cannot begin, since no provider can be

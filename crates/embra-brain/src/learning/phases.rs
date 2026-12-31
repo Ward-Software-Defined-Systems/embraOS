@@ -293,9 +293,8 @@ pub async fn handle_phase_complete(
                 graph.edges.len()
             );
             // KG projection + memory.user flat→graph transition.
-            // Best-effort AFTER the irreversible seal: the boot reconcile
-            // heals the projection. A profile that stays flat is healed by
-            // nothing.
+            // Best-effort AFTER the irreversible seal: the next start does
+            // what is left of it.
             crate::identity_graph::project::complete_graph_transition(
                 db,
                 &graph,
@@ -361,11 +360,11 @@ pub(crate) async fn sync_name_to_config(
             return None;
         }
     };
-    if new_name == config.name {
+    if let Err(e) = crate::config::update(db, |cfg| cfg.is_called(new_name.clone())).await {
+        tracing::warn!(target: "learning", error = %e, "the display name was not taken into the configuration");
         return None;
     }
-    if let Err(e) = crate::config::update(db, |cfg| cfg.name = new_name.clone()).await {
-        tracing::warn!(target: "learning", error = %e, "the display name was not taken into the configuration");
+    if new_name == config.name {
         return None;
     }
     tracing::info!(

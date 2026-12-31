@@ -556,6 +556,7 @@ mod native_loop_tests {
             provider_gateway: None,
             openai_compat: config::OpenAiCompatConfig::default(),
             swarm: None,
+            name_with_the_seal: None,
         }
     }
 
@@ -2204,6 +2205,7 @@ mod reasoning_delta_privacy_tests {
             provider_gateway: None,
             openai_compat: config::OpenAiCompatConfig::default(),
             swarm: None,
+            name_with_the_seal: None,
         };
         assert!(cfg.show_reasoning(), "None should default to on");
         cfg.show_reasoning = Some(true);
@@ -2272,6 +2274,7 @@ mod soul_sealed_mode_change_tests {
             provider_gateway: None,
             openai_compat: OpenAiCompatConfig::default(),
             swarm: None,
+            name_with_the_seal: None,
         }
     }
 
