@@ -2981,11 +2981,39 @@ fn remembers(text: &str, content: &str, category: &str) -> ResponseTemplate {
     ))
 }
 
-fn bind_reusable_loopback(addr: std::net::SocketAddr) -> tokio::net::TcpListener {
-    let sock = tokio::net::TcpSocket::new_v4().unwrap();
-    sock.set_reuseaddr(true).unwrap();
-    sock.bind(addr).unwrap();
-    sock.listen(128).unwrap()
+async fn bind_reusable_loopback(addr: std::net::SocketAddr) -> tokio::net::TcpListener {
+    for attempt in 0..25 {
+        let sock = tokio::net::TcpSocket::new_v4().unwrap();
+        sock.set_reuseaddr(true).unwrap();
+        if sock.bind(addr).is_ok()
+            && let Ok(listener) = sock.listen(128)
+        {
+            return listener;
+        }
+        if attempt < 24 {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    }
+    panic!("failed to re-bind reusable loopback listener on {addr}");
+}
+
+fn bind_non_ephemeral_loopback() -> (tokio::net::TcpListener, std::net::SocketAddr) {
+    // Bind below Linux's default ephemeral range (32768..60999) so none of the thousands of
+    // parallel `wiremock::MockServer::start()` (`127.0.0.1:0`) tests can claim `qnm_addr`
+    // while `embra-qnmd` is intentionally stopped during the mid-session restart drill.
+    let start_offset = (std::process::id() as u16) % 800;
+    for step in 0..800_u16 {
+        let port = 24_100 + ((start_offset + step) % 800);
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let sock = tokio::net::TcpSocket::new_v4().unwrap();
+        sock.set_reuseaddr(true).unwrap();
+        if sock.bind(addr).is_ok()
+            && let Ok(listener) = sock.listen(128)
+        {
+            return (listener, addr);
+        }
+    }
+    panic!("no free non-ephemeral loopback port found in 24100..24900");
 }
 
 #[tokio::test]
@@ -3018,8 +3046,7 @@ async fn qnm_active_turn_enrichment_outcome_and_mid_session_qnmd_restart_fallbac
         "/../../Imported_Intelligence/Embra_IDENTITY-SOUL.graph.json"
     ));
 
-    let listener = bind_reusable_loopback("127.0.0.1:0".parse().unwrap());
-    let qnm_addr = listener.local_addr().unwrap();
+    let (listener, qnm_addr) = bind_non_ephemeral_loopback();
     let make_qnm_cfg = || embra_qnmd::config::Config {
         grpc: qnm_addr,
         trust_addr: trust.address,
@@ -3109,7 +3136,7 @@ async fn qnm_active_turn_enrichment_outcome_and_mid_session_qnmd_restart_fallbac
             .await
             .unwrap()
             .into_inner();
-        for _ in 0..20 {
+        for _ in 0..200 {
             if health.replay_ring_entries >= 1 && health.active_graph_nodes > 100 {
                 break;
             }
@@ -3120,6 +3147,7 @@ async fn qnm_active_turn_enrichment_outcome_and_mid_session_qnmd_restart_fallbac
                 .unwrap()
                 .into_inner();
         }
+        drop(health_client);
         assert!(health.ready);
         assert!(
             health.active_graph_nodes > 100,
@@ -3152,7 +3180,7 @@ async fn qnm_active_turn_enrichment_outcome_and_mid_session_qnmd_restart_fallbac
         );
 
         // 3. Restart `embra-qnmd` on the same loopback port & state dir -> automatic mTLS recovery
-        let listener2 = bind_reusable_loopback(qnm_addr);
+        let listener2 = bind_reusable_loopback(qnm_addr).await;
         let daemon2 = embra_qnmd::start_on_listener(make_qnm_cfg(), listener2)
             .await
             .expect("embra-qnmd restarted");

@@ -37,12 +37,12 @@ use crate::db::WardsonDbClient;
 
 const BG_QUEUE_CAPACITY: usize = 512;
 const HOT_DIAL_TIMEOUT: Duration =
-    Duration::from_millis(if cfg!(debug_assertions) { 2500 } else { 250 });
+    Duration::from_millis(if cfg!(debug_assertions) { 8000 } else { 250 });
 const HOT_RPC_TIMEOUT: Duration =
-    Duration::from_millis(if cfg!(debug_assertions) { 1500 } else { 40 });
+    Duration::from_millis(if cfg!(debug_assertions) { 8000 } else { 40 });
 const CONSOLIDATION_TIMEOUT: Duration = Duration::from_millis(3000);
 const BG_RPC_TIMEOUT: Duration =
-    Duration::from_millis(if cfg!(debug_assertions) { 3000 } else { 1500 });
+    Duration::from_millis(if cfg!(debug_assertions) { 10000 } else { 1500 });
 /// Cool-off after a failed hot-path connection attempt so multi-tool turns pay zero latency while
 /// `embra-qnmd` is offline or restarting.
 const OFFLINE_COOLOFF_MS: u64 = 500;

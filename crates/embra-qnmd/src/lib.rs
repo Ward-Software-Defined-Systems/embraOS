@@ -61,9 +61,16 @@ impl RunningQnmDaemon {
                 let _ = tokio::time::timeout(Duration::from_secs(2), ack_rx).await;
             }
         }
-        match tokio::time::timeout(Duration::from_secs(3), self.server_task).await {
+        let mut server_task = self.server_task;
+        match tokio::time::timeout(Duration::from_millis(250), &mut server_task).await {
             Ok(joined) => joined.context("gRPC server task panicked")?,
-            Err(_) => Ok(()),
+            Err(_) => {
+                // Open HTTP/2 client keepalive channels prevent graceful drain from exiting on its
+                // own; aborting drops the `TcpListener` deterministically before returning.
+                server_task.abort();
+                let _ = server_task.await;
+                Ok(())
+            }
         }
     }
 }
