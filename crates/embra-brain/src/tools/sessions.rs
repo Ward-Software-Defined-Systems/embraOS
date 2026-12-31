@@ -255,7 +255,9 @@ mod unread_tests {
         mem.fail("sessions.one.meta", false);
 
         mem.put(CALLS, json!({"session": "one", "tool_name": "file_read", "input_preview": "tide.txt", "result_preview": "", "turn_index": 0}));
-        assert!(session_search(&db, "tide.txt", None, true).await.contains("one turn #1 [tool/file_read]"));
+        assert!(session_search(&db, "tide.txt", None, true).await.contains("one turn #1-2 [tool/file_read]"));
+        mem.put(CALLS, json!({"session": "one", "tool_name": "calculate", "input_preview": "low water", "result_preview": "", "turn_index": 2}));
+        assert!(session_search(&db, "low water", None, true).await.contains("one turn #5-6 [tool/calculate]"), "the third exchange's");
         mem.fail(CALLS, true);
         said(session_search(&db, "tide.txt", None, true).await.split_once("phrase.").unwrap().1);
 
@@ -1030,10 +1032,14 @@ pub async fn session_search(
                 if let Some((anchor_pos, anchor_len)) = plan.match_turn(&haystack_lower) {
                     let snippet = snippet_around(&haystack, anchor_pos, anchor_len, 50);
 
+                    // Numbered as a match in the text is, and as
+                    // `session_read` counts: by message. The trace counts
+                    // exchanges, a message and its answer each.
                     results.push(format!(
-                        "{} turn #{} [tool/{}]: ...{}...",
+                        "{} turn #{}-{} [tool/{}]: ...{}...",
                         name,
-                        turn_index + 1,
+                        2 * turn_index + 1,
+                        2 * turn_index + 2,
                         tool_name,
                         snippet
                     ));
