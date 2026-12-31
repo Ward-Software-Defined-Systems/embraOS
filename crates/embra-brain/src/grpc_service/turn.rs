@@ -897,9 +897,9 @@ async fn run_request(
             let mut turn_images: Vec<crate::provider::ir::ImageData> = Vec::with_capacity(turn_media.len());
             let mut turn_refs: Vec<crate::brain::AttachmentRef> = Vec::with_capacity(turn_media.len());
             for meta in &turn_media {
-                match media_store.get(&meta.id).await {
-                    Ok((m, data)) => {
-                        turn_images.push(media::store::to_image_data(&m, &data));
+                match media_store.get_for_a_model(&meta.id).await {
+                    Ok((m, copy)) => {
+                        turn_images.push(media::store::to_image_data(&m, &copy));
                         turn_refs.push(media::store::to_attachment_ref(&m, media_store.dir()));
                     }
                     Err(e) => {

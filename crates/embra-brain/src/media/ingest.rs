@@ -20,6 +20,7 @@ use image::metadata::Orientation;
 use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
 use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Limits};
 use once_cell::sync::Lazy;
+use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
 use super::{
@@ -136,6 +137,25 @@ static NORMALIZE_SLOTS: Lazy<Semaphore> = Lazy::new(|| Semaphore::new(MEDIA_NORM
 /// at a time (decode is CPU- and memory-heavy; the VM has 4 GB).
 pub async fn normalize(bytes: Vec<u8>) -> Result<Normalized, IngestError> {
     on_blocking_thread(move || normalize_blocking(bytes)).await
+}
+
+/// [`normalize`] for a stored image that is sent again and again, as an
+/// attachment is with every later turn: the last few copies are kept, each
+/// by the hash of the bytes it was made from.
+pub async fn normalize_stored(bytes: Vec<u8>) -> Result<Normalized, IngestError> {
+    type Copies = std::collections::VecDeque<([u8; 32], Normalized)>;
+    static LAST: Lazy<std::sync::Mutex<Copies>> = Lazy::new(Default::default);
+    const KEPT: usize = 8;
+    let kept = || LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let of: [u8; 32] = Sha256::digest(&bytes).into();
+    if let Some((_, copy)) = kept().iter().find(|(from, _)| *from == of) {
+        return Ok(copy.clone());
+    }
+    let copy = normalize(bytes).await?;
+    let mut kept = kept();
+    kept.truncate(KEPT - 1);
+    kept.push_front((of, copy.clone()));
+    Ok(copy)
 }
 
 /// Runs a decode on a blocking thread behind the normalize semaphore: the
