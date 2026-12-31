@@ -19,7 +19,7 @@ pub mod swarm_scene;
 pub mod theme;
 pub use json_tokens::{JsonToken, JsonTokenKind, tokenize_line};
 pub use mask::{
-    CREDENTIAL_HEADERS, MASK_CHAR, MASKED_HEADERS, MASKED_VALUE, command_word, holds_a_secret, mask_credential_headers,
+    CREDENTIAL_HEADERS, INPUT_TEXT_LAYERS, MASK_CHAR, MASKED_HEADERS, MASKED_VALUE, command_word, holds_a_secret, mask_credential_headers,
     mask_secret_argument, mask_secret_argument_keeping_length, split_command,
 };
 

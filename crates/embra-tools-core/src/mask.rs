@@ -31,21 +31,24 @@ pub const MASKED_VALUE: &str = "[masked]";
 /// Replaces, in place, the value of every [`MASKED_HEADERS`] name inside any
 /// object a `headers` key holds, wherever that key sits in `value`
 /// (`guardian_call`'s `input.headers`, or a top-level `headers`), by
-/// [`MASKED_VALUE`]; names compare ASCII case-insensitively, and a `headers`
-/// that is not an object is left alone. Returns whether anything moved.
+/// [`MASKED_VALUE`], and that of any other name that ends as one of them does
+/// ([`is_a_credentials`]). A `headers` of another shape (JSON text, header
+/// lines, a list, a name beside a value) is masked whole where it names one.
+/// An `input` that came as JSON text is masked inside the text
+/// ([`masked_text_input`]). Returns whether anything moved.
 pub fn mask_credential_headers(value: &mut serde_json::Value) -> bool {
     match value {
         serde_json::Value::Object(map) => {
             let mut moved = false;
             for (key, child) in map.iter_mut() {
-                if key.eq_ignore_ascii_case("headers")
-                    && let serde_json::Value::Object(headers) = child
+                if key.eq_ignore_ascii_case("headers") {
+                    moved |= mask_headers(child);
+                } else if key == "input"
+                    && let serde_json::Value::String(text) = child
                 {
-                    for (name, v) in headers.iter_mut() {
-                        if MASKED_HEADERS.iter().any(|m| m.eq_ignore_ascii_case(name)) && !v.is_null() {
-                            *v = serde_json::Value::String(MASKED_VALUE.to_string());
-                            moved = true;
-                        }
+                    if let Some(masked) = masked_text_input(text, INPUT_TEXT_LAYERS) {
+                        *text = masked;
+                        moved = true;
                     }
                 } else {
                     moved |= mask_credential_headers(child);
@@ -61,6 +64,61 @@ pub fn mask_credential_headers(value: &mut serde_json::Value) -> bool {
             moved
         }
         _ => false,
+    }
+}
+
+/// The value of a `headers` key.
+fn mask_headers(headers: &mut serde_json::Value) -> bool {
+    let masked = || serde_json::Value::String(MASKED_VALUE.to_string());
+    let mut moved = false;
+    match headers {
+        serde_json::Value::Object(headers) if !headers.values().any(|v| v.as_str().is_some_and(is_a_credentials)) => {
+            for (name, v) in headers.iter_mut() {
+                if is_a_credentials(name) && !v.is_null() {
+                    *v = masked();
+                    moved = true;
+                }
+            }
+        }
+        other if names_a_credential(&other.to_string()) => {
+            *other = masked();
+            moved = true;
+        }
+        _ => {}
+    }
+    moved
+}
+
+/// Whether a header's name is one of [`MASKED_HEADERS`], or of a kind with
+/// them: `x-goog-api-key`, `x-gitlab-token`.
+fn is_a_credentials(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    MASKED_HEADERS.contains(&name.as_str()) || ["-api-key", "-token", "-authorization"].iter().any(|end| name.ends_with(end))
+}
+
+/// Whether one of a text's words is such a name.
+fn names_a_credential(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-').any(is_a_credentials)
+}
+
+/// How many layers of JSON text a call's `input` may carry: an object sent
+/// as a string, or as a string of that string (a model that quoted its JSON
+/// inside an XML tool-call tag).
+pub const INPUT_TEXT_LAYERS: usize = 2;
+
+/// An `input` that a model server kept as text, with its credential headers
+/// masked; `None` where there is none. The tool decodes it later, so a record
+/// made of the call as it came would hold the value. A text that is cut or
+/// broken JSON is no input a tool takes: one that names such a header is
+/// masked whole.
+fn masked_text_input(text: &str, layers: usize) -> Option<String> {
+    let text = text.trim();
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(serde_json::Value::String(inner)) if layers > 1 => {
+            masked_text_input(&inner, layers - 1).map(|masked| serde_json::Value::String(masked).to_string())
+        }
+        Ok(mut inner) => mask_credential_headers(&mut inner).then(|| inner.to_string()),
+        Err(_) => (text.starts_with(['{', '"']) && names_a_credential(text)).then(|| MASKED_VALUE.to_string()),
     }
 }
 
@@ -222,12 +280,60 @@ mod tests {
         assert_eq!(v["input"]["headers"]["authorization"], MASKED_VALUE);
         assert_eq!(v["input"]["headers"]["Accept"], "text/plain");
         assert_eq!(v["headers"]["Cookie"], MASKED_VALUE);
-        // A header value in prose, or a `headers` that is not an object, is
-        // not a header: nothing moves and the text is as it was.
-        let plain = serde_json::json!({"path": "/x", "headers": "Authorization: Bearer t", "content": "cookie: a=b"});
-        let mut copy = plain.clone();
-        assert!(!mask_credential_headers(&mut copy));
-        assert_eq!(copy, plain);
+        // A `headers` of another shape is masked whole where it names one.
+        for headers in [
+            serde_json::json!(r#"{"Authorization": "Bearer made-up-key", "Accept": "text/plain"}"#),
+            serde_json::json!("Authorization: Bearer made-up-key"),
+            serde_json::json!([{"name": "x-api-key", "value": "made-up-key"}]),
+            serde_json::json!({"name": "Authorization", "value": "Bearer made-up-key"}),
+        ] {
+            let mut call = serde_json::json!({"input": {"headers": headers}});
+            assert!(mask_credential_headers(&mut call));
+            assert_eq!(call["input"]["headers"], MASKED_VALUE);
+        }
+        // A name that ends as one of them does.
+        let mut call = serde_json::json!({"headers": {"x-goog-api-key": "made-up-key", "X-Gitlab-Token": "made-up-key", "X-Token-Kind": "bearer"}});
+        assert!(mask_credential_headers(&mut call));
+        assert_eq!(call["headers"], serde_json::json!({"x-goog-api-key": MASKED_VALUE, "X-Gitlab-Token": MASKED_VALUE, "X-Token-Kind": "bearer"}));
+        // A header value in prose is no header, nor is a `headers` that
+        // names none: nothing moves and the text is as it was.
+        for headers in [serde_json::json!("{\"Accept\": \"text/plain\"}"), serde_json::json!(["Recipe", "Cookies", "Tokens"])] {
+            let plain = serde_json::json!({"path": "/x", "headers": headers, "content": "cookie: a=b"});
+            let mut copy = plain.clone();
+            assert!(!mask_credential_headers(&mut copy));
+            assert_eq!(copy, plain);
+        }
+    }
+
+    /// Some of Ollama's parsers send `guardian_call`'s input as JSON text,
+    /// one layer or two. The header is masked in there, and the rest of the
+    /// text says what it said; one without such a header stays byte for byte.
+    #[test]
+    fn a_header_is_masked_in_an_input_that_came_as_text() {
+        use serde_json::json;
+        let object = json!({"url": "https://api.example.com/v1", "headers": {"X-API-Key": "made-up-key", "Accept": "application/json"}});
+        let one = object.to_string();
+        let two = serde_json::Value::String(one.clone()).to_string();
+        for (text, layers) in [(&one, 1), (&two, 2)] {
+            let mut call = json!({"action": "invoke", "tool": "http_request", "input": text});
+            assert!(mask_credential_headers(&mut call));
+            assert!(!call.to_string().contains("made-up-key"), "{call}");
+            let mut read = call["input"].clone();
+            for _ in 0..layers {
+                read = serde_json::from_str(read.as_str().expect("still a text")).expect("still JSON");
+            }
+            assert_eq!(read["headers"], json!({"X-API-Key": MASKED_VALUE, "Accept": "application/json"}));
+            assert_eq!(read["url"], object["url"]);
+        }
+        // Cut in the middle: no tool takes it, and its value is not kept.
+        let mut cut = json!({"input": &one[..one.len() - 9]});
+        assert!(mask_credential_headers(&mut cut));
+        assert_eq!(cut["input"], MASKED_VALUE);
+        for untouched in [r#"{ "url" : "https://api.example.com" }"#, "a note on the Authorization header", "{ cut", ""] {
+            let mut call = json!({"input": untouched});
+            assert!(!mask_credential_headers(&mut call), "{untouched}");
+            assert_eq!(call["input"], untouched);
+        }
     }
 
     /// A command ends at the first white space of any kind; what follows it

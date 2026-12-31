@@ -173,10 +173,9 @@ fn inject_data_file_content(
     Ok(input)
 }
 
-/// How many layers of JSON text an invoke's input may carry: an object
-/// sent as a string, or as a string of that string (a model that quoted
-/// its JSON inside an XML tool-call tag).
-const INPUT_DECODE_LEVELS: usize = 2;
+/// How many layers of JSON text an invoke's input may carry: as many as the
+/// call's record is masked in.
+const INPUT_DECODE_LEVELS: usize = embra_tools_core::INPUT_TEXT_LAYERS;
 
 /// The input an invoke hands the guest. Every dynamic tool's
 /// `GUARDIAN_SCHEMA` has an object root (the validator's
