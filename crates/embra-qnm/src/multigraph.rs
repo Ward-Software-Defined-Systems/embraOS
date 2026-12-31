@@ -356,7 +356,7 @@ pub struct DeltaIngestStats {
 }
 
 /// Extracted $L$-hop active ego-subgraph ready for relational GNN & generator cross-attention.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EgoSubgraph {
     pub now_ms: u64,
     pub n_anchors: usize,

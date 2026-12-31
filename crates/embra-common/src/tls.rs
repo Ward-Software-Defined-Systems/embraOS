@@ -78,6 +78,11 @@ pub const CA_FILE: &str = "ca.crt";
 pub const TRUST_SERVICE: &str = "embra-trustd";
 pub const TRUST_ADDRESS: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 50001));
 
+/// The QNM neuro-geometric world-state co-processor: its name, loopback port, and address.
+pub const QNM_SERVICE: &str = "embra-qnmd";
+pub const QNM_PORT: u16 = 50004;
+pub const QNM_ADDRESS: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, QNM_PORT));
+
 /// The database: its name, where it answers, the URL its clients ask at
 /// (its own name under `localhost`, which a client resolves to that address
 /// itself), and the files embrad makes for it at every boot in the keys'
@@ -213,9 +218,11 @@ pub const IDENTITIES: &[(&str, CertRole, Reach)] = &[
     ("embra-web", CertRole::Client, Reach::Loopback),
     ("embra-console", CertRole::Client, Reach::Loopback),
     ("embra-swarmd", CertRole::Server, Reach::Loopback),
+    ("embra-swarmd", CertRole::Client, Reach::Loopback),
     ("embra-swarmd", CertRole::Peer, Reach::Links),
     (LEDGER_SERVICE, CertRole::Server, Reach::Loopback),
     (LEDGER_SERVICE, CertRole::Client, Reach::Loopback),
+    (QNM_SERVICE, CertRole::Server, Reach::Loopback),
 ];
 
 /// Where a service's certificate in a role is used: its row of
@@ -1760,15 +1767,18 @@ mod tests {
     /// the CA certificate is in the tokens' directory.
     #[test]
     fn every_service_but_the_trust_service_holds_a_token_and_the_cas_copy_is_beside_them() {
-        assert_eq!(token_holders(), ["wardsondb", "embra-apid", "embra-brain", "embra-web", "embra-console", "embra-swarmd", "wardsondb-ledger"]);
+        assert_eq!(token_holders(), ["wardsondb", "embra-apid", "embra-brain", "embra-web", "embra-console", "embra-swarmd", "wardsondb-ledger", "embra-qnmd"]);
         assert_eq!(IDENTITIES[0], (TRUST_SERVICE, CertRole::Server, Reach::Loopback));
         assert_eq!(Path::new(TOKENS_DIR).join(CA_FILE), Path::new(CA_PATH));
         assert_eq!(TRUST_ADDRESS.to_string(), "127.0.0.1:50001");
+        assert_eq!(QNM_ADDRESS.to_string(), "127.0.0.1:50004");
+        assert_eq!(reach_of(QNM_SERVICE, CertRole::Server), Some(Reach::Loopback));
+        assert_eq!(reach_of(QNM_SERVICE, CertRole::Client), None);
         assert_eq!(reach_of("embra-web", CertRole::Server), Some(Reach::Machine));
         assert_eq!(reach_of("embra-web", CertRole::Client), Some(Reach::Loopback));
         assert_eq!(reach_of("embra-web", CertRole::Peer), None);
         assert_eq!(reach_of("embra-elsewhere", CertRole::Server), None);
-        assert_eq!(roles_of("embra-swarmd"), [CertRole::Server, CertRole::Peer]);
+        assert_eq!(roles_of("embra-swarmd"), [CertRole::Server, CertRole::Client, CertRole::Peer]);
         // The database: its URL is its own name under `localhost` at its
         // port, and its files are in the keys' directory.
         assert_eq!(DATABASE_URL, format!("https://{}:{}", name_of(DATABASE_SERVICE), DATABASE_ADDRESS.port()));

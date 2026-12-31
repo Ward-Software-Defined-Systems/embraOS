@@ -5,6 +5,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "../../proto/brain.proto",
         "../../proto/apid.proto",
         "../../proto/swarm.proto",
+        "../../proto/qnm_v1.proto",
     ];
 
     let includes = &["../../proto"];

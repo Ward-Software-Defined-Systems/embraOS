@@ -30,6 +30,8 @@ members = [
     "crates/embra-swarmd",
     # Portable Lie-Poisson algebra, symplectic midpoint integrator, and QNM model core (no OS I/O).
     "crates/embra-qnm",
+    # The QNM world-state service: loopback mTLS gRPC, /embra/state/qnm store, ArcSwap actor & SCHED_IDLE learner.
+    "crates/embra-qnmd",
 ]
 
 # embra-web-ui is a wasm32 Leptos/Trunk crate with its own toolchain and

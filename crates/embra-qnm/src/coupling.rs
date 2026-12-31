@@ -98,6 +98,86 @@ pub(crate) fn tensor_to_f32_vec<B: Backend, const D: usize>(t: &Tensor<B, D>) ->
         .expect("f32 tensor conversion")
 }
 
+/// Portable shape-checked `f32` parameter blob used by `QnmModelCheckpointDto` (free of OS/file I/O).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TensorBlobDto {
+    pub shape: Vec<usize>,
+    pub data: Vec<f32>,
+}
+
+pub(crate) fn export_tensor_1d<B: Backend>(t: &Tensor<B, 1>, out: &mut Vec<TensorBlobDto>) {
+    let [d0] = t.dims();
+    out.push(TensorBlobDto {
+        shape: vec![d0],
+        data: tensor_to_f32_vec(t),
+    });
+}
+
+pub(crate) fn export_tensor_2d<B: Backend>(t: &Tensor<B, 2>, out: &mut Vec<TensorBlobDto>) {
+    let [d0, d1] = t.dims();
+    out.push(TensorBlobDto {
+        shape: vec![d0, d1],
+        data: tensor_to_f32_vec(t),
+    });
+}
+
+pub(crate) fn restore_tensor_1d<B: Backend>(
+    target: &mut Tensor<B, 1>,
+    blobs: &[TensorBlobDto],
+    cursor: &mut usize,
+    device: &B::Device,
+) -> Result<(), QnmError> {
+    let Some(blob) = blobs.get(*cursor) else {
+        return Err(QnmError::InvalidWeightTable(
+            "checkpoint truncated (missing 1D tensor)".to_string(),
+        ));
+    };
+    *cursor += 1;
+    let [d0] = target.dims();
+    if blob.shape.as_slice() != [d0] || blob.data.len() != d0 {
+        return Err(QnmError::DimensionMismatch {
+            expected: d0,
+            actual: blob.data.len(),
+            context: "checkpoint 1D tensor shape/length",
+        });
+    }
+    if !blob.data.iter().all(|v| v.is_finite()) {
+        return Err(QnmError::NonFiniteState("checkpoint 1D tensor"));
+    }
+    *target = Tensor::<B, 1>::from_data(TensorData::new(blob.data.clone(), [d0]), device)
+        .require_grad();
+    Ok(())
+}
+
+pub(crate) fn restore_tensor_2d<B: Backend>(
+    target: &mut Tensor<B, 2>,
+    blobs: &[TensorBlobDto],
+    cursor: &mut usize,
+    device: &B::Device,
+) -> Result<(), QnmError> {
+    let Some(blob) = blobs.get(*cursor) else {
+        return Err(QnmError::InvalidWeightTable(
+            "checkpoint truncated (missing 2D tensor)".to_string(),
+        ));
+    };
+    *cursor += 1;
+    let [d0, d1] = target.dims();
+    let expected = d0 * d1;
+    if blob.shape.as_slice() != [d0, d1] || blob.data.len() != expected {
+        return Err(QnmError::DimensionMismatch {
+            expected,
+            actual: blob.data.len(),
+            context: "checkpoint 2D tensor shape/length",
+        });
+    }
+    if !blob.data.iter().all(|v| v.is_finite()) {
+        return Err(QnmError::NonFiniteState("checkpoint 2D tensor"));
+    }
+    *target = Tensor::<B, 2>::from_data(TensorData::new(blob.data.clone(), [d0, d1]), device)
+        .require_grad();
+    Ok(())
+}
+
 /// Per-parameter first and second moment buffers for decoupled AdamW updates on `AutodiffBackend`.
 #[derive(Debug, Clone, Default)]
 pub struct AdamWTracker<B: Backend> {
@@ -287,6 +367,21 @@ impl<B: Backend> LinearParam<B> {
             bias: self.bias.clone().inner(),
         }
     }
+
+    pub(crate) fn export_tensors(&self, out: &mut Vec<TensorBlobDto>) {
+        export_tensor_2d(&self.weight, out);
+        export_tensor_1d(&self.bias, out);
+    }
+
+    pub(crate) fn restore_tensors(
+        &mut self,
+        blobs: &[TensorBlobDto],
+        cursor: &mut usize,
+        device: &B::Device,
+    ) -> Result<(), QnmError> {
+        restore_tensor_2d(&mut self.weight, blobs, cursor, device)?;
+        restore_tensor_1d(&mut self.bias, blobs, cursor, device)
+    }
 }
 
 /// Lookup embedding table (`table` shape `[vocab, dim]`).
@@ -341,6 +436,19 @@ impl<B: Backend> EmbeddingParam<B> {
         EmbeddingParam {
             table: self.table.clone().inner(),
         }
+    }
+
+    pub(crate) fn export_tensors(&self, out: &mut Vec<TensorBlobDto>) {
+        export_tensor_2d(&self.table, out);
+    }
+
+    pub(crate) fn restore_tensors(
+        &mut self,
+        blobs: &[TensorBlobDto],
+        cursor: &mut usize,
+        device: &B::Device,
+    ) -> Result<(), QnmError> {
+        restore_tensor_2d(&mut self.table, blobs, cursor, device)
     }
 }
 
@@ -418,6 +526,21 @@ impl<B: Backend> LayerNormParam<B> {
             beta: self.beta.clone().inner(),
             eps: self.eps,
         }
+    }
+
+    pub(crate) fn export_tensors(&self, out: &mut Vec<TensorBlobDto>) {
+        export_tensor_1d(&self.gamma, out);
+        export_tensor_1d(&self.beta, out);
+    }
+
+    pub(crate) fn restore_tensors(
+        &mut self,
+        blobs: &[TensorBlobDto],
+        cursor: &mut usize,
+        device: &B::Device,
+    ) -> Result<(), QnmError> {
+        restore_tensor_1d(&mut self.gamma, blobs, cursor, device)?;
+        restore_tensor_1d(&mut self.beta, blobs, cursor, device)
     }
 }
 
@@ -634,6 +757,37 @@ impl<B: Backend> RelationalGnnLayer<B> {
             ffn_norm: self.ffn_norm.to_inner(),
         }
     }
+
+    pub(crate) fn export_tensors(&self, out: &mut Vec<TensorBlobDto>) {
+        self.q_proj.export_tensors(out);
+        self.kv_proj.export_tensors(out);
+        self.out_proj.export_tensors(out);
+        self.rel_attn_emb.export_tensors(out);
+        self.rel_val_emb.export_tensors(out);
+        self.time_proj.export_tensors(out);
+        self.attn_norm.export_tensors(out);
+        self.ffn_1.export_tensors(out);
+        self.ffn_2.export_tensors(out);
+        self.ffn_norm.export_tensors(out);
+    }
+
+    pub(crate) fn restore_tensors(
+        &mut self,
+        blobs: &[TensorBlobDto],
+        cursor: &mut usize,
+        device: &B::Device,
+    ) -> Result<(), QnmError> {
+        self.q_proj.restore_tensors(blobs, cursor, device)?;
+        self.kv_proj.restore_tensors(blobs, cursor, device)?;
+        self.out_proj.restore_tensors(blobs, cursor, device)?;
+        self.rel_attn_emb.restore_tensors(blobs, cursor, device)?;
+        self.rel_val_emb.restore_tensors(blobs, cursor, device)?;
+        self.time_proj.restore_tensors(blobs, cursor, device)?;
+        self.attn_norm.restore_tensors(blobs, cursor, device)?;
+        self.ffn_1.restore_tensors(blobs, cursor, device)?;
+        self.ffn_2.restore_tensors(blobs, cursor, device)?;
+        self.ffn_norm.restore_tensors(blobs, cursor, device)
+    }
 }
 
 /// Generator-Aligned Cross-Attention (`QNM-BRIDGE-SPEC.md` §3.3.2) mapping variable-sized
@@ -825,6 +979,37 @@ impl<B: Backend> AnchorCrossAttention<B> {
             ego_fusion_2: self.ego_fusion_2.to_inner(),
             ego_norm: self.ego_norm.to_inner(),
         }
+    }
+
+    pub(crate) fn export_tensors(&self, out: &mut Vec<TensorBlobDto>) {
+        export_tensor_2d(&self.seal_emb, out);
+        self.x_query_proj.export_tensors(out);
+        self.query_proj.export_tensors(out);
+        self.key_proj.export_tensors(out);
+        self.val_proj.export_tensors(out);
+        self.ego_pool_gate.export_tensors(out);
+        self.x_ego_proj.export_tensors(out);
+        self.ego_fusion_1.export_tensors(out);
+        self.ego_fusion_2.export_tensors(out);
+        self.ego_norm.export_tensors(out);
+    }
+
+    pub(crate) fn restore_tensors(
+        &mut self,
+        blobs: &[TensorBlobDto],
+        cursor: &mut usize,
+        device: &B::Device,
+    ) -> Result<(), QnmError> {
+        restore_tensor_2d(&mut self.seal_emb, blobs, cursor, device)?;
+        self.x_query_proj.restore_tensors(blobs, cursor, device)?;
+        self.query_proj.restore_tensors(blobs, cursor, device)?;
+        self.key_proj.restore_tensors(blobs, cursor, device)?;
+        self.val_proj.restore_tensors(blobs, cursor, device)?;
+        self.ego_pool_gate.restore_tensors(blobs, cursor, device)?;
+        self.x_ego_proj.restore_tensors(blobs, cursor, device)?;
+        self.ego_fusion_1.restore_tensors(blobs, cursor, device)?;
+        self.ego_fusion_2.restore_tensors(blobs, cursor, device)?;
+        self.ego_norm.restore_tensors(blobs, cursor, device)
     }
 }
 
@@ -1080,6 +1265,35 @@ impl<B: Backend> CouplingEncoder<B> {
             cross_attn: self.cross_attn.to_inner(),
         }
     }
+
+    pub(crate) fn export_tensors(&self, out: &mut Vec<TensorBlobDto>) {
+        self.ext_proj.export_tensors(out);
+        self.mem_proj.export_tensors(out);
+        self.kind_emb.export_tensors(out);
+        self.stratum_emb.export_tensors(out);
+        self.input_norm.export_tensors(out);
+        for layer in &self.gnn_layers {
+            layer.export_tensors(out);
+        }
+        self.cross_attn.export_tensors(out);
+    }
+
+    pub(crate) fn restore_tensors(
+        &mut self,
+        blobs: &[TensorBlobDto],
+        cursor: &mut usize,
+        device: &B::Device,
+    ) -> Result<(), QnmError> {
+        self.ext_proj.restore_tensors(blobs, cursor, device)?;
+        self.mem_proj.restore_tensors(blobs, cursor, device)?;
+        self.kind_emb.restore_tensors(blobs, cursor, device)?;
+        self.stratum_emb.restore_tensors(blobs, cursor, device)?;
+        self.input_norm.restore_tensors(blobs, cursor, device)?;
+        for layer in &mut self.gnn_layers {
+            layer.restore_tensors(blobs, cursor, device)?;
+        }
+        self.cross_attn.restore_tensors(blobs, cursor, device)
+    }
 }
 
 /// Conditioned Hamiltonian potential $U_\theta(x, Z_t) \ge 0$ (`QNM-BRIDGE-SPEC.md` §3.3.3).
@@ -1273,6 +1487,33 @@ impl<B: Backend> ConditionedPotential<B> {
             b3: self.b3.clone().inner(),
         }
     }
+
+    pub(crate) fn export_tensors(&self, out: &mut Vec<TensorBlobDto>) {
+        export_tensor_2d(&self.w1, out);
+        export_tensor_1d(&self.b1, out);
+        self.z_mean_proj.export_tensors(out);
+        export_tensor_2d(&self.z_gen_proj, out);
+        export_tensor_2d(&self.w2, out);
+        export_tensor_1d(&self.b2, out);
+        export_tensor_2d(&self.w3, out);
+        export_tensor_1d(&self.b3, out);
+    }
+
+    pub(crate) fn restore_tensors(
+        &mut self,
+        blobs: &[TensorBlobDto],
+        cursor: &mut usize,
+        device: &B::Device,
+    ) -> Result<(), QnmError> {
+        restore_tensor_2d(&mut self.w1, blobs, cursor, device)?;
+        restore_tensor_1d(&mut self.b1, blobs, cursor, device)?;
+        self.z_mean_proj.restore_tensors(blobs, cursor, device)?;
+        restore_tensor_2d(&mut self.z_gen_proj, blobs, cursor, device)?;
+        restore_tensor_2d(&mut self.w2, blobs, cursor, device)?;
+        restore_tensor_1d(&mut self.b2, blobs, cursor, device)?;
+        restore_tensor_2d(&mut self.w3, blobs, cursor, device)?;
+        restore_tensor_1d(&mut self.b3, blobs, cursor, device)
+    }
 }
 
 /// Tangential impulse lift $\xi_t = L_\phi(\Delta \mathcal{G}_t) \in \mathbb{R}^n$ (`QNM-BRIDGE-SPEC.md` §3.3.3).
@@ -1361,6 +1602,21 @@ impl<B: Backend> ImpulseLiftHead<B> {
             fc2: self.fc2.to_inner(),
             max_impulse: self.max_impulse,
         }
+    }
+
+    pub(crate) fn export_tensors(&self, out: &mut Vec<TensorBlobDto>) {
+        self.fc1.export_tensors(out);
+        self.fc2.export_tensors(out);
+    }
+
+    pub(crate) fn restore_tensors(
+        &mut self,
+        blobs: &[TensorBlobDto],
+        cursor: &mut usize,
+        device: &B::Device,
+    ) -> Result<(), QnmError> {
+        self.fc1.restore_tensors(blobs, cursor, device)?;
+        self.fc2.restore_tensors(blobs, cursor, device)
     }
 }
 
@@ -1495,6 +1751,23 @@ impl<B: Backend> ForceProbeHead<B> {
             vertex_head: self.vertex_head.to_inner(),
             edge_charge_head: self.edge_charge_head.to_inner(),
         }
+    }
+
+    pub(crate) fn export_tensors(&self, out: &mut Vec<TensorBlobDto>) {
+        self.trunk.export_tensors(out);
+        self.vertex_head.export_tensors(out);
+        self.edge_charge_head.export_tensors(out);
+    }
+
+    pub(crate) fn restore_tensors(
+        &mut self,
+        blobs: &[TensorBlobDto],
+        cursor: &mut usize,
+        device: &B::Device,
+    ) -> Result<(), QnmError> {
+        self.trunk.restore_tensors(blobs, cursor, device)?;
+        self.vertex_head.restore_tensors(blobs, cursor, device)?;
+        self.edge_charge_head.restore_tensors(blobs, cursor, device)
     }
 }
 

@@ -41,7 +41,7 @@ pub use algebra::{
 };
 pub use coupling::{
     AnchorCrossAttention, ConditionedPotential, CouplingConfig, CouplingEncoder, DeterministicRng,
-    EncodedEgoState, ForceProbeHead, ImpulseLiftHead, RelationalGnnLayer,
+    EncodedEgoState, ForceProbeHead, ImpulseLiftHead, RelationalGnnLayer, TensorBlobDto,
 };
 pub use integrator::{
     BoundaryStressReport, CoalgebraForceProbe, EffectiveHamiltonian, FrozenMlpPotential,
@@ -53,8 +53,9 @@ pub use jepa::{
     ActionEncoder, ActionKind, AnchorRolloutCase, AnchorValidationSet, CandidateActionSpec,
     DEFAULT_EMA_TAU, EmaTargetEncoder, GateRejection, GateVerdict, InvariantGate,
     InvariantGateConfig, LatentWorldPredictor, ObservedOutcomeSpec, OperationalCostHead,
-    OperationalCostMetrics, QnmWorldModel, ShadowLossBreakdown, ShadowLossConfig, ShadowTrainer,
-    TransitionSample, evaluate_shadow_loss,
+    OperationalCostMetrics, QNM_CHECKPOINT_FORMAT_VERSION, QnmModelCheckpointDto, QnmWorldModel,
+    ShadowLossBreakdown, ShadowLossConfig, ShadowTrainer, TransitionSample, TransitionSampleDto,
+    evaluate_shadow_loss,
 };
 pub use multigraph::{
     DeltaIngestStats, EdgeDeltaSpec, EgoSubgraph, MultigraphConfig, MultigraphEdge, MultigraphNode,

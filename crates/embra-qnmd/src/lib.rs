@@ -1,0 +1,220 @@
+//! `embra-qnmd` library surface: TLS 1.3 bootstrap, soul verification, `/embra/state/qnm/`
+//! recovery, dual-loop `ArcSwap` actor + `SCHED_IDLE` shadow learner orchestration, and graceful
+//! wind-down.
+
+pub mod actor;
+pub mod config;
+pub mod grpc;
+pub mod ingest;
+pub mod learner;
+pub mod soul;
+pub mod storage;
+
+use std::net::SocketAddr;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use arc_swap::ArcSwap;
+use burn_ndarray::{NdArray, NdArrayDevice};
+use embra_common::proto::qnm::v1::qnm_service_server::QnmServiceServer;
+use embra_common::proto::trust::CertRole;
+use embra_common::tls;
+use embra_qnm::{CouplingConfig, DEFAULT_EMA_TAU, EmaTargetEncoder, QnmWorldModel};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot, watch};
+use tonic::transport::Server;
+use tracing::{info, warn};
+
+use crate::actor::{ActorCmd, PublishedSnapshot, RuntimeShared, spawn_sealed_actor};
+use crate::config::Config;
+use crate::grpc::{QnmGrpcService, loopback_callers};
+use crate::ingest::IngestHandle;
+use crate::learner::{LearnerHandle, spawn_shadow_learner};
+use crate::soul::{VerifiedSoul, verify_and_load_soul};
+use crate::storage::{CheckpointLoadOutcome, QnmStore, load_cpu_checkpoint};
+
+type CpuBackend = NdArray<f32>;
+
+/// Running `embra-qnmd` daemon handle (used by `main.rs` and multi-client mTLS integration tests).
+pub struct RunningQnmDaemon {
+    pub listen_addr: SocketAddr,
+    pub sched_idle_active: bool,
+    stop_tx: watch::Sender<bool>,
+    actor_tx: Option<mpsc::Sender<ActorCmd>>,
+    learner: Option<LearnerHandle>,
+    server_task: tokio::task::JoinHandle<Result<()>>,
+}
+
+impl RunningQnmDaemon {
+    /// Gracefully stops the gRPC listener, flushes `replay.ring` in the state actor, and shuts down
+    /// the dedicated `SCHED_IDLE` learner thread.
+    pub async fn shutdown(self) -> Result<()> {
+        let _ = self.stop_tx.send(true);
+        if let Some(learner) = &self.learner {
+            learner.shutdown().await;
+        }
+        if let Some(actor_tx) = &self.actor_tx {
+            let (ack_tx, ack_rx) = oneshot::channel();
+            if actor_tx.send(ActorCmd::Shutdown { ack: ack_tx }).await.is_ok() {
+                let _ = tokio::time::timeout(Duration::from_secs(2), ack_rx).await;
+            }
+        }
+        match tokio::time::timeout(Duration::from_secs(3), self.server_task).await {
+            Ok(joined) => joined.context("gRPC server task panicked")?,
+            Err(_) => Ok(()),
+        }
+    }
+}
+
+/// Starts `embra-qnmd` on a pre-bound `TcpListener` (allowing `127.0.0.1:0` ephemeral ports in tests
+/// and `127.0.0.1:50004` in production).
+pub async fn start_on_listener(config: Config, listener: TcpListener) -> Result<RunningQnmDaemon> {
+    let listen_addr = listener
+        .local_addr()
+        .context("failed to query listener local_addr")?;
+    let ca_path = config.tokens_dir.join(tls::CA_FILE);
+    let trust = tls::Trust {
+        ca: ca_path,
+        address: config.trust_addr,
+        tokens: config.tokens_dir.clone(),
+    };
+
+    let identity = tls::own_identity(&trust, tls::QNM_SERVICE, CertRole::Server)
+        .await
+        .map_err(|e| anyhow::anyhow!("embra-qnmd could not obtain loopback server certificate: {e}"))?;
+    let authority = trust
+        .authority()
+        .map_err(|e| anyhow::anyhow!("embra-qnmd could not load machine CA authority: {e}"))?;
+    let incoming = tls::serving(listener, &authority, &identity, loopback_callers())
+        .map_err(|e| anyhow::anyhow!("failed to initialize TLS 1.3 incoming stream: {e}"))?;
+
+    let soul_state = verify_and_load_soul(&config, &trust).await?;
+
+    let (grpc_service, actor_tx_opt, learner_opt, sched_idle_active) = match soul_state {
+        VerifiedSoul::Sealed {
+            algebra,
+            soul_sha256,
+        } => {
+            info!(
+                soul_sha256 = %soul_sha256,
+                state_dir = %config.state_dir.display(),
+                "initializing /embra/state/qnm store and active neuro-geometric runtime"
+            );
+            let (store, recovered_replay) = QnmStore::open(
+                &config.state_dir,
+                config.replay_capacity,
+                Some(algebra.vertex_dim()),
+            )?;
+            let coupling_cfg =
+                CouplingConfig::for_algebra_dims(algebra.vertex_dim(), algebra.edge_dim());
+            let device = NdArrayDevice::Cpu;
+
+            let (active_model, active_ema, degraded_due_to_corruption) =
+                match load_cpu_checkpoint(&store, &coupling_cfg) {
+                    CheckpointLoadOutcome::LoadedActive { model, ema } => (model, ema, false),
+                    CheckpointLoadOutcome::RolledBackToPrevious {
+                        model,
+                        ema,
+                        active_error,
+                    } => {
+                        warn!(error = %active_error, "active checkpoint corrupt; running on rolled-back previous generation");
+                        (model, ema, false)
+                    }
+                    CheckpointLoadOutcome::ColdBaseline {
+                        degraded_due_to_corruption,
+                        ..
+                    } => {
+                        let model =
+                            QnmWorldModel::<CpuBackend>::init(coupling_cfg.clone(), 0x514e_4d31, &device);
+                        let ema = EmaTargetEncoder::from_online(&model.encoder, DEFAULT_EMA_TAU);
+                        (model, ema, degraded_due_to_corruption)
+                    }
+                };
+
+            let initial_dto = active_model.export_checkpoint_dto(Some(&active_ema));
+            let shared_store = Arc::new(Mutex::new(store));
+            let shared_replay = Arc::new(Mutex::new(recovered_replay));
+
+            let (ingest_handle, ingest_rx) = IngestHandle::channel();
+            let runtime = spawn_sealed_actor(
+                algebra.clone(),
+                Arc::new(active_model),
+                degraded_due_to_corruption,
+                shared_replay.clone(),
+                shared_store.clone(),
+                ingest_rx,
+            );
+            let actor_tx = runtime.actor_tx.clone();
+            let learner = spawn_shadow_learner(
+                algebra,
+                initial_dto,
+                shared_replay,
+                shared_store,
+                actor_tx.clone(),
+            );
+            // Brief yield so the learner OS thread records its SCHED_IDLE status
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let sched_idle = learner.sched_idle_active();
+
+            let svc = QnmGrpcService::active(
+                runtime,
+                ingest_handle,
+                learner.clone(),
+                config.tokens_dir.clone(),
+            );
+            (svc, Some(actor_tx), Some(learner), sched_idle)
+        }
+        VerifiedSoul::UnsealedFirstBoot => {
+            let (dummy_tx, _dummy_rx) = mpsc::channel(1);
+            let runtime = RuntimeShared {
+                published: Arc::new(ArcSwap::from_pointee(PublishedSnapshot::standby())),
+                replay_entries: Arc::new(AtomicU64::new(0)),
+                actor_tx: dummy_tx,
+            };
+            let svc = QnmGrpcService::standby(
+                runtime,
+                config.tokens_dir.clone(),
+                "soul is not yet sealed (Learning Mode)".to_string(),
+            );
+            (svc, None, None, false)
+        }
+        VerifiedSoul::Tampered { reason } => {
+            let (dummy_tx, _dummy_rx) = mpsc::channel(1);
+            let runtime = RuntimeShared {
+                published: Arc::new(ArcSwap::from_pointee(PublishedSnapshot::standby())),
+                replay_entries: Arc::new(AtomicU64::new(0)),
+                actor_tx: dummy_tx,
+            };
+            let svc = QnmGrpcService::standby(
+                runtime,
+                config.tokens_dir.clone(),
+                format!("soul verification failed: {reason}"),
+            );
+            (svc, None, None, false)
+        }
+    };
+
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    let server_task = tokio::spawn(async move {
+        Server::builder()
+            .add_service(QnmServiceServer::new(grpc_service))
+            .serve_with_incoming_shutdown(incoming, async move {
+                let _ = stop_rx.changed().await;
+            })
+            .await
+            .context("embra-qnmd Tonic TLS server error")
+    });
+
+    info!(address = %listen_addr, "embra-qnmd serving TLS 1.3 gRPC as embra-qnmd.localhost");
+
+    Ok(RunningQnmDaemon {
+        listen_addr,
+        sched_idle_active,
+        stop_tx,
+        actor_tx: actor_tx_opt,
+        learner: learner_opt,
+        server_task,
+    })
+}

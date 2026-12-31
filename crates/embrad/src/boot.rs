@@ -324,7 +324,7 @@ pub fn record_fatal_signals() {
 /// restarted brain was refused 50002 that way, `Address already in use`
 /// for a minute, while embrad's health check dialled it. The kernel gives a
 /// reserved port to no client.
-pub const LISTENED_PORTS: [u16; 12] = [
+pub const LISTENED_PORTS: [u16; 13] = [
     embra_boot::web::CONSOLE_PORT,
     embra_boot::web::SWARM_PORT,
     embra_boot::swarm::LINK_PORT,
@@ -337,6 +337,7 @@ pub const LISTENED_PORTS: [u16; 12] = [
     50001,
     50002,
     embra_boot::swarm::LOOPBACK_PORT,
+    embra_common::tls::QNM_PORT,
 ];
 
 /// The kernel's list of the ports it gives no client, under `/proc/sys`.
@@ -630,7 +631,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("net/ipv4")).unwrap();
         std::fs::write(dir.join(RESERVED_PORTS), "\n").unwrap();
         reserve_listened_ports_in(&dir).unwrap();
-        assert_eq!(std::fs::read_to_string(dir.join(RESERVED_PORTS)).unwrap(), "3345,3346,3347,3348,5353,8090,8092,8443,50000,50001,50002,50003\n");
+        assert_eq!(std::fs::read_to_string(dir.join(RESERVED_PORTS)).unwrap(), "3345,3346,3347,3348,5353,8090,8092,8443,50000,50001,50002,50003,50004\n");
         std::fs::remove_dir_all(&dir).unwrap();
         // A kernel without the file: an error, which the boot logs and goes on.
         assert!(reserve_listened_ports_in(&dir).is_err());

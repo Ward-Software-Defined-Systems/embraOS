@@ -30,6 +30,13 @@ pub mod proto {
     pub mod swarm {
         tonic::include_proto!("embra.swarm");
     }
+
+    /// The QNM neuro-geometric world-state co-processor wire (`proto/qnm_v1.proto`).
+    pub mod qnm {
+        pub mod v1 {
+            tonic::include_proto!("embra.qnm.v1");
+        }
+    }
 }
 
 // Re-export commonly used types at the crate root for convenience
@@ -165,5 +172,48 @@ mod swarm_wire_tests {
         assert_eq!(read, entry);
         assert_eq!(EnvelopeBody::decode(read.body.as_slice()).unwrap(), body);
         assert_eq!(BrainState::try_from(0), Ok(BrainState::Away), "a pulse that names no state is a brain that is away");
+    }
+}
+
+#[cfg(test)]
+mod qnm_wire_tests {
+    use super::proto::qnm::v1::{
+        CandidateAction, GateDecision, HealthResponse, PreFlightRequest, Stratum,
+    };
+    use prost::Message;
+
+    #[test]
+    fn qnm_v1_messages_encode_and_decode_roundtrip() {
+        let req = PreFlightRequest {
+            session_id: "sess-1".to_string(),
+            horizon_steps: 2,
+            candidates: vec![CandidateAction {
+                action_id: "act-1".to_string(),
+                action_kind: "tool_call".to_string(),
+                target_name: "file_patch".to_string(),
+                arg_embedding: vec![0.25, -0.5, 0.75],
+                touched_node_ids: vec!["cog:tool:file_patch".to_string()],
+                mutates_state: true,
+            }],
+        };
+        let bytes = req.encode_to_vec();
+        assert_eq!(PreFlightRequest::decode(bytes.as_slice()).unwrap(), req);
+        assert_eq!(Stratum::try_from(2), Ok(Stratum::Somatic));
+        assert_eq!(GateDecision::try_from(4), Ok(GateDecision::GateHardHold));
+
+        let health = HealthResponse {
+            ready: true,
+            degraded_baseline_only: false,
+            active_model_generation: 3,
+            psi_initial: 1.0,
+            psi_current: 1.0,
+            psi_residual: 1e-13,
+            active_graph_nodes: 135,
+            replay_ring_entries: 42,
+        };
+        assert_eq!(
+            HealthResponse::decode(health.encode_to_vec().as_slice()).unwrap(),
+            health
+        );
     }
 }

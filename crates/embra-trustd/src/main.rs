@@ -510,12 +510,11 @@ mod minting_gate_tests {
         let naming = GenerateCertRequest { san_dns: vec!["embraos".to_string()], ..request_as("embra-swarmd", CertRole::Peer) };
         assert_eq!(gate(&naming, &own), Err("\"embraos\" is on no certificate of a swarm's links, which names nothing of the machine".to_string()));
         assert_eq!(gate(&request_as("embra-swarmd", CertRole::Server), &own), Ok((vec!["embra-swarmd.localhost".to_string()], Vec::new())));
-        for (role, asked) in [(CertRole::Client, "client"), (CertRole::Unspecified, "no")] {
-            assert_eq!(
-                gate(&request_as("embra-swarmd", role), &own),
-                Err(format!("common name \"embra-swarmd\" is minted for the server and peer roles alone; the request asks for {asked} role"))
-            );
-        }
+        assert_eq!(gate(&request_as("embra-swarmd", CertRole::Client), &own), Ok((vec!["embra-swarmd.localhost".to_string()], Vec::new())));
+        assert_eq!(
+            gate(&request_as("embra-swarmd", CertRole::Unspecified), &own),
+            Err("common name \"embra-swarmd\" is minted for the server and client and peer roles alone; the request asks for no role".to_string())
+        );
 
         let (service, dir) = service_on("swarm-peer", seen(Some("embraos"), None, &["10.0.2.15"]));
         let minted = service.generate_certificate(asked(request_as("embra-swarmd", CertRole::Peer))).await.expect("the swarm service's request is minted").into_inner();
@@ -529,9 +528,11 @@ mod minting_gate_tests {
         let loopback = service.generate_certificate(asked(tls::loopback_request("embra-swarmd", CertRole::Server))).await.expect("its own on loopback").into_inner();
         assert!(verifies(&ca, &loopback.cert_pem, "embra-swarmd.localhost") && !verifies(&ca, &loopback.cert_pem, "localhost"));
         assert!(!is_a_clients(&ca, &loopback.cert_pem), "a server's alone");
-        let refused = service.generate_certificate(asked(request_as("embra-swarmd", CertRole::Client))).await.expect_err("a client's alone");
+        let loopback_client = service.generate_certificate(asked(tls::loopback_request("embra-swarmd", CertRole::Client))).await.expect("its loopback client cert").into_inner();
+        assert!(is_a_clients(&ca, &loopback_client.cert_pem) && !verifies(&ca, &loopback_client.cert_pem, "embra-swarmd.localhost"), "a client's alone");
+        let refused = service.generate_certificate(asked(request_as("embra-swarmd", CertRole::Unspecified))).await.expect_err("unspecified role refused");
         assert_eq!(refused.code(), tonic::Code::InvalidArgument);
-        assert!(refused.message().contains("the server and peer roles alone"), "{}", refused.message());
+        assert!(refused.message().contains("the server and client and peer roles alone"), "{}", refused.message());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

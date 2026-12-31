@@ -1,0 +1,42 @@
+[package]
+name = "embra-qnmd"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+# The QNM neuro-geometric world-state co-processor service (`127.0.0.1:50004`):
+# wraps the pure-Rust `embra-qnm` core with loopback TLS 1.3 gRPC, `embra-trustd`
+# + `wardsondb` startup soul verification, `/embra/state/qnm/` persistence
+# (`replay.ring` + SHA-256 atomic checkpoints), wait-free `ArcSwap` hot-path
+# snapshots, and a dedicated `libc::SCHED_IDLE` background shadow learner.
+#
+# Every crate below is already locked in `embraOS/Cargo.lock`, adding zero new
+# third-party packages to the workspace lockfile.
+[dependencies]
+embra-qnm = { path = "../embra-qnm" }
+embra-common = { workspace = true, features = ["database-client"] }
+burn-tensor = { workspace = true }
+burn-ndarray = { workspace = true }
+burn-autodiff = { workspace = true }
+nalgebra = { workspace = true }
+arc-swap = "1.9"
+ciborium = "0.2"
+crc32fast = "1.5"
+sha2 = { workspace = true }
+hex = { workspace = true }
+libc = "0.2"
+tokio = { workspace = true }
+tonic = { workspace = true }
+prost = { workspace = true }
+tokio-stream = "0.1"
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+anyhow = { workspace = true }
+
+[dev-dependencies]
+embra-common = { workspace = true, features = ["test-support"] }
+rcgen = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

@@ -258,7 +258,7 @@ mod tests {
         }
         let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         names.sort();
-        assert_eq!(names, ["embra-apid.token", "embra-brain.token", "embra-console.token", "embra-swarmd.token", "embra-web.token", "wardsondb-ledger.token", "wardsondb.token"], "nothing else, the trust service's least");
+        assert_eq!(names, ["embra-apid.token", "embra-brain.token", "embra-console.token", "embra-qnmd.token", "embra-swarmd.token", "embra-web.token", "wardsondb-ledger.token", "wardsondb.token"], "nothing else, the trust service's least");
         // The next boot's are new.
         let first = tls::read_token(&tls::token_path(&dir, "embra-web")).unwrap();
         make_tokens(&dir, false).unwrap();

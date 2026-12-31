@@ -1,0 +1,506 @@
+//! `/embra/state/qnm/` persistence for `embra-qnmd`:
+//! - Symlink-refusing `0700` directory initialization (strictly isolated from `soul.sha256` and
+//!   `soul.invariant` per Hard Engineering Rule #3).
+//! - SHA-256-manifested CBOR checkpoints (`checkpoints/{active,previous,shadow}.cbor`) with
+//!   atomic temp-write + `sync_all` + `rename` rotation and automatic corrupt-checkpoint fallback.
+//! - CRC32-framed bounded circular transition ring (`replay.ring`) resilient to truncated tail writes.
+
+use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufReader, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use burn_ndarray::NdArrayDevice;
+use burn_tensor::backend::Backend;
+use embra_qnm::{
+    CouplingConfig, EmaTargetEncoder, QnmModelCheckpointDto, QnmWorldModel, TransitionSample,
+    TransitionSampleDto,
+};
+use sha2::{Digest, Sha256};
+use tracing::{info, warn};
+
+/// 4-byte record magic for `replay.ring` frames (`"QNR1"`).
+const REPLAY_MAGIC: [u8; 4] = *b"QNR1";
+
+/// Maximum single serialized transition frame size (`4 MiB` guard against corrupt length headers).
+const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+/// Outcome of loading `/embra/state/qnm/checkpoints/` at daemon startup or rollback.
+pub enum CheckpointLoadOutcome<B: Backend> {
+    LoadedActive {
+        model: QnmWorldModel<B>,
+        ema: EmaTargetEncoder<B>,
+    },
+    RolledBackToPrevious {
+        model: QnmWorldModel<B>,
+        ema: EmaTargetEncoder<B>,
+        active_error: String,
+    },
+    ColdBaseline {
+        degraded_due_to_corruption: bool,
+        reason: Option<String>,
+    },
+}
+
+/// Persistent checkpoint and `replay.ring` manager rooted at `/embra/state/qnm`.
+pub struct QnmStore {
+    state_dir: PathBuf,
+    checkpoints_dir: PathBuf,
+    replay_path: PathBuf,
+    replay_capacity: usize,
+    next_seq: u64,
+    records_on_disk: usize,
+    append_file: File,
+}
+
+impl QnmStore {
+    /// Opens or initializes `state_dir`, recovering valid `replay.ring` transitions.
+    pub fn open(
+        state_dir: &Path,
+        replay_capacity: usize,
+        expected_n_anchors: Option<usize>,
+    ) -> Result<(Self, VecDeque<TransitionSample>)> {
+        guard_sacred_soul_paths(state_dir)?;
+        ensure_secure_dir(state_dir)?;
+        let checkpoints_dir = state_dir.join("checkpoints");
+        ensure_secure_dir(&checkpoints_dir)?;
+
+        let replay_path = state_dir.join("replay.ring");
+        reject_symlink_if_present(&replay_path)?;
+
+        let cap = replay_capacity.max(4);
+        let (recovered, max_seq, raw_count, had_corrupt_tail) =
+            recover_replay_ring(&replay_path, cap, expected_n_anchors)?;
+
+        let mut store = Self {
+            state_dir: state_dir.to_path_buf(),
+            checkpoints_dir,
+            replay_path: replay_path.clone(),
+            replay_capacity: cap,
+            next_seq: max_seq + 1,
+            records_on_disk: raw_count,
+            append_file: open_append_secure(&replay_path)?,
+        };
+
+        if had_corrupt_tail || raw_count > cap * 2 {
+            store.compact_replay_ring(&recovered)?;
+        }
+
+        Ok((store, recovered))
+    }
+
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    pub fn checkpoints_dir(&self) -> &Path {
+        &self.checkpoints_dir
+    }
+
+    pub fn replay_path(&self) -> &Path {
+        &self.replay_path
+    }
+
+    /// Appends one closed [`TransitionSample`] to `replay.ring` and updates `in_memory_ring`,
+    /// compacting the on-disk file atomically whenever historical tombstones exceed `2 * capacity`.
+    pub fn append_transition(
+        &mut self,
+        in_memory_ring: &mut VecDeque<TransitionSample>,
+        sample: TransitionSample,
+    ) -> Result<u64> {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+
+        let frame = encode_replay_frame(seq, &sample.to_dto())?;
+        self.append_file
+            .write_all(&frame)
+            .context("failed to append frame to replay.ring")?;
+        self.append_file
+            .flush()
+            .context("failed to flush replay.ring")?;
+        self.records_on_disk += 1;
+
+        if in_memory_ring.len() >= self.replay_capacity {
+            in_memory_ring.pop_front();
+        }
+        in_memory_ring.push_back(sample);
+
+        if self.records_on_disk > self.replay_capacity * 2 {
+            self.compact_replay_ring(in_memory_ring)?;
+        }
+
+        Ok(in_memory_ring.len() as u64)
+    }
+
+    /// Syncs `replay.ring` data to stable storage before clean `SIGTERM` shutdown.
+    pub fn sync_replay(&self) -> Result<()> {
+        self.append_file
+            .sync_all()
+            .context("failed to fsync replay.ring")
+    }
+
+    /// Atomically writes `dto` to `shadow.{cbor,sha256}`, rotates a verified `active` to `previous`,
+    /// and promotes `shadow` $\to$ `active`.
+    pub fn promote_checkpoint(&self, dto: &QnmModelCheckpointDto) -> Result<()> {
+        let mut cbor_bytes = Vec::new();
+        ciborium::into_writer(dto, &mut cbor_bytes)
+            .map_err(|e| anyhow::anyhow!("CBOR checkpoint encode failed: {e}"))?;
+        let digest_hex = hex::encode(Sha256::digest(&cbor_bytes));
+
+        let shadow_cbor = self.checkpoints_dir.join("shadow.cbor");
+        let shadow_sha = self.checkpoints_dir.join("shadow.sha256");
+        write_atomic_secure(&shadow_cbor, &cbor_bytes)?;
+        write_atomic_secure(&shadow_sha, format!("{digest_hex}\n").as_bytes())?;
+
+        // Rotate existing `active` -> `previous` ONLY if `active` passes SHA-256 integrity,
+        // ensuring a corrupt `active` can never overwrite a healthy `previous`.
+        let active_cbor = self.checkpoints_dir.join("active.cbor");
+        let active_sha = self.checkpoints_dir.join("active.sha256");
+        if let Ok((verified_active_bytes, verified_active_hex)) =
+            read_and_verify_blob(&active_cbor, &active_sha)
+        {
+            let prev_cbor = self.checkpoints_dir.join("previous.cbor");
+            let prev_sha = self.checkpoints_dir.join("previous.sha256");
+            write_atomic_secure(&prev_cbor, &verified_active_bytes)?;
+            write_atomic_secure(&prev_sha, format!("{verified_active_hex}\n").as_bytes())?;
+        }
+
+        std::fs::rename(&shadow_cbor, &active_cbor)
+            .context("failed to rename shadow.cbor -> active.cbor")?;
+        std::fs::rename(&shadow_sha, &active_sha)
+            .context("failed to rename shadow.sha256 -> active.sha256")?;
+        sync_dir(&self.checkpoints_dir)?;
+        Ok(())
+    }
+
+    /// Loads `active` checkpoint if valid; on corruption, automatically rolls back to `previous`,
+    /// or to cold `H_0` baseline if neither verifies.
+    pub fn load_best_checkpoint<B: Backend>(
+        &self,
+        expected_cfg: &CouplingConfig,
+        device: &B::Device,
+    ) -> CheckpointLoadOutcome<B> {
+        let active_cbor = self.checkpoints_dir.join("active.cbor");
+        let active_sha = self.checkpoints_dir.join("active.sha256");
+        let prev_cbor = self.checkpoints_dir.join("previous.cbor");
+        let prev_sha = self.checkpoints_dir.join("previous.sha256");
+
+        let active_exists = active_cbor.exists() || active_sha.exists();
+        if !active_exists && !prev_cbor.exists() {
+            return CheckpointLoadOutcome::ColdBaseline {
+                degraded_due_to_corruption: false,
+                reason: None,
+            };
+        }
+
+        let active_err = match load_single_checkpoint::<B>(
+            &active_cbor,
+            &active_sha,
+            expected_cfg,
+            device,
+        ) {
+            Ok((model, ema)) => {
+                info!(
+                    generation = model.generation,
+                    "restored verified active QNM checkpoint"
+                );
+                return CheckpointLoadOutcome::LoadedActive { model, ema };
+            }
+            Err(e) => format!("{e:#}"),
+        };
+
+        warn!(
+            error = %active_err,
+            "active QNM checkpoint failed verification; attempting rollback to previous"
+        );
+
+        match load_single_checkpoint::<B>(&prev_cbor, &prev_sha, expected_cfg, device) {
+            Ok((model, ema)) => {
+                // Heal `active` on disk from the verified `previous` copy
+                if let Ok((bytes, sha_hex)) = read_and_verify_blob(&prev_cbor, &prev_sha) {
+                    let _ = write_atomic_secure(&active_cbor, &bytes);
+                    let _ = write_atomic_secure(&active_sha, format!("{sha_hex}\n").as_bytes());
+                    let _ = sync_dir(&self.checkpoints_dir);
+                }
+                warn!(
+                    generation = model.generation,
+                    "rolled back to verified previous QNM checkpoint"
+                );
+                CheckpointLoadOutcome::RolledBackToPrevious {
+                    model,
+                    ema,
+                    active_error: active_err,
+                }
+            }
+            Err(prev_err) => {
+                let combined = format!("active failed ({active_err}); previous failed ({prev_err:#})");
+                warn!(
+                    reason = %combined,
+                    "no valid QNM checkpoint found; falling back to pure H_0 baseline"
+                );
+                CheckpointLoadOutcome::ColdBaseline {
+                    degraded_due_to_corruption: true,
+                    reason: Some(combined),
+                }
+            }
+        }
+    }
+
+    fn compact_replay_ring(&mut self, ring: &VecDeque<TransitionSample>) -> Result<()> {
+        let mut buf = Vec::new();
+        let base_seq = self
+            .next_seq
+            .saturating_sub(ring.len() as u64)
+            .max(1);
+        for (offset, sample) in ring.iter().enumerate() {
+            let frame = encode_replay_frame(base_seq + offset as u64, &sample.to_dto())?;
+            buf.extend_from_slice(&frame);
+        }
+        write_atomic_secure(&self.replay_path, &buf)?;
+        sync_dir(&self.state_dir)?;
+        self.append_file = open_append_secure(&self.replay_path)?;
+        self.records_on_disk = ring.len();
+        Ok(())
+    }
+}
+
+/// Convenience helper for CPU `NdArray<f32>` checkpoint loading.
+pub fn load_cpu_checkpoint(
+    store: &QnmStore,
+    expected_cfg: &CouplingConfig,
+) -> CheckpointLoadOutcome<burn_ndarray::NdArray<f32>> {
+    store.load_best_checkpoint(expected_cfg, &NdArrayDevice::Cpu)
+}
+
+fn load_single_checkpoint<B: Backend>(
+    cbor_path: &Path,
+    sha_path: &Path,
+    expected_cfg: &CouplingConfig,
+    device: &B::Device,
+) -> Result<(QnmWorldModel<B>, EmaTargetEncoder<B>)> {
+    let (bytes, _) = read_and_verify_blob(cbor_path, sha_path)?;
+    let dto: QnmModelCheckpointDto = ciborium::from_reader(bytes.as_slice())
+        .map_err(|e| anyhow::anyhow!("CBOR checkpoint decode failed at {}: {e}", cbor_path.display()))?;
+    QnmWorldModel::from_checkpoint_dto(&dto, expected_cfg, device)
+        .map_err(|e| anyhow::anyhow!("checkpoint tensor validation failed: {e}"))
+}
+
+fn read_and_verify_blob(cbor_path: &Path, sha_path: &Path) -> Result<(Vec<u8>, String)> {
+    reject_symlink_if_present(cbor_path)?;
+    reject_symlink_if_present(sha_path)?;
+    let expected_hex = std::fs::read_to_string(sha_path)
+        .with_context(|| format!("missing or unreadable sha256 sidecar {}", sha_path.display()))?
+        .trim()
+        .to_ascii_lowercase();
+    if expected_hex.len() != 64 || !expected_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("malformed sha256 sidecar at {}", sha_path.display());
+    }
+    let bytes = std::fs::read(cbor_path)
+        .with_context(|| format!("missing or unreadable checkpoint {}", cbor_path.display()))?;
+    let actual_hex = hex::encode(Sha256::digest(&bytes));
+    if actual_hex != expected_hex {
+        bail!(
+            "checkpoint SHA-256 mismatch at {} (expected {}, computed {})",
+            cbor_path.display(),
+            expected_hex,
+            actual_hex
+        );
+    }
+    Ok((bytes, actual_hex))
+}
+
+fn encode_replay_frame(seq: u64, dto: &TransitionSampleDto) -> Result<Vec<u8>> {
+    let mut payload = Vec::new();
+    ciborium::into_writer(dto, &mut payload)
+        .map_err(|e| anyhow::anyhow!("failed to encode replay transition CBOR: {e}"))?;
+    if payload.len() > MAX_FRAME_BYTES {
+        bail!(
+            "transition payload {} bytes exceeds MAX_FRAME_BYTES {}",
+            payload.len(),
+            MAX_FRAME_BYTES
+        );
+    }
+    let seq_bytes = seq.to_le_bytes();
+    let len_bytes = (payload.len() as u32).to_le_bytes();
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&seq_bytes);
+    hasher.update(&payload);
+    let crc_bytes = hasher.finalize().to_le_bytes();
+
+    let mut frame = Vec::with_capacity(20 + payload.len());
+    frame.extend_from_slice(&REPLAY_MAGIC);
+    frame.extend_from_slice(&seq_bytes);
+    frame.extend_from_slice(&len_bytes);
+    frame.extend_from_slice(&crc_bytes);
+    frame.extend_from_slice(&payload);
+    Ok(frame)
+}
+
+fn recover_replay_ring(
+    path: &Path,
+    capacity: usize,
+    expected_n_anchors: Option<usize>,
+) -> Result<(VecDeque<TransitionSample>, u64, usize, bool)> {
+    let mut ring = VecDeque::with_capacity(capacity);
+    if !path.exists() {
+        return Ok((ring, 0, 0, false));
+    }
+    let file = File::open(path)
+        .with_context(|| format!("failed to open replay.ring at {}", path.display()))?;
+    let mut reader = BufReader::new(file);
+    let mut max_seq = 0u64;
+    let mut raw_count = 0usize;
+    let mut had_corrupt_tail = false;
+
+    loop {
+        let mut header = [0u8; 20];
+        match reader.read_exact(&mut header) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e.into()),
+        }
+
+        if header[0..4] != REPLAY_MAGIC {
+            warn!("replay.ring frame magic mismatch; truncating corrupt tail");
+            had_corrupt_tail = true;
+            break;
+        }
+        let seq = u64::from_le_bytes(header[4..12].try_into().unwrap());
+        let len = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
+        let expected_crc = u32::from_le_bytes(header[16..20].try_into().unwrap());
+        if len == 0 || len > MAX_FRAME_BYTES {
+            warn!(len, "replay.ring invalid frame length; truncating corrupt tail");
+            had_corrupt_tail = true;
+            break;
+        }
+
+        let mut payload = vec![0u8; len];
+        if reader.read_exact(&mut payload).is_err() {
+            warn!("replay.ring truncated frame payload; discarding incomplete tail record");
+            had_corrupt_tail = true;
+            break;
+        }
+
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&header[4..12]);
+        hasher.update(&payload);
+        if hasher.finalize() != expected_crc {
+            warn!(seq, "replay.ring CRC32 mismatch; truncating corrupt tail");
+            had_corrupt_tail = true;
+            break;
+        }
+
+        let Ok(dto) = ciborium::from_reader::<TransitionSampleDto, _>(payload.as_slice()) else {
+            warn!(seq, "replay.ring CBOR decode error; truncating corrupt tail");
+            had_corrupt_tail = true;
+            break;
+        };
+        if let Some(n_exp) = expected_n_anchors
+            && dto.ego_t.n_anchors != n_exp
+        {
+            warn!(
+                seq,
+                found = dto.ego_t.n_anchors,
+                expected = n_exp,
+                "skipping replay.ring sample from different soul dimension"
+            );
+            continue;
+        }
+        let Ok(sample) = TransitionSample::from_dto(dto) else {
+            warn!(seq, "replay.ring non-finite sample; skipping");
+            had_corrupt_tail = true;
+            break;
+        };
+
+        max_seq = max_seq.max(seq);
+        raw_count += 1;
+        if ring.len() >= capacity {
+            ring.pop_front();
+        }
+        ring.push_back(sample);
+    }
+
+    Ok((ring, max_seq, raw_count, had_corrupt_tail))
+}
+
+fn guard_sacred_soul_paths(state_dir: &Path) -> Result<()> {
+    let text = state_dir.to_string_lossy();
+    if text.contains("soul.sha256") || text.contains("soul.invariant") {
+        bail!(
+            "refusing QNM state_dir {} overlapping sacred soul continuity files",
+            state_dir.display()
+        );
+    }
+    Ok(())
+}
+
+fn ensure_secure_dir(dir: &Path) -> Result<()> {
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("failed to create directory {}", dir.display()));
+        }
+    }
+    let meta = std::fs::symlink_metadata(dir)
+        .with_context(|| format!("failed to stat {}", dir.display()))?;
+    if !meta.is_dir() {
+        bail!("{} is not a real directory (symlinks refused)", dir.display());
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("failed to chmod 0700 {}", dir.display()))?;
+    Ok(())
+}
+
+fn reject_symlink_if_present(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            bail!("refusing symlink at {}", path.display());
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn open_append_secure(path: &Path) -> Result<File> {
+    reject_symlink_if_present(path)?;
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("failed to open {} for append", path.display()))
+}
+
+fn write_atomic_secure(path: &Path, bytes: &[u8]) -> Result<()> {
+    reject_symlink_if_present(path)?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("path {} lacks filename", path.display()))?;
+    let tmp_path = path.with_file_name(format!("{}.tmp", file_name.to_string_lossy()));
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp_path)
+        .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+
+    std::fs::rename(&tmp_path, path)
+        .with_context(|| format!("failed to rename {} -> {}", tmp_path.display(), path.display()))
+}
+
+fn sync_dir(dir: &Path) -> Result<()> {
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}

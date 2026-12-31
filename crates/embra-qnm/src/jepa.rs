@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::coupling::{
     AdamWTracker, ConditionedPotential, CouplingConfig, CouplingEncoder, DeterministicRng,
     EmbeddingParam, EncodedEgoState, ForceProbeHead, ImpulseLiftHead, LayerNormParam, LinearParam,
-    pool_positions_or_mean, tensor_to_f32_vec,
+    TensorBlobDto, pool_positions_or_mean, tensor_to_f32_vec,
 };
 use crate::multigraph::{EgoSubgraph, adapt_feature_slice};
 use crate::{
@@ -105,6 +105,67 @@ pub struct TransitionSample {
     pub x_next: DVector<f64>,
     pub outcome: ObservedOutcomeSpec,
 }
+
+/// Serializable DTO representation of [`TransitionSample`] for `replay.ring` persistence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TransitionSampleDto {
+    pub ego_t: EgoSubgraph,
+    pub x_t: Vec<f64>,
+    pub action: CandidateActionSpec,
+    pub ego_next: EgoSubgraph,
+    pub x_next: Vec<f64>,
+    pub outcome: ObservedOutcomeSpec,
+}
+
+impl TransitionSample {
+    pub fn to_dto(&self) -> TransitionSampleDto {
+        TransitionSampleDto {
+            ego_t: self.ego_t.clone(),
+            x_t: self.x_t.as_slice().to_vec(),
+            action: self.action.clone(),
+            ego_next: self.ego_next.clone(),
+            x_next: self.x_next.as_slice().to_vec(),
+            outcome: self.outcome,
+        }
+    }
+
+    pub fn from_dto(dto: TransitionSampleDto) -> Result<Self, QnmError> {
+        let n = dto.ego_t.n_anchors;
+        if dto.x_t.len() != n || dto.x_next.len() != n || dto.ego_next.n_anchors != n {
+            return Err(QnmError::DimensionMismatch {
+                expected: n,
+                actual: dto.x_t.len().min(dto.x_next.len()),
+                context: "TransitionSample::from_dto anchor dimension",
+            });
+        }
+        if !dto.x_t.iter().all(|v| v.is_finite()) || !dto.x_next.iter().all(|v| v.is_finite()) {
+            return Err(QnmError::NonFiniteState("TransitionSample::from_dto"));
+        }
+        Ok(Self {
+            ego_t: dto.ego_t,
+            x_t: DVector::from_vec(dto.x_t),
+            action: dto.action,
+            ego_next: dto.ego_next,
+            x_next: DVector::from_vec(dto.x_next),
+            outcome: dto.outcome,
+        })
+    }
+}
+
+/// Portable, shape-checked checkpoint payload for [`QnmWorldModel`] + [`EmaTargetEncoder`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QnmModelCheckpointDto {
+    pub format_version: u32,
+    pub cfg: CouplingConfig,
+    pub eps0: f64,
+    pub generation: u64,
+    pub ema_tau: f32,
+    pub model_tensors: Vec<TensorBlobDto>,
+    pub ema_tensors: Vec<TensorBlobDto>,
+}
+
+/// Current portable checkpoint schema version.
+pub const QNM_CHECKPOINT_FORMAT_VERSION: u32 = 1;
 
 /// Encodes a [`CandidateActionSpec`] and its touched ego-graph nodes into $e(a_t) \in \mathbb{R}^{d_a}$.
 #[derive(Debug, Clone)]
@@ -228,6 +289,29 @@ impl<B: Backend> ActionEncoder<B> {
             out_proj: self.out_proj.to_inner(),
             norm: self.norm.to_inner(),
         }
+    }
+
+    pub(crate) fn export_tensors(&self, out: &mut Vec<TensorBlobDto>) {
+        self.kind_emb.export_tensors(out);
+        self.arg_proj.export_tensors(out);
+        self.touched_proj.export_tensors(out);
+        self.meta_proj.export_tensors(out);
+        self.out_proj.export_tensors(out);
+        self.norm.export_tensors(out);
+    }
+
+    pub(crate) fn restore_tensors(
+        &mut self,
+        blobs: &[TensorBlobDto],
+        cursor: &mut usize,
+        device: &B::Device,
+    ) -> Result<(), QnmError> {
+        self.kind_emb.restore_tensors(blobs, cursor, device)?;
+        self.arg_proj.restore_tensors(blobs, cursor, device)?;
+        self.touched_proj.restore_tensors(blobs, cursor, device)?;
+        self.meta_proj.restore_tensors(blobs, cursor, device)?;
+        self.out_proj.restore_tensors(blobs, cursor, device)?;
+        self.norm.restore_tensors(blobs, cursor, device)
     }
 }
 
@@ -355,6 +439,27 @@ impl<B: Backend> LatentWorldPredictor<B> {
             norm: self.norm.to_inner(),
             max_impulse: self.max_impulse,
         }
+    }
+
+    pub(crate) fn export_tensors(&self, out: &mut Vec<TensorBlobDto>) {
+        self.fc1.export_tensors(out);
+        self.fc2.export_tensors(out);
+        self.latent_delta.export_tensors(out);
+        self.lift_out.export_tensors(out);
+        self.norm.export_tensors(out);
+    }
+
+    pub(crate) fn restore_tensors(
+        &mut self,
+        blobs: &[TensorBlobDto],
+        cursor: &mut usize,
+        device: &B::Device,
+    ) -> Result<(), QnmError> {
+        self.fc1.restore_tensors(blobs, cursor, device)?;
+        self.fc2.restore_tensors(blobs, cursor, device)?;
+        self.latent_delta.restore_tensors(blobs, cursor, device)?;
+        self.lift_out.restore_tensors(blobs, cursor, device)?;
+        self.norm.restore_tensors(blobs, cursor, device)
     }
 }
 
@@ -484,6 +589,21 @@ impl<B: Backend> OperationalCostHead<B> {
             fc2: self.fc2.to_inner(),
         }
     }
+
+    pub(crate) fn export_tensors(&self, out: &mut Vec<TensorBlobDto>) {
+        self.fc1.export_tensors(out);
+        self.fc2.export_tensors(out);
+    }
+
+    pub(crate) fn restore_tensors(
+        &mut self,
+        blobs: &[TensorBlobDto],
+        cursor: &mut usize,
+        device: &B::Device,
+    ) -> Result<(), QnmError> {
+        self.fc1.restore_tensors(blobs, cursor, device)?;
+        self.fc2.restore_tensors(blobs, cursor, device)
+    }
 }
 
 /// Complete online/active neuro-geometric QNM world model $(\theta, \phi)$.
@@ -545,6 +665,117 @@ impl<B: Backend> QnmWorldModel<B> {
             predictor: self.predictor.to_inner(),
             cost_head: self.cost_head.to_inner(),
         }
+    }
+
+    /// Exports all model parameters (and optional EMA target encoder parameters) into a
+    /// portable, shape-tagged [`QnmModelCheckpointDto`].
+    pub fn export_checkpoint_dto(
+        &self,
+        ema: Option<&EmaTargetEncoder<B>>,
+    ) -> QnmModelCheckpointDto {
+        let mut model_tensors = Vec::new();
+        self.encoder.export_tensors(&mut model_tensors);
+        self.potential.export_tensors(&mut model_tensors);
+        self.lift_head.export_tensors(&mut model_tensors);
+        self.probe_head.export_tensors(&mut model_tensors);
+        self.action_encoder.export_tensors(&mut model_tensors);
+        self.predictor.export_tensors(&mut model_tensors);
+        self.cost_head.export_tensors(&mut model_tensors);
+
+        let mut ema_tensors = Vec::new();
+        let ema_tau = match ema {
+            Some(target) => {
+                target.target_encoder.export_tensors(&mut ema_tensors);
+                target.tau
+            }
+            None => DEFAULT_EMA_TAU,
+        };
+
+        QnmModelCheckpointDto {
+            format_version: QNM_CHECKPOINT_FORMAT_VERSION,
+            cfg: self.cfg.clone(),
+            eps0: self.eps0,
+            generation: self.generation,
+            ema_tau,
+            model_tensors,
+            ema_tensors,
+        }
+    }
+
+    /// Reconstructs a [`QnmWorldModel`] and [`EmaTargetEncoder`] from a [`QnmModelCheckpointDto`],
+    /// validating schema version, dimensions against `expected_cfg`, tensor shapes, and finiteness.
+    pub fn from_checkpoint_dto(
+        dto: &QnmModelCheckpointDto,
+        expected_cfg: &CouplingConfig,
+        device: &B::Device,
+    ) -> Result<(Self, EmaTargetEncoder<B>), QnmError> {
+        if dto.format_version != QNM_CHECKPOINT_FORMAT_VERSION {
+            return Err(QnmError::InvalidWeightTable(format!(
+                "unsupported checkpoint format_version {}, expected {QNM_CHECKPOINT_FORMAT_VERSION}",
+                dto.format_version
+            )));
+        }
+        if &dto.cfg != expected_cfg {
+            return Err(QnmError::InvalidWeightTable(
+                "checkpoint CouplingConfig does not match sealed algebra configuration".to_string(),
+            ));
+        }
+        if !dto.eps0.is_finite() || dto.eps0 <= 0.0 {
+            return Err(QnmError::NonFiniteState("checkpoint eps0"));
+        }
+
+        let mut model = Self::init(dto.cfg.clone(), 0, device);
+        model.eps0 = dto.eps0;
+        model.generation = dto.generation;
+
+        let mut cursor = 0usize;
+        model
+            .encoder
+            .restore_tensors(&dto.model_tensors, &mut cursor, device)?;
+        model
+            .potential
+            .restore_tensors(&dto.model_tensors, &mut cursor, device)?;
+        model
+            .lift_head
+            .restore_tensors(&dto.model_tensors, &mut cursor, device)?;
+        model
+            .probe_head
+            .restore_tensors(&dto.model_tensors, &mut cursor, device)?;
+        model
+            .action_encoder
+            .restore_tensors(&dto.model_tensors, &mut cursor, device)?;
+        model
+            .predictor
+            .restore_tensors(&dto.model_tensors, &mut cursor, device)?;
+        model
+            .cost_head
+            .restore_tensors(&dto.model_tensors, &mut cursor, device)?;
+        if cursor != dto.model_tensors.len() {
+            return Err(QnmError::DimensionMismatch {
+                expected: cursor,
+                actual: dto.model_tensors.len(),
+                context: "checkpoint model_tensors count",
+            });
+        }
+
+        let mut ema = EmaTargetEncoder::from_online(&model.encoder, dto.ema_tau);
+        if !dto.ema_tensors.is_empty() {
+            let mut ema_cursor = 0usize;
+            ema.target_encoder
+                .restore_tensors(&dto.ema_tensors, &mut ema_cursor, device)?;
+            if ema_cursor != dto.ema_tensors.len() {
+                return Err(QnmError::DimensionMismatch {
+                    expected: ema_cursor,
+                    actual: dto.ema_tensors.len(),
+                    context: "checkpoint ema_tensors count",
+                });
+            }
+            // Detach restored EMA tensors from autodiff
+            ema.target_encoder
+                .ema_update_from(&ema.target_encoder.clone(), 1.0);
+        }
+
+        Ok((model, ema))
     }
 
     fn total_grad_norm(&self, grads: &B::Gradients) -> f32

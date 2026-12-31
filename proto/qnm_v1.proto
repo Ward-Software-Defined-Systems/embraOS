@@ -1,0 +1,175 @@
+syntax = "proto3";
+
+package embra.qnm.v1;
+
+import "common.proto";
+
+service QnmService {
+  // Stream or batch-ingest Cognitive, Somatic, and Collective graph mutations.
+  rpc PushWorldDeltas(PushWorldDeltasRequest) returns (EpochStateSummary);
+
+  // Sub-15ms counterfactual rollout before mutating tools, native_ask, or swarm delegation.
+  rpc EvaluatePreFlight(PreFlightRequest) returns (PreFlightResponse);
+
+  // Foresight-driven KG subgraph activation + structured readout \pi for turn preparation.
+  rpc QueryCognitiveFrame(CognitiveFrameRequest) returns (CognitiveFrameResponse);
+
+  // Close transition tuple (G_t, a_t, G_{t+1}, c_{t+1}) into replay.ring.
+  rpc RecordOutcome(OutcomeRecord) returns (RecordAck);
+
+  // Polled by embrad every 5s for Casimir conservation and health reconciliation.
+  rpc GetHealthAndInvariants(HealthRequest) returns (HealthResponse);
+
+  // Triggered during sessions/away.rs idle windows or epoch closure.
+  rpc TriggerConsolidation(ConsolidationRequest) returns (ConsolidationResponse);
+
+  // Uniform embraOS loopback service health endpoint.
+  rpc HealthCheck(embra.common.HealthCheckRequest) returns (embra.common.HealthCheckResponse);
+}
+
+enum Stratum {
+  STRATUM_UNSPECIFIED = 0;
+  STRATUM_COGNITIVE = 1;
+  STRATUM_SOMATIC = 2;
+  STRATUM_COLLECTIVE = 3;
+}
+
+message NodeDelta {
+  string node_id = 1;
+  Stratum stratum = 2;
+  string node_kind = 3;              // e.g., "KgProcedural", "ComputeDevice", "SwarmPeer"
+  bool removed = 4;
+  repeated float feature_vec = 5;    // Optional pre-computed embedding or normalized telemetry
+  map<string, string> attrs = 6;
+  uint64 timestamp_ms = 7;
+}
+
+message EdgeDelta {
+  string src_id = 1;
+  string dst_id = 2;
+  string relation = 3;               // e.g., "invokes_tool", "hosted_on_device", "governed_by_charter"
+  bool removed = 4;
+  float weight = 5;
+  uint64 timestamp_ms = 6;
+}
+
+message PushWorldDeltasRequest {
+  string emitter_service = 1;        // "embra-brain", "embrad", "embra-swarmd"
+  repeated NodeDelta nodes = 2;
+  repeated EdgeDelta edges = 3;
+}
+
+message CandidateAction {
+  string action_id = 1;
+  string action_kind = 2;            // "tool_call", "provider_route", "swarm_delegate"
+  string target_name = 3;            // Tool name, provider ID, or peer node ID
+  repeated float arg_embedding = 4;  // Compact local embedding of tool arguments / intent
+  repeated string touched_node_ids = 5;
+  bool mutates_state = 6;
+}
+
+message PreFlightRequest {
+  string session_id = 1;
+  uint32 horizon_steps = 2;          // Default: 2
+  repeated CandidateAction candidates = 3;
+}
+
+enum GateDecision {
+  GATE_DECISION_UNSPECIFIED = 0;
+  GATE_PROCEED = 1;
+  GATE_ESCALATE_REPLICANT = 2;       // Force full Guardian/confirmation review (critical for 4-bit Native)
+  GATE_PREFER_ALTERNATIVE = 3;       // Route to lower-cost/lower-stress candidate (e.g., local vs. peer)
+  GATE_HARD_HOLD = 4;                // Boundary stress exceeds sealed safety threshold
+}
+
+message AttributionAnchor {
+  string identity_anchor_id = 1;
+  string world_node_id = 2;
+  float attention_weight = 3;        // \beta_{i,v}
+}
+
+message CandidateEvaluation {
+  string action_id = 1;
+  GateDecision decision = 2;
+  double boundary_stress = 3;        // \sigma_stress normal to Casimir leaf
+  double hamiltonian_delta = 4;      // \Delta H_eff along rollout
+  float epistemic_surprise = 5;
+  float predicted_failure_prob = 6;
+  float predicted_latency_ms = 7;
+  float predicted_resource_pressure = 8;
+  repeated AttributionAnchor top_attributions = 9;
+}
+
+message PreFlightResponse {
+  uint64 epoch_id = 1;
+  uint64 model_generation = 2;
+  repeated CandidateEvaluation evaluations = 3;
+}
+
+message CognitiveFrameRequest {
+  string session_id = 1;
+  repeated float turn_embedding = 2;
+  repeated string seed_kg_node_ids = 3;
+  uint32 max_foresight_nodes = 4;    // e.g., 16
+}
+
+message ForesightNode {
+  string kg_node_id = 1;
+  float activation_score = 2;
+  uint32 predicted_step_offset = 3;  // Needed at t+1, t+2, ...
+}
+
+message CognitiveFrameResponse {
+  uint64 epoch_id = 1;
+  bool epoch_boundary_crossed = 2;
+  float world_surprise = 3;
+  repeated ForesightNode foresight_nodes = 4;
+  string structured_readout_block = 5; // Compact \pi(x_t, Z_t) telemetry block for prompts.rs
+}
+
+message OutcomeRecord {
+  string session_id = 1;
+  string action_id = 2;
+  bool succeeded = 3;
+  bool guardian_blocked = 4;
+  float observed_latency_ms = 5;
+  float resource_delta = 6;
+  float swarm_budget_delta = 7;
+  uint64 timestamp_ms = 8;
+}
+
+message RecordAck {
+  uint64 replay_ring_len = 1;
+}
+
+message EpochStateSummary {
+  uint64 epoch_id = 1;
+  double psi_residual = 2;
+  float latest_surprise = 3;
+  bool suggest_epoch_close = 4;
+}
+
+message HealthRequest {}
+
+message HealthResponse {
+  bool ready = 1;
+  bool degraded_baseline_only = 2;
+  uint64 active_model_generation = 3;
+  double psi_initial = 4;
+  double psi_current = 5;
+  double psi_residual = 6;           // |psi_current - psi_initial|
+  uint32 active_graph_nodes = 7;
+  uint64 replay_ring_entries = 8;
+}
+
+message ConsolidationRequest {
+  uint32 max_gradient_steps = 1;
+  uint32 time_budget_ms = 2;
+}
+
+message ConsolidationResponse {
+  bool promoted_new_generation = 1;
+  uint64 active_model_generation = 2;
+  float validation_jepa_loss = 3;
+  double validation_max_psi_residual = 4;
+}
