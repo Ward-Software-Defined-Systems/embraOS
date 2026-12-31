@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 
 use crate::caps::{
     carries_secret, check_destination, err_json, guest_headers, is_header_token, secret_is_for,
-    Capabilities, HTTP_HEADERS_BYTES_MAX, HTTP_HEADERS_MAX,
+    Capabilities, HTTP_HEADERS_BYTES_MAX, HTTP_HEADERS_MAX, LOOKUP_WITHIN,
 };
 
 /// The I/O of one call beside its wait: the handshake of an `open`, a
@@ -497,7 +497,7 @@ fn open(caps: &Capabilities, broker: &dyn WebSocketBroker, op: &Op) -> Result<Va
     sent.extend(protocols.iter().map(String::as_str));
     carries_secret(caps, &sent)?;
 
-    let destination = check_destination(caps, url, "wss")?;
+    let destination = check_destination(caps, url, "wss", LOOKUP_WITHIN)?;
     let host = destination.url.host_str().unwrap_or_default().to_string();
     let port = destination.url.port_or_known_default().unwrap_or(443);
     // The operator's secret for this host and port rides the handshake, as

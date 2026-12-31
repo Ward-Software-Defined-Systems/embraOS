@@ -217,9 +217,23 @@ pub struct Capabilities {
     /// scoped to the calling tool, so a tool reaches its own connections
     /// alone.
     pub websocket: Option<Arc<dyn crate::ws::WebSocketBroker>>,
+    /// Until when the requests of this call may take, all together. The
+    /// host sets it from the call's deadline (`WasmHost::call`), which ends
+    /// the guest with nothing: a search and the pages it fetches would lose
+    /// what was found. `None` in a test of a guard by itself.
+    pub waits_until: Option<Instant>,
 }
 
 impl Capabilities {
+    /// What a request may take of its own budget, with the call's time left.
+    fn within_the_call(&self, own: Duration) -> Result<Duration, String> {
+        let left = self.waits_until.map_or(own, |until| until.saturating_duration_since(Instant::now()));
+        if left.is_zero() {
+            return Err("the time this call has for requests is spent".to_string());
+        }
+        Ok(own.min(left))
+    }
+
     /// Pure-compute tool: no capabilities.
     pub fn none() -> Self {
         Self::default()
@@ -234,6 +248,7 @@ impl Capabilities {
             files: None,
             outbound_secrets: Arc::default(),
             websocket: None,
+            waits_until: None,
         }
     }
     /// Grant `web_search` backed by `provider`.
@@ -415,10 +430,38 @@ fn wrong_scheme(wanted: &str, found: &str) -> String {
     }
 }
 
+/// How long a name may take to be looked up, of the time a request has. The
+/// system's resolver asks each server of its list in turn, twice, and gives a
+/// caller no say in it.
+pub(crate) const LOOKUP_WITHIN: Duration = Duration::from_secs(10);
+
+/// What `ask` answers, when it does within `within`. It runs on a thread of
+/// its own, which ends when it does.
+fn answered_within<T: Send + 'static>(within: Duration, ask: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("guardian-lookup".to_string())
+        .spawn(move || drop(tell.send(ask())))
+        .ok()?;
+    told.recv_timeout(within).ok()
+}
+
 /// The policy on one URL: the capability's scheme (`https`, `wss`), no
 /// userinfo, a host, the allowlist, and no private or loopback address, as
-/// a literal or as DNS resolves it.
-pub(crate) fn check_destination(caps: &Capabilities, url: &str, scheme: &str) -> Result<Destination, String> {
+/// a literal or as DNS resolves it, within what is left of `own`, the time
+/// this request has.
+pub(crate) fn check_destination(caps: &Capabilities, url: &str, scheme: &str, own: Duration) -> Result<Destination, String> {
+    check_destination_by(|host, port| (host.as_str(), port).to_socket_addrs().map(Vec::from_iter), caps, url, scheme, own)
+}
+
+/// [`check_destination`] with the lookup as a parameter, for a test.
+fn check_destination_by(
+    look_up: impl FnOnce(String, u16) -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
+    caps: &Capabilities,
+    url: &str,
+    scheme: &str,
+    own: Duration,
+) -> Result<Destination, String> {
     let parsed = url::Url::parse(url).map_err(|e| format!("invalid url: {e}"))?;
     if parsed.scheme() != scheme {
         return Err(wrong_scheme(scheme, parsed.scheme()));
@@ -451,22 +494,23 @@ pub(crate) fn check_destination(caps: &Capabilities, url: &str, scheme: &str) ->
         .private_hosts
         .iter()
         .any(|entry| host_matches(&host_lc, entry));
+    let port = parsed.port_or_known_default().unwrap_or(443);
     if let Ok(ip) = host.parse::<IpAddr>() {
         refuse_class(classify(&ip), private_ok, "is")?;
+        return Ok(Destination { url: parsed, addrs: vec![SocketAddr::new(ip, port)] });
     }
-    let port = parsed.port_or_known_default().unwrap_or(443);
-    let mut addrs = Vec::new();
-    match (host.as_str(), port).to_socket_addrs() {
-        Ok(found) => {
-            for a in found {
-                refuse_class(classify(&a.ip()), private_ok, "resolves to")?;
-                addrs.push(a);
-            }
-            if addrs.is_empty() {
-                return Err("destination did not resolve".to_string());
-            }
-        }
-        Err(e) => return Err(format!("dns resolution failed: {e}")),
+    let within = caps.within_the_call(own.min(LOOKUP_WITHIN))?;
+    let found = answered_within(within, move || look_up(host, port));
+    let addrs = match found {
+        Some(Ok(addrs)) => addrs,
+        Some(Err(e)) => return Err(format!("dns resolution failed: {e}")),
+        None => return Err(format!("dns resolution failed: no answer within {:.0?}", within)),
+    };
+    if addrs.is_empty() {
+        return Err("destination did not resolve".to_string());
+    }
+    for address in &addrs {
+        refuse_class(classify(&address.ip()), private_ok, "resolves to")?;
     }
     Ok(Destination { url: parsed, addrs })
 }
@@ -491,10 +535,13 @@ pub fn guarded_http_get(caps: &Capabilities, url: &str) -> String {
     }
     let mut current = url.to_string();
     let mut hops = 0usize;
-    let budget = caps.http_policy.timeout;
+    let budget = match caps.within_the_call(caps.http_policy.timeout) {
+        Ok(budget) => budget,
+        Err(e) => return err_json(&e),
+    };
     let started = Instant::now();
     loop {
-        let Destination { url: parsed, addrs } = match check_destination(caps, &current, "https") {
+        let Destination { url: parsed, addrs } = match check_destination(caps, &current, "https", budget.saturating_sub(started.elapsed())) {
             Ok(d) => d,
             Err(e) => return err_json(&e),
         };
@@ -858,12 +905,15 @@ pub fn guarded_http_request(caps: &Capabilities, input: &str) -> String {
             }
         },
     };
-    let budget = req.timeout;
+    let budget = match caps.within_the_call(req.timeout) {
+        Ok(budget) => budget,
+        Err(e) => return err_json(&e),
+    };
     let started = Instant::now();
     let mut current = req.url.clone();
     let mut hops = 0usize;
     loop {
-        let Destination { url: parsed, addrs } = match check_destination(caps, &current, "https") {
+        let Destination { url: parsed, addrs } = match check_destination(caps, &current, "https", budget.saturating_sub(started.elapsed())) {
             Ok(d) => d,
             Err(e) => return err_json(&e),
         };
@@ -1128,6 +1178,9 @@ fn sanitize_domain(s: &str) -> Option<String> {
     .then_some(d)
 }
 
+/// The most one search may take.
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// The guarded host method for `guardian::web_search`. Returns the JSON
 /// envelope handed back to the guest (always well-formed; never panics).
 pub fn guarded_web_search(caps: &Capabilities, input: &str) -> String {
@@ -1141,7 +1194,11 @@ pub fn guarded_web_search(caps: &Capabilities, input: &str) -> String {
     if req.q.is_empty() {
         return err_json("empty search query");
     }
-    match provider.search(&req, Duration::from_secs(10)) {
+    let timeout = match caps.within_the_call(SEARCH_TIMEOUT) {
+        Ok(timeout) => timeout,
+        Err(e) => return err_json(&e),
+    };
+    match provider.search(&req, timeout) {
         Ok(resp) => {
             let items: Vec<serde_json::Value> = resp
                 .results
@@ -1618,6 +1675,80 @@ mod tests {
         }
     }
 
+    /// The requests of one call share the time the call has for them: each
+    /// takes its own budget at most and what is left of the call's, and one
+    /// that comes after it is answered at once and reaches no transport.
+    #[test]
+    fn a_request_takes_no_more_than_its_call_has_left() {
+        struct Seen(std::sync::Mutex<Vec<Duration>>);
+        impl HttpTransport for Seen {
+            fn get(&self, _url: &str, timeout: Duration, _max: usize) -> Result<HttpResponse, String> {
+                self.0.lock().unwrap().push(timeout);
+                Err("no answer".into())
+            }
+        }
+        impl SearchProvider for Seen {
+            fn search(&self, _req: &SearchRequest, timeout: Duration) -> Result<SearchResponse, String> {
+                self.0.lock().unwrap().push(timeout);
+                Err("no answer".into())
+            }
+        }
+        let asked = |left: Option<Duration>| {
+            let seen = Arc::new(Seen(Default::default()));
+            let caps = Capabilities {
+                search: Some(seen.clone()),
+                waits_until: left.map(|left| Instant::now() + left),
+                ..Capabilities::with_http(seen.clone(), EgressPolicy::default())
+            };
+            let answers = [
+                guarded_http_get(&caps, "https://1.1.1.1/"),
+                guarded_http_request(&caps, r#"{"url":"https://1.1.1.1/"}"#),
+                guarded_web_search(&caps, r#"{"q":"tokio"}"#),
+            ];
+            let seen = seen.0.lock().unwrap().clone();
+            (seen, answers)
+        };
+        let own = Duration::from_secs(10);
+        for left in [None, Some(Duration::from_secs(60))] {
+            let (seen, _) = asked(left);
+            assert_eq!(seen.len(), 3);
+            assert!(seen.iter().all(|given| *given <= own && *given > own / 2), "{seen:?}");
+        }
+        let (seen, _) = asked(Some(Duration::from_secs(4)));
+        assert!(seen.len() == 3 && seen.iter().all(|given| *given <= Duration::from_secs(4)), "{seen:?}");
+        let (seen, answers) = asked(Some(Duration::ZERO));
+        assert!(seen.is_empty(), "{seen:?}");
+        for answer in answers {
+            let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+            assert_eq!(answer, serde_json::json!({"ok": false, "error": "the time this call has for requests is spent"}));
+        }
+    }
+
+    /// A name that nobody answers for holds a call no longer than its share
+    /// of the call's time: the lookup had no limit, and the call's deadline
+    /// ended the guest with everything it had.
+    #[test]
+    fn a_name_that_nobody_answers_for_is_given_up() {
+        let (until_the_test_ends, waits) = std::sync::mpsc::channel::<()>();
+        let nobody = move |_, _| {
+            let _ = waits.recv();
+            Ok(vec![])
+        };
+        let given_up = check_destination_by(nobody, &mock_caps(), "https://a.name.example/", "https", Duration::from_millis(20)).unwrap_err();
+        assert_eq!(given_up, "dns resolution failed: no answer within 20ms");
+        drop(until_the_test_ends);
+        let public = |_, port| Ok(vec![SocketAddr::from(([1, 1, 1, 1], port))]);
+        let found = check_destination_by(public, &mock_caps(), "https://a.name.example/", "https", LOOKUP_WITHIN).unwrap();
+        assert_eq!(found.addrs, [SocketAddr::from(([1, 1, 1, 1], 443))]);
+        let own = |_, port| Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))]);
+        assert!(check_destination_by(own, &mock_caps(), "https://a.name.example/", "https", LOOKUP_WITHIN).is_err());
+
+        // A name is not looked up once no time is left for it.
+        let spent = check_destination(&mock_caps(), "https://a.name.example/", "https", Duration::ZERO).unwrap_err();
+        assert_eq!(spent, "the time this call has for requests is spent");
+        assert!(check_destination(&mock_caps(), "https://1.1.1.1/", "https", Duration::ZERO).is_ok(), "an address is no name");
+    }
+
     #[test]
     fn the_fetch_budget_covers_every_hop() {
         // A 50 ms budget and a transport that takes 60 ms a hop: the
@@ -1685,14 +1816,15 @@ mod tests {
     #[test]
     fn the_destination_check_returns_the_addresses_it_classified() {
         let at = |text: &str| text.parse::<SocketAddr>().unwrap();
-        let destination = check_destination(&mock_caps(), "https://1.1.1.1:8443/x", "https").unwrap();
+        let checked = |url: &str, scheme: &str| check_destination(&mock_caps(), url, scheme, LOOKUP_WITHIN);
+        let destination = checked("https://1.1.1.1:8443/x", "https").unwrap();
         assert_eq!(destination.addrs, vec![at("1.1.1.1:8443")]);
         assert_eq!(destination.url.as_str(), "https://1.1.1.1:8443/x");
-        let destination = check_destination(&mock_caps(), "wss://1.1.1.1/chromium", "wss").unwrap();
+        let destination = checked("wss://1.1.1.1/chromium", "wss").unwrap();
         assert_eq!(destination.addrs, vec![at("1.1.1.1:443")], "wss is port 443");
-        let wrong = check_destination(&mock_caps(), "https://1.1.1.1/", "wss").unwrap_err();
+        let wrong = checked("https://1.1.1.1/", "wss").unwrap_err();
         assert!(wrong.starts_with("only wss:// destinations are allowed"), "{wrong}");
-        let loopback = check_destination(&mock_caps(), "wss://127.0.0.1/", "wss").unwrap_err();
+        let loopback = checked("wss://127.0.0.1/", "wss").unwrap_err();
         assert!(loopback.contains("loopback"), "{loopback}");
     }
 

@@ -147,6 +147,30 @@ fn the_fixture_was_built_with_the_current_helpers() {
     );
 }
 
+/// Pages that take all the time a call has cost the call no result: what
+/// the search found is answered, each page that was not read with its
+/// reason. The call used to end at its deadline with nothing.
+#[test]
+fn a_search_keeps_what_it_found_when_its_pages_take_too_long() {
+    struct Silent;
+    impl HttpTransport for Silent {
+        fn get(&self, _u: &str, timeout: Duration, _m: usize) -> Result<HttpResponse, String> {
+            std::thread::sleep(timeout);
+            Err("the page did not answer in time".into())
+        }
+    }
+    let results: Vec<SearchResult> = (1..4).map(|i| SearchResult { url: format!("https://1.1.1.{i}/"), ..hit(i, "tokio") }).collect();
+    let host = WasmHost::new().unwrap();
+    let m = host.precompile(WASM).unwrap();
+    let caps = Capabilities { search: Some(Arc::new(MockSearch(results))), ..Capabilities::with_http(Arc::new(Silent), EgressPolicy::default()) };
+    let deadline = embra_guardian::host::deadline_for_budget(Duration::from_millis(300));
+    let out = host.call(&m, r#"{"query":"tokio","fetch_top":3}"#, caps, deadline, MEM).expect("an answer, and no deadline");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["count"], 3, "{v}");
+    let why: Vec<&str> = v["results"].as_array().unwrap().iter().map(|r| r["fetch_error"].as_str().unwrap()).collect();
+    assert_eq!(why, ["the page did not answer in time", "the time this call has for requests is spent", "the time this call has for requests is spent"]);
+}
+
 #[test]
 fn directives_are_redacted_and_flagged() {
     // The five directives that passed through verbatim in Embra#17, plus

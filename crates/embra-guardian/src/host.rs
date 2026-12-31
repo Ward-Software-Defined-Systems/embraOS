@@ -15,7 +15,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wasmtime::{
     Caller, Config, Engine, Extern, Linker, Module, Store, StoreLimits, StoreLimitsBuilder,
@@ -172,6 +172,11 @@ impl WasmHost {
         deadline: Duration,
         memory_cap: usize,
     ) -> Result<String, GuardianError> {
+        // The guest keeps its own time behind its requests: what it has by
+        // then is its answer.
+        let for_requests = deadline.saturating_sub(DEFAULT_DEADLINE);
+        let waits_until = (!for_requests.is_zero()).then(|| Instant::now() + for_requests);
+        let caps = Capabilities { waits_until, ..caps };
         let data = StoreData {
             limits: StoreLimitsBuilder::new()
                 .memory_size(memory_cap)

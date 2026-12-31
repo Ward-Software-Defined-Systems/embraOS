@@ -57,12 +57,14 @@ You paste **only** these items — the scaffold owns everything else
   generates the host functions of the declared capabilities alone)
 - Exactly one `fn run(input: &str) -> String` (not `pub`, not `unsafe`).
   A call of it has a deadline on the clock, which counts what the host does
-  for it: 5 s; for a tool that declares `http_get` or `http_request` 15 s,
-  and up to 65 s when the call's `timeout_ms` asks for a longer fetch; for
-  one that declares `websocket` 25 s, and up to 75 s when its `wait_ms` is
-  longer; for one that declares both kinds, the two budgets together. Several
-  fetches in one call share it. A call that passes it ends with an error, and
-  what it had is lost.
+  for it: 5 s; for a tool that declares `http_get`, `http_request` or
+  `web_search` 15 s, and up to 65 s when the call's `timeout_ms` asks for a
+  longer fetch; for one that declares `websocket` 25 s, and up to 75 s when its
+  `wait_ms` is longer; for one that declares both kinds, the two budgets
+  together. Several requests in one call share it, and the last 5 s are the
+  tool's own: a request ends before them, and one that begins after that is
+  answered with an error at once, so the tool can still return what it has. A
+  call that passes its deadline ends with an error, and what it had is lost.
 - Any number of **private** helper `fn`s.
 
 Forbidden in the paste (validator-enforced, `crates/embra-guardian/src/validator.rs`):

@@ -1211,6 +1211,27 @@ fn proposal(module: &ValidatedModule, tv: &str, now: &str, judged: ReplicantReco
     doc
 }
 
+/// How long a call may run: a tool that fetches, searches or holds a
+/// connection waits on the network inside its budget, and its deadline is
+/// that budget and the guest's own time. A tool with a connection waits for
+/// frames in the connection's budget, and for a fetch beside it when it also
+/// fetches.
+fn call_deadline(caps: &[String], fetch_budget: std::time::Duration, ws_budget: std::time::Duration) -> std::time::Duration {
+    use embra_guardian::abi::{CAP_HTTP_GET, CAP_HTTP_REQUEST, CAP_WEB_SEARCH, CAP_WEBSOCKET};
+    let wants = |cap: &&str| caps.iter().any(|declared| declared == cap);
+    let mut budget = std::time::Duration::ZERO;
+    if [CAP_HTTP_GET, CAP_HTTP_REQUEST, CAP_WEB_SEARCH].iter().any(wants) {
+        budget += fetch_budget;
+    }
+    if wants(&CAP_WEBSOCKET) {
+        budget += ws_budget;
+    }
+    match budget.is_zero() {
+        true => embra_guardian::host::DEFAULT_DEADLINE,
+        false => embra_guardian::host::deadline_for_budget(budget),
+    }
+}
+
 /// Why a proposal may not take a name that has a record: a working or
 /// building tool is the operator's, and a pending proposal waits for the
 /// operator's verdict and is not replaced under them (#11). A failed build
@@ -2422,18 +2443,7 @@ pub async fn guardian_call(
             }
             let input_str = serde_json::to_string(&input).unwrap_or_else(|_| "{}".into());
             let module = compiled.module.clone();
-            // A tool that fetches waits on the network inside its budget;
-            // its deadline is the fetch budget plus the guest's own time.
-            // A tool with a connection waits for frames inside its call's
-            // budget, and for a fetch beside it when it also fetches.
-            let deadline = if wants_ws {
-                let fetch = if wants_http || wants_request { budget } else { std::time::Duration::ZERO };
-                embra_guardian::host::deadline_for_budget(ws_budget + fetch)
-            } else if wants_http || wants_request {
-                embra_guardian::host::deadline_for_budget(budget)
-            } else {
-                embra_guardian::host::DEFAULT_DEADLINE
-            };
+            let deadline = call_deadline(&compiled.caps, budget, ws_budget);
             let started = std::time::Instant::now();
             let res = tokio::task::spawn_blocking(move || {
                 rt.host().call(
@@ -3392,6 +3402,21 @@ mod replicant_gate_tests {
         assert_eq!(made.status, ToolStatus::Proposed);
         made.status = ToolStatus::Failed;
         assert!(proposal_is_blocked_by(&made).is_none());
+    }
+
+    /// A call has the time of everything it may wait for: a search kept none
+    /// for its pages.
+    #[test]
+    fn a_calls_deadline_covers_whatever_the_tool_declares() {
+        use embra_guardian::abi::{CAP_HTTP_GET, CAP_HTTP_REQUEST, CAP_WEB_SEARCH, CAP_WEBSOCKET, KNOWN_CAPS};
+        let secs = std::time::Duration::from_secs;
+        let own = embra_guardian::host::DEFAULT_DEADLINE;
+        let of = |caps: &[&str]| call_deadline(&caps.iter().map(|cap| cap.to_string()).collect::<Vec<_>>(), secs(10), secs(30)) - own;
+        assert_eq!(of(&[]), secs(0));
+        for fetches in [CAP_HTTP_GET, CAP_HTTP_REQUEST, CAP_WEB_SEARCH] {
+            assert_eq!((of(&[fetches]), of(&[fetches, CAP_WEBSOCKET])), (secs(10), secs(40)), "{fetches}");
+        }
+        assert_eq!((of(&[CAP_WEBSOCKET]), of(KNOWN_CAPS)), (secs(30), secs(40)));
     }
 
     /// `remove` takes the search key away, as it does a host's secret and a
