@@ -9,7 +9,7 @@ const MAX_PIPELINE_STAGES: usize = 100;
 use crate::engine::backend::StorageBackend;
 use crate::engine::storage::Storage;
 use crate::error::AppError;
-use crate::index::secondary::compare_values_total;
+use crate::index::secondary::{compare_values_total, plain_value};
 
 use super::executor::execute_query;
 use super::filter::{parse_filter, resolve_json_path};
@@ -292,7 +292,7 @@ fn extract_group_key(id_spec: &Value, doc: &Value) -> Value {
         Value::String(field) => {
             // Field path reference
             resolve_json_path(doc, field)
-                .cloned()
+                .map(plain_value)
                 .unwrap_or(Value::Null)
         }
         Value::Object(obj) => {
@@ -301,7 +301,7 @@ fn extract_group_key(id_spec: &Value, doc: &Value) -> Value {
             for (alias, field_spec) in obj {
                 let val = if let Some(field) = field_spec.as_str() {
                     resolve_json_path(doc, field)
-                        .cloned()
+                        .map(plain_value)
                         .unwrap_or(Value::Null)
                 } else {
                     field_spec.clone()
@@ -573,6 +573,7 @@ fn try_index_only_aggregate(
     }
 
     // The group field must have a single-field index
+    let withdrawn = storage.index_manager.withdrawals();
     let (def, partition) = match storage
         .index_manager
         .get_index_for_field(collection, group_field)
@@ -584,15 +585,19 @@ fn try_index_only_aggregate(
         return Ok(None);
     }
 
-    // Execute index-only aggregation: iterate index keys, group by value bytes
-    let documents_before = storage.doc_counts.get(collection);
+    // Execute index-only aggregation: iterate index keys, group by value bytes.
+    // The entries are those of one instant between two writes, and so is the
+    // collection's count: what it has more is documents without the field.
+    let mut between = Some(storage.between_writes());
+    let documents = storage.doc_counts.get(collection).max(0) as u64;
     let mut group_counts: Vec<(Vec<u8>, u64)> = Vec::new();
     let mut current_value: Option<Vec<u8>> = None;
     let mut current_count: u64 = 0;
     let mut seen = 0u64;
     let mut scan_err: Option<AppError> = None;
 
-    storage.engine.scan_full(&partition, &mut |key, _| {
+    let mut made = || drop(between.take());
+    let mut visit = |key: &[u8], _: &[u8]| {
         if let Err(e) = super::cancel::checkpoint(&mut seen) {
             scan_err = Some(e);
             return std::ops::ControlFlow::Break(());
@@ -624,38 +629,58 @@ fn try_index_only_aggregate(
             }
         }
         std::ops::ControlFlow::Continue(())
-    })?;
+    };
+    storage
+        .engine
+        .scan_full_from(&partition, &mut made, &mut visit)?;
     if let Some(e) = scan_err {
         return Err(e);
+    }
+    // It was dropped meanwhile, and may have been emptied: the documents.
+    if storage.index_manager.withdrawals() != withdrawn {
+        return Ok(None);
     }
     if let Some(cv) = current_value {
         group_counts.push((cv, current_count));
     }
 
-    // A document without the field has no entry in its index, and is one of
-    // the group `null`: where the index holds fewer entries than there are
-    // documents, the documents are read. Fewer than at either end of the
-    // scan, since one that is written meanwhile lacks nothing.
-    let documents = documents_before.min(storage.doc_counts.get(collection));
+    // A document without the field has no entry, and is one of the group
+    // `null`, with those that hold `null` there. That one sorts first.
     let entries: u64 = group_counts.iter().map(|(_, count)| count).sum();
-    if (entries as i64) < documents {
-        return Ok(None);
+    let without = documents.saturating_sub(entries);
+    if without > 0 {
+        let null = crate::index::secondary::value_to_sortable_bytes(&Value::Null);
+        match group_counts.first_mut() {
+            Some((value, count)) if *value == null => *count += without,
+            _ => group_counts.insert(0, (null, without)),
+        }
     }
 
     // Build result documents
-    let mut docs: Vec<Value> = group_counts
-        .iter()
-        .map(|(encoded_value, count)| {
-            let group_value = crate::index::secondary::decode_sortable_bytes(encoded_value)
-                .unwrap_or(Value::Null);
-            let mut doc = serde_json::Map::new();
-            doc.insert("_id".to_string(), group_value);
-            for name in &acc_names {
-                doc.insert(name.clone(), Value::Number((*count).into()));
-            }
-            Value::Object(doc)
-        })
-        .collect();
+    let mut groups: Vec<(Value, u64)> = Vec::with_capacity(group_counts.len());
+    for (encoded_value, count) in &group_counts {
+        let Some(group_value) = crate::index::secondary::decode_sortable_bytes(encoded_value)
+        else {
+            // A number the index cannot tell from its neighbour: the
+            // documents can.
+            return Ok(None);
+        };
+        // `-0.0` has an entry of its own, right before `0`'s.
+        let same = groups.last_mut().filter(|(value, _)| *value == group_value);
+        match same {
+            Some((_, of_it)) => *of_it += count,
+            None => groups.push((group_value, *count)),
+        }
+    }
+    let mut docs: Vec<Value> = Vec::with_capacity(groups.len());
+    for (group_value, count) in groups {
+        let mut doc = serde_json::Map::new();
+        doc.insert("_id".to_string(), group_value);
+        for name in &acc_names {
+            doc.insert(name.clone(), Value::Number(count.into()));
+        }
+        docs.push(Value::Object(doc));
+    }
 
     let groups = docs.len() as u64;
 
@@ -934,22 +959,29 @@ mod tests {
         assert!(accelerated.load(Ordering::Relaxed) > 0);
     }
 
-    /// A document without the group's field is one of the group `null`,
-    /// whoever answers. An index and a bitmap column left it out, so the same
-    /// pipeline had another answer with one of them than without.
+    /// A group is the same whoever answers it: the documents, an index or a
+    /// bitmap column. A document without the group's field is one of the
+    /// group `null`, which the last two left out; and a number without a
+    /// fraction is an integer, where an index gave `443.0` for `443`.
     #[test]
-    fn a_document_without_the_field_is_in_the_group_null_whoever_answers() {
+    fn a_group_is_the_same_whoever_answers_it() {
         let tmp = tempfile::TempDir::new().unwrap();
         let storage =
             Storage::open_with_config(tmp.path(), "fjall", MemoryConfig::default()).unwrap();
         storage.create_collection("c").unwrap();
         storage.create_collection("other").unwrap();
         let docs: Vec<_> = (0..60)
-            .map(|i| match i % 6 {
-                0 | 1 => json!({"kind": "a", "level": "high", "all": i % 2}),
-                2 => json!({"kind": null, "level": "high", "all": i % 2}),
-                3 => json!({"level": "low", "all": i % 2}),
-                _ => json!({"level": "high", "all": i % 2}),
+            .map(|i| {
+                let mut doc = match i % 6 {
+                    0 | 1 => json!({"kind": "a", "level": "high"}),
+                    2 => json!({"kind": null, "level": "high"}),
+                    3 => json!({"level": "low"}),
+                    _ => json!({"level": "high"}),
+                };
+                doc["port"] = [json!(443), json!(443.0), json!(-1.5)][i % 3].clone();
+                doc["big"] = json!(9_007_199_254_740_993_u64 + i as u64 % 2);
+                doc["temp"] = [json!(0), json!(-0.0), json!(-1), json!("0")][i % 4].clone();
+                doc
             })
             .collect();
         storage
@@ -958,34 +990,50 @@ mod tests {
         storage.bulk_insert_documents("c", docs).unwrap();
 
         let group = |field: &str| json!({"$group": {"_id": field, "n": {"$count": {}}}});
-        let sorted = |mut result: AggregateResult| {
-            result.docs.sort_by_key(|doc| doc["_id"].to_string());
-            (result.docs, result.scan_strategy)
-        };
-        let ask = |pipeline: Vec<Value>| sorted(aggregate(&storage, pipeline));
         let high = json!({"$match": {"level": "high"}});
-        let all = vec![json!({"_id": "a", "n": 20}), json!({"_id": null, "n": 40})];
-        let matched = vec![json!({"_id": "a", "n": 20}), json!({"_id": null, "n": 30})];
-        assert_eq!(ask(vec![group("kind")]), (all.clone(), None));
-        assert_eq!(
-            ask(vec![high.clone(), group("kind")]),
-            (matched.clone(), None)
-        );
+        let ask = |pipeline: Vec<Value>| {
+            let mut result = aggregate(&storage, pipeline);
+            result.docs.sort_by_key(|doc| doc["_id"].to_string());
+            let groups = result
+                .docs
+                .iter()
+                .map(|doc| (doc["_id"].clone(), doc["n"].clone()));
+            (json!(groups.collect::<Vec<_>>()), result.scan_strategy)
+        };
+        let kinds = json!([["a", 20], [null, 40]]);
+        let of_high = json!([["a", 20], [null, 30]]);
+        let ports = json!([[-1.5, 20], [443, 40]]);
+        let temps = json!([["0", 15], [-1, 15], [0, 30]]);
+        let bigs = json!([
+            [9_007_199_254_740_993_u64, 30],
+            [9_007_199_254_740_994_u64, 30]
+        ]);
+        let answered = |by: Option<&str>, by_match: Option<&str>| {
+            let by = by.map(str::to_string);
+            for (field, groups) in [("kind", &kinds), ("port", &ports), ("temp", &temps)] {
+                assert_eq!(ask(vec![group(field)]), (groups.clone(), by.clone()));
+            }
+            let by_match = by_match.map(str::to_string);
+            let matched = ask(vec![high.clone(), group("kind")]);
+            assert_eq!(matched, (of_high.clone(), by_match));
+            // Two integers that are one f64: an index does not tell them
+            // apart, and hands over.
+            assert_eq!(ask(vec![group("big")]).0, bigs);
+        };
+        answered(None, None);
+        for field in ["kind", "port", "big", "temp"] {
+            storage
+                .create_index("c", &format!("by_{field}"), &[field.to_string()])
+                .unwrap();
+        }
+        answered(Some("index_only_aggregate"), None);
 
-        // By an index: alone where every document has the field.
-        storage
-            .create_index("c", "kind_idx", &["kind".to_string()])
-            .unwrap();
-        storage
-            .create_index("c", "all_idx", &["all".to_string()])
-            .unwrap();
-        assert_eq!(ask(vec![group("kind")]), (all.clone(), None));
-        let by_index = Some("index_only_aggregate".to_string());
-        assert_eq!(ask(vec![group("all")]).1, by_index);
-
-        // By bitmaps: with the documents that lack the field counted.
         let accelerator = &storage.scan_accelerator;
-        accelerator.configure_fields(vec!["kind".into(), "level".into()]);
+        accelerator.configure_fields(
+            ["kind", "level", "port", "big", "temp"]
+                .map(String::from)
+                .into(),
+        );
         let mut held = Vec::new();
         storage
             .for_each_document("c", &mut |doc| {
@@ -994,10 +1042,80 @@ mod tests {
             })
             .unwrap();
         accelerator.rebuild_from_storage("c", &held);
-        let by_bitmaps = Some("bitmap_aggregate".to_string());
-        assert_eq!(ask(vec![group("kind")]), (all, by_bitmaps));
-        let by_both = Some("bitmap_filtered_aggregate".to_string());
-        assert_eq!(ask(vec![high, group("kind")]), (matched, by_both));
+        answered(Some("bitmap_aggregate"), Some("bitmap_filtered_aggregate"));
+    }
+
+    /// What an index says of the documents without its field is of one
+    /// instant, however much is written meanwhile. Every commit here has a
+    /// document with the field for each one without it.
+    #[test]
+    fn a_group_by_an_index_is_of_one_instant_beside_writes() {
+        let (_tmp, storage) = storage_with(0);
+        storage
+            .create_index("c", "by_kind", &["kind".to_string()])
+            .unwrap();
+        let group = json!({"$group": {"_id": "kind", "n": {"$count": {}}}});
+        let odd = AtomicU32::new(0);
+        let asked = AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            let writing = [0, 1].map(|writer| {
+                let storage = &storage;
+                scope.spawn(move || {
+                    for i in 0..400 {
+                        let both = |with| json!({"_id": format!("{writer}.{i}.{with}"), "of": i});
+                        let mut with = both(1);
+                        with["kind"] = json!("x");
+                        storage
+                            .bulk_insert_documents("c", vec![with, both(0)])
+                            .unwrap();
+                        if i % 3 == 0 {
+                            let of = parse_filter(&json!({"of": i / 2})).unwrap();
+                            storage.delete_by_query("c", &of).unwrap();
+                        }
+                    }
+                })
+            });
+            while !writing.iter().all(|thread| thread.is_finished()) {
+                let result = aggregate(&storage, vec![group.clone()]);
+                assert_eq!(
+                    result.scan_strategy.as_deref(),
+                    Some("index_only_aggregate")
+                );
+                let counts: Vec<_> = result.docs.iter().map(|doc| doc["n"].as_u64()).collect();
+                let even = matches!(counts[..], [] | [Some(_), Some(_)])
+                    && counts.first() == counts.last();
+                odd.fetch_add(u32::from(!even), Ordering::Relaxed);
+                asked.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(odd.load(Ordering::Relaxed), 0, "of {asked:?} answers");
+    }
+
+    /// An index that is dropped under a group that goes by it: the group
+    /// waits for a write that is under way, finds the index emptied, and is
+    /// answered from the documents. It put them all into the group `null`.
+    #[test]
+    fn a_group_whose_index_is_dropped_under_it_is_answered_from_the_documents() {
+        let (_tmp, storage) = storage_with(0);
+        let by_kind = ["kind".to_string()];
+        storage.create_index("c", "by_kind", &by_kind).unwrap();
+        let doc = || json!({"kind": "x"});
+        storage.insert_document("c", doc()).unwrap();
+        let stop = &storage.scan_accelerator.before_a_hook;
+        let go = stop.the_next();
+        let groups = std::thread::scope(|scope| {
+            scope.spawn(|| storage.insert_document("c", doc()).unwrap());
+            stop.wait_for_one();
+            let group = json!({"$group": {"_id": "kind", "n": {"$count": {}}}});
+            let asked = scope.spawn(|| aggregate(&storage, vec![group]).docs);
+            // Time for it to look the index up. One that is later still is
+            // answered from the documents anyway.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            storage.drop_index("c", "by_kind").unwrap();
+            go.store(true, Ordering::Release);
+            asked.join().unwrap()
+        });
+        assert_eq!(groups, [json!({"_id": "x", "n": 2})]);
     }
 
     fn aggregate(storage: &Storage, pipeline: Vec<Value>) -> AggregateResult {

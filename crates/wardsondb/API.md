@@ -533,7 +533,7 @@ curl -X POST http://localhost:8080/events/docs/_bulk \
 
 **Errors:**
 - `404 COLLECTION_NOT_FOUND`
-- `400 INVALID_DOCUMENT` — malformed JSON body (the outer request, not individual docs)
+- `400 INVALID_DOCUMENT` — malformed JSON body (the outer request, not individual docs), or a document whose index entry is too long (Create Index): nothing is written then
 
 ### GET /{collection}/docs/{id} — Get Document by ID
 
@@ -1107,7 +1107,7 @@ Stages execute sequentially — the output of one stage feeds the input of the n
 "_id": null
 ```
 
-A document that lacks the field of a single-field key is in the group `null`, with those that hold `null` there. An index holds no entry for such a document, so it answers a `$group` alone (`index_only_aggregate`) only where every document has the field; otherwise the documents are read.
+A document that lacks the field of a single-field key is in the group `null`, with those that hold `null` there. An index holds no entry for such a document: where it answers a `$group` alone (`index_only_aggregate`), these are the documents the collection has more than the index. A number without a fraction is an integer in `_id` below 2^53: `3` and `3.0` are one group, as they are one value to a filter. From 2^53 on an index cannot tell two integers apart, and does not answer for them.
 
 **Accumulators:**
 
@@ -1268,7 +1268,7 @@ curl -X POST http://localhost:8080/events/distinct \
 }
 ```
 
-When the field is indexed and no filter is specified, the query uses an **index-only scan** (`docs_scanned: 0`, with `index_used`). With a filter the documents are read.
+When the field is indexed and no filter is specified, the query uses an **index-only scan** (`docs_scanned: 0`, with `index_used`). With a filter, or where the index holds a number from 2^53 on, the documents are read. A number without a fraction is an integer among the values below 2^53: `3` and `3.0` are one.
 
 **Errors:**
 - `404 COLLECTION_NOT_FOUND`
@@ -1280,7 +1280,9 @@ When the field is indexed and no filter is specified, the query uses an **index-
 
 ### POST /{collection}/indexes — Create Index
 
-Create a secondary index on one or more field paths. Backfills existing documents.
+Create a secondary index on one or more field paths. Backfills existing documents, while the collection is read and written as ever; it answers once it is whole. One whose making fails or is cut short is one that was never made. One index is made at a time, and a drop of a collection or an index waits until it is.
+
+With the fjall engine an index entry (the encoded value, or values, and the `_id`) has 65,535 bytes at most. A document whose entry would be longer is refused (`400 INVALID_DOCUMENT`; a bulk insert that holds one, as a whole), and no index is made over a field that holds one.
 
 **Single-field index** — use `field` (string):
 

@@ -21,6 +21,9 @@ const MAX_CUSTOM_ID_LENGTH: usize = 512;
 /// chunk alone, so a whole-collection `delete_by_query` never holds every
 /// writer off for the length of one commit.
 const BULK_MUTATION_CHUNK: usize = 256;
+/// The documents whose entries go into a new index in one batch, and the keys
+/// that leave a partition in one.
+const INDEX_CHUNK: usize = 1024;
 
 /// Why `value` cannot name a collection, a document or an index: empty,
 /// `.` or `..`, a path separator, or a control character. The index keys
@@ -182,6 +185,8 @@ impl Storage {
         obj.insert("_updated_at".to_string(), Value::String(now.clone()));
         obj.insert("_received_at".to_string(), Value::String(now));
 
+        // Behind the shards and before the journal, to the end of the hook.
+        let _write = self.write_under_way();
         let mut batch = self.write_batch();
         let (bytes, journal) = match &replicated {
             Some(replicated) => {
@@ -296,6 +301,8 @@ impl Storage {
         obj.insert("_received_at".to_string(), Value::String(received_at));
 
         let replicated = self.journal_of(collection)?;
+        // Behind the shards and before the journal, to the end of the hook.
+        let _write = self.write_under_way();
         let mut batch = self.write_batch();
         let (bytes, journal) = match &replicated {
             Some(replicated) => {
@@ -353,6 +360,8 @@ impl Storage {
         let existing_doc = self.read_existing(&docs_partition, id)?;
 
         let replicated = self.journal_of(collection)?;
+        // Behind the shards and before the journal, to the end of the hook.
+        let _write = self.write_under_way();
         let mut batch = self.write_batch();
         let journal = match &replicated {
             Some(replicated) => {
@@ -475,6 +484,9 @@ impl Storage {
                     .filter(|(_, _, _, _, custom)| *custom)
                     .map(|(_, id, _, _, _)| id.as_str()),
             );
+            // Behind the shards and before the journal, to the end of the
+            // hooks.
+            let _write = self.write_under_way();
             // One multi-get for the custom ids: an id the collection holds
             // leaves the batch with its error, as does every custom id when
             // the read itself fails. The set keeps the retain linear — a
@@ -638,6 +650,7 @@ impl Storage {
         let mut deleted = 0u64;
         for chunk in ids.chunks(BULK_MUTATION_CHUNK) {
             let _shards = self.lock_documents(collection, chunk.iter().map(String::as_str));
+            let _write = self.write_under_way();
             let mut batch = self.write_batch();
             let mut journal = match &replicated {
                 Some(replicated) => Some(replicated.local_rewrite()?),
@@ -719,6 +732,7 @@ impl Storage {
         for chunk in ids.chunks(BULK_MUTATION_CHUNK) {
             self.check_can_add()?;
             let _shards = self.lock_documents(collection, chunk.iter().map(String::as_str));
+            let _write = self.write_under_way();
             let mut batch = self.write_batch();
             let mut journal = match &replicated {
                 Some(replicated) => Some(replicated.local_rewrite()?),
@@ -788,7 +802,14 @@ impl Storage {
         Ok(updated)
     }
 
-    /// Create a secondary index on one or more fields, backfilling existing documents.
+    /// Create a secondary index on one or more fields, filled from the
+    /// documents there are, while they are read and written as ever.
+    ///
+    /// The index is registered before it is filled: every write from then on
+    /// keeps it, and nothing is answered by it before it is whole. A document
+    /// that was written between a look at the documents and the registration
+    /// was in no index for good. Nothing of it is on record before it is
+    /// whole, so one whose making was cut short is one that was never made.
     pub fn create_index(
         &self,
         collection: &str,
@@ -796,6 +817,7 @@ impl Storage {
         fields: &[String],
     ) -> Result<crate::index::secondary::IndexDef, AppError> {
         self.check_not_poisoned()?;
+        let _alone = self.making_indexes.lock();
         self.ensure_collection_exists(collection)?;
 
         if fields.is_empty() {
@@ -831,55 +853,115 @@ impl Storage {
         );
 
         self.check_can_add()?;
-        // Create the index partition
         let partition_name = format!("{collection}#idx#{name}");
         let partition = self.create_partition(&partition_name)?;
-
-        // Backfill: stream all existing documents and stage their entries
-        // (a parse failure still fails the backfill).
-        let mut entries: Vec<Vec<u8>> = Vec::new();
-        let is_compound = fields.len() > 1;
-
-        self.for_each_document(collection, &mut |doc| {
-            if let Some(doc_id) = doc.get("_id").and_then(|v| v.as_str()) {
-                if is_compound {
-                    let values: Vec<&Value> = fields
-                        .iter()
-                        .filter_map(|f| crate::query::filter::resolve_json_path(&doc, f))
-                        .collect();
-                    if values.len() == fields.len() {
-                        let key = crate::index::secondary::make_compound_index_key(&values, doc_id);
-                        entries.push(key);
-                    }
-                } else if let Some(field_val) =
-                    crate::query::filter::resolve_json_path(&doc, &fields[0])
-                {
-                    let key = crate::index::secondary::make_index_key(field_val, doc_id);
-                    entries.push(key);
-                }
-            }
-            ControlFlow::Continue(())
-        })?;
-
-        let meta_bytes = serde_json::to_vec(&def)?;
-        let mut batch = self.write_batch();
-        for key in &entries {
-            batch.insert(&partition, key.as_slice(), b"")?;
+        // An earlier making of this name that was cut short left entries.
+        self.empty_partition(&partition)?;
+        {
+            // Between two writes: none is under way that knows the indexes as
+            // they were. One that was as an index of this name was dropped
+            // may have put its entry in, and one that ended after the look at
+            // the documents would be in no index.
+            let _between = self.between_writes();
+            self.empty_partition(&partition)?;
+            self.index_manager
+                .register_making(def.clone(), partition.clone());
         }
-        batch.insert(&self.meta, meta_key.as_bytes(), &meta_bytes)?;
-        self.commit_batch(batch)?;
 
-        // Register in cache
-        self.index_manager.register(def.clone(), partition);
+        let made = self.fill_index(collection, name).and_then(|()| {
+            let mut batch = self.write_batch();
+            let meta_bytes = serde_json::to_vec(&def)?;
+            batch.insert(&self.meta, meta_key.as_bytes(), &meta_bytes)?;
+            self.commit_batch(batch)
+        });
+        if let Err(e) = made {
+            self.index_manager.unregister(collection, name);
+            // Behind the writes that still keep it. What cannot be taken out
+            // goes with the next making of this name.
+            drop(self.between_writes());
+            let _ = self.empty_partition(&partition);
+            return Err(e);
+        }
+        self.index_manager.made(collection, name);
 
         self.persist()?;
 
         Ok(def)
     }
 
+    /// Put the entries of the documents there are into an index that is
+    /// being made, in batches that each ask for room. Every document is read
+    /// again under its shard: what is staged is the entry of the stored
+    /// revision, as the write that made it staged it too.
+    fn fill_index(&self, collection: &str, name: &str) -> Result<(), AppError> {
+        let docs_partition = self.get_docs_partition(collection)?;
+        let fill = |ids: &[String]| -> Result<(), AppError> {
+            self.check_can_add()?;
+            let _shards = self.lock_documents(collection, ids.iter().map(String::as_str));
+            let keys: Vec<&[u8]> = ids.iter().map(|id| id.as_bytes()).collect();
+            let mut batch = self.write_batch();
+            for (id, bytes) in ids
+                .iter()
+                .zip(self.engine.get_many(&docs_partition, &keys)?)
+            {
+                // That call says of one that did not read what it says of one
+                // that is gone: asked once more by itself.
+                let bytes = match bytes {
+                    Some(bytes) => Some(bytes),
+                    None => self.engine.get(&docs_partition, id.as_bytes())?,
+                };
+                let Some(bytes) = bytes else { continue }; // deleted since
+                let doc: Value = serde_json::from_slice(&bytes)?;
+                self.index_manager
+                    .add_entry_of_index_to_batch(&mut batch, collection, name, id, &doc)?;
+            }
+            self.commit_batch(batch)
+        };
+        // As far as the last document there is now: one behind it is written
+        // from here on, and its write keeps the index.
+        let Some(mut end) = self.engine.last_key(&docs_partition)? else {
+            return Ok(());
+        };
+        end.push(0);
+        let mut from = Vec::new();
+        loop {
+            let mut ids: Vec<String> = Vec::with_capacity(INDEX_CHUNK);
+            self.engine
+                .scan_range(&docs_partition, &from, &end, &mut |key, _| {
+                    ids.push(String::from_utf8_lossy(key).into_owned());
+                    match ids.len() < INDEX_CHUNK {
+                        true => ControlFlow::Continue(()),
+                        false => ControlFlow::Break(()),
+                    }
+                })?;
+            let Some(last) = ids.last() else {
+                return Ok(());
+            };
+            from = [last.as_bytes(), &[0]].concat();
+            fill(&ids)?;
+        }
+    }
+
+    /// Take every key out of a partition, in batches.
+    fn empty_partition(&self, partition: &PartitionId) -> Result<(), AppError> {
+        for keys in
+            crate::engine::backend::collect_keys(&self.engine, partition)?.chunks(INDEX_CHUNK)
+        {
+            let mut batch = self.write_batch();
+            for key in keys {
+                batch.remove(partition, key.as_slice())?;
+            }
+            self.commit_batch(batch)?;
+        }
+        Ok(())
+    }
+
     /// Drop a secondary index.
     pub fn drop_index(&self, collection: &str, name: &str) -> Result<(), AppError> {
         self.check_not_poisoned()?;
+        // One of this name that is made again meanwhile would be dropped with
+        // it.
+        let _alone = self.making_indexes.lock();
         self.ensure_collection_exists(collection)?;
 
         let meta_key = format!("index:{collection}:{name}");
@@ -892,16 +974,25 @@ impl Storage {
             .get_index_partition(collection, name)
             .ok_or_else(|| AppError::IndexNotFound(format!("{collection}/{name}")))?;
 
+        // No query goes by it from here on, and one that does already is
+        // asked again: it could find the index emptied.
+        self.index_manager.withdraw(collection, name);
         // Keys only, values never copied; a mid-scan engine error aborts the
         // drop instead of committing a truncated removal.
-        let keys = crate::engine::backend::collect_keys(&self.engine, &partition)?;
-
-        let mut batch = self.write_batch();
-        for key in &keys {
-            batch.remove(&partition, key.as_slice())?;
+        let dropped = crate::engine::backend::collect_keys(&self.engine, &partition)
+            .map_err(AppError::from)
+            .and_then(|keys| {
+                let mut batch = self.write_batch();
+                for key in &keys {
+                    batch.remove(&partition, key.as_slice())?;
+                }
+                batch.remove(&self.meta, meta_key.as_bytes())?;
+                self.commit_batch(batch)
+            });
+        if let Err(e) = dropped {
+            self.index_manager.made(collection, name);
+            return Err(e);
         }
-        batch.remove(&self.meta, meta_key.as_bytes())?;
-        self.commit_batch(batch)?;
 
         self.index_manager.unregister(collection, name);
         self.persist()?;

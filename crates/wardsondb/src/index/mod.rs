@@ -3,6 +3,7 @@ pub mod secondary;
 
 use std::collections::HashMap;
 use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::RwLock;
 
@@ -63,11 +64,24 @@ use self::secondary::{
 struct IndexEntry {
     def: IndexDef,
     partition: PartitionId,
+    /// It is being filled (`Storage::create_index`), or dropped: every write
+    /// keeps it, and nothing is answered by it.
+    making: bool,
 }
 
 pub struct IndexManager {
     /// (collection, index_name) → IndexEntry
     indexes: RwLock<HashMap<(String, String), IndexEntry>>,
+    /// Grows each time an index stops to answer. A query that finds another
+    /// number after its answer than before its plan can have gone by an index
+    /// that was emptied under it, and is asked again.
+    withdrawn: AtomicU64,
+    /// Behind the staging of a document's entries, and between a query's plan
+    /// and its scan, for a test.
+    #[cfg(test)]
+    pub(crate) entries_staged: crate::engine::stop::Stop,
+    #[cfg(test)]
+    pub(crate) query_planned: crate::engine::stop::Stop,
 }
 
 impl Default for IndexManager {
@@ -80,7 +94,27 @@ impl IndexManager {
     pub fn new() -> Self {
         IndexManager {
             indexes: RwLock::new(HashMap::new()),
+            withdrawn: AtomicU64::new(0),
+            #[cfg(test)]
+            entries_staged: Default::default(),
+            #[cfg(test)]
+            query_planned: Default::default(),
         }
+    }
+
+    pub fn withdrawals(&self) -> u64 {
+        self.withdrawn.load(Ordering::Acquire)
+    }
+
+    /// The index is about to be dropped: nothing is answered by it from here
+    /// on. The writes go on keeping it, so that it answers again where the
+    /// drop fails ([`Self::made`]).
+    pub fn withdraw(&self, collection: &str, name: &str) {
+        let mut indexes = self.indexes.write();
+        if let Some(entry) = indexes.get_mut(&(collection.to_string(), name.to_string())) {
+            entry.making = true;
+        }
+        self.withdrawn.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Load all index definitions from _meta on startup.
@@ -119,23 +153,41 @@ impl IndexManager {
             let partition = engine.create_or_open_partition(&partition_name)?;
             indexes.insert(
                 (def.collection.clone(), def.name.clone()),
-                IndexEntry { def, partition },
+                IndexEntry {
+                    def,
+                    partition,
+                    making: false,
+                },
             );
         }
 
         Ok(())
     }
 
-    /// Register an index (called after backfill + meta write).
-    pub fn register(&self, def: IndexDef, partition: PartitionId) {
+    /// Register an index that is about to be filled: the writes from here on
+    /// keep it, and no read uses it before [`Self::made`].
+    pub fn register_making(&self, def: IndexDef, partition: PartitionId) {
         let mut indexes = self.indexes.write();
         indexes.insert(
             (def.collection.clone(), def.name.clone()),
-            IndexEntry { def, partition },
+            IndexEntry {
+                def,
+                partition,
+                making: true,
+            },
         );
     }
 
-    /// Remove an index from the cache.
+    /// The index holds every document it is to hold (called after its
+    /// filling + meta write).
+    pub fn made(&self, collection: &str, name: &str) {
+        let mut indexes = self.indexes.write();
+        if let Some(entry) = indexes.get_mut(&(collection.to_string(), name.to_string())) {
+            entry.making = false;
+        }
+    }
+
+    /// Remove an index from the cache, once it answers nothing any more.
     pub fn unregister(&self, collection: &str, name: &str) {
         let mut indexes = self.indexes.write();
         indexes.remove(&(collection.to_string(), name.to_string()));
@@ -146,7 +198,7 @@ impl IndexManager {
         let indexes = self.indexes.read();
         indexes
             .iter()
-            .filter(|((col, _), _)| col == collection)
+            .filter(|((col, _), entry)| col == collection && !entry.making)
             .map(|(_, entry)| entry.def.clone())
             .collect()
     }
@@ -175,7 +227,10 @@ impl IndexManager {
         indexes
             .iter()
             .find(|((col, _), entry)| {
-                col == collection && entry.def.fields.len() == 1 && entry.def.fields[0] == field
+                col == collection
+                    && !entry.making
+                    && entry.def.fields.len() == 1
+                    && entry.def.fields[0] == field
             })
             .map(|(_, entry)| (entry.def.clone(), entry.partition.clone()))
     }
@@ -193,7 +248,7 @@ impl IndexManager {
         let mut best: Option<(IndexDef, PartitionId, usize)> = None;
 
         for ((col, _), entry) in indexes.iter() {
-            if col != collection || !entry.def.is_compound() {
+            if col != collection || entry.making || !entry.def.is_compound() {
                 continue;
             }
 
@@ -246,7 +301,7 @@ impl IndexManager {
         let mut best: Option<(IndexDef, PartitionId, usize)> = None;
 
         for ((col, _), entry) in indexes.iter() {
-            if col != collection || !entry.def.is_compound() {
+            if col != collection || entry.making || !entry.def.is_compound() {
                 continue;
             }
 
@@ -292,12 +347,39 @@ impl IndexManager {
         doc_id: &str,
         doc: &Value,
     ) -> Result<(), AppError> {
+        let staged = self.stage_entries(batch, collection, None, doc_id, doc);
+        #[cfg(test)]
+        self.entries_staged.here();
+        staged
+    }
+
+    /// Stage the document's entry in the one index `name`, which is being
+    /// filled.
+    pub fn add_entry_of_index_to_batch(
+        &self,
+        batch: &mut WriteBatchWrapper,
+        collection: &str,
+        name: &str,
+        doc_id: &str,
+        doc: &Value,
+    ) -> Result<(), AppError> {
+        self.stage_entries(batch, collection, Some(name), doc_id, doc)
+    }
+
+    fn stage_entries(
+        &self,
+        batch: &mut WriteBatchWrapper,
+        collection: &str,
+        only: Option<&str>,
+        doc_id: &str,
+        doc: &Value,
+    ) -> Result<(), AppError> {
         let indexes = self.indexes.read();
         // One scratch across every index of the doc (the batch copies what
         // it stages, so the buffer is free to be reused immediately).
         let mut key = Vec::new();
-        for ((col, _), entry) in indexes.iter() {
-            if col != collection {
+        for ((col, name), entry) in indexes.iter() {
+            if col != collection || only.is_some_and(|only| only != name) {
                 continue;
             }
             if entry.def.is_compound() {

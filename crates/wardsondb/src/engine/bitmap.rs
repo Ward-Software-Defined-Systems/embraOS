@@ -18,20 +18,22 @@ use crate::query::filter::{FilterNode, FilterOp, resolve_json_path};
 /// v3: per-collection membership bitmaps (F1 — collection-scoped answers).
 /// v4: one `snapshot.json` that says which write was the last it holds and
 /// what it was made under (the fields, the cap); a disabled column.
-const BITMAP_SNAPSHOT_FORMAT: u64 = 4;
+/// v5: a number without a fraction has an integer's key.
+const BITMAP_SNAPSHOT_FORMAT: u64 = 5;
 
 /// Collision-free, type-tagged string key for a value. One prefix byte
 /// keeps every JSON type in a disjoint key space — under the old untagged
 /// scheme the string "123" shared a key with the number 123 (bitmap eq
 /// scans cross-matched them) and "__null__" with null, and the aggregate
 /// path could only guess types back. `string_key_to_value` is the exact
-/// inverse.
+/// inverse, with numbers as `plain_number` has them: `3` and `3.0` are one
+/// value here as they are to a filter.
 pub fn value_to_string_key(value: &Value) -> String {
     match value {
         Value::Null => "z".to_string(),
         Value::Bool(true) => "t".to_string(),
         Value::Bool(false) => "f".to_string(),
-        Value::Number(n) => format!("n{n}"),
+        Value::Number(n) => format!("n{}", crate::index::secondary::plain_number(n)),
         Value::String(s) => format!("s{s}"),
         other => format!("j{}", serde_json::to_string(other).unwrap_or_default()),
     }
@@ -527,6 +529,9 @@ pub struct ScanAccelerator {
     /// The sequence of the snapshot on the disk (`persist_to_disk`), and
     /// `NO_SNAPSHOT` where there is none of this accelerator.
     snapshot_at: AtomicU64,
+    /// Between a commit and its hook, for a test.
+    #[cfg(test)]
+    pub(crate) before_a_hook: super::stop::Stop,
 }
 
 /// No sequence of an engine: it counts writes from 0.
@@ -558,6 +563,8 @@ impl ScanAccelerator {
             over_budget: AtomicBool::new(false),
             off: AtomicBool::new(false),
             snapshot_at: AtomicU64::new(NO_SNAPSHOT),
+            #[cfg(test)]
+            before_a_hook: Default::default(),
         }
     }
 
@@ -582,6 +589,8 @@ impl ScanAccelerator {
         loop {
             let live = self.hooks.read();
             if !self.rebuild_active.load(Ordering::Acquire) {
+                #[cfg(test)]
+                self.before_a_hook.here();
                 return Some(live);
             }
             drop(live); // before the queue's lock, which a drain holds

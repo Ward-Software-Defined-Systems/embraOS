@@ -271,12 +271,18 @@ impl StorageBackend for RocksDbBackend {
         iter.status().map_err(rocks_err)
     }
 
-    fn scan_full(&self, partition: &PartitionId, visit: &mut ScanVisitor<'_>) -> BackendResult<()> {
+    fn scan_full_from(
+        &self,
+        partition: &PartitionId,
+        made: &mut dyn FnMut(),
+        visit: &mut ScanVisitor<'_>,
+    ) -> BackendResult<()> {
         let (db, cf_name) = unwrap_rocks(partition)?;
         let cf = db
             .cf_handle(cf_name)
             .ok_or_else(|| BackendError::Internal(format!("CF not found: {cf_name}")))?;
         let mut iter = db.raw_iterator_cf(&cf);
+        made(); // the iterator is of the state it was made in
         iter.seek_to_first();
         while let Some(k) = iter.key() {
             let Some(v) = iter.value() else { break };

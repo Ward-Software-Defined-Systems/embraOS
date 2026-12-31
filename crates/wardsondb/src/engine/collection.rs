@@ -132,6 +132,8 @@ impl Storage {
 
     pub fn drop_collection(&self, name: &str) -> Result<(), AppError> {
         self.check_not_poisoned()?;
+        // An index that is being made of it is made to its end first.
+        let _alone = self.making_indexes.lock();
         let meta_key = format!("collection:{name}");
         if self.engine.get(&self.meta, meta_key.as_bytes())?.is_none() {
             return Err(AppError::CollectionNotFound(name.to_string()));
@@ -183,6 +185,7 @@ impl Storage {
         // cached PartitionId valid across drops; a re-created collection
         // reuses the same partition.
         self.collections.write().remove(name);
+        let _write = self.write_under_way();
         if let Err(e) = self.commit_batch(batch) {
             self.collections.write().insert(name.to_string());
             if let Some(replicated) = replicated {

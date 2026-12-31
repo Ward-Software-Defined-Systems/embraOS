@@ -37,8 +37,12 @@ Behavior changes an existing client could observe, most significant first.
 - **A `$group` counts the documents without its field, whoever answers.** They
   are the group `null` where the documents are read; an index
   (`index_only_aggregate`) and a bitmap column (`bitmap_aggregate`,
-  `bitmap_filtered_aggregate`) left them out. A column counts them now, and an
-  index answers alone only where every document has the field.
+  `bitmap_filtered_aggregate`) left them out. Both count them now.
+- **A number without a fraction is an integer in a `$group`'s `_id` and in a
+  `distinct`'s values, whoever answers.** An index answered `443.0` for `443`,
+  and the documents and a bitmap column took `3` and `3.0`, which are one
+  value to a filter, for two. Integers from 2^53 on, which an index does not
+  tell apart, are answered without one.
 - **The bitmap accelerator answers whole or not at all.** It left documents
   out of counts, groups and pages, and no answer said so: those inserted
   after its memory budget was reached, those with a value past
@@ -261,6 +265,19 @@ Behavior changes an existing client could observe, most significant first.
 
 ### Fixed
 
+- **An index that is made while its collection is written to holds every
+  document.** What was written between its look at the documents and its
+  registration was not in it, and every query by that index left the document
+  out until its next write. The index is kept by every write from its
+  beginning, answers once it is whole, and is filled in batches that each ask
+  for room. One that an earlier version made beside writes can lack documents
+  still: dropped and made again, it holds them all.
+- **A query under way while its index is dropped is planned again.** It found
+  the index emptied, and answered with nothing, or without its partition, and
+  was a `500`.
+- **An indexed value that is too long for the fjall engine is
+  `400 INVALID_DOCUMENT`.** The library panics on a key past 65,535 bytes: the
+  request was a `500`.
 - **A machine that stopped while a collection or an index was being made
   starts again (fjall).** The library writes a partition's `manifest` before
   its `levels`, and refused the whole data directory where the second was

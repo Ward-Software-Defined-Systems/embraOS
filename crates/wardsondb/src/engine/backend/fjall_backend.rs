@@ -222,9 +222,15 @@ impl StorageBackend for FjallBackend {
         Ok(())
     }
 
-    fn scan_full(&self, partition: &PartitionId, visit: &mut ScanVisitor<'_>) -> BackendResult<()> {
+    fn scan_full_from(
+        &self,
+        partition: &PartitionId,
+        made: &mut dyn FnMut(),
+        visit: &mut ScanVisitor<'_>,
+    ) -> BackendResult<()> {
         let handle = fjall_handle(partition)?;
         let rtx = self.db.read_tx();
+        made();
         for item in rtx.iter(handle) {
             let (k, v) = item.map_err(|e| BackendError::Internal(e.to_string()))?;
             if visit(&k, &v).is_break() {

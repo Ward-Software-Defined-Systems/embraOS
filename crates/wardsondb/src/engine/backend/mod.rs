@@ -42,6 +42,10 @@ pub enum BackendError {
     Internal(String),
     /// Engine has entered a fatal state — no more writes should be accepted.
     Poisoned(String),
+    /// A key of that many bytes, past what the engine takes: only an index's
+    /// is made of a client's value.
+    #[cfg(feature = "fjall")]
+    KeyTooLong(usize),
 }
 
 impl std::fmt::Display for BackendError {
@@ -49,6 +53,8 @@ impl std::fmt::Display for BackendError {
         match self {
             BackendError::Internal(m) => write!(f, "backend internal: {m}"),
             BackendError::Poisoned(m) => write!(f, "backend poisoned: {m}"),
+            #[cfg(feature = "fjall")]
+            BackendError::KeyTooLong(bytes) => write!(f, "a key of {bytes} bytes"),
         }
     }
 }
@@ -70,6 +76,11 @@ impl From<BackendError> for AppError {
                 tracing::error!(error = %msg, "Storage engine error");
                 AppError::Internal(format!("Storage error: {msg}"))
             }
+            #[cfg(feature = "fjall")]
+            BackendError::KeyTooLong(bytes) => AppError::InvalidDocument(format!(
+                "an indexed value is too long: its entry has {bytes} bytes, and the storage \
+                 engine takes 65535 at most"
+            )),
         }
     }
 }
@@ -118,6 +129,10 @@ pub enum WriteBatchWrapper {
     },
 }
 
+/// The longest key fjall takes.
+#[cfg(feature = "fjall")]
+const FJALL_KEY_MAX: usize = u16::MAX as usize;
+
 impl WriteBatchWrapper {
     // Both failure arms are unreachable today (nothing drops a CF, one engine
     // per process) — surfaced as BackendError rather than a mid-batch abort so
@@ -131,6 +146,10 @@ impl WriteBatchWrapper {
         match (self, partition) {
             #[cfg(feature = "fjall")]
             (WriteBatchWrapper::Fjall(batch), PartitionId::Fjall(handle)) => {
+                // The library asserts it, and the request would end in a panic.
+                if key.len() > FJALL_KEY_MAX {
+                    return Err(BackendError::KeyTooLong(key.len()));
+                }
                 batch.insert(handle.inner(), key, value);
                 Ok(())
             }
@@ -155,7 +174,10 @@ impl WriteBatchWrapper {
         match (self, partition) {
             #[cfg(feature = "fjall")]
             (WriteBatchWrapper::Fjall(batch), PartitionId::Fjall(handle)) => {
-                batch.remove(handle.inner(), key);
+                // One that is too long was never put in.
+                if key.len() <= FJALL_KEY_MAX {
+                    batch.remove(handle.inner(), key);
+                }
                 Ok(())
             }
             #[cfg(feature = "rocksdb")]
@@ -245,7 +267,17 @@ pub trait StorageBackend: Send + Sync {
         visit: &mut ScanVisitor<'_>,
     ) -> BackendResult<()>;
     /// Visit the whole partition in ascending key order.
-    fn scan_full(&self, partition: &PartitionId, visit: &mut ScanVisitor<'_>) -> BackendResult<()>;
+    fn scan_full(&self, partition: &PartitionId, visit: &mut ScanVisitor<'_>) -> BackendResult<()> {
+        self.scan_full_from(partition, &mut || (), visit)
+    }
+    /// `scan_full` over the partition as it stands when `made` is called:
+    /// what is committed after that call is not visited.
+    fn scan_full_from(
+        &self,
+        partition: &PartitionId,
+        made: &mut dyn FnMut(),
+        visit: &mut ScanVisitor<'_>,
+    ) -> BackendResult<()>;
     /// Count keys with the given prefix without materializing keys or
     /// values. Exact, under `scan_prefix`'s snapshot semantics; an empty
     /// prefix counts the whole partition. Iteration errors surface as `Err`.
@@ -377,12 +409,17 @@ impl StorageBackend for Engine {
             Engine::RocksDb(b) => b.scan_range_rev(partition, start, end, visit),
         }
     }
-    fn scan_full(&self, partition: &PartitionId, visit: &mut ScanVisitor<'_>) -> BackendResult<()> {
+    fn scan_full_from(
+        &self,
+        partition: &PartitionId,
+        made: &mut dyn FnMut(),
+        visit: &mut ScanVisitor<'_>,
+    ) -> BackendResult<()> {
         match self {
             #[cfg(feature = "fjall")]
-            Engine::Fjall(b) => b.scan_full(partition, visit),
+            Engine::Fjall(b) => b.scan_full_from(partition, made, visit),
             #[cfg(feature = "rocksdb")]
-            Engine::RocksDb(b) => b.scan_full(partition, visit),
+            Engine::RocksDb(b) => b.scan_full_from(partition, made, visit),
         }
     }
     fn count_prefix(&self, partition: &PartitionId, prefix: &[u8]) -> BackendResult<u64> {
@@ -561,6 +598,53 @@ mod tests {
         std::fs::write(of("scan_test").join("segments").join("0"), b"data").unwrap();
         assert!(open().is_err(), "a partition with data is not made anew");
         assert!(of("scan_test").join("manifest").exists());
+    }
+
+    /// A key past what fjall takes is an error to put, where the library
+    /// panics, and is nothing to remove.
+    #[cfg(feature = "fjall")]
+    #[test]
+    fn a_key_past_what_the_engine_takes_is_an_error() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = Engine::open("fjall", tmp.path(), &test_engine_config()).unwrap();
+        let p = seed(&engine);
+        let mut batch = engine.write_batch();
+        let put = batch.insert(&p, &vec![b'k'; FJALL_KEY_MAX + 1], b"");
+        assert!(matches!(put, Err(BackendError::KeyTooLong(_))), "{put:?}");
+        batch.remove(&p, &vec![b'k'; FJALL_KEY_MAX + 1]).unwrap();
+        batch.insert(&p, &vec![b'k'; FJALL_KEY_MAX], b"").unwrap();
+        engine.commit_batch(batch).unwrap();
+        assert_eq!(engine.count_prefix(&p, b"k").unwrap(), 1);
+    }
+
+    /// A scan from an instant visits what was committed by then, and nothing
+    /// that came after it.
+    #[test]
+    fn a_scan_from_an_instant_is_of_that_instant() {
+        for name in ["rocksdb", "fjall"] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let engine = Engine::open(name, tmp.path(), &test_engine_config()).unwrap();
+            let p = seed(&engine);
+            let mut found = 0;
+            engine
+                .scan_full_from(
+                    &p,
+                    &mut || {
+                        let mut batch = engine.write_batch();
+                        batch.insert(&p, b"a:000", b"later").unwrap();
+                        batch.remove(&p, b"b:09").unwrap();
+                        engine.commit_batch(batch).unwrap();
+                    },
+                    &mut |key, _| {
+                        assert_ne!(key, b"a:000", "{name}");
+                        found += 1;
+                        ControlFlow::Continue(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(found, 20, "{name}");
+            assert_eq!(engine.count_prefix(&p, b"").unwrap(), 20, "{name}");
+        }
     }
 
     /// 20 pairs: `a:00`..`a:09` -> `va0`..`va9`, `b:00`..`b:09` -> `vb0`..`vb9`.

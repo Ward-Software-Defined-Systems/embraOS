@@ -58,13 +58,23 @@ pub fn execute_query(
 
     loop {
         let generation = storage.scan_accelerator.generation();
+        let withdrawn = storage.index_manager.withdrawals();
         let plan = plan_query(
             query,
             &storage.index_manager,
             collection,
             &storage.scan_accelerator,
         );
-        let result = execute_plan(storage, collection, query, &plan)?;
+        #[cfg(test)]
+        storage.index_manager.query_planned.here();
+        let result = execute_plan(storage, collection, query, &plan);
+        // An index was dropped under this query, which may have gone by it
+        // and found it emptied, or gone.
+        let by_no_index = matches!(plan.scan, ScanPlan::FullScan | ScanPlan::BitmapScan { .. });
+        if !by_no_index && storage.index_manager.withdrawals() != withdrawn {
+            continue;
+        }
+        let result = result?;
         // The accelerator's positions were emptied under this query (a
         // rebuild, its budget): the bitmap named documents by numbers that
         // are gone. Planned again, by what there is now.

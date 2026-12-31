@@ -459,6 +459,7 @@ impl Storage {
             };
             let shards =
                 self.lock_documents(collection, past.iter().map(|one| one.change.id.as_str()));
+            let write = self.write_under_way();
             let mut writer = replicated.write();
             // An apply, or a thaw and a seal, may have come between the two
             // looks.
@@ -468,6 +469,7 @@ impl Storage {
                 && places(&self.past_the_heads(&replicated, &seal.heads)?) == places(&past);
             if !as_it_was {
                 drop(writer);
+                drop(write);
                 drop(shards);
                 continue;
             }
@@ -626,7 +628,6 @@ impl Storage {
             writer.state.sealed = Some(sealed);
             replicated.settle_all(&writer.state);
             drop(writer);
-            drop(shards);
 
             let mut delta = 0i64;
             for effect in &effects {
@@ -647,6 +648,8 @@ impl Storage {
             if delta != 0 {
                 self.doc_counts.increment(collection, delta);
             }
+            drop(write);
+            drop(shards);
             return Ok(Some(pieces));
         }
         Err(internal(
@@ -687,6 +690,7 @@ impl Storage {
 
             let ids = piece.iter().map(|one| one.change.id.as_str());
             let shards = self.lock_documents(collection, ids);
+            let write = self.write_under_way();
             let mut writer = replicated.write();
             // A thaw may have come between, or another seal: the next look
             // says what is to be done.
@@ -758,7 +762,6 @@ impl Storage {
             writer.state.discarded += piece.len() as u64;
             pieces += 1;
             drop(writer);
-            drop(shards);
 
             for (id, doc) in &gone {
                 self.scan_accelerator.on_delete(collection, id, doc);
@@ -766,6 +769,8 @@ impl Storage {
             if !gone.is_empty() {
                 self.doc_counts.increment(collection, -(gone.len() as i64));
             }
+            drop(write);
+            drop(shards);
         }
     }
 
