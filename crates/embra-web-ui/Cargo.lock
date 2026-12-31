@@ -311,7 +311,7 @@ dependencies = [
 
 [[package]]
 name = "embra-tools-core"
-version = "0.39.0-phase2"
+version = "0.40.0-phase2"
 dependencies = [
  "serde",
  "serde_json",
