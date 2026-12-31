@@ -160,14 +160,15 @@ pub enum Choice {
 /// The word that drops a restore that did not finish.
 const START: &str = "start";
 
-/// The choice at the restore prompt, made twice; `begun` names the backup
-/// whose restore did not finish, where there is one. The way to start the
-/// machine without a restore is offered then alone: a restore that can
-/// never finish would leave no other.
-pub fn choose(entries: &[Listed], begun: Option<&str>, op: &mut Operator) -> Choice {
+/// The choice at the restore prompt, made twice; `unfinished` is the line
+/// about a restore that did not finish, where there is one
+/// (`snapshot::unfinished_restore`). The way to start the machine without a
+/// restore is offered then alone: a restore that can never finish would
+/// leave no other.
+pub fn choose(entries: &[Listed], unfinished: Option<&str>, op: &mut Operator) -> Choice {
     op.line("embraOS — restore a backup");
-    if let Some(name) = begun {
-        op.line(&format!("  The restore of \"{name}\" did not finish: STATE and DATA are partly replaced. The next normal boot runs it again."));
+    if let Some(line) = unfinished {
+        op.line(&format!("  {line}"));
     }
     for (n, e) in entries.iter().enumerate() {
         let mark = if e.complete { "" } else { "   (incomplete — not restorable)" };
@@ -180,14 +181,14 @@ pub fn choose(entries: &[Listed], begun: Option<&str>, op: &mut Operator) -> Cho
         op.line("  no complete backup to restore");
     }
     let number = format!("1-{}, ", entries.len());
-    let question = match (restorable, begun.is_some()) {
+    let question = match (restorable, unfinished.is_some()) {
         (true, false) => format!("Restore which backup? [{number}q = reboot without restoring]: "),
         (true, true) => format!("Restore which backup? [{number}{START} = start the machine with what is there now, q = reboot]: "),
         (false, true) => format!("[{START} = start the machine with what is there now, q = reboot]: "),
         (false, false) => return Choice::Nothing,
     };
     let Some(first) = op.ask(&question) else { return Choice::Nothing };
-    if begun.is_some() && first.trim() == START {
+    if unfinished.is_some() && first.trim() == START {
         op.line("The restore is dropped. What it has not put back is missing: files of STATE (the identity's seal, the keys), of the database or of the workspace.");
         let second = op.ask(&format!("Type {START} again to confirm: "));
         return if second.as_deref().map(str::trim) == Some(START) { Choice::Start } else { Choice::Nothing };
@@ -244,11 +245,11 @@ mod tests {
     /// where no backup is left that can be restored.
     #[test]
     fn a_restore_that_did_not_finish_can_be_dropped_at_the_prompt() {
-        let begun = Some("2026-11-05_101200_pre-v0.24.0");
+        let begun = Some("The restore of \"2026-11-05_101200_pre-v0.24.0\" did not finish: STATE and DATA are partly replaced. The next normal boot runs it again.");
         let mut op = Operator::scripted(&["start", "start"]);
         assert_eq!(choose(&entries(), begun, &mut op), Choice::Start);
         let text = op.transcript();
-        assert!(text.contains("The restore of \"2026-11-05_101200_pre-v0.24.0\" did not finish"), "{text}");
+        assert!(text.contains("\n  The restore of \"2026-11-05_101200_pre-v0.24.0\" did not finish"), "{text}");
         assert!(text.contains("[1-3, start = start the machine with what is there now, q = reboot]: "), "{text}");
         assert_eq!(choose(&entries(), begun, &mut Operator::scripted(&["start", "yes"])), Choice::Nothing, "typed once");
         assert_eq!(choose(&entries(), begun, &mut Operator::scripted(&["start"])), Choice::Nothing);

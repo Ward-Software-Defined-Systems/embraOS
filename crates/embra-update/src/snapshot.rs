@@ -185,14 +185,19 @@ fn state_excluded(rel: &Path) -> bool {
     rel.components().count() == 1 && STATE_EXCLUDED.iter().any(|x| rel == Path::new(x))
 }
 
+/// What a snapshot of `root` holds. The room is asked for while the OS runs
+/// as well, whose database makes and removes files: one that went between the
+/// listing and the look at it is none.
 fn walk(root: &Path, archive_prefix: &Path, excluded: &dyn Fn(&Path) -> bool, plan: &mut Plan) -> Result<()> {
+    let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
     let mut stack = vec![PathBuf::new()];
     while let Some(rel) = stack.pop() {
         let dir = root.join(&rel);
-        let mut names: Vec<_> = fs::read_dir(&dir)
-            .with_context(|| format!("read {}", dir.display()))?
-            .filter_map(|e| e.ok().map(|e| e.file_name()))
-            .collect();
+        let listing = match fs::read_dir(&dir) {
+            Err(e) if gone(&e) && rel != Path::new("") => continue,
+            listing => listing.with_context(|| format!("read {}", dir.display()))?,
+        };
+        let mut names: Vec<_> = listing.filter_map(|e| e.ok().map(|e| e.file_name())).collect();
         names.sort();
         for name in names {
             let rel_child = rel.join(&name);
@@ -200,7 +205,10 @@ fn walk(root: &Path, archive_prefix: &Path, excluded: &dyn Fn(&Path) -> bool, pl
                 continue;
             }
             let source = root.join(&rel_child);
-            let meta = fs::symlink_metadata(&source).with_context(|| format!("stat {}", source.display()))?;
+            let meta = match fs::symlink_metadata(&source) {
+                Err(e) if gone(&e) => continue,
+                meta => meta.with_context(|| format!("stat {}", source.display()))?,
+            };
             let archive = archive_prefix.join(&rel_child);
             let ft = meta.file_type();
             if ft.is_symlink() {
@@ -411,14 +419,39 @@ pub fn room_for(roots: &Roots, needed: u64, free: u64) -> Room {
     if enough_space(free, needed, RESERVE_BYTES) {
         return Room::Fits { needed, free };
     }
+    Room::Short(format!("refused: {}", short_of_room(roots, needed, free)))
+}
+
+/// That DATA lacks the room, by how much, and what makes it.
+fn short_of_room(roots: &Roots, needed: u64, free: u64) -> String {
     const MB: u64 = 1024 * 1024;
-    Room::Short(format!(
-        "refused: DATA has {} MB free; the snapshot needs {} MB plus a reserve of {} MB. {}",
+    format!(
+        "DATA has {} MB free; the snapshot needs {} MB plus a reserve of {} MB. {}",
         free / MB,
         needed / MB,
         RESERVE_BYTES / MB,
         ways_to_room(!list(roots).is_empty(), holds_a_file(&crate::models::models_dir(roots)))
-    ))
+    )
+}
+
+/// Why a release that is staged on this machine now would not come up; none
+/// where it can. Its first boot takes a snapshot of STATE and DATA before any
+/// service starts, and halts where DATA has no room for it, at each of its
+/// tries, until GRUB starts the release before it again. `grows_by` is what
+/// DATA gains at that same boot, before the snapshot (`grow-data`).
+pub fn no_room_for_a_trial(roots: &Roots, grows_by: u64) -> Option<String> {
+    trial_lacks(roots, plan(roots).and_then(|plan| Ok((plan.bytes, free_bytes(&roots.data())?.saturating_add(grows_by)))))
+}
+
+/// [`no_room_for_a_trial`], with what the snapshot needs and what DATA will
+/// have free.
+fn trial_lacks(roots: &Roots, looked: Result<(u64, u64)>) -> Option<String> {
+    const FIRST: &str = "the first boot of a new release takes a snapshot of STATE and DATA before it starts anything";
+    match looked {
+        Ok((needed, free)) if enough_space(free, needed, RESERVE_BYTES) => None,
+        Ok((needed, free)) => Some(format!("{FIRST}, and it would stop at that: {}", short_of_room(roots, needed, free))),
+        Err(e) => Some(format!("{FIRST}, and whether DATA has the room for it could not be told: {e:#}")),
+    }
 }
 
 /// What makes room on DATA, of what this machine has: a way that is named
@@ -456,10 +489,14 @@ fn holds_a_file(dir: &Path) -> bool {
 /// the rename to its final name. A crash leaves a `.partial` that `list`
 /// reports and `delete` removes.
 pub fn create(roots: &Roots, label: &str, taken_by: &str, release: Option<&Release>, staging: Option<&str>, out: &mut impl Write) -> Result<CreateOutcome> {
-    if let Some(name) = begun_restore(roots) {
-        return Ok(CreateOutcome::Refused(format!(
-            "refused: the restore of \"{name}\" did not finish, so STATE and DATA are partly replaced; the next normal boot runs it again"
-        )));
+    match begun_restore(roots) {
+        Ok(None) => {}
+        Ok(Some(name)) => {
+            return Ok(CreateOutcome::Refused(format!(
+                "refused: the restore of \"{name}\" did not finish, so STATE and DATA are partly replaced; the next normal boot runs it again"
+            )));
+        }
+        Err(e) => return Ok(CreateOutcome::Refused(format!("refused: {}", unread_marker(roots, &e)))),
     }
     let plan = plan(roots)?;
     let free = free_bytes(&roots.data()).with_context(|| format!("free space of {}", roots.data().display()))?;
@@ -762,11 +799,30 @@ fn marker(roots: &Roots) -> PathBuf {
 }
 
 /// The backup whose restore began here and did not end: STATE and DATA are
-/// partly replaced.
-pub fn begun_restore(roots: &Roots) -> Option<String> {
-    match Scheduled::read_from(&marker(roots)) {
+/// partly replaced. A marker that is there and does not read is an error: it
+/// may be that restore's.
+pub fn begun_restore(roots: &Roots) -> io::Result<Option<String>> {
+    Ok(match Scheduled::read_from(&marker(roots))? {
         Some(Scheduled::BegunRestore { name }) => Some(name),
         _ => None,
+    })
+}
+
+/// What such a marker leaves open.
+fn unread_marker(roots: &Roots, e: &io::Error) -> String {
+    format!("the marker of the next boot ({}) could not be read ({e}): a restore may have begun on this machine and not finished, so STATE and DATA may be partly replaced", marker(roots).display())
+}
+
+/// The line about a restore that did not finish, for whoever is asked which
+/// backup to restore; none on a machine without one.
+pub fn unfinished_restore(roots: &Roots) -> Option<String> {
+    match begun_restore(roots) {
+        Ok(None) => None,
+        Ok(Some(name)) => Some(format!("The restore of \"{name}\" did not finish: STATE and DATA are partly replaced. The next normal boot runs it again.")),
+        Err(e) => {
+            let what = unread_marker(roots, &e);
+            Some(format!("{}{}. The next normal boot stops at it.", what[..1].to_uppercase(), &what[1..]))
+        }
     }
 }
 
@@ -1207,6 +1263,26 @@ mod tests {
         fs::remove_dir_all(&roots.parent).unwrap();
     }
 
+    /// A release is staged only where the snapshot of its first boot has the
+    /// room: the rule and the ways to room are the snapshot's own, what DATA
+    /// gains at that boot counts, and a STATE or a DATA that cannot be read
+    /// is no yes.
+    #[test]
+    fn a_release_is_staged_where_its_trials_snapshot_has_room() {
+        let roots = temp_roots("trial-room");
+        populate(&roots);
+        let needed = plan(&roots).unwrap().bytes;
+        assert_eq!(no_room_for_a_trial(&roots, 0), None, "this host's disk has room for a few bytes");
+        assert_eq!(trial_lacks(&roots, Ok((needed, needed + RESERVE_BYTES))), None);
+        let why = trial_lacks(&roots, Ok((needed, needed + RESERVE_BYTES - 1))).expect("one byte under the rule");
+        let Room::Short(refusal) = room_for(&roots, needed, needed + RESERVE_BYTES - 1) else { panic!("the snapshot's own rule") };
+        assert!(why.starts_with("the first boot of a new release takes a snapshot of STATE and DATA") && why.ends_with(refusal.strip_prefix("refused: ").unwrap()), "{why}");
+        assert_eq!(no_room_for_a_trial(&roots, u64::MAX), None, "what the disk gains is counted, and nothing overflows");
+        fs::remove_dir_all(roots.state()).unwrap();
+        assert!(no_room_for_a_trial(&roots, 0).is_some_and(|why| why.contains("could not be told")));
+        fs::remove_dir_all(&roots.parent).unwrap();
+    }
+
     /// What `list` prints: with names alone, the complete backups' names
     /// and no other line, on a machine with none nothing at all (the brain
     /// counts the lines); without, a line an entry, or the line that says
@@ -1310,6 +1386,30 @@ mod tests {
         }
     }
 
+    /// A marker that is there and does not read may be that of a restore
+    /// that has begun. No snapshot is taken of such a machine, the operator
+    /// at the menu is told, and a restore puts its own marker in the place of
+    /// the one that did not read and takes it away at its end.
+    #[test]
+    fn a_marker_that_does_not_read_is_not_taken_for_none() {
+        let roots = temp_roots("unread-marker");
+        populate(&roots);
+        assert_eq!(unfinished_restore(&roots), None);
+        // What stands there is no text: root reads it no better than another user.
+        fs::write(marker(&roots), b"mode=restore\nname=\xff\xfe\nbegun=1\n").unwrap();
+        assert!(begun_restore(&roots).is_err());
+        let line = unfinished_restore(&roots).expect("it is said");
+        assert!(line.starts_with("The marker of the next boot (") && line.contains("could not be read") && line.ends_with("may be partly replaced. The next normal boot stops at it."), "{line}");
+        let CreateOutcome::Refused(why) = create(&roots, "manual", "test", None, None, &mut Vec::new()).unwrap() else { panic!("a snapshot was taken") };
+        assert!(why.starts_with("refused: the marker of the next boot (") && why.contains("could not be read"), "{why}");
+        assert!(list(&roots).is_empty(), "nothing was written");
+        let name = "2026-11-05_101200_manual";
+        entry_with(&roots, name, with_trees(vec![M::File("state/soul.sha256", b"theirs")]));
+        assert_eq!(restored(&roots, name), Ok(()));
+        assert!(!marker(&roots).exists() && unfinished_restore(&roots).is_none());
+        fs::remove_dir_all(&roots.parent).unwrap();
+    }
+
     /// A restore that ends on the way, as a power cut ends one, leaves the
     /// marker that has the next boot run it again: STATE and DATA are partly
     /// replaced then, and nothing else says so.
@@ -1327,7 +1427,7 @@ mod tests {
         assert!(!files.contains_key("data/workspace/notes.txt"), "and DATA is emptied");
         assert_eq!(files.get("state/next-boot").map(String::as_str), Some("mode=restore\nname=2026-11-05_101200_manual\nbegun=1\n"));
         assert!(said.contains("did not finish") && said.contains("the next normal boot runs it again"), "{said}");
-        assert_eq!(begun_restore(&roots).as_deref(), Some(name));
+        assert_eq!(begun_restore(&roots).unwrap().as_deref(), Some(name));
 
         // No snapshot is taken of that, and the restore of a whole backup
         // ends it: the one it was, or another.
@@ -1341,7 +1441,7 @@ mod tests {
         assert_eq!(files.get("data/wardsondb/seg1").map(String::as_str), Some("THEIR SEG"));
         assert!(!files.contains_key("state/f"), "what the first run had put there is gone");
         assert!(!files.contains_key("state/next-boot"), "and so is the marker");
-        assert_eq!(begun_restore(&roots), None);
+        assert_eq!(begun_restore(&roots).unwrap(), None);
         assert!(end_restore(&roots).is_err(), "there is none to end");
         fs::remove_dir_all(&roots.parent).unwrap();
     }
@@ -1363,7 +1463,7 @@ mod tests {
                         self.line.push(c);
                     } else if let Some(said) = std::mem::take(&mut self.line).strip_prefix("restore: ") {
                         let first = said.split_whitespace().next().unwrap_or_default().to_string();
-                        self.seen.push((first, begun_restore(self.roots), self.roots.state().join("ours").exists()));
+                        self.seen.push((first, begun_restore(self.roots).unwrap(), self.roots.state().join("ours").exists()));
                     }
                 }
                 Ok(text.len())

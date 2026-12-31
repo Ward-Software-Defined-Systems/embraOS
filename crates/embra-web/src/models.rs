@@ -246,7 +246,10 @@ enum Received {
 async fn receive(updater: &Path, models: &Path, model: &'static NativeModel, part: Part, body: Body) -> Received {
     let mut child = match import_command(updater, model, part).spawn() {
         Ok(c) => c,
-        Err(e) => return Received::Failed(format!("{} could not be run: {e}", updater.display())),
+        Err(e) => {
+            crate::backups::drop_the_rest(body).await;
+            return Received::Failed(format!("{} could not be run: {e}", updater.display()));
+        }
     };
     let mut pipe = child.stdin.take();
     let mut frames = body.into_data_stream();
@@ -558,11 +561,13 @@ mod tests {
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert!(said["error"].as_str().unwrap().starts_with("the updater ended with code 1: writing /embra/data/models/"), "{said}");
 
-        // No updater on this machine.
+        // No updater on this machine: said once the client has sent all of it.
         let st = state(&root, Path::new("/nonexistent/embra-update"));
-        let (status, said) = answer(put_model(&st, FIRST, &sized(first().bytes), Body::from(vec![1u8; 10]), ROOMY()).await).await;
+        let (sent, seen) = crate::backups::tests::counted(64);
+        let (status, said) = answer(put_model(&st, FIRST, &sized(first().bytes), sent, ROOMY()).await).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert!(said["error"].as_str().unwrap().contains("could not be run"), "{said}");
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 64);
 
         // A refusal known beforehand: no updater is run for it.
         let (root, script) = scratch("known", TAKES_IT_IN);

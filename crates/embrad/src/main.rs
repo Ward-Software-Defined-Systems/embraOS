@@ -165,9 +165,15 @@ fn main() -> Result<()> {
     // Step 5: a menu entry's job, or what a session scheduled for this boot
     // (the marker, taken before it is acted on), before any service and
     // before the runtime: stdio is still the console here.
-    let scheduled = if mode == BootMode::Normal { modes::take_marker() } else { None };
+    let scheduled = if mode == BootMode::Normal { modes::take_marker() } else { Ok(None) };
     match modes::resolve(mode, scheduled) {
         modes::Decision::Services => {}
+        modes::Decision::Unread { why } => {
+            if pid == 1 {
+                halt_system(&modes::unread_marker_reason(&why));
+            }
+            return Ok(());
+        }
         modes::Decision::SnapshotThenServices { label } => modes::run_scheduled_snapshot(&label),
         modes::Decision::RestoreThenReboot { name } => {
             if modes::run_scheduled_restore(&name) {

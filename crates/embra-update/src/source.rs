@@ -33,9 +33,13 @@ pub fn allowed_url(url: &reqwest::Url) -> Result<(), String> {
 pub fn resolve(flag: Option<&str>, tag: Option<&str>, state_file: &Path) -> Result<Source, String> {
     let mut base = match flag {
         Some(f) => f.trim().to_string(),
+        // The default is for a machine without a source of its own. One that is there and does not read is the
+        // operator's: who set a mirror did not mean GitHub to be asked in its place.
         None => match std::fs::read_to_string(state_file) {
             Ok(t) if !t.trim().is_empty() => t.trim().to_string(),
-            _ => DEFAULT_SOURCE.to_string(),
+            Ok(_) => DEFAULT_SOURCE.to_string(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => DEFAULT_SOURCE.to_string(),
+            Err(e) => return Err(format!("the operator's update source ({}) could not be read ({e}), and nothing else is asked in its place", state_file.display())),
         },
     };
     while base.ends_with('/') {
@@ -96,7 +100,15 @@ mod tests {
         assert_eq!(s.base, "https://gitlab.ops.example/api/v4/projects/2/packages/generic/embraos/latest", "a tag rewrites GitHub's base only");
         assert_eq!(resolve(Some("https://mirror.example/x/"), None, &file).unwrap().base, "https://mirror.example/x");
         assert!(resolve(None, Some("../x"), none).is_err());
+        // The operator's file is there and does not read (a directory in its place: root reads none either): GitHub is not asked in its place.
+        std::fs::write(&file, " \n").unwrap();
+        assert_eq!(resolve(None, None, &file).unwrap().base, DEFAULT_SOURCE, "an empty one is none");
         std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let why = resolve(None, None, &file).unwrap_err();
+        assert!(why.contains("could not be read") && why.contains(file.to_str().unwrap()), "{why}");
+        assert_eq!(resolve(Some("https://mirror.example/x/"), None, &file).unwrap().base, "https://mirror.example/x", "one that is named on the line is asked");
+        std::fs::remove_dir(&file).unwrap();
     }
 
     #[test]

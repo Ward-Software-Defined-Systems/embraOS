@@ -155,8 +155,8 @@ fn run(cmd: Command, op: &mut console::Operator) -> anyhow::Result<Outcome> {
             let name = match name {
                 Some(n) => n,
                 None if console => {
-                    let begun = snapshot::begun_restore(&roots);
-                    match console::choose(&entries, begun.as_deref(), op) {
+                    let unfinished = snapshot::unfinished_restore(&roots);
+                    match console::choose(&entries, unfinished.as_deref(), op) {
                         console::Choice::Restore(i) => entries[i].name.clone(),
                         console::Choice::Start => {
                             snapshot::end_restore(&roots)?;
@@ -200,7 +200,7 @@ fn run(cmd: Command, op: &mut console::Operator) -> anyhow::Result<Outcome> {
         },
         Command::Check { source, tag, json } => Ok(update::check_command(source.as_deref(), tag.as_deref(), json, op)),
         Command::Apply { source, tag, yes, console, allow_downgrade } => {
-            Ok(update::apply_command(source.as_deref(), tag.as_deref(), yes, console, allow_downgrade, op))
+            Ok(update::apply_command(&roots, source.as_deref(), tag.as_deref(), yes, console, allow_downgrade, op))
         }
         Command::Status => Ok(update::status_command(op)),
         Command::Rollback => Ok(update::rollback_command(op)),

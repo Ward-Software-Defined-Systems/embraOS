@@ -368,32 +368,40 @@ fn fresh(now: Instant, attempted: Option<(Instant, bool)>) -> bool {
 }
 
 fn automatic_in(file: &Path) -> bool {
-    !matches!(std::fs::read_to_string(file), Ok(text) if text.trim() == "off")
+    match std::fs::read_to_string(file) {
+        Ok(text) => text.trim() != "off",
+        // The file is there to say off, so one that does not read is not taken for on.
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// Whether the automatic check is on: off only while the operator's file
-/// says so.
+/// is there.
 pub(crate) fn automatic() -> bool {
     automatic_in(Path::new(AUTO_FILE))
 }
 
 /// Turn the automatic check on (the file removed) or off (the file written
-/// whole: a temporary file beside it, then a rename).
+/// whole). Either is on the disk when this answers: a power cut brings back
+/// no check that the operator switched off.
 pub(crate) async fn set_automatic(on: bool) -> Result<(), String> {
     set_automatic_in(Path::new(AUTO_FILE), on).await
 }
 
 async fn set_automatic_in(file: &Path, on: bool) -> Result<(), String> {
-    if on {
-        return match tokio::fs::remove_file(file).await {
+    let file = file.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        if !on {
+            return embra_boot::whole::write_through(&file, b"off\n").map_err(|e| format!("{} could not be written: {e}", file.display()));
+        }
+        match std::fs::remove_file(&file).and_then(|()| embra_boot::whole::sync_name(&file)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(format!("{} could not be removed: {e}", file.display())),
-        };
-    }
-    let tmp = file.with_extension("tmp");
-    tokio::fs::write(&tmp, "off\n").await.map_err(|e| format!("{} could not be written: {e}", tmp.display()))?;
-    tokio::fs::rename(&tmp, file).await.map_err(|e| format!("{} could not be placed: {e}", file.display()))
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 static STATE: RwLock<State> = RwLock::new(State { answer: None, failure: None, sighting: None, attempted: None });
@@ -782,13 +790,17 @@ mod tests {
         set_automatic_in(&file, false).await.unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "off\n");
         assert!(!automatic_in(&file));
-        assert!(!dir.join("update-auto-check.tmp").exists(), "the temporary file is gone");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing is left beside it");
         set_automatic_in(&file, true).await.unwrap();
         assert!(!file.exists() && automatic_in(&file));
         set_automatic_in(&file, true).await.unwrap(); // on twice is on
         // Any other content is not the switch.
         std::fs::write(&file, "maybe\n").unwrap();
         assert!(automatic_in(&file));
+        // One that is there and does not read says off: it is there for nothing else.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(!automatic_in(&file));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -633,21 +633,27 @@ mod tests {
     fn machine(tag: &str, radio: bool) -> (PathBuf, NetEnv) {
         let root = std::env::temp_dir().join(format!("embra-brain-wifi-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let mut env = NetEnv::in_force();
-        env.sys = root.join("sys");
-        env.net_dir = root.join("net");
-        env.wifi = root.join("state").join("network").join("wifi");
-        env.wifi_ctrl = root.join("net").join("wpa");
-        env.wifi_logs = root.join("net").join("wpa-log");
-        // The stand-in machine's own kernel line (none until a test writes
-        // one), name, resolvers and settings, never the test host's.
-        env.cmdline = root.join("cmdline");
-        env.hostname = root.join("hostname");
-        env.resolv = root.join("resolv.conf");
-        env.settings = root.join("state").join("network").join("settings");
-        env.clock = root.join("clock-status");
-        env.pki = root.join("state").join("pki");
-        env.scan_wait = Duration::from_millis(20);
+        // The stand-in machine whole, field by field: one that is made from
+        // the real one reads the test host's own file for a field that comes
+        // later. It has no kernel line until a test writes one, and no address.
+        let env = NetEnv {
+            sys: root.join("sys"),
+            net_dir: root.join("net"),
+            settings: root.join("state").join("network").join("settings"),
+            resolv: root.join("resolv.conf"),
+            hostname: root.join("hostname"),
+            clock: root.join("clock-status"),
+            cmdline: root.join("cmdline"),
+            pki: root.join("state").join("pki"),
+            mdns_status: root.join("mdns-status"),
+            wifi: root.join("state").join("network").join("wifi"),
+            wifi_ctrl: root.join("net").join("wpa"),
+            wifi_logs: root.join("net").join("wpa-log"),
+            scan_wait: Duration::from_millis(20),
+            answer_wait: Duration::from_secs(3),
+            status_wait: STATUS_WAIT,
+            addresses: |_| Vec::new(),
+        };
         std::fs::create_dir_all(&env.wifi_ctrl).unwrap();
         std::fs::create_dir_all(&env.wifi_logs).unwrap();
         std::fs::create_dir_all(&env.sys).unwrap();
