@@ -148,14 +148,21 @@ fn addressed(view: &crate::swarm::view::View, kind: &str, to: Option<&str>, re: 
             Some(member) => Ok((vec![member], view.name_of(member))),
             None => Err(format!("refused: no member of the epoch is called \"{}\". Its members are {}.", texts::shown(name, 64), view.names().join(", "))),
         },
+        // Work names the member it is for, whatever message it came from.
+        None if kind == rules::TASK || kind == rules::ASK => Err(format!("refused: a {kind} names the member it is for in `to` (a member's name, or all). The members are {}.", view.names().join(", "))),
         None => match re {
-            // An answer goes to whoever sent what it answers.
-            Some(re) if re.author != me && view.members.iter().any(|row| row.member == re.author && row.link() != wire::MemberLink::Out) => Ok((vec![re.author], view.name_of(re.author))),
-            Some(_) => Ok((Vec::new(), "all".to_string())),
-            None if kind == rules::TASK || kind == rules::ASK => Err(format!("refused: a {kind} names the member it is for in `to` (a member's name, or all). The members are {}.", view.names().join(", "))),
-            None => Ok((Vec::new(), "all".to_string())),
+            // What replies goes to whoever sent what it replies to, a kind of
+            // the frame's own among them. What is everybody's goes to all,
+            // also where it names the message it came from.
+            Some(re) if !is_everybodys(kind) && re.author != me && view.members.iter().any(|row| row.member == re.author && row.link() != wire::MemberLink::Out) => Ok((vec![re.author], view.name_of(re.author))),
+            _ => Ok((Vec::new(), "all".to_string())),
         },
     }
+}
+
+/// The kinds that are every member's to read.
+fn is_everybodys(kind: &str) -> bool {
+    [rules::FINDING, rules::POLL, rules::PROPOSE].contains(&kind)
 }
 
 /// How a `declare`'s body ends the epoch, and why.
@@ -675,6 +682,20 @@ mod tests {
         let noted: Vec<(String, Option<String>, String)> = hub.sent_in_turn().into_iter().map(|sent| (sent.id.to_string(), sent.re.map(|re| re.to_string()), sent.kind)).collect();
         let noted: Vec<(&str, Option<&str>, &str)> = noted.iter().map(|(id, re, kind)| (id.as_str(), re.as_deref(), kind.as_str())).collect();
         assert_eq!(noted, [("0.101", None, "task"), ("0.102", None, "task"), ("0.103", Some("2.4"), "answer"), ("0.104", None, "finding"), ("0.105", None, "poll")]);
+
+        // What is every member's goes to every member also where it names the
+        // message it came from, which the service is told; and work that
+        // comes from a message names the member it is for all the same.
+        for kind in ["finding", "poll", "propose"] {
+            let answer = said(send(Some(&hub), false, message(kind, None, Some("2.4"), "It came of this.")).await);
+            assert!(answer.starts_with(&format!("sent: {kind} ")) && answer.ends_with(" to all"), "{answer}");
+            let sent = link.sent.lock().unwrap().last().cloned().unwrap();
+            assert_eq!((sent.to.len(), sent.re), (0, Some(wire::EntryRef { author: 2, seq: 4 })));
+        }
+        for kind in ["task", "ask"] {
+            let refused = said(send(Some(&hub), false, message(kind, None, Some("2.4"), "Look again.")).await);
+            assert!(refused.starts_with(&format!("ERR refused: a {kind} names the member it is for in `to`")), "{refused}");
+        }
     }
 
     /// The service can go away in the middle of a call. A tool then says
