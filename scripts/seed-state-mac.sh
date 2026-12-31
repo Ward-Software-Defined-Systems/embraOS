@@ -69,12 +69,16 @@ Options:
   ./scripts/seed-state-mac.sh --wipe state,data                # back to Config Wizard
   ./scripts/seed-state-mac.sh --wipe state,data --ca-dir <dir> # reset, then seed
 
-Wiping STATE destroys the soul hash, PKI and API keys; wiping DATA destroys
-WardSONDB (all memory and sessions) and the workspace, with the in-OS backups,
-the files of the native models (experimental; a model is installed again),
-the epoch the machine is in and the ledger's database (experimental). Both
-are irreversible. Wiping DATA alone also removes STATE/soul.sha256: a sealed
-hash with no soul document halts the next boot.
+Wiping STATE destroys the soul hash, PKI, API keys and tokens, the console
+passphrase and the network's settings; wiping DATA destroys the configuration
+with the keys and tokens stored in it, WardSONDB (all memory and sessions) and
+the workspace, with the in-OS backups, the files of the native models
+(experimental; a model is installed again), the epoch the machine is in and
+the ledger's database (experimental). Both are irreversible.
+Wiping DATA alone also removes STATE/soul.sha256: a sealed hash with no soul
+document halts the next boot. A soul without its hash does as well: wiping
+STATE alone on an image whose soul is sealed is refused unless --soul-hash
+gives the hash again.
 
 Environment:
   EMBRAOS_IMAGE   Disk image path (overridden by the argument/--image)

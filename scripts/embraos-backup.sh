@@ -11,6 +11,8 @@
 #   ./embraos-backup.sh --image /path/embraos.img verify   # Target a specific image
 #   ./embraos-backup.sh self-test                 # Check the STATE and DATA rules below on scratch directories (no root, no image)
 #
+# A label becomes part of the backup's directory: letters, digits, blanks, `_`, `.` and `-`.
+#
 # Image resolution: --image <path> → $EMBRAOS_IMAGE → <root>/buildroot-src/output/images/
 # embraos.img → <root>/output/images/embraos.img (same precedence as run-qemu.sh and
 # seed-state.sh). The flag exists beside the variable because the documented
@@ -108,7 +110,7 @@ BACKUP_DIR="${EMBRAOS_BACKUP_DIR:-${REAL_HOME}/embraOS_BACKUPS}"
 mkdir -p "$BACKUP_DIR"
 # Ensure the backup dir is owned by the real user, not root
 if [ -n "${SUDO_USER:-}" ]; then
-    chown "${SUDO_USER}:${SUDO_USER}" "$BACKUP_DIR"
+    chown "${SUDO_USER}:" "$BACKUP_DIR"
 fi
 
 # Partitions are found by their GPT names (buildroot/board/embraos/layout.sh;
@@ -120,6 +122,9 @@ source "$SCRIPT_DIR/lib/disk-layout.sh"
 STATE_PART=state
 DATA_PART=data
 SECTOR_SIZE=512
+# Whether a VM of this host has the image open (check_no_vm_using_image).
+# shellcheck source=lib/vm-guard.sh
+source "$SCRIPT_DIR/lib/vm-guard.sh"
 
 # Colors
 RED='\033[0;31m'
@@ -133,6 +138,7 @@ NC='\033[0m'
 log_info()  { echo -e "${GREEN}[INFO]${NC}  $*"; }
 log_warn()  { echo -e "${YELLOW}[WARN]${NC}  $*"; }
 log_error() { echo -e "${RED}[ERROR]${NC} $*"; }
+die()       { log_error "$*"; exit 1; }
 
 # --- WardSONDB by engine ----------------------------------------------------
 # The database directory carries a `.engine` marker naming the engine that
@@ -228,11 +234,12 @@ copy_state_out() {
 }
 
 # <mounted STATE>: everything on it goes but what is the machine's own, a job
-# for the next boot with it.
+# for the next boot with it. Fails where something stays: what is copied then
+# would stand among another instance's files.
 clear_state() {
     local name keep=()
     for name in "${STATE_MACHINE_OWN[@]}"; do keep+=( ! -name "$name" ); done
-    find "$1" -mindepth 1 -maxdepth 1 "${keep[@]}" -exec rm -rf -- {} + 2>/dev/null || true
+    find "$1" -mindepth 1 -maxdepth 1 "${keep[@]}" -exec rm -rf -- {} +
 }
 
 # Whose a restored file is: root's, as every file of the two is on a machine
@@ -300,7 +307,7 @@ copy_data_out() {
 clear_data() {
     local name keep=()
     for name in "${DATA_MACHINE_OWN[@]}"; do keep+=( ! -name "$name" ); done
-    find "$1" -mindepth 1 -maxdepth 1 "${keep[@]}" -exec rm -rf -- {} + 2>/dev/null || true
+    find "$1" -mindepth 1 -maxdepth 1 "${keep[@]}" -exec rm -rf -- {} +
 }
 
 # <a backup's data directory> <mounted DATA> [rsync option]
@@ -334,15 +341,55 @@ check_image() {
     log_info "Using image: $IMAGE  (from ${IMAGE_SOURCE})"
 }
 
-check_vm_stopped() {
-    # The pattern matches ANY command line that holds both words, a shell
-    # that runs a script mentioning them included. A test of this check that names
-    # both words goes into a file, not onto a command line.
-    if pgrep -f "qemu.*embraos" > /dev/null 2>&1; then
-        log_error "QEMU appears to be running with this image"
-        echo "  Stop the VM first: a backup, a restore and a look at an image it has open would damage it or read half of it"
-        echo "  Run: Ctrl-A X in the QEMU console, or kill the QEMU process"
-        exit 1
+# --- Whether a backup fits -----------------------------------------------
+# A restore empties both partitions before it copies: one that does not fit
+# would leave an image with part of an instance.
+
+# <directory> <name>...: how many KiB its files take, without the entries of
+# those names at its root. The larger of what they hold and what they take
+# here: this host's filesystem may compress them, and DATA does not.
+kib_without() {
+    local dir="$1" name most=0 kib part how; shift
+    for how in -sk "-sk --apparent-size"; do
+        # shellcheck disable=SC2086
+        kib=$(du $how -- "$dir" | cut -f1)
+        for name in "$@"; do
+            if [ -e "$dir/$name" ]; then
+                # shellcheck disable=SC2086
+                part=$(du $how -- "$dir/$name" | cut -f1)
+                kib=$((kib - part))
+            fi
+        done
+        if [ "$kib" -gt "$most" ]; then most=$kib; fi
+    done
+    echo "$most"
+}
+
+# <mounted partition> <name>...: how many KiB it has for a restore, which
+# removes everything on it but the entries of those names. The whole of the
+# filesystem: what ext4 keeps for root is root's to write here.
+kib_after_clearing() {
+    local mounted="$1" name blocks kept=0 part; shift
+    # -P: one line that is not wrapped: filesystem, blocks, used, available.
+    read -r _ blocks _ <<< "$(df -Pk -- "$mounted" | tail -1)"
+    for name in "$@"; do
+        if [ -e "$mounted/$name" ]; then
+            part=$(du -sk -- "$mounted/$name" | cut -f1)
+            kept=$((kept + part))
+        fi
+    done
+    echo $((blocks - kept))
+}
+
+# <STATE or DATA> <a backup's directory of it> <mounted partition> <name>...:
+# refuses a backup that is larger than what the partition has for it.
+refuse_what_does_not_fit() {
+    local label="$1" from="$2" mounted="$3" need room; shift 3
+    if [ ! -d "$from" ]; then return 0; fi
+    need=$(kib_without "$from" "$@")
+    room=$(kib_after_clearing "$mounted" "$@")
+    if [ "$need" -gt "$room" ]; then
+        die "The backup's ${label} does not fit: it takes $(((need + 1023) / 1024)) MiB, and the image's ${label} has $((room / 1024)) MiB for it (its size is set in buildroot/board/embraos/layout.sh). Nothing was changed."
     fi
 }
 
@@ -462,8 +509,22 @@ newest_complete_backup() {
     [ -n "$newest" ] && basename "$newest"
 }
 
+# <text>: as the inside of a JSON string.
+json_text() {
+    printf '%s' "$1" | LC_ALL=C tr -d '\000-\037' | sed 's/[\\"]/\\&/g'
+}
+
+# <label>: a label is part of a directory's name and of the backup's record.
+# With a slash in it the backup would stand in a directory of another one,
+# where no restore finds it.
+label_is_a_name() {
+    local LC_ALL=C
+    [[ "$1" =~ ^[A-Za-z0-9\ _.-]*$ ]]
+}
+
 do_backup() {
     local label="${1:-}"
+    label_is_a_name "$label" || die "A label is letters, digits, blanks, '_', '.' and '-': '${label}' is not one. Nothing was backed up."
     local timestamp=$(date +%Y-%m-%d_%H%M%S)
     local backup_name="${timestamp}"
     if [ -n "$label" ]; then
@@ -473,7 +534,7 @@ do_backup() {
 
     check_root
     check_image
-    check_vm_stopped
+    check_no_vm_using_image
 
     log_step "Creating backup: ${backup_name}"
 
@@ -535,30 +596,38 @@ do_backup() {
         log_warn "No WardSONDB data directory found"
     fi
 
+    # Unmount
+    cleanup_mounts
+
     # --- Metadata ---
-    cat > "${backup_path}/backup.json" << EOF
+    # The record says that the backup is whole, so it comes last: behind the
+    # image's sum, which takes its time, and behind the files, which are on
+    # the disk before it has its name.
+    log_step "Reading the image's SHA-256..."
+    local image_sha256; image_sha256=$(sha256sum -- "$IMAGE" | cut -d' ' -f1)
+    cat > "${backup_path}/backup.json.part" << EOF
 {
     "timestamp": "${timestamp}",
-    "label": "${label}",
-    "image": "$(basename "$IMAGE")",
-    "image_path": "${IMAGE}",
-    "image_sha256": "$(sha256sum "$IMAGE" | cut -d' ' -f1)",
+    "label": "$(json_text "$label")",
+    "image": "$(json_text "$(basename "$IMAGE")")",
+    "image_path": "$(json_text "$IMAGE")",
+    "image_sha256": "${image_sha256}",
     "state_files": ${state_files},
     "state_size": "${state_size}",
     "data_files": ${data_files},
     "data_size": "${data_size}",
-    "data_engine": "${data_engine}",
-    "hostname": "$(hostname)",
+    "data_engine": "$(json_text "$data_engine")",
+    "hostname": "$(json_text "$(hostname)")",
     "created_by": "embraos-backup.sh"
 }
 EOF
-
-    # Unmount
-    cleanup_mounts
+    sync
+    mv -- "${backup_path}/backup.json.part" "${backup_path}/backup.json"
+    sync
 
     # Fix ownership so the real user can access backups without sudo
     if [ -n "${SUDO_USER:-}" ]; then
-        chown -R "${SUDO_USER}:${SUDO_USER}" "${backup_path}"
+        chown -R "${SUDO_USER}:" "${backup_path}"
     fi
 
     log_info ""
@@ -572,12 +641,17 @@ EOF
 
 # --- Restore ---
 
+# A restore that ends between the first file it removes and the last it copies.
+restore_was_cut() {
+    die "The restore did not finish (the line above): the image's STATE and DATA hold part of the backup, and no machine starts from them as it was. Run the restore again; the backup itself is as it was."
+}
+
 do_restore() {
     local target="${1:-}"
 
     check_root
     check_image
-    check_vm_stopped
+    check_no_vm_using_image
 
     # Find backup to restore
     if [ -z "$target" ]; then
@@ -638,15 +712,19 @@ do_restore() {
     mount_partition "$STATE_PART" "$MOUNT_STATE"
     mount_partition "$DATA_PART" "$MOUNT_DATA"
 
+    # Both are held against their partition before either is touched.
+    refuse_what_does_not_fit STATE "${backup_path}/state" "$MOUNT_STATE" "${STATE_MACHINE_OWN[@]}"
+    refuse_what_does_not_fit DATA "${backup_path}/data" "$MOUNT_DATA" "${DATA_MACHINE_OWN[@]}"
+
     # --- Restore STATE ---
     if [ -d "${backup_path}/state" ]; then
         log_step "Restoring STATE partition..."
 
         # Clear existing state, but what is the machine's own: that stays
         # as the image has it, and none of it is copied from the backup.
-        clear_state "$MOUNT_STATE"
+        clear_state "$MOUNT_STATE" || restore_was_cut
 
-        copy_state_in "${backup_path}/state" "$MOUNT_STATE" --info=progress2
+        copy_state_in "${backup_path}/state" "$MOUNT_STATE" --info=progress2 || restore_was_cut
         log_info "Kept as the image has them: ${STATE_MACHINE_OWN[*]}"
 
         local state_files=$(find "$MOUNT_STATE" -type f | wc -l)
@@ -668,9 +746,9 @@ do_restore() {
         # The OS's own snapshots, the native models and what the model
         # server compiled for the GPU stay: they are the machine's, and no
         # backup's.
-        clear_data "$MOUNT_DATA"
+        clear_data "$MOUNT_DATA" || restore_was_cut
 
-        copy_data_in "${backup_path}/data" "$MOUNT_DATA" --info=progress2
+        copy_data_in "${backup_path}/data" "$MOUNT_DATA" --info=progress2 || restore_was_cut
         log_info "Kept as the image has them: ${DATA_MACHINE_OWN[*]}"
 
         local data_files=$(find "$MOUNT_DATA" -type f | wc -l)
@@ -728,7 +806,7 @@ do_list() {
             data_size=$(du -sh "${dir}/data" 2>/dev/null | cut -f1)
         fi
         if [ -f "${dir}/backup.json" ]; then
-            label=$(python3 -c "import json; print(json.load(open('${dir}/backup.json')).get('label',''))" 2>/dev/null || echo "")
+            label=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1])).get("label", ""))' "${dir}/backup.json" 2>/dev/null || echo "")
         else
             label="(not complete: no restore takes it)"
         fi
@@ -743,7 +821,7 @@ do_list() {
 do_verify() {
     check_root
     check_image
-    check_vm_stopped
+    check_no_vm_using_image
 
     log_step "Verifying disk image: $(basename "$IMAGE")"
 
@@ -981,7 +1059,7 @@ case "$COMMAND" in
         LABEL=""
         while [ $# -gt 0 ]; do
             case "$1" in
-                --label) LABEL="$2"; shift 2 ;;
+                --label) [ $# -ge 2 ] || die "--label requires a value"; LABEL="$2"; shift 2 ;;
                 *) LABEL="$1"; shift ;;
             esac
         done
@@ -1003,7 +1081,7 @@ case "$COMMAND" in
         echo "embraos-backup.sh — Backup and restore embraOS STATE and DATA partitions"
         echo ""
         echo "Usage:"
-        echo "  sudo $0 [--image PATH] backup [--label NAME]     Backup STATE + DATA from disk image"
+        echo "  sudo $0 [--image PATH] backup [--label NAME]     Backup STATE + DATA from disk image (NAME: letters, digits, blanks, _ . -)"
         echo "  sudo $0 [--image PATH] restore [BACKUP_NAME]     Restore into disk image (the latest complete backup if no name)"
         echo "  sudo $0 list                                     List available backups"
         echo "  sudo $0 [--image PATH] verify                    Check disk image has valid data"

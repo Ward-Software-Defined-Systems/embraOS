@@ -35,10 +35,11 @@ EMBRAOS_WIRELESS_FIRMWARE_DIRS="intel/iwlwifi ath9k_htc ath10k ath11k ath12k rtl
 EMBRAOS_FIRMWARE_ASKED_AS="rs9113_wlan_qspi.rps=rsi/rs9113_wlan_qspi.rps"
 
 # embraos_wireless_modules <module tree>: the wireless drivers' modules by
-# the names modules.alias gives them (underscores), one a line.
+# the names modules.alias gives them (underscores), one a line. None is an
+# answer: whoever asks says what a tree without one means.
 embraos_wireless_modules() {
     local moddir="${1%/}"
-    (cd "$moddir" && find kernel/drivers/net/wireless -name '*.ko' 2>/dev/null) \
+    (cd "$moddir" && find kernel/drivers/net/wireless -name '*.ko' 2>/dev/null || true) \
         | sed -e 's|.*/||' -e 's|\.ko$||' -e 's|-|_|g' | LC_ALL=C sort -u
 }
 

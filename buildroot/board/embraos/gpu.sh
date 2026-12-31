@@ -42,7 +42,7 @@ EMBRAOS_GPU_ENTRIES="xe amdgpu vmwgfx nvidia"
 embraos_gpu_modules() {
     local moddir="${1%/}" root
     for root in $EMBRAOS_GPU_ROOTS; do
-        (cd "$moddir" && find "$root" -name '*.ko' 2>/dev/null)
+        (cd "$moddir" && find "$root" -name '*.ko' 2>/dev/null || true)
     done | sed -e 's|.*/||' -e 's|\.ko$||' -e 's|-|_|g' | LC_ALL=C sort -u
 }
 

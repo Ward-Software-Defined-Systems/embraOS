@@ -85,13 +85,16 @@ seeding, so a clean first boot and a fresh seed are one command:
   ./scripts/seed-state.sh --wipe state,data                # back to Config Wizard
   ./scripts/seed-state.sh --wipe state,data --ca-dir <dir> # reset, then seed
 
-Wiping STATE destroys the soul hash, PKI and API keys; wiping DATA destroys
-WardSONDB (all memory and sessions) and the workspace, with the in-OS backups,
-the files of the native models (experimental; a model is installed again),
-the epoch the machine is in and the ledger's database (experimental). Both
-are irreversible.
+Wiping STATE destroys the soul hash, PKI, API keys and tokens, the console
+passphrase and the network's settings; wiping DATA destroys the configuration
+with the keys and tokens stored in it, WardSONDB (all memory and sessions) and
+the workspace, with the in-OS backups, the files of the native models
+(experimental; a model is installed again), the epoch the machine is in and
+the ledger's database (experimental). Both are irreversible.
 Wiping DATA alone also removes STATE/soul.sha256: a sealed hash with no soul
-document halts the next boot.
+document halts the next boot. A soul without its hash does as well: wiping
+STATE alone on an image whose soul is sealed is refused unless --soul-hash
+gives the hash again.
 
 Environment:
   EMBRAOS_IMAGE   Disk image path (overridden by the argument/--image)
@@ -174,12 +177,11 @@ source "$SCRIPT_DIR/lib/seed-inputs.sh"
 seed_inputs_check "$PHASE0_DATA" "$IMPORT_DIR" "$SEED_DIR" "$CA_DIR" "$UPDATE_KEY" "$(command -v openssl || true)"
 
 # --- Safety: refuse to seed an image a running VM has open ---------------
-# Seeding an image QEMU has open corrupts it. Unlike embraos-backup.sh's bare
-# pgrep, this compares every drive of each running QEMU, and the chain under
-# an overlay, against the resolved target, so a VM running a DIFFERENT image
-# does not block seeding this one — with multiple builds around, a coarse
-# check blocks legitimate work. It stays fail-closed: an embraOS VM whose image
-# cannot be determined refuses the seed (scripts/lib/vm-guard.sh).
+# Seeding an image QEMU has open corrupts it. Each running QEMU is asked for
+# what it has open, so a VM running a DIFFERENT image does not block seeding
+# this one — with multiple builds around, a coarse check blocks legitimate
+# work. It stays fail-closed: an embraOS VM whose image cannot be determined
+# refuses the seed (scripts/lib/vm-guard.sh).
 #
 # Inside the Docker wrapper this is a no-op (a container cannot see host
 # processes) — seed-state-mac.sh runs the same check on the host.
@@ -248,6 +250,59 @@ wipe_partition() {   # wipe_partition <gpt name> <label>
     echo "  wiped $label ('${part_name}', $((PART_SIZE / 1048576)) MiB)"
 }
 
+# sealed_on_state: what STATE says of a sealed soul, in one word on the
+# output: `no`, `yes <the hash>`, `half` (the mark of a seal that a start of the
+# machine finishes, crates/embra-boot/src/seal.rs) or `unread` where STATE does
+# not mount. It is looked at and not written: read-only, and without the
+# journal of a VM that was ended and not stopped, which a read-only device does
+# not replay.
+sealed_on_state() {
+    local parent point how said=unread
+    parent=$(mktemp -d)
+    point=$(image_mount_point "$parent" look)
+    get_partition_geometry "$STATE_PART"
+    for how in ro ro,noload; do
+        $SUDO mount -o "loop,offset=${PART_OFFSET},sizelimit=${PART_SIZE},${IMAGE_MOUNT_OPTIONS},${how}" "$IMAGE" "$point" 2>/dev/null || continue
+        said=no
+        if $SUDO test -e "$point/soul.sha256"; then
+            said="yes $($SUDO cat "$point/soul.sha256" 2>/dev/null | LC_ALL=C tr -cd 'a-f0-9' || true)"
+        elif $SUDO test -e "$point/soul.sealing"; then
+            said=half
+        fi
+        $SUDO umount "$point" 2>/dev/null || true
+        break
+    done
+    rmdir "$point" "$parent" 2>/dev/null || true
+    echo "$said"
+}
+
+# --- The end of a run ------------------------------------------------------
+# Whatever ends it, what is mounted is unmounted. A run that ends between its
+# wipe and its last copy says so: a partition is empty then that the next boot
+# would take for a new machine's, or, with a soul's hash still to be written,
+# would halt at.
+MOUNT_STATE=""
+MOUNT_DATA=""
+WIPED=""
+SEEDED=0
+
+cleanup() {
+    sync 2>/dev/null || true
+    local mp
+    for mp in "${MOUNT_STATE:-}" "${MOUNT_DATA:-}"; do
+        if [ -n "$mp" ] && mountpoint -q "$mp" 2>/dev/null; then
+            $SUDO umount "$mp" || true
+        fi
+    done
+    rmdir "${MOUNT_STATE:-/nonexistent}" "${MOUNT_DATA:-/nonexistent}" "${MOUNT_ROOT:-/nonexistent}" 2>/dev/null || true
+    local missing=""
+    if [ -n "$SOUL_HASH" ]; then missing=", the soul's hash among it (the image halts at its next boot without it)"; fi
+    if [ -n "$WIPED" ] && [ "$SEEDED" -eq 0 ]; then
+        echo "ERROR: this run did not finish. Wiped already: ${WIPED}. Not everything it was to write is there${missing}. Run the same command again before the image is started." >&2
+    fi
+}
+trap cleanup EXIT
+
 # What can be known before anything is wiped is looked at here: both
 # partitions are mounted below, whichever is wiped, and a database has to fit
 # DATA, of which a fresh filesystem has nine tenths to give. What a DATA that
@@ -277,12 +332,36 @@ if [ -n "$WIPE" ]; then
     case ",$WIPE," in *,data,*|*,all,*)  wipe_data=1 ;; esac
     [ "$wipe_state" -eq 1 ] || [ "$wipe_data" -eq 1 ] || die "--wipe: no targets given"
 
+    # A soul on DATA whose hash went with STATE halts the next boot and every
+    # one after it (embra-trustd), and nothing on the image brings the hash
+    # back.
+    sealed=no
+    if [ "$wipe_state" -eq 1 ] && [ "$wipe_data" -eq 0 ] && [ -z "$SOUL_HASH" ]; then
+        sealed=$(sealed_on_state)
+        case "$sealed" in
+            yes*) die "this image's soul is sealed. --wipe state alone would take its hash (STATE/soul.sha256) and leave the soul on DATA: the next boot halts, and every one after it. Nothing was changed.
+  To reset STATE and keep the instance, have the hash written again in the same run:
+    --wipe state --soul-hash ${sealed#yes }
+  To start over, wipe both:
+    --wipe state,data" ;;
+            half) die "this image's soul is being sealed: its hash is on STATE alone (soul.sealing), and without it no boot takes the soul that is on DATA. Nothing was changed.
+  Start the machine once, which finishes the seal, or wipe both: --wipe state,data" ;;
+        esac
+    fi
+
     echo ""
     echo "WIPE — reformats these partitions in $IMAGE:"
-    [ "$wipe_state" -eq 1 ] && echo "  STATE ('$STATE_PART') — soul hash, PKI, API keys, config"
-    [ "$wipe_data" -eq 1 ]  && echo "  DATA  ('$DATA_PART') — WardSONDB (all memory and sessions), the workspace, the in-OS backups, the native models' files, the epoch the machine is in, and the ledger's database"
+    [ "$wipe_state" -eq 1 ] && echo "  STATE ('$STATE_PART') — soul hash, PKI, API keys and tokens, the console passphrase, the network's settings"
+    [ "$wipe_data" -eq 1 ]  && echo "  DATA  ('$DATA_PART') — the configuration with the keys and tokens stored in it, WardSONDB (all memory and sessions), the workspace, the in-OS backups, the native models' files, the epoch the machine is in, and the ledger's database"
     if [ "$wipe_data" -eq 1 ] && [ "$wipe_state" -eq 0 ]; then
         echo "  and STATE/soul.sha256 (a sealed hash with no soul document halts the boot)"
+    fi
+    if [ "$wipe_state" -eq 1 ] && [ "$wipe_data" -eq 0 ]; then
+        echo "  DATA stays, and with it the configuration: the provider's key and every other key and token stored in it are still on the image"
+    fi
+    if [ "$sealed" = unread ]; then
+        echo "  WARNING: STATE does not mount, so it cannot be seen whether this image's soul is sealed. If it is, every boot halts after this:"
+        echo "           wipe DATA as well (--wipe state,data), or give the hash with --soul-hash"
     fi
     echo "Everything on the listed partition(s) is destroyed. This cannot be undone."
 
@@ -293,25 +372,16 @@ if [ -n "$WIPE" ]; then
         [ "$confirm" = "wipe" ] || die "aborted — nothing was written"
     fi
 
-    [ "$wipe_state" -eq 1 ] && wipe_partition "$STATE_PART" STATE
-    [ "$wipe_data" -eq 1 ]  && wipe_partition "$DATA_PART" DATA
+    if [ "$wipe_state" -eq 1 ]; then
+        WIPED=STATE
+        wipe_partition "$STATE_PART" STATE
+    fi
+    if [ "$wipe_data" -eq 1 ]; then
+        WIPED="${WIPED:+$WIPED and }DATA"
+        wipe_partition "$DATA_PART" DATA
+    fi
     echo ""
 fi
-
-MOUNT_STATE=""
-MOUNT_DATA=""
-
-cleanup() {
-    sync 2>/dev/null || true
-    local mp
-    for mp in "${MOUNT_STATE:-}" "${MOUNT_DATA:-}"; do
-        if [ -n "$mp" ] && mountpoint -q "$mp" 2>/dev/null; then
-            $SUDO umount "$mp" || true
-        fi
-    done
-    rmdir "${MOUNT_STATE:-/nonexistent}" "${MOUNT_DATA:-/nonexistent}" "${MOUNT_ROOT:-/nonexistent}" 2>/dev/null || true
-}
-trap cleanup EXIT
 
 MOUNT_ROOT=$(mktemp -d)
 MOUNT_STATE=$(image_mount_point "$MOUNT_ROOT" state)
@@ -398,7 +468,11 @@ if [ -n "$PHASE0_DATA" ]; then
     fi
 else
     echo "No Phase 0 data specified (--phase0-data). Skipping WardSONDB seed."
-    echo "First boot will enter Learning Mode."
+    if [ -d "$MOUNT_DATA/wardsondb" ]; then
+        echo "DATA keeps the database it has."
+    else
+        echo "DATA has no database: the first boot makes one and enters Learning Mode."
+    fi
 fi
 
 # Seed soul hash
@@ -407,7 +481,7 @@ if [ -n "$SOUL_HASH" ]; then
     echo "$SOUL_HASH" | $SUDO tee "$MOUNT_STATE/soul.sha256" > /dev/null
     echo "Done."
 else
-    echo "No soul hash specified (--soul-hash). First boot will allow Learning Mode."
+    echo "No soul hash specified (--soul-hash). STATE's stays as it is."
 fi
 
 # Seed importable intelligence graphs (kg-native-identity)
@@ -444,6 +518,7 @@ fi
 $SUDO mkdir -p "$MOUNT_STATE/pki"
 
 sync
+SEEDED=1
 
 echo ""
 echo "Seed complete. Partitions will be unmounted on exit."

@@ -57,7 +57,7 @@ install -m 0644 "${REPO_ROOT}/initramfs.cpio.gz" "${TARGET_DIR}/boot/initramfs.c
 # with the binaries, and Buildroot installs none of it. WHENCE names every
 # file's licence; the LICENCE/LICENSE files are the texts. From the
 # package's source tree, which Buildroot hands over as BUILD_DIR.
-FW_SRC="$(ls -d "${BUILD_DIR}"/linux-firmware-*/ 2>/dev/null | head -n1)"
+FW_SRC="$(ls -d "${BUILD_DIR}"/linux-firmware-*/ 2>/dev/null | head -n1 || true)"
 [ -n "$FW_SRC" ] && [ -f "${FW_SRC}/WHENCE" ] || {
     echo "ERROR: linux-firmware's source tree is not under ${BUILD_DIR} (BR2_PACKAGE_EMBRA_FIRMWARE_ALL selects it); its licences cannot be installed" >&2
     exit 1
@@ -80,7 +80,11 @@ echo "post_build.sh: $(ls "$LIC" | wc -l) licence files of linux-firmware under 
 # build reads this list from the line below and refuses an archive that
 # lacks a blob of theirs the rootfs holds (assert_probe_firmware_archived
 # in scripts/lib/image-common.sh): keep the line's form.
-MODINFO="$(ls "${TARGET_DIR}"/lib/modules/*/modules.builtin.modinfo | head -n1)"
+MODINFO="$(ls "${TARGET_DIR}"/lib/modules/*/modules.builtin.modinfo 2>/dev/null | head -n1 || true)"
+[ -n "$MODINFO" ] || {
+    echo "ERROR: no modules.builtin.modinfo under ${TARGET_DIR}/lib/modules (the kernel's install writes it): the drivers' firmware cannot be told" >&2
+    exit 1
+}
 FW_STAGE="$(mktemp -d)"
 PROBE_DRIVERS="i915 amdgpu radeon ice qed cxgb4"
 for drv in $PROBE_DRIVERS; do
@@ -206,7 +210,7 @@ ln -s /embra/ephemeral/resolv.conf "${TARGET_DIR}/etc/resolv.conf"
 # follows fails the build on a driver none of whose firmware names is
 # served: its card would be found and never come up.
 . "${BOARD_DIR}/wireless.sh"
-WL_MODDIR="$(ls -d "${TARGET_DIR}"/lib/modules/*/ 2>/dev/null | head -n1)"
+WL_MODDIR="$(ls -d "${TARGET_DIR}"/lib/modules/*/ 2>/dev/null | head -n1 || true)"
 [ -n "$WL_MODDIR" ] || { echo "ERROR: no module tree under ${TARGET_DIR}/lib/modules" >&2; exit 1; }
 # The arm64 base configuration makes modules of some thirteen hundred drivers
 # and protocols this image does not use (gpu.sh, embraos_drop_other_modules).

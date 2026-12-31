@@ -72,22 +72,13 @@ if [ "$COMMAND" = "help" ] || [ "$COMMAND" = "--help" ] || [ "$COMMAND" = "-h" ]
     echo "  EMBRAOS_IMAGE       Same as --image"
     echo "  EMBRAOS_BACKUP_DIR  Backup storage directory (default: ~/embraOS_BACKUPS)"
     echo ""
-    echo "The VM must be stopped before backup, restore or verify."
+    echo "A VM that has the image open must be stopped before backup, restore or verify."
     echo "Docker (OrbStack or Docker Desktop) must be running."
     exit 0
 fi
 
 # Ensure backup directory exists on host
 mkdir -p "$BACKUP_DIR"
-
-# Check QEMU isn't running (catch it early on the host side)
-# The pattern matches ANY command line that holds both words, a shell
-# that runs a script mentioning them included. A test of this check that names
-# both words goes into a file, not onto a command line.
-if pgrep -f "qemu.*embraos" > /dev/null 2>&1; then
-    die "QEMU appears to be running with this image
-  Stop the VM before backup, restore or verify to avoid data corruption"
-fi
 
 # Verify Docker is available
 if ! command -v docker &>/dev/null; then
@@ -142,6 +133,14 @@ if [ -n "$IMAGE" ]; then
     [ -f "$IMAGE" ] || die "image not found (via ${IMAGE_SOURCE}): $IMAGE"
     IMG_ABS="$(cd "$(dirname "$IMAGE")" && pwd -P)/$(basename "$IMAGE")"
     no_colon "$IMG_ABS"
+    # The inner script's own check (lib/vm-guard.sh), run here as well: a
+    # container sees no process of the host. The other commands touch no image.
+    case "$COMMAND" in
+        backup|restore|verify)
+            # shellcheck source=lib/vm-guard.sh
+            source "$SCRIPT_DIR/lib/vm-guard.sh"
+            check_no_vm_using_image ;;
+    esac
     case "$IMG_ABS" in
         "$EMBRAOS_ROOT"/*)
             IMG_CPATH="/work/${IMG_ABS#"$EMBRAOS_ROOT"/}"
