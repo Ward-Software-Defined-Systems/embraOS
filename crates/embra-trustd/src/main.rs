@@ -42,13 +42,30 @@ impl Seen {
 
     /// The machine, with the operator's settings read from `settings`.
     fn with(settings: &std::path::Path) -> Seen {
+        let Asked { operator, mdns } = Asked::of(settings);
+        Seen { hostname: names::hostname(), addresses: names::addresses(), operator, mdns }
+    }
+}
+
+/// What the operator asked of the machine's names: its name and the mDNS
+/// switch. This much the start reads, and no more of the machine: the list
+/// of its addresses waits for as long as a card's driver takes to start
+/// (`names::addresses`), a slow USB Wi-Fi adapter's half a minute, and embrad
+/// halts a machine whose trust service has not opened its port in time.
+struct Asked {
+    operator: Option<String>,
+    mdns: bool,
+}
+
+impl Asked {
+    fn of(settings: &std::path::Path) -> Asked {
         // Settings that cannot be read name nothing: a certificate without
         // the operator's name is better than none.
         let (settings, _) = embra_boot::net_settings::read(settings).unwrap_or_else(|e| {
             tracing::warn!("{} could not be read ({e}): the certificate goes without the operator's name for the machine", settings.display());
             Default::default()
         });
-        Seen { hostname: names::hostname(), addresses: names::addresses(), operator: settings.hostname, mdns: settings.mdns }
+        Asked { operator: settings.hostname, mdns: settings.mdns }
     }
 }
 
@@ -237,8 +254,8 @@ async fn main() -> anyhow::Result<()> {
 
     // Initialize PKI
     let mut pki = PKIManager::new(config.pki_dir());
-    let seen = Seen::now();
-    pki.init(seen.operator.as_deref(), seen.mdns)?;
+    let asked = Asked::of(std::path::Path::new(embra_boot::net_settings::SETTINGS_PATH));
+    pki.init(asked.operator.as_deref(), asked.mdns)?;
 
     // The soul's reader: over TLS to the database under its own name,
     // verified under this service's own CA, with the database's key; over
@@ -890,7 +907,24 @@ mod minting_gate_tests {
         std::fs::write(&path, "hostname=orrery\nmdns=on\n").unwrap();
         let seen = Seen::with(&path);
         assert_eq!((seen.operator.as_deref(), seen.mdns), (Some("orrery"), true));
+        let asked = Asked::of(&path);
+        assert_eq!((asked.operator.as_deref(), asked.mdns), (Some("orrery"), true));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Nothing before the port is open looks at the machine's addresses:
+    /// that waits while a card's driver starts, and embrad halts a machine
+    /// whose trust service does not answer in time.
+    #[test]
+    fn the_start_opens_its_port_without_a_look_at_the_machines_addresses() {
+        let source = include_str!("main.rs");
+        let start = &source[source.find("async fn main()").unwrap()..];
+        let before_the_port = &start[..start.find("TcpListener::bind(").unwrap()];
+        // At a request alone, by name and not called.
+        assert!(before_the_port.contains("seen: Arc::new(Seen::now)"));
+        for look in ["Seen::now()", "Seen::with(", "names::addresses", "names::hostname"] {
+            assert!(!before_the_port.contains(look), "{look} before the port is open");
+        }
     }
 
     /// With mDNS on the web console's certificate names the machine's name
