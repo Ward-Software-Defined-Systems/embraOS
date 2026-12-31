@@ -87,7 +87,7 @@ Git & SSH:
   /git-token <host> <token>      Set a token for a self-hosted git server (remove: /git-token <host> remove)
   /ssh-keygen                    Generate the SSH key pair (comment: the instance's name at embraos), or show the public key
   /ssh-keygen remove|rotate      Delete the key pair after showing it, or replace it with a new one
-  /ssh-copy-id <user@host>       Copy SSH key to host
+  /ssh-copy-id [<user@host>]     The line to run on a host to let the SSH key in
 
 Guardian:
   /guardian-define               Define a dynamic tool (paste a Rust module)

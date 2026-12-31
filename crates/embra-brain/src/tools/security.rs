@@ -143,8 +143,8 @@ pub async fn security_check(db: &WardsonDbClient) -> String {
 
 /// Check if an IP address is in a private/loopback range (RFC 1918 + loopback).
 ///
-/// The gate of every SSH tool and of `/ssh-copy-id`: they connect to these
-/// addresses and to no other. A name is not resolved — only `localhost`
+/// The gate of every SSH tool: they connect to these addresses and to no
+/// other, and `/ssh-copy-id` refuses a host none of them would reach. A name is not resolved — only `localhost`
 /// passes — so nothing can point a name at a public address after the check.
 pub fn is_private_address(host: &str) -> bool {
     let ip: std::net::IpAddr = match host.parse() {
@@ -189,7 +189,8 @@ pub fn is_private_address(host: &str) -> bool {
 /// The denial every gate prints when `is_private_address` refuses `host`:
 /// the ranges, and that a name is not resolved, so the operator gives the
 /// address. One text for `ssh_remote_admin`, `ssh_session_start`,
-/// `port_scan` and `/ssh-copy-id`; the tests pin its first sentence.
+/// `port_scan` and `/ssh-copy-id` (as "an ssh tool"); the tests pin its
+/// first sentence.
 pub fn not_private_denial(host: &str, tool: &str) -> String {
     format!(
         "Denied: '{host}' is not a private address. {tool} connects to RFC 1918 private ranges \
@@ -519,6 +520,38 @@ pub(crate) fn ssh_key_comment(name: &str) -> String {
     let slug = slug.trim_end_matches('-');
     let who = if slug.is_empty() { "embra" } else { slug };
     format!("{who}@embraos")
+}
+
+/// The line an operator runs on a host, as the user the ssh tools are to
+/// log in as, to let this instance in: `pubkey` is the text of its public
+/// key's file. The brain cannot do it: the key is the one it would log in
+/// with, and it has no terminal to be asked a password on. The key stands
+/// between two line breaks, since a file may end without one and an empty
+/// line means nothing in it, and what the line makes is that user's alone.
+pub(crate) fn authorize_line(pubkey: &str) -> Option<String> {
+    let key = pubkey.lines().map(str::trim).find(|line| !line.is_empty())?.replace('\'', r"'\''");
+    Some(format!(r"(umask 077; mkdir -p ~/.ssh; printf '\n%s\n' '{key}' >> ~/.ssh/authorized_keys)"))
+}
+
+/// What `/ssh-copy-id` answers for `target`, `user@host` or a host, or
+/// nothing: the line, and where it is run.
+pub(crate) fn authorize_words(target: &str, pubkey: &str) -> String {
+    let target = target.trim();
+    if target.contains(char::is_whitespace) {
+        return "Usage: /ssh-copy-id [<user@host>]\nShows the line to run on a host that adds this instance's public key to the authorized_keys of the user who runs it.".to_string();
+    }
+    let (user, host) = target.rsplit_once('@').unwrap_or(("", target));
+    if !host.is_empty() && !is_private_address(host) {
+        return not_private_denial(host, "An ssh tool");
+    }
+    let Some(line) = authorize_line(pubkey) else {
+        return "The public key's file is empty. /ssh-keygen rotate replaces the pair.".to_string();
+    };
+    let on = if host.is_empty() { "the host".to_string() } else { host.to_string() };
+    let user = if user.is_empty() { "the user the ssh tools are to log in as".to_string() } else { user.to_string() };
+    format!(
+        "Run this on {on}, as {user}:\n\n{line}\n\nIt adds this instance's public key to that user's ~/.ssh/authorized_keys, and the ssh tools log in with the key. It is one line: where a narrow terminal broke it, join it again."
+    )
 }
 
 /// What `/ssh-keygen` was asked to do.
@@ -1672,11 +1705,56 @@ mod native_args_tests {
             .await
             .unwrap();
         assert!(out.contains("port_scan connects to") && out.contains("a name is not resolved"), "{out}");
-        for tool in ["ssh_session_start", "/ssh-copy-id"] {
+        for tool in ["ssh_session_start", "An ssh tool"] {
             let text = super::not_private_denial("gitlab.ops.example", tool);
             assert!(text.starts_with("Denied: 'gitlab.ops.example' is not a private address. ") && text.contains(tool), "{text}");
             assert!(text.contains("`localhost` is the one name that passes"), "{text}");
         }
+    }
+
+    /// `/ssh-copy-id` shows the line that lets the instance's key in on a
+    /// host, and the line does it: in a home without a `.ssh`, and in one
+    /// whose `authorized_keys` ends without a line break, where a plain
+    /// append would make the new key a part of the last one's comment.
+    #[test]
+    fn the_line_for_a_host_adds_the_key_on_a_line_of_its_own() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMadeUpForATest atlas@embraos";
+        let line = authorize_line(&format!("{key}\n")).unwrap();
+        assert_eq!(line, format!(r"(umask 077; mkdir -p ~/.ssh; printf '\n%s\n' '{key}' >> ~/.ssh/authorized_keys)"));
+        let dir = std::env::temp_dir().join(format!("embra-ssh-line-{}", std::process::id()));
+        for (home, before) in [("new", None), ("used", Some("ssh-ed25519 AAAAOther other@host"))] {
+            let home = dir.join(home);
+            std::fs::create_dir_all(&home).unwrap();
+            let file = home.join(".ssh/authorized_keys");
+            if let Some(before) = before {
+                std::fs::create_dir_all(home.join(".ssh")).unwrap();
+                std::fs::write(&file, before).unwrap();
+            }
+            assert!(std::process::Command::new("sh").args(["-c", &line]).env("HOME", &home).status().unwrap().success());
+            let held = std::fs::read_to_string(&file).unwrap();
+            let lines: Vec<&str> = held.lines().filter(|line| !line.is_empty()).collect();
+            assert_eq!(lines, before.into_iter().chain([key]).collect::<Vec<_>>());
+            if before.is_none() {
+                let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+                assert_eq!((mode(&home.join(".ssh")), mode(&file)), (0o700, 0o600));
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        // A comment of the operator's own making ends no quote.
+        assert!(authorize_line("ssh-ed25519 AAAA it's mine").unwrap().contains(r"'ssh-ed25519 AAAA it'\''s mine'"));
+        assert_eq!(authorize_line(" \n"), None);
+    }
+
+    #[test]
+    fn the_line_for_a_host_names_where_it_is_run_and_refuses_a_host_no_tool_reaches() {
+        let key = "ssh-ed25519 AAAA atlas@embraos";
+        assert!(authorize_words("", key).starts_with("Run this on the host, as the user the ssh tools are to log in as:\n\n(umask 077; "));
+        assert!(authorize_words("deploy@localhost", key).starts_with("Run this on localhost, as deploy:\n\n(umask 077; "));
+        assert!(authorize_words("127.0.0.5", key).starts_with("Run this on 127.0.0.5, as the user the ssh tools are to log in as:"));
+        assert!(authorize_words("deploy@gitlab.ops.example", key).starts_with("Denied: 'gitlab.ops.example' is not a private address. An ssh tool connects to "));
+        assert!(authorize_words("deploy@localhost now", key).starts_with("Usage: /ssh-copy-id"));
+        assert!(authorize_words("deploy@localhost", "\n").contains("/ssh-keygen rotate"));
     }
 
     #[test]
