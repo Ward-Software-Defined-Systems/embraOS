@@ -169,7 +169,7 @@ box(880, 400, 280, 195, "Outside the OS", [
     "a time server · SNTP, asked by embrad",
     "Guardian egress: https and wss only,",
     "address classes, egress allow <host>",
-    "the swarm: other instances on the segment",
+    "the swarm: other instances on the network",
 ], DIM, dash="3 3", size=9.8, lead=11.6)
 # row D
 box(60, 560, 320, 98, "wardsondb", [
@@ -198,7 +198,7 @@ box(880, 200, 280, 188, "Also in the workspace", [
     "the boot status, the network's and clock's records,",
     "the web token, the console login, disk encryption,",
     "native models, the PDF readers' paths, the licence,",
-    "the GPUs, the swarm's and mDNS's contracts",
+    "the seal, the GPUs, the swarm's and mDNS's contracts",
     "embra-update · backups, restores, signed releases,",
     "the installer, disk encryption, DATA's growth, models",
     "wardsondb · vendored fork, over HTTPS with a key",
@@ -240,7 +240,7 @@ arrow([(230, 524), (230, 559)], "HTTPS :8090 · soul, memory, knowledge graph, s
 arrow([(450, 636), (381, 636)], "HTTPS :8090", (415, 630), anchor="middle")
 text(415, 649, "reads the soul", size=9.0, fill="#bdbac4", anchor="middle")
 # web → trustd (certificate), along the left margin and under wardsondb
-arrow([(60, 250), (48, 250), (48, 675), (560, 675), (560, 659)], "GenerateCertificate :50001 at every start, again when a name, an address or the clock changes", (304, 671), anchor="middle", label_dy=-4)
+arrow([(60, 250), (48, 250), (48, 675), (560, 675), (560, 659)], "GenerateCertificate :50001 at every start, again for a new name, address or clock, and near its end", (304, 671), anchor="middle", label_dy=-4)
 # brain → outside
 arrow([(740, 450), (879, 450)], "HTTPS · WSS out", (810, 445), anchor="middle", dash="2 3")
 text(810, 462, "providers · tools · Guardian", size=9.0, fill="#bdbac4", anchor="middle")
@@ -285,7 +285,7 @@ slab(Y_EMBRAD, H_EMBRAD, "embrad · PID 1 · init and service supervisor", SLAB,
     "the network: a udhcpc for every card on DHCP, started and stopped as the cards come and go, the wired cards first · Wi-Fi: the card's driver loaded as a module, a wpa_supplicant with the stored networks",
     "/network: a card's own address, the machine's name, the time servers, the Wi-Fi networks and mDNS, kept on STATE · the clock: never before the image's build time, set by SNTP at boot, checked every hour",
     "GPUs: embrad loads a card's module (xe, vmwgfx, NVIDIA's, amdgpu on aarch64; embra.gpu=0: none) · the display console on the card's GL, a VM's too, or in software · a native model on a GPU or the processor",
-    "native models (experimental): one llama-server on a socket of root's while a model is kept loaded, for one checked file on DATA · never awaited, started again when it ends, the first the kernel ends for memory",
+    "native models (experimental): one llama-server on a socket of root's while a model is kept loaded, for one model's checked files · never awaited, started again when it ends, the first the kernel ends for memory",
     "the swarm service (experimental) under its own user, kept while the swarm or mDNS is on · while the swarm is on, the ledger's database too: a second wardsondb, started before it as the same user",
     "before any service: a token for each, made at every boot · the database's and the backups' directories root's alone · the ledger's database ended if it answers a request without its key",
     "a stop — SIGTERM (/reboot now) or SIGINT (Ctrl+Alt+Del while no display console draws) restarts, SIGUSR2 (/reboot halt) powers off: services stopped in reverse order, the rest ended, the disk unmounted",
