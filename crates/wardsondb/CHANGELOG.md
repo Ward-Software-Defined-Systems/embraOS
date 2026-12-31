@@ -28,12 +28,13 @@ Behavior changes an existing client could observe, most significant first.
   commit. A storage error mid-way answers 5xx with the earlier chunks
   applied; nothing is ever half-applied within a chunk.
 - **A write that adds is refused while the disk is nearly full**
-  (`507 INSUFFICIENT_STORAGE`): an insert, a replace, an update, a new
-  collection or index, and another database's changes, while the data
-  directory's filesystem has less than `--min-free-mb` free (default 256;
-  `0`: no floor). Reads, deletes, drops and TTL cleanup go on. With no room
-  left, the fjall engine could answer a document of 8 KiB or more with `201`
-  that was gone after a restart.
+  (`507 INSUFFICIENT_STORAGE`): an insert, a new collection or index, and
+  another database's changes, while the data directory's filesystem has less
+  than `--min-free-mb` free (default 256; `0`: no floor), and a replace or an
+  update of a document that is there below half of that. A bulk insert asks
+  for twice its documents' size above that. Reads, deletes, drops and TTL
+  cleanup go on. With no room left, the fjall engine could answer a
+  document of 8 KiB or more with `201` that was gone after a restart.
 - **A `$group` counts the documents without its field, whoever answers.** They
   are the group `null` where the documents are read; an index
   (`index_only_aggregate`) and a bitmap column (`bitmap_aggregate`,
@@ -105,10 +106,9 @@ Behavior changes an existing client could observe, most significant first.
   instead of being re-guessed (a string `"123"` group returned the number
   `123`). Persisted bitmap snapshots carry a format version — the first
   start after upgrading rebuilds the accelerator from storage once.
-- **Bitmap accelerator restart and rebuild correctness.** A loaded snapshot
-  (up to one persist-interval stale) is now reconciled against the document
-  counters and rebuilt on any disagreement, instead of silently dropping
-  post-persist documents from results; live rebuilds queue concurrent
+- **Bitmap accelerator restart and rebuild correctness.** A snapshot
+  that writes came after was loaded all the same, and the documents they
+  wrote were silently missing from results; live rebuilds queue concurrent
   writes and drain them before serving instead of racing the position
   counter they were resetting.
 - **Mid-scan storage errors now fail the request instead of silently
@@ -278,20 +278,23 @@ Behavior changes an existing client could observe, most significant first.
 - **An indexed value that is too long for the fjall engine is
   `400 INVALID_DOCUMENT`.** The library panics on a key past 65,535 bytes: the
   request was a `500`.
+- **A collection that is dropped beside inserts leaves nothing in the bitmap
+  accelerator.** An insert whose hook ran after the drop's brought its document
+  back, into the collection that was made next under the name.
 - **A machine that stopped while a collection or an index was being made
   starts again (fjall).** The library writes a partition's `manifest` before
   its `levels`, and refused the whole data directory where the second was
   missing: "No such file or directory" at every start. Nothing was ever
-  written to such a partition, and the start removes it. One that holds data
-  and has no `levels` is refused as before.
+  written to such a partition, and the start removes it. One that was written
+  to, by a segment of its own or by a journal, is refused as before.
 - **`_update_by_query` leaves a document's own fields alone and keeps to its
   size limit.** `$set` could put another `_id` into a stored document: it
   then named another id than the one it is found under, and in a replicated
   collection no other database took the change. `_id` and the timestamps are
   kept as a replace keeps them, and a result over 16 MB is
-  `413 DOCUMENT_TOO_LARGE`, as on every other write.
-- **`--no-bitmap` holds nothing, and neither does a server without
-  `--bitmap-fields`.** Every insert took a place in the accelerator's
+  `413 DOCUMENT_TOO_LARGE`, as a replace's is.
+- **`--no-bitmap` holds nothing, and a server without `--bitmap-fields` no
+  document.** Every insert took a place in the accelerator's
   position map all the same (about 116 bytes a document with a generated id,
   16 of them for good), and with `--no-bitmap` the values of the first 10,000
   inserts were sampled for a suggestion as well.

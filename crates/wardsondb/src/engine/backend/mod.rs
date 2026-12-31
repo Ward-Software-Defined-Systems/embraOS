@@ -594,10 +594,36 @@ mod tests {
         assert_eq!(engine.get(&again, b"k").unwrap(), Some(b"v".to_vec()));
         drop((written, again, engine));
 
+        // One that was written to is not taken for it, whether what it holds
+        // is in a segment or in a journal alone.
+        assert_eq!(
+            std::fs::read_dir(of("scan_test").join("segments"))
+                .unwrap()
+                .count(),
+            0
+        );
         std::fs::remove_file(of("scan_test").join("levels")).unwrap();
-        std::fs::write(of("scan_test").join("segments").join("0"), b"data").unwrap();
-        assert!(open().is_err(), "a partition with data is not made anew");
+        assert!(open().is_err(), "a journal names it");
         assert!(of("scan_test").join("manifest").exists());
+        std::fs::remove_dir_all(of("scan_test")).unwrap();
+        drop(open().unwrap());
+        std::fs::create_dir_all(of("unknown#docs").join("segments")).unwrap();
+        std::fs::write(of("unknown#docs").join("manifest"), b"").unwrap();
+        std::fs::write(of("unknown#docs").join("segments").join("0"), b"data").unwrap();
+        assert!(open().is_err(), "it has a segment");
+        assert!(of("unknown#docs").join("manifest").exists());
+    }
+
+    /// A file that lies beside the partitions is none of the library's,
+    /// which passes it over.
+    #[cfg(feature = "fjall")]
+    #[test]
+    fn a_stray_file_beside_the_partitions_keeps_no_start_from_opening() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let open = || Engine::open("fjall", tmp.path(), &test_engine_config());
+        drop(open().unwrap());
+        std::fs::write(tmp.path().join("partitions").join(".DS_Store"), b"").unwrap();
+        open().unwrap();
     }
 
     /// A key past what fjall takes is an error to put, where the library

@@ -60,9 +60,9 @@ wardsondb [OPTIONS]
 | `--memtable-mb <N>` | | `8` | Max memtable size per partition in MiB before flush |
 | `--flush-workers <N>` | | `2` | Background threads for flushing memtables to disk |
 | `--compaction-workers <N>` | | `2` | Background threads for LSM-tree compaction |
-| `--min-free-mb <N>` | | `256` | Free space in MiB that the data directory's filesystem must have for a write that adds to it. Below it such a write is `507 INSUFFICIENT_STORAGE`; reads, deletes, drops and TTL cleanup go on (`0` = no floor) |
-| `--bitmap-fields <CSV>` | | `""` | Comma-separated fields for the bitmap scan accelerator. Without it the accelerator holds nothing, and the log suggests fields |
-| `--bitmap-max-cardinality <N>` | | `1000` | Max distinct values per bitmap column. A field that has more is answered without its column until the bitmaps are rebuilt |
+| `--min-free-mb <N>` | | `256` | Free space in MiB that the data directory's filesystem must have for a write that adds to it. Below it such a write is `507 INSUFFICIENT_STORAGE`, and a replace or an update of a document that is there is refused below half of it; reads, deletes, drops and TTL cleanup go on (`0` = no floor) |
+| `--bitmap-fields <CSV>` | | `""` | Comma-separated fields for the bitmap scan accelerator. Without it the accelerator holds no document: the values of the first inserts are sampled, and the log suggests fields |
+| `--bitmap-max-cardinality <N>` | | `1000` | Max distinct values per bitmap column, those of all collections counted together. A field that has more is answered without its column until the bitmaps are rebuilt from storage |
 | `--bitmap-sample-size <N>` | | `10000` | Number of inserts to sample for the suggested fields |
 | `--bitmap-memory-mb <N>` | | `0` | Bitmap memory budget in MiB (`0` = auto: min(4096, 10% system RAM)). Over it the accelerator is off until the next start |
 | `--no-bitmap` | | `false` | Disable the bitmap scan accelerator entirely |
@@ -76,7 +76,7 @@ wardsondb [OPTIONS]
 | `--help` | `-h` | | Print help |
 | `--version` | `-V` | | Print version |
 
-The `--help` output ends with a **FILE DESCRIPTORS** section that says how to raise the limit. The server checks its own at the start and logs a warning where it is under 4096.
+The `--help` output ends with a **FILE DESCRIPTORS** section that says how to raise the limit. The server raises its own to 4096 at the start where it is lower, and logs a warning where it may not.
 
 ### Examples
 
@@ -977,7 +977,7 @@ For queries on low-cardinality fields (e.g., `event_type`, `severity`, `network.
 **When it activates:**
 - The bitmap scan accelerator must be enabled and ready (not `--no-bitmap`), and within its memory budget: over it (`over_budget` in `GET /_stats`) it is off until the next start
 - The filtered field(s) must be named in `--bitmap-fields` (the sampling only suggests the flag in the log)
-- The field must have at most `--bitmap-max-cardinality` distinct values (default: 1000): with one more its column is `disabled` until the bitmaps are rebuilt
+- The field must have at most `--bitmap-max-cardinality` distinct values (default: 1000) over all collections: with one more its column is `disabled` until the bitmaps are rebuilt from storage. A start that takes the bitmaps' snapshot keeps it disabled
 - For `count_only` queries: bitmap is preferred over indexes when all filter fields have bitmap columns (~2500x faster than index counting at scale)
 - For document-returning queries: indexes take priority over bitmaps
 
@@ -1507,6 +1507,7 @@ Each updated document gets `_rev` incremented and `_updated_at` refreshed. The u
 - `404 COLLECTION_NOT_FOUND`
 - `400 INVALID_QUERY` — malformed filter or missing `$set`
 - `413 DOCUMENT_TOO_LARGE` — a document would exceed 16 MB; the chunks before it stay applied
+- `507 INSUFFICIENT_STORAGE` — too little free space, asked before each chunk; the chunks before it stay applied
 
 ---
 
@@ -1961,7 +1962,7 @@ By default follows auth policy. Use `--metrics-public` to allow unauthenticated 
 | 400 | `INVALID_REPLICATION` | See [Replication](#errors) |
 | 409 | `COLLECTION_FROZEN`, `COLLECTION_SEALED`, `APPEND_ONLY`, `CHECKPOINT_MOVED` | See [Replication](#errors) |
 | 500 | `INTERNAL_ERROR` | Unexpected server error |
-| 507 | `INSUFFICIENT_STORAGE` | The data directory's filesystem has less free space than `--min-free-mb`. An insert, a replace, an update, a new collection or index and another database's changes are refused; reads, deletes, drops and TTL cleanup go on |
+| 507 | `INSUFFICIENT_STORAGE` | The data directory's filesystem has less free space than `--min-free-mb`. An insert, a new collection or index and another database's changes are refused, a replace and an update below half of it; reads, deletes, drops and TTL cleanup go on. `GET /_health` stays healthy: the server serves what it has |
 | 503 | `STORAGE_POISONED` | Storage engine suffered a fatal flush/compaction failure. Writes rejected, reads may continue. Restart required. |
 
 ---

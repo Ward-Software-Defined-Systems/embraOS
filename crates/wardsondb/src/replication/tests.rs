@@ -1231,6 +1231,26 @@ fn a_group_by_an_index_waits_for_a_change_that_is_being_applied() {
     }
 }
 
+/// A change that is applied reaches the scan accelerator before the next
+/// write of its document does.
+#[test]
+fn the_accelerator_is_told_of_an_applied_change_before_the_next_write() {
+    for engine in engines() {
+        let ((_a_dir, a), (_b_dir, b)) = (replica(engine), replica(engine));
+        let accelerator = &b.scan_accelerator;
+        accelerator.configure_fields(vec!["n".into()]);
+        accelerator.set_ready(true);
+        a.insert_document(C, json!({"_id": "x", "n": 1})).unwrap();
+        let page = a.changes_after(C, 0, 4).unwrap().changes;
+        accelerator.before_a_hook.between(
+            || drop(b.apply_changes(C, Some("a"), page).unwrap()),
+            || drop(b.replace_document(C, "x", json!({"n": 2})).unwrap()),
+        );
+        let held = accelerator.count_by_field(C, "n", None);
+        assert_eq!(held, Some(vec![("n2".to_string(), 1)]), "{engine}");
+    }
+}
+
 /// Every page a reader applies while a seal waits may complete it, and so
 /// may the call that asks for it: one thread at a time does. Two that read
 /// the same piece both set it aside: it was counted twice, and a stream was

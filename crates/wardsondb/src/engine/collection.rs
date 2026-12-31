@@ -185,7 +185,7 @@ impl Storage {
         // cached PartitionId valid across drops; a re-created collection
         // reuses the same partition.
         self.collections.write().remove(name);
-        let _write = self.write_under_way();
+        let write = self.write_under_way();
         if let Err(e) = self.commit_batch(batch) {
             self.collections.write().insert(name.to_string());
             if let Some(replicated) = replicated {
@@ -199,6 +199,10 @@ impl Storage {
         }
 
         self.doc_counts.remove(name);
+        drop(write);
+        // Behind the hooks of the writes that came before the drop: one that
+        // ran after this one's would bring its document back.
+        drop(self.between_writes());
         // Surgical: only this collection's positions and bits leave the
         // accelerator — every other collection stays accelerated (this used
         // to clear() the whole thing and delete the persisted snapshot,

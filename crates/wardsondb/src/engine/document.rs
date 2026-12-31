@@ -136,7 +136,7 @@ impl Storage {
     }
 
     pub fn insert_document(&self, collection: &str, mut doc: Value) -> Result<Value, AppError> {
-        self.check_can_add()?;
+        self.check_not_poisoned()?;
         self.ensure_collection_exists(collection)?;
         let replicated = self.journal_of(collection)?;
 
@@ -157,7 +157,11 @@ impl Storage {
         // A custom id holds its shard from the duplicate check to the commit:
         // two inserts of one id both passed the check otherwise, and the
         // second overwrote the first with a 201 of its own. A generated
-        // UUIDv7 collides with nothing, so it takes no shard.
+        // UUIDv7 collides with nothing. It takes its shard only where the
+        // scan accelerator holds something: an update or a delete by a
+        // filter can find the document right behind its commit, and its hook
+        // would run before the insert's.
+        let mut custom = true;
         let (id, _shard) = if let Some(raw_id) = obj.remove("_id") {
             let custom_id = validate_custom_id(&raw_id)?;
             if let Some(fault) = scope_fault(scope.as_deref(), &custom_id) {
@@ -175,8 +179,15 @@ impl Storage {
             }
             (custom_id, Some(shard))
         } else {
-            (generated_id(scope.as_deref()), None)
+            custom = false;
+            let id = generated_id(scope.as_deref());
+            let hooked = self.scan_accelerator.has_columns();
+            let shard = hooked.then(|| self.lock_document(collection, &id));
+            (id, shard)
         };
+        // Behind "it is there already": a client that writes a document it
+        // may have, and changes it then, goes on with little room.
+        self.check_can_add()?;
 
         let now = Utc::now().to_rfc3339();
         obj.insert("_id".to_string(), Value::String(id.clone()));
@@ -193,9 +204,9 @@ impl Storage {
                 // An id the client chose may be one that was deleted here:
                 // the put is written over that deletion. Read under the
                 // id's shard, before the journal's lock.
-                let deleted = match _shard {
-                    Some(_) => replicated.tomb(self, &id)?,
-                    None => None,
+                let deleted = match custom {
+                    true => replicated.tomb(self, &id)?,
+                    false => None,
                 };
                 let mut journal = replicated.local_write()?;
                 let bytes =
@@ -234,7 +245,7 @@ impl Storage {
         id: &str,
         doc: Value,
     ) -> Result<Value, AppError> {
-        self.check_can_add()?;
+        self.check_can_change()?;
         self.ensure_collection_exists(collection)?;
 
         let docs_partition = self.get_docs_partition(collection)?;
@@ -340,7 +351,7 @@ impl Storage {
         id: &str,
         patch: Value,
     ) -> Result<Value, AppError> {
-        self.check_can_add()?;
+        self.check_can_change()?;
         self.ensure_collection_exists(collection)?;
 
         let docs_partition = self.get_docs_partition(collection)?;
@@ -471,17 +482,24 @@ impl Storage {
             }
         }
 
+        // The batch is one, whatever it holds: its documents have to fit, and
+        // as much again for their entries and a replicated one's changes.
+        let bytes: u64 = to_write.iter().map(|(_, _, b, _, _)| b.len() as u64).sum();
+        self.check_room_for(2 * bytes)?;
+
         // Pass two, under the shards of the custom ids (taken in index order,
         // each once): the existence checks and the one commit, so an insert
         // of one of these ids on another thread sees the batch or is seen by
-        // it, never both passing the check.
+        // it, never both passing the check. The generated ids' shards are
+        // taken as `insert_document` takes them.
         let mut inserted = 0u64;
         if !to_write.is_empty() {
+            let hooked = self.scan_accelerator.has_columns();
             let _shards = self.lock_documents(
                 collection,
                 to_write
                     .iter()
-                    .filter(|(_, _, _, _, custom)| *custom)
+                    .filter(|(_, _, _, _, custom)| *custom || hooked)
                     .map(|(_, id, _, _, _)| id.as_str()),
             );
             // Behind the shards and before the journal, to the end of the
@@ -730,7 +748,7 @@ impl Storage {
         let mut updated = 0u64;
 
         for chunk in ids.chunks(BULK_MUTATION_CHUNK) {
-            self.check_can_add()?;
+            self.check_can_change()?;
             let _shards = self.lock_documents(collection, chunk.iter().map(String::as_str));
             let _write = self.write_under_way();
             let mut batch = self.write_batch();

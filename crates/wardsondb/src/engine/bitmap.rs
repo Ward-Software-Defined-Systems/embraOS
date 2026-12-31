@@ -1,7 +1,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -571,6 +571,8 @@ impl ScanAccelerator {
     /// Hold nothing from here on, answer nothing and profile nothing:
     /// `--no-bitmap`, and a rebuild that could not read what it has to hold.
     pub fn turn_off(&self) {
+        // Behind the hooks under way: one that went on would hold something.
+        let _hooks = self.hooks.write();
         self.off.store(true, Ordering::Release);
         self.set_ready(false);
         self.empty();
@@ -651,9 +653,13 @@ impl ScanAccelerator {
         if budget == 0 || used <= budget {
             return false;
         }
-        self.over_budget.store(true, Ordering::Release);
-        self.set_ready(false);
-        self.empty();
+        {
+            // Behind the hooks under way, as in `turn_off`.
+            let _hooks = self.hooks.write();
+            self.over_budget.store(true, Ordering::Release);
+            self.set_ready(false);
+            self.empty();
+        }
         warn!(
             used_mb = used / (1024 * 1024),
             budget_mb = budget / (1024 * 1024),
@@ -1259,11 +1265,17 @@ impl ScanAccelerator {
     /// start takes the snapshot only where that is still the last write there
     /// is (`load_from_disk`). So the caller asks for one when nothing was
     /// written for a while: every hook of those writes has run by then.
+    /// `last_write` is asked once more when everything is in hand, since a
+    /// write in that moment is in it under the number before its own. And
+    /// `has_room` is asked for the snapshot's size before a byte is written:
+    /// it is beside the one there is until it takes its place.
     pub fn persist_to_disk(
         &self,
         data_dir: &Path,
         name: &str,
         sequence: u64,
+        last_write: &dyn Fn() -> u64,
+        has_room: &dyn Fn(u64) -> bool,
     ) -> Result<(), std::io::Error> {
         if !self.is_ready()
             || !self.has_columns()
@@ -1298,17 +1310,62 @@ impl ScanAccelerator {
                 exists_bitmap: column.exists_bitmap.read().clone(),
             })
             .collect();
-        if !self.is_ready() || self.generation() != before {
+        if !self.is_ready() || self.generation() != before || last_write() != sequence {
             return Ok(());
         }
 
         // From here on, no RwLock guards are held. All I/O runs lock-free.
-
-        // Beside the one there is, and in its place once it is whole.
         let dir = data_dir.join("bitmap").join(name);
-        let making = data_dir.join("bitmap").join(format!("{name}.new"));
+        let making = being_made(data_dir, name);
         remove_if_there(&making)?;
-        fs::create_dir_all(&making)?;
+
+        // An id takes itself, its quotes and a comma.
+        let ids: usize = pos_to_id
+            .iter()
+            .map(|slot| slot.as_ref().map_or(5, |id| id.len() + 3))
+            .sum();
+        let bitmaps: usize = by_collection
+            .iter()
+            .chain(columns.iter().flat_map(|column| {
+                std::iter::once((&column.field_path, &column.exists_bitmap))
+                    .chain(&column.value_bitmaps)
+            }))
+            .map(|(named, bitmap)| bitmap.serialized_size() + FILE_OF_A_BITMAP + 2 * named.len())
+            .sum();
+        if !has_room((ids + bitmaps) as u64) {
+            return Ok(());
+        }
+
+        let written = Self::write_snapshot(&making, &pos_to_id, next_pos, &by_collection, &columns)
+            .and_then(|mut meta| {
+                meta["sequence"] = sequence.into();
+                meta["max_cardinality"] = self.max_cardinality.load(Ordering::Relaxed).into();
+                fs::write(making.join("snapshot.json"), serde_json::to_vec(&meta)?)
+            });
+        if let Err(e) = written {
+            // A disk that filled up is not kept full by it.
+            remove_if_there(&making)?;
+            return Err(e);
+        }
+
+        // Beside the one there was, and in its place now that it is whole.
+        self.snapshot_at.store(NO_SNAPSHOT, Ordering::Relaxed);
+        remove_if_there(&dir)?;
+        fs::rename(&making, &dir)?;
+        self.snapshot_at.store(sequence, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Write a snapshot's bitmaps into `making`, and say what its
+    /// `snapshot.json` holds of them.
+    fn write_snapshot(
+        making: &Path,
+        pos_to_id: &[Option<Arc<str>>],
+        next_pos: u32,
+        by_collection: &HashMap<String, RoaringBitmap>,
+        columns: &[ColumnSnapshot],
+    ) -> Result<Value, std::io::Error> {
+        fs::create_dir_all(making)?;
         let write = |file: String, bitmap: &RoaringBitmap| -> Result<Value, std::io::Error> {
             let mut bytes = Vec::with_capacity(bitmap.serialized_size());
             bitmap.serialize_into(&mut bytes)?;
@@ -1338,22 +1395,13 @@ impl ScanAccelerator {
         // Serde's `Arc<T>` Serialize impl is gated behind the `rc` feature,
         // which we don't enable: borrowed `&str` references instead.
         let ids: Vec<Option<&str>> = pos_to_id.iter().map(|slot| slot.as_deref()).collect();
-        let meta = serde_json::json!({
+        Ok(serde_json::json!({
             "format": BITMAP_SNAPSHOT_FORMAT,
-            "sequence": sequence,
-            "max_cardinality": self.max_cardinality.load(Ordering::Relaxed),
             "next_pos": next_pos,
             "ids": ids,
             "memberships": memberships,
             "columns": columns_meta,
-        });
-        fs::write(making.join("snapshot.json"), serde_json::to_vec(&meta)?)?;
-
-        self.snapshot_at.store(NO_SNAPSHOT, Ordering::Relaxed);
-        remove_if_there(&dir)?;
-        fs::rename(&making, &dir)?;
-        self.snapshot_at.store(sequence, Ordering::Relaxed);
-        Ok(())
+        }))
     }
 
     /// S2-2 restart reconciliation, beside the sequence a snapshot is held
@@ -1381,6 +1429,10 @@ impl ScanAccelerator {
     /// for the same fields under the same cap. Returns whether it was taken.
     /// One that is not is removed, and the caller rebuilds from storage.
     pub fn load_from_disk(&self, data_dir: &Path, name: &str, sequence: u64) -> bool {
+        // One whose writing was cut short is of no use to anybody.
+        if let Err(e) = remove_if_there(&being_made(data_dir, name)) {
+            warn!(error = %e, "What was left of a bitmap snapshot could not be removed");
+        }
         let dir = data_dir.join("bitmap").join(name);
         if !dir.exists() {
             return false;
@@ -1542,6 +1594,15 @@ impl ScanAccelerator {
 }
 
 /// Remove a directory of the snapshot's, which may not be there.
+/// Where a snapshot is written before it takes the place of the last one.
+fn being_made(data_dir: &Path, name: &str) -> PathBuf {
+    data_dir.join("bitmap").join(format!("{name}.new"))
+}
+
+/// What a bitmap's file takes beside its bytes and its name, at the most: the
+/// rest of its last block, and its line in `snapshot.json`.
+const FILE_OF_A_BITMAP: usize = 4096 + 128;
+
 fn remove_if_there(dir: &Path) -> std::io::Result<()> {
     match fs::remove_dir_all(dir) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
@@ -1927,7 +1988,8 @@ mod tests {
         let a = accel(&["f"]);
         a.on_insert("c1", "a", &json!({"f": "x"}));
         a.on_insert("c1", "b", &json!({"f": "y"}));
-        a.persist_to_disk(tmp.path(), "_all", 7).unwrap();
+        a.persist_to_disk(tmp.path(), "_all", 7, &|| 7, &|_| true)
+            .unwrap();
         // Written after the persist — the snapshot no longer covers storage.
         a.on_insert("c1", "c", &json!({"f": "x"}));
 
@@ -2122,7 +2184,8 @@ mod tests {
         a.on_insert("c1", "a1", &json!({"kind": "x"}));
         a.on_insert("c2", "b1", &json!({"kind": "x"}));
         a.on_insert("c2", "b2", &json!({"kind": "y"}));
-        a.persist_to_disk(tmp.path(), "_all", 7).unwrap();
+        a.persist_to_disk(tmp.path(), "_all", 7, &|| 7, &|_| true)
+            .unwrap();
 
         let r = accel(&["kind"]);
         assert!(r.load_from_disk(tmp.path(), "_all", 7));
@@ -2142,7 +2205,8 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let a = accel(&["kind"]);
         a.on_insert("c1", "a1", &json!({"kind": "x"}));
-        a.persist_to_disk(tmp.path(), "_all", 7).unwrap();
+        a.persist_to_disk(tmp.path(), "_all", 7, &|| 7, &|_| true)
+            .unwrap();
 
         let dir = tmp.path().join("bitmap").join("_all");
         let meta_path = dir.join("snapshot.json");
@@ -2174,7 +2238,8 @@ mod tests {
         a.on_insert("c1", "a2", &json!({"kind": "x"}));
         a.on_delete("c1", "a2", &json!({"kind": "x"}));
         let written = |sequence| {
-            a.persist_to_disk(tmp.path(), "_all", sequence).unwrap();
+            a.persist_to_disk(tmp.path(), "_all", sequence, &|| sequence, &|_| true)
+                .unwrap();
             dir.exists()
         };
         let restarted = |fields: &[&str], cap| {
@@ -2196,8 +2261,41 @@ mod tests {
         assert_eq!(r.positions.hole_ratio(), a.positions.hole_ratio());
         // It is on the disk already: nothing is written again.
         fs::remove_dir_all(&dir).unwrap();
-        r.persist_to_disk(tmp.path(), "_all", 7).unwrap();
+        r.persist_to_disk(tmp.path(), "_all", 7, &|| 7, &|_| true)
+            .unwrap();
         assert!(!dir.exists());
+
+        // One there is no room for is not begun, nor one that a write came
+        // into, and what is left of one that was cut short goes.
+        let left = tmp.path().join("bitmap").join("_all.new");
+        for (last, room, why) in [(9, u64::MAX, "a write came"), (8, 100, "no room")] {
+            fs::create_dir_all(&left).unwrap();
+            let asked = std::cell::Cell::new(0);
+            let has_room = |bytes: u64| {
+                asked.set(bytes);
+                bytes <= room
+            };
+            r.persist_to_disk(tmp.path(), "_all", 8, &|| last, &has_room)
+                .unwrap();
+            assert!(!dir.exists(), "{why}");
+            assert_eq!(asked.get() > 0, last == 8, "{why}");
+            assert_eq!(left.exists(), last == 9, "{why}");
+        }
+        fs::create_dir_all(&left).unwrap();
+        assert!(!restarted(&["kind"], 3).0 && !left.exists());
+        // What it asks for is what it takes, and no less.
+        let asked = std::cell::Cell::new(0);
+        r.persist_to_disk(tmp.path(), "_all", 8, &|| 8, &|bytes| {
+            asked.set(bytes);
+            true
+        })
+        .unwrap();
+        let taken: u64 = fs::read_dir(&dir)
+            .unwrap()
+            .map(|file| file.unwrap().metadata().unwrap().len())
+            .sum();
+        assert!(asked.get() >= taken, "{} for {taken}", asked.get());
+        fs::remove_dir_all(&dir).unwrap();
 
         for (sequence, fields, cap, why) in [
             (8, &["kind"][..], 3, "written after"),
@@ -2272,7 +2370,8 @@ mod tests {
 
         // It stays so over a restart, until a rebuild.
         let tmp = tempfile::TempDir::new().unwrap();
-        a.persist_to_disk(tmp.path(), "_all", 1).unwrap();
+        a.persist_to_disk(tmp.path(), "_all", 1, &|| 1, &|_| true)
+            .unwrap();
         let r = accel(&["kind", "tier"]);
         r.set_max_cardinality(2);
         assert!(r.load_from_disk(tmp.path(), "_all", 1));

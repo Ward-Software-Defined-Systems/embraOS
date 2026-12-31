@@ -120,7 +120,7 @@ async fn run_concurrent_workload(
             for tick in 0..persist_ticks as u64 {
                 // Another sequence each time: a snapshot that is on the disk
                 // already is not written again.
-                let _ = accel.persist_to_disk(tempdir.path(), "_all", tick);
+                let _ = accel.persist_to_disk(tempdir.path(), "_all", tick, &|| tick, &|_| true);
                 tokio::task::yield_now().await;
             }
         });

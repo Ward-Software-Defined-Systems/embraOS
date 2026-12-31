@@ -270,10 +270,10 @@ curl -X PUT http://localhost:8080/events/ttl \
 | `--metrics-public` | `false` | Allow unauthenticated access to `/_metrics` |
 | `--log-level` | `info` | Log level (trace/debug/info/warn/error) |
 | `--log-file` | `wardsondb.log` | Log file path (non-blocking writer; unwritable path = warn and continue without file logging) |
-| `--min-free-mb` | `256` | Free space in MiB the data directory's filesystem must have for a write that adds to it; below it such a write is `507`, and reads and deletes go on (0 = no floor) |
+| `--min-free-mb` | `256` | Free space in MiB the data directory's filesystem must have for a write that adds to it; below it such a write is `507` (below half of it a change of a document as well), and reads and deletes go on (0 = no floor) |
 | `--bitmap-fields` | | Comma-separated fields for bitmap scan acceleration |
 | `--bitmap-memory-mb` | `0` | Bitmap memory budget in MiB (0 = auto: min(4096, 10% system RAM)) |
-| `--bitmap-max-cardinality` | `1000` | Max distinct values per bitmap column |
+| `--bitmap-max-cardinality` | `1000` | Max distinct values per bitmap column, over all collections |
 | `--bitmap-sample-size` | `10000` | Number of inserts to sample for the fields the log suggests |
 | `--no-bitmap` | `false` | Disable the bitmap scan accelerator entirely |
 | `--verbose` | `false` | Enable per-request logging (terminal **and** file; off by default — request logs grow without bound over long uptimes) |
@@ -379,10 +379,10 @@ The bitmap scan accelerator eliminates full-collection scans for queries on low-
 - New inserts/updates automatically maintain the bitmaps after commit
 - The query planner uses bitmaps when all filter fields are bitmap-covered and the query is count-only or aggregation
 - Bitmap AND/OR/NOT operations run entirely in memory with zero document reads
-- A restart rebuilds the bitmaps from storage, which is always the source of truth. A snapshot of them (`<data-dir>/bitmap`), written once nothing was written for a minute, saves that where it is of the last write there is and was made for the same `--bitmap-fields` and `--bitmap-max-cardinality`
+- A restart rebuilds the bitmaps from storage, which is always the source of truth. A snapshot of them (`<data-dir>/bitmap`), written once nothing was written for a minute and where there is room for it above `--min-free-mb`, saves that where it is of the last write there is and was made for the same `--bitmap-fields` and `--bitmap-max-cardinality`
 - Dropping a collection takes its documents alone out of the bitmaps, and one made again under its name is accelerated at once
 - A **memory budget** (default: auto-sized to min(4GB, 10% system RAM)) prevents OOM — when exceeded, the accelerator lets go of its memory and is off until the next start, and queries use an index or a full scan
-- A field with more distinct values than `--bitmap-max-cardinality` is answered without its bitmaps, never from part of them
+- A field with more distinct values than `--bitmap-max-cardinality`, over all collections, is answered without its bitmaps, never from part of them
 - **Automatic compaction**: when TTL deletes create >25% holes in the position map, a background rebuild reclaims memory
 
 ### Memory Usage & Governance
@@ -395,7 +395,7 @@ The bitmap accelerator enforces a configurable memory ceiling to prevent unbound
 |------|---------|-------------|
 | `--bitmap-memory-mb` | `0` (auto) | Memory budget in MiB. `0` = auto: min(4096, 10% of system RAM) |
 
-When the budget is exceeded, the accelerator is off until the next start and queries take the normal index or full scan path: an answer from the documents there was room for would leave the others out. The automatic budget is a tenth of the machine's memory and 4 GiB at most, which about 37 million documents with generated ids reach; `--bitmap-memory-mb` gives a larger one. It is looked at after each batch of a rebuild and once a minute. `GET /_stats` reports `scan_accelerator.over_budget` and `scan_accelerator.memory_bytes` for monitoring.
+When the budget is exceeded, the accelerator is off until the next start and queries take the normal index or full scan path: an answer from the documents there was room for would leave the others out. The automatic budget is a tenth of the machine's memory and 4 GiB at most, which about 37 million documents with generated ids reach: the databases of the benchmarks above are past it. `--bitmap-memory-mb` gives a larger one. It is looked at after each batch of a rebuild and once a minute. `GET /_stats` reports `scan_accelerator.over_budget` and `scan_accelerator.memory_bytes` for monitoring.
 
 ### Changing Bitmap Fields
 

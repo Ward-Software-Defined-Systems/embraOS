@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -154,6 +154,12 @@ pub struct Storage {
     /// for a write that adds to it (`check_can_add`), in bytes. 0: any.
     data_dir: PathBuf,
     min_free: AtomicU64,
+    /// Whether the last look found less room than that. The log says it
+    /// where it changes.
+    nearly_full: AtomicBool,
+    /// What a test says is free, in place of what the filesystem says.
+    #[cfg(test)]
+    free_in_a_test: Mutex<Option<u64>>,
     /// How often commits were put on the disk (`sync`): each write to a
     /// replicated collection does it once before it is answered.
     pub(crate) syncs: AtomicU64,
@@ -219,6 +225,9 @@ impl Storage {
             opened_at,
             data_dir: data_dir.to_path_buf(),
             min_free: AtomicU64::new(0),
+            nearly_full: AtomicBool::new(false),
+            #[cfg(test)]
+            free_in_a_test: Mutex::new(None),
             syncs: AtomicU64::new(0),
         };
 
@@ -346,25 +355,71 @@ impl Storage {
     /// a drop ask `check_not_poisoned` alone, since they are how room is
     /// made.
     ///
-    /// An engine is never to meet a full disk. fjall 2.11 drops the error
-    /// of its journal's write, and where the document was past its buffer
-    /// the flush behind it has nothing left to fail at: the write was
+    /// An engine is to be kept away from a full disk. fjall 2.11 drops the
+    /// error of its journal's write, and where the document was past its
+    /// buffer the flush behind it has nothing left to fail at: the write was
     /// answered as made, and was gone at the next start.
     pub fn check_can_add(&self) -> Result<(), AppError> {
+        self.check_room_for(0)
+    }
+
+    /// `check_can_add` for a write of `bytes`, where that can be much: it has
+    /// to fit above the floor.
+    pub fn check_room_for(&self, bytes: u64) -> Result<(), AppError> {
+        self.check_free(self.min_free.load(Ordering::Relaxed), bytes)
+    }
+
+    /// Asked before a write that changes a document that is there: half of
+    /// the floor is left to it, so that a client can still mark, settle and
+    /// put away what it has once nothing new is taken.
+    pub fn check_can_change(&self) -> Result<(), AppError> {
+        self.check_free(self.min_free.load(Ordering::Relaxed) / 2, 0)
+    }
+
+    fn check_free(&self, floor: u64, bytes: u64) -> Result<(), AppError> {
         self.check_not_poisoned()?;
-        let floor = self.min_free.load(Ordering::Relaxed);
         if floor == 0 {
             return Ok(());
         }
         // A filesystem that does not say how much room it has is asked
         // nothing more: the write itself meets whatever is wrong with it.
-        match free_bytes(&self.data_dir) {
-            Ok(free) if free < floor => Err(AppError::InsufficientStorage {
-                free_mb: free / (1024 * 1024),
-                floor_mb: floor / (1024 * 1024),
-            }),
-            _ => Ok(()),
+        let Ok(free) = self.free() else {
+            return Ok(());
+        };
+        let (free_mb, min_free) = (free / MIB, self.min_free.load(Ordering::Relaxed));
+        let nearly_full = free < min_free;
+        if self.nearly_full.swap(nearly_full, Ordering::Relaxed) != nearly_full {
+            let floor_mb = min_free / MIB;
+            if nearly_full {
+                warn!(
+                    free_mb,
+                    floor_mb,
+                    "The data directory's filesystem is nearly full: nothing new is stored until it \
+                     has room (--min-free-mb)"
+                );
+            } else {
+                info!(
+                    free_mb,
+                    floor_mb, "The data directory's filesystem has room again"
+                );
+            }
         }
+        let needed = floor.saturating_add(bytes);
+        if free < needed {
+            return Err(AppError::InsufficientStorage {
+                free_mb,
+                needed_mb: needed.div_ceil(MIB),
+            });
+        }
+        Ok(())
+    }
+
+    fn free(&self) -> std::io::Result<u64> {
+        #[cfg(test)]
+        if let Some(free) = *self.free_in_a_test.lock() {
+            return Ok(free);
+        }
+        free_bytes(&self.data_dir)
     }
 
     /// Get the oldest and newest document timestamps from first/last keys.
@@ -430,6 +485,8 @@ impl Storage {
         self.syncs.load(Ordering::Relaxed)
     }
 }
+
+const MIB: u64 = 1024 * 1024;
 
 /// The bytes an unprivileged process can still write on `dir`'s filesystem.
 #[cfg(unix)]
@@ -582,7 +639,13 @@ mod tests {
             let snapshot = |storage: &Storage| {
                 storage
                     .scan_accelerator
-                    .persist_to_disk(tmp.path(), "_all", storage.sequence())
+                    .persist_to_disk(
+                        tmp.path(),
+                        "_all",
+                        storage.sequence(),
+                        &|| storage.sequence(),
+                        &|_| true,
+                    )
                     .unwrap()
             };
             let doc = |kind: &str| serde_json::json!({"_id": "d", "kind": kind});
@@ -606,54 +669,91 @@ mod tests {
         }
     }
 
-    /// Below the floor a write that adds is refused, whatever it adds, and
-    /// what is there is read and deleted as ever: that is how room is made.
+    /// Below the floor a write that adds is refused, whatever it adds, below
+    /// half of it one that changes what is there too, and what is there is
+    /// read and deleted as ever: that is how room is made.
     #[test]
     fn below_the_floor_of_free_space_nothing_is_added_and_all_else_goes_on() {
+        const FLOOR: u64 = 256 * MIB;
         let tmp = tempfile::TempDir::new().unwrap();
         let storage =
             Storage::open_with_config(tmp.path(), "fjall", MemoryConfig::default()).unwrap();
+        let has_free = |bytes: u64| *storage.free_in_a_test.lock() = Some(bytes);
         let doc = |n: u32| serde_json::json!({"_id": format!("d{n}"), "n": n});
         storage.create_collection("c").unwrap();
-        storage.insert_document("c", doc(1)).unwrap();
-        storage.insert_document("c", doc(2)).unwrap();
+        for n in 1..=6 {
+            storage.insert_document("c", doc(n)).unwrap();
+        }
         let by_id = || storage.create_index("c", "by_id", &["_id".to_string()]);
         by_id().unwrap();
+        let ttl = storage.set_ttl("c", 0, "_created_at").unwrap();
 
-        storage.set_min_free(u64::MAX);
+        storage.set_min_free(FLOOR);
+        let filter = |of: serde_json::Value| crate::query::filter::parse_filter(&of).unwrap();
+        let all = filter(serde_json::json!({}));
+        let changes = || {
+            let set = serde_json::json!({"$set": {"seen": 2}});
+            let seen = serde_json::json!({"seen": 1});
+            [
+                storage.replace_document("c", "d1", doc(1)).err(),
+                storage.partial_update_document("c", "d1", seen).err(),
+                storage.update_by_query("c", &all, &set).err(),
+            ]
+        };
+        let adds = || {
+            [
+                storage.create_collection("other").err(),
+                storage.insert_document("c", doc(7)).err(),
+                storage
+                    .insert_document("c", serde_json::json!({"n": 7}))
+                    .err(),
+                storage
+                    .bulk_insert_documents("c", vec![doc(8), doc(9)])
+                    .err(),
+                storage.create_index("c", "by_n", &["n".to_string()]).err(),
+            ]
+        };
+        let no_room = |why: &AppError| matches!(why, AppError::InsufficientStorage { .. });
+        let refused = |writes: Vec<Option<AppError>>| {
+            for (n, refused) in writes.into_iter().enumerate() {
+                let why = refused.expect("refused");
+                assert!(no_room(&why), "write {n}: {why}");
+            }
+        };
+
+        has_free(FLOOR - 1);
+        refused(adds().into());
+        assert!(changes().iter().all(Option::is_none));
+        has_free(FLOOR / 2);
+        assert!(changes().iter().all(Option::is_none));
+        has_free(FLOOR / 2 - 1);
+        refused(changes().into());
+        refused(adds().into());
+        assert_eq!(storage.get_document("c", "d1").unwrap()["seen"], 2);
         // What is there is said to be there, as ever: a client that makes
-        // sure of its collections at every start goes on.
+        // sure of its collections and its documents at every start goes on.
         let there = storage.create_collection("c").unwrap_err();
         assert!(matches!(there, AppError::CollectionExists(_)), "{there}");
         let there = by_id().unwrap_err();
         assert!(matches!(there, AppError::IndexExists(_)), "{there}");
-        let all = crate::query::filter::parse_filter(&serde_json::json!({})).unwrap();
-        let refused = [
-            storage.create_collection("other").err(),
-            storage.insert_document("c", doc(3)).err(),
-            storage.replace_document("c", "d1", doc(1)).err(),
-            storage
-                .partial_update_document("c", "d1", serde_json::json!({"n": 7}))
-                .err(),
-            storage
-                .update_by_query("c", &all, &serde_json::json!({"$set": {"n": 7}}))
-                .err(),
-            storage.create_index("c", "by_n", &["n".to_string()]).err(),
-        ];
-        for (n, refused) in refused.into_iter().enumerate() {
-            let why = refused.expect("a write that adds is refused");
-            assert!(
-                matches!(why, AppError::InsufficientStorage { .. }),
-                "write {n}: {why}"
-            );
-        }
-        assert_eq!(storage.get_document("c", "d1").unwrap()["n"], 1);
+        let there = storage.insert_document("c", doc(1)).unwrap_err();
+        assert!(matches!(there, AppError::DocumentConflict(_)), "{there}");
+
         storage.delete_document("c", "d1").unwrap();
+        let second = filter(serde_json::json!({"n": 2}));
+        assert_eq!(storage.delete_by_query("c", &second).unwrap(), 1);
+        storage.drop_index("c", "by_id").unwrap();
+        assert_eq!(storage.run_ttl_cleanup("c", &ttl).unwrap(), 4);
         storage.drop_collection("c").unwrap();
 
-        storage.set_min_free(1);
+        // What is written in one piece has to fit above the floor.
+        has_free(FLOOR);
         storage.create_collection("c").unwrap();
         storage.insert_document("c", doc(3)).unwrap();
+        let bulk = || storage.bulk_insert_documents("c", vec![doc(4), doc(5)]);
+        assert!(no_room(&bulk().unwrap_err()));
+        has_free(FLOOR + MIB);
+        assert_eq!(bulk().unwrap().0, 2);
     }
 
     /// An index that is made while its collection is written to holds every
@@ -887,6 +987,53 @@ mod tests {
                 "{fields:?}"
             );
         }
+    }
+
+    /// The hooks of the writes before a drop come before the drop's: one that
+    /// came after it brought its document back, into the collection that was
+    /// made next under the name.
+    #[test]
+    fn a_dropped_collection_leaves_nothing_in_the_accelerator() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let storage =
+            Storage::open_with_config(tmp.path(), "fjall", MemoryConfig::default()).unwrap();
+        storage.create_collection("c").unwrap();
+        let accelerator = &storage.scan_accelerator;
+        accelerator.configure_fields(vec!["n".into()]);
+        accelerator.set_ready(true);
+        let insert = || drop(storage.insert_document("c", serde_json::json!({"n": 1})));
+        accelerator
+            .before_a_hook
+            .between(insert, || storage.drop_collection("c").unwrap());
+        storage.create_collection("c").unwrap();
+        let held = accelerator.count_by_field("c", "n", None).unwrap();
+        assert!(held.is_empty(), "{held:?}");
+    }
+
+    /// The hook of an insert comes before that of an update that finds the
+    /// document right behind the insert's commit. The other way round the
+    /// accelerator held the document under the value it had first.
+    #[test]
+    fn the_accelerator_is_told_of_a_documents_writes_in_their_order() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let storage =
+            Storage::open_with_config(tmp.path(), "fjall", MemoryConfig::default()).unwrap();
+        storage.create_collection("c").unwrap();
+        storage.scan_accelerator.configure_fields(vec!["n".into()]);
+        storage.scan_accelerator.set_ready(true);
+        let zero = crate::query::filter::parse_filter(&serde_json::json!({"n": 0})).unwrap();
+        let count_up = || {
+            let one = serde_json::json!({"$set": {"n": 1}});
+            assert_eq!(storage.update_by_query("c", &zero, &one).unwrap(), 1);
+        };
+        let doc = || serde_json::json!({"n": 0});
+        let by_itself = || drop(storage.insert_document("c", doc()).unwrap());
+        let in_bulk = || drop(storage.bulk_insert_documents("c", vec![doc()]).unwrap());
+        let before_a_hook = &storage.scan_accelerator.before_a_hook;
+        before_a_hook.between(by_itself, count_up);
+        before_a_hook.between(in_bulk, count_up);
+        let held = storage.scan_accelerator.count_by_field("c", "n", None);
+        assert_eq!(held, Some(vec![("n1".to_string(), 2)]));
     }
 
     #[test]

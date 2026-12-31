@@ -238,15 +238,16 @@ async fn main() {
                 let dir = std::path::PathBuf::from(&data_dir_owned);
                 let persist_result = tokio::task::spawn_blocking(move || {
                     let storage = &persist_task_state.storage;
-                    if storage.scan_accelerator.hold_to_budget()
-                        || !at_rest
-                        || storage.check_can_add().is_err()
-                    {
+                    if storage.scan_accelerator.hold_to_budget() || !at_rest {
                         return Ok(());
                     }
-                    storage
-                        .scan_accelerator
-                        .persist_to_disk(&dir, "_all", sequence)
+                    storage.scan_accelerator.persist_to_disk(
+                        &dir,
+                        "_all",
+                        sequence,
+                        &|| storage.sequence(),
+                        &|bytes| storage.check_room_for(bytes).is_ok(),
+                    )
                 })
                 .await;
 
@@ -465,17 +466,16 @@ fn a_year_from_today() -> (i32, u8, u8) {
 fn rebuild_all_accelerators(storage: &Storage) {
     const BATCH_SIZE: usize = 10_000;
 
-    let collections = match storage.list_collections() {
-        Ok(c) => c,
-        Err(e) => {
-            warn!(error = %e, "Failed to list collections for accelerator rebuild");
-            return;
-        }
-    };
-
     // Hooks queue their deltas from here until finish_rebuild drains them —
     // the maps are cleared and re-filled without live writers in them.
     storage.scan_accelerator.begin_rebuild();
+
+    // Listed behind that: a collection that is made from here on has all of
+    // its writes in the queue.
+    let collections = match storage.list_collections() {
+        Ok(c) => c,
+        Err(e) => return give_up_the_rebuild(storage, "", &e.to_string()),
+    };
 
     // Re-create columns after the clear
     let fields = storage.scan_accelerator.config_read().bitmap_fields.clone();
@@ -530,9 +530,9 @@ fn rebuild_all_accelerators(storage: &Storage) {
     storage.scan_accelerator.finish_rebuild();
 }
 
-/// A collection could not be read for the rebuild. Without it the
-/// accelerator would answer as if it were empty: it is off until the next
-/// start.
+/// A collection could not be read for the rebuild, or (`""`) the list of
+/// them. Without it the accelerator would answer as if it were empty: it is
+/// off until the next start.
 fn give_up_the_rebuild(storage: &Storage, collection: &str, why: &str) {
     warn!(
         collection,
@@ -667,6 +667,49 @@ fn system_ram_bytes() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::storage::MemoryConfig;
+
+    /// The collections are listed once the rebuild has begun. One that is
+    /// made before that and behind the list was in no part of the
+    /// accelerator: its hooks ran before the maps were emptied, and nobody
+    /// read it.
+    #[test]
+    fn a_rebuild_lists_the_collections_once_it_has_begun() {
+        use std::sync::atomic::Ordering;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let storage =
+            Storage::open_with_config(tmp.path(), "fjall", MemoryConfig::default()).unwrap();
+        let accelerator = &storage.scan_accelerator;
+        accelerator.configure_fields(vec!["kind".to_string()]);
+        accelerator.set_ready(true);
+        storage.create_collection("early").unwrap();
+        let go = accelerator.before_a_hook.the_next();
+        std::thread::scope(|scope| {
+            // A rebuild begins once the hooks under way are through.
+            let doc = serde_json::json!({"kind": "x"});
+            scope.spawn(|| storage.insert_document("early", doc).unwrap());
+            accelerator.before_a_hook.wait_for_one();
+            scope.spawn(|| rebuild_all_accelerators(&storage));
+            while accelerator.is_ready() {
+                std::thread::yield_now();
+            }
+            storage.create_collection("late").unwrap();
+            let mut batch = storage.write_batch();
+            batch
+                .insert(
+                    &storage.get_docs_partition("late").unwrap(),
+                    b"d",
+                    br#"{"_id": "d", "kind": "x"}"#,
+                )
+                .unwrap();
+            storage.commit_batch(batch).unwrap();
+            go.store(true, Ordering::Release);
+        });
+        for collection in ["early", "late"] {
+            let held = accelerator.count_by_field(collection, "kind", None);
+            assert_eq!(held, Some(vec![("sx".to_string(), 1)]), "{collection}");
+        }
+    }
 
     /// The self-signed certificate's window ends a year from the day it is
     /// generated, never on a date written into the source.

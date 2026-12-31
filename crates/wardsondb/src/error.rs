@@ -52,9 +52,9 @@ pub enum AppError {
     /// The data directory's filesystem has less room than `--min-free-mb`
     /// asks for: a write that adds to it is not taken.
     #[error(
-        "No room: {free_mb} MiB are free on the data directory's filesystem, and writes that add to it stop below {floor_mb} MiB (--min-free-mb). Reads and deletes go on."
+        "No room: {free_mb} MiB are free on the data directory's filesystem, and this write needs {needed_mb} MiB to be (--min-free-mb). Reads and deletes go on."
     )]
-    InsufficientStorage { free_mb: u64, floor_mb: u64 },
+    InsufficientStorage { free_mb: u64, needed_mb: u64 },
 
     /// The server runs without `--replication`: nothing of replication is
     /// answered, and a collection that was replicated takes no write.
