@@ -102,6 +102,12 @@ pub struct ToolDoc {
     /// proposal. See [`ShippedRecord`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shipped: Option<ShippedRecord>,
+    /// The module is the intelligence's own (`guardian_propose`), which may
+    /// propose it again where its build failed. Absent on the operator's
+    /// and on a shipped one, and on a document from before the field was
+    /// kept. Serde-additive — does NOT bump `TOOL_DOC_FORMAT`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub proposed: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -131,6 +137,7 @@ impl ToolDoc {
             artifact_sha256: None,
             replicant: None,
             shipped: None,
+            proposed: false,
             created_at: now_rfc3339.to_string(),
             updated_at: now_rfc3339.to_string(),
         }

@@ -79,7 +79,7 @@ The judge is the active provider's model, a native one (experimental, [NATIVE-MO
 
 The verdict is persisted with the tool (`ReplicantRecord`: `verdict`, `touched_lines`, `rationale`, `model`, `judged_at`) and shown at `/guardian show <name>` and `/guardian status <name>`, so the operator sees *why* something passed when deciding whether to approve it.
 
-`/guardian approve <name>` runs the check again, against the soul as it is sealed at that moment, and stores the new verdict; it refuses a record whose stored source no longer matches its recorded hash. The name of a tool that is built or building cannot be proposed, nor one with a pending proposal until the operator approves or rejects it. The name of a tool whose build failed can: the proposal takes that record's place, its stored module included.
+`/guardian approve <name>` runs the check again, against the soul as it is sealed at that moment, and stores the new verdict; it refuses a record whose stored source no longer matches its recorded hash. The name of a tool that is built or building cannot be proposed, nor one with a pending proposal until the operator approves or rejects it. The name of a tool whose build failed can, where the intelligence had proposed that tool: the proposal takes that record's place, its stored module included. A module that the operator defined, and a shipped one, keep their name and their record; so does one whose record, written by an earlier release, does not say whose the module is.
 
 ### Rebuilds are checked again
 

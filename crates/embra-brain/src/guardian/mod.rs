@@ -1182,17 +1182,31 @@ fn replicant_record(v: &replicant::ReplicantVerdict, model: &str, now: &str) -> 
     }
 }
 
+/// The record of a proposal the gate let through. It says for good that the
+/// module is the intelligence's own (`proposal_is_blocked_by`).
+fn proposal(module: &ValidatedModule, tv: &str, now: &str, judged: ReplicantRecord) -> ToolDoc {
+    let mut doc = ToolDoc::building(&module.name, &module.description, module.input_schema.clone(), &module.source, module.caps.clone(), tv, now);
+    doc.status = ToolStatus::Proposed;
+    doc.proposed = true;
+    doc.replicant = Some(judged);
+    doc
+}
+
 /// Why a proposal may not take a name that has a record: a working or
 /// building tool is the operator's, and a pending proposal waits for the
 /// operator's verdict and is not replaced under them (#11). A failed build
-/// may be proposed again.
-fn proposal_is_blocked_by(status: &ToolStatus) -> Option<&'static str> {
-    match status {
+/// may be proposed again where the module was the intelligence's own: the
+/// record holds the module's source, and it can be the operator's only one.
+fn proposal_is_blocked_by(existing: &ToolDoc) -> Option<&'static str> {
+    match existing.status {
         ToolStatus::Ready | ToolStatus::Building => Some(
             "already exists; choose a different name, or ask the operator to /guardian delete it first",
         ),
         ToolStatus::Proposed => Some(
             "is a pending proposal; the operator decides it with /guardian approve or /guardian reject before another is made under this name",
+        ),
+        ToolStatus::Failed if !existing.proposed => Some(
+            "is on record with a build that failed, and not as a proposal of yours: its source is not replaced; choose a different name, or ask the operator to /guardian delete it first",
         ),
         ToolStatus::Failed => None,
     }
@@ -1232,7 +1246,7 @@ pub async fn propose(
     // never replaces a pending proposal under the operator.
     let existing = load_doc(db, &module.name).await.map_err(|why| DispatchError::Handler(format!("{why}. No proposal recorded — try again.")))?;
     if let Some(existing) = existing
-        && let Some(why) = proposal_is_blocked_by(&existing.status)
+        && let Some(why) = proposal_is_blocked_by(&existing)
     {
         return Err(DispatchError::Handler(format!(
             "guardian: a tool named '{}' {why} (status: {}).",
@@ -1274,17 +1288,7 @@ pub async fn propose(
     // allow | escalate → persist as Proposed with the verdict attached.
     let tv = toolchain_version();
     let now = chrono::Utc::now().to_rfc3339();
-    let mut doc = ToolDoc::building(
-        &module.name,
-        &module.description,
-        module.input_schema.clone(),
-        &module.source,
-        module.caps.clone(),
-        &tv,
-        &now,
-    );
-    doc.status = ToolStatus::Proposed;
-    doc.replicant = Some(replicant_record(&verdict, &model, &now));
+    let doc = proposal(&module, &tv, &now, replicant_record(&verdict, &model, &now));
     if let Err(e) = upsert(db, &doc).await {
         return Err(DispatchError::Handler(format!(
             "guardian: could not persist proposal '{}' — {e}",
@@ -3348,11 +3352,27 @@ mod replicant_gate_tests {
     }
 
     #[test]
-    fn a_pending_proposal_cannot_be_overwritten() {
-        assert!(proposal_is_blocked_by(&ToolStatus::Proposed).is_some_and(|w| w.contains("pending proposal")));
-        assert!(proposal_is_blocked_by(&ToolStatus::Ready).is_some_and(|w| w.contains("already exists")));
-        assert!(proposal_is_blocked_by(&ToolStatus::Building).is_some());
-        assert!(proposal_is_blocked_by(&ToolStatus::Failed).is_none(), "a failed build may be proposed again");
+    fn a_proposal_takes_no_name_but_that_of_its_own_failed_build() {
+        let blocked = |status, proposed| {
+            let mut doc = ToolDoc::building("t", "d", serde_json::json!({}), "src", vec![], "1.98.1", "2026-10-08T12:00:00Z");
+            (doc.status, doc.proposed) = (status, proposed);
+            proposal_is_blocked_by(&doc)
+        };
+        assert!(blocked(ToolStatus::Proposed, true).is_some_and(|w| w.contains("pending proposal")));
+        assert!(blocked(ToolStatus::Ready, true).is_some_and(|w| w.contains("already exists")));
+        assert!(blocked(ToolStatus::Building, true).is_some());
+        assert!(blocked(ToolStatus::Failed, true).is_none(), "a failed build may be proposed again");
+        // The operator's own module, a shipped one, and a record from before
+        // it was kept whose the module is.
+        assert!(blocked(ToolStatus::Failed, false).is_some_and(|w| w.contains("not as a proposal of yours")));
+
+        // A proposal is on record as the intelligence's own.
+        let module = ValidatedModule { name: "t".into(), description: "d".into(), input_schema: serde_json::json!({}), caps: vec![], source: "src".into() };
+        let judged = ReplicantRecord { verdict: "allow".into(), touched_lines: vec![], rationale: "none".into(), model: "m".into(), judged_at: "2026-10-08T12:00:00Z".into() };
+        let mut made = proposal(&module, "1.98.1", "2026-10-08T12:00:00Z", judged);
+        assert_eq!(made.status, ToolStatus::Proposed);
+        made.status = ToolStatus::Failed;
+        assert!(proposal_is_blocked_by(&made).is_none());
     }
 
     /// The search key is one word, as every token is.
