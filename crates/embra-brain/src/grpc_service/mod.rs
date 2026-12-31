@@ -253,6 +253,7 @@ impl BrainGrpcService {
                 turns: Turns { gate: mover.gate.clone(), stop: stop.clone() },
                 mirror: Arc::new(bus.outlet()),
                 swarm: mover.hub.clone(),
+                learning_aside: false,
             };
             swarm::Runner::new(mover.clone(), ctx, api_key.clone(), std::path::PathBuf::from(learning::SOUL_HASH_PATH), crate::swarm::act::Paths::in_force()).run()
         });
@@ -297,7 +298,7 @@ impl BrainService for BrainGrpcService {
         tokio::spawn(async move {
             let mut config_tz = config_tz;
             let mut api_key = api_key;
-            let ctx = ServiceCtx {
+            let mut ctx = ServiceCtx {
                 db: db.clone(),
                 session_mgr: session_mgr.clone(),
                 in_turn: in_turn.clone(),
@@ -312,6 +313,7 @@ impl BrainService for BrainGrpcService {
                 turns,
                 mirror: outlet.clone(),
                 swarm: swarm_hub,
+                learning_aside: false,
             };
 
             // Before a session (the wizard and Learning Mode below) a
@@ -444,14 +446,20 @@ impl BrainService for BrainGrpcService {
                             info!("Session 'main' activated for Operational mode");
                         }
                     }
-                    // A provider that cannot be built, as a rule. The
-                    // commands are answered here, `/provider --setup` among
-                    // them, and no turn: the next message ends this
-                    // conversation, and the console comes back into
-                    // Learning Mode (`NoSoul`).
+                    // The provider refuses, as a rule. The commands are
+                    // answered here, the one that set it aside first, and
+                    // no turn: the next message ends this conversation, and
+                    // the console comes back into Learning Mode (`NoSoul`).
+                    Ok(LearningEnd::Aside) => {
+                        info!("Learning Mode is set aside at this console, for a command");
+                        setup_commands.stage_is_left().await;
+                        send_system(&tx, LEARNING_ASIDE.to_string(), SystemMessageType::Info).await;
+                        learned = false;
+                    }
+                    // A provider that cannot be built, as a rule: the same.
                     Err(e) => {
                         error!("Learning Mode failed: {}", e);
-                        setup_commands.stage_is_over().await;
+                        setup_commands.stage_is_left().await;
                         send_system(&tx, learning_failed_notice(&e), SystemMessageType::Error).await;
                         learned = false;
                     }
@@ -464,10 +472,12 @@ impl BrainService for BrainGrpcService {
             let _shown = mirror::Shown::start(outlet, mirror_bus.subscribe(), tx.clone());
 
             // Without a soul there is no session to attach to.
+            ctx.learning_aside = !learned;
             if learned {
                 answer_the_attach_passed_by(&setup_commands, &tx, &ctx, &config_tz, &api_key, &stop_rx).await;
             }
 
+            let incoming = tokio_stream::iter(setup_commands.set_aside().map(Ok)).chain(incoming);
             in_a_session(incoming, triggers.place(), &tx, &ctx, &config_tz, &api_key, &stop_rx).await;
         });
 
@@ -1016,6 +1026,9 @@ struct ServiceCtx {
     /// Where the swarm stands on this instance (embraOS-Epoch-Swarm): the
     /// brain's one hub, the same on every stream.
     swarm: Arc<crate::swarm::hub::Hub>,
+    /// Learning Mode was set aside at this console, for a command: its next
+    /// message is Learning Mode's, and no session's.
+    learning_aside: bool,
 }
 
 /// A console in a session, until it closes its side: its requests one after
@@ -1035,7 +1048,7 @@ async fn in_a_session(
             request = incoming.next() => match request {
                 Some(Ok(request)) => {
                     if console_request(request, tx, ctx, config_tz, api_key, stop_rx).await.is_break() {
-                        info!("No soul is sealed: the console's conversation ends, and its next one goes on in Learning Mode");
+                        info!("The message was not for a session: the console's conversation ends, and its next one goes on where the machine stands");
                         return;
                     }
                     // An attach says it itself, ahead of the briefing it
@@ -1076,7 +1089,9 @@ async fn in_a_session(
 /// `handle_request` as they did.
 ///
 /// `Break` where the console's conversation ends with this request: it asked
-/// for a turn on a machine without a soul ([`NoSoul`]).
+/// for a turn on a machine without a soul ([`NoSoul`]), or its message was
+/// Learning Mode's, which another console has ended since
+/// ([`SealedMeanwhile`]).
 async fn console_request(
     req: ConversationRequest,
     tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
@@ -1093,7 +1108,7 @@ async fn console_request(
     }
     let Some(req) = swarm::hold(req, tx, ctx).await else { return Continue(()) };
     if let Err(e) = handle_request(req, tx, ctx, config_tz, api_key, stop_rx).await {
-        if e.is::<NoSoul>() {
+        if e.is::<NoSoul>() || e.is::<SealedMeanwhile>() {
             send_system(tx, e.to_string(), SystemMessageType::Warning).await;
             return Break(());
         }
@@ -1122,6 +1137,17 @@ async fn console_request(
 #[error("No soul is sealed on this machine yet, so this message was sent to no model. Learning Mode goes on.")]
 struct NoSoul;
 
+/// The next message of a console that had set Learning Mode aside, on a
+/// machine whose soul another console has sealed since. It was to go on with
+/// Learning Mode, and is no turn of the session. The console's conversation
+/// ends, and the one it begins next, by itself, is in the session.
+#[derive(Debug, thiserror::Error)]
+#[error("The soul was sealed at another console meanwhile, and Learning Mode is over. This message was sent to no model: this console goes on in the session.")]
+struct SealedMeanwhile;
+
+/// What a console is told when the operator set Learning Mode aside.
+const LEARNING_ASIDE: &str = "Learning Mode is set aside at this console, and commands are answered: /provider, /model and /local-ai-gateway change which model it speaks to. No message is sent to a model meanwhile. Send any message, and Learning Mode goes on, from the beginning of the phase it was in.";
+
 /// What a console is told when Learning Mode ended with an error.
 fn learning_failed_notice(why: &anyhow::Error) -> String {
     format!(
@@ -1149,8 +1175,20 @@ async fn answer_the_attach_passed_by(
     }
 }
 
+/// The status line of a console after its model changed. The mode goes by the
+/// seal: a command is answered before it too, at a console that set Learning
+/// Mode aside. A look that failed is no "not sealed".
+async fn status_after_a_change(db: &WardsonDbClient, name: &str, session: Option<&str>, tz: &str, model: &str) -> ConversationResponse {
+    let (mode, message) = match learning::is_soul_sealed(db).await {
+        Ok(false) => (OperatingMode::Learning, format!("Learning Mode — Name: {name} — TZ: {tz} — Brain: {model}")),
+        _ => (OperatingMode::Operational, operational_status_line(name, session.unwrap_or("<none>"), tz, model)),
+    };
+    let change = ModeTransition { from_mode: mode as i32, to_mode: mode as i32, message };
+    ConversationResponse { response_type: Some(conversation_response::ResponseType::ModeChange(change)) }
+}
+
 /// The Operational status line the console's status bar parses
-/// (`embra-console/src/terminal/mod.rs`): one literal for the five sites
+/// (`embra-console/src/terminal/mod.rs`): one literal for the sites
 /// that build it (#38). The model is passed explicitly, because the
 /// provider-switch site renders the provider being switched to.
 fn operational_status_line(name: &str, session: &str, tz: &str, model: &str) -> String {

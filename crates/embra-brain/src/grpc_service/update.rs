@@ -610,6 +610,15 @@ pub(super) fn later_notice(command: &str) -> String {
     format!("Not run: {shown}. Commands are answered once setup is complete (the configuration, then Learning Mode); until then /backup, /ca, /font, /license, /lock, /login, /native, /network, /reboot, /theme and /web-token are.")
 }
 
+/// The command that sets Learning Mode aside at the console it is typed at
+/// ([`SetupCommands::sets_aside`]).
+const SETS_ASIDE: &str = "/provider";
+
+/// What a command is told in Learning Mode besides `later_notice`.
+fn set_aside_hint() -> String {
+    format!(" {SETS_ASIDE} sets Learning Mode aside, and every command is answered then.")
+}
+
 /// What the stages before a session do with a client's frame: the
 /// configuration wizard, Learning Mode and the identity import's dialogue.
 /// Each reads the stream itself and wants the operator's messages alone, and
@@ -649,9 +658,19 @@ pub(crate) struct SetupCommands {
     attached: Arc<std::sync::Mutex<Option<embra_common::proto::brain::SessionAttach>>>,
     /// What the stage asks its console, held against what a command asks.
     question: super::questions::StageQuestion,
+    /// The `/provider` that set Learning Mode aside at this console. It is
+    /// answered once the stage has let go (`set_aside`).
+    aside: Arc<std::sync::Mutex<Option<ConversationRequest>>>,
 }
 
 impl SetupCommands {
+    /// The door of a console whose stream is `tx`, with no login and no
+    /// other console beside it.
+    #[cfg(test)]
+    pub(crate) fn for_a_test(tx: &mpsc::Sender<Result<ConversationResponse, Status>>) -> Self {
+        Self::new(tx, &Arc::default(), &Arc::new(super::login::Flow::nowhere()), &super::mirror::Outlet::for_a_test())
+    }
+
     pub(super) fn new(
         tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
         pending_restore: &Arc<Mutex<Option<PendingBackupRestore>>>,
@@ -665,7 +684,20 @@ impl SetupCommands {
             mirror: Arc::clone(mirror),
             attached: Arc::new(std::sync::Mutex::new(None)),
             question: super::questions::StageQuestion::new(tx),
+            aside: Arc::default(),
         }
+    }
+
+    /// Whether the operator set Learning Mode aside at this console. A
+    /// provider that refuses every call would hold it there for good: a key
+    /// that was revoked, a model that is gone, a server at another address.
+    pub(crate) fn sets_aside(&self) -> bool {
+        self.aside.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
+    }
+
+    /// The command that did it, once: the first request of what follows.
+    pub(super) fn set_aside(&self) -> Option<ConversationRequest> {
+        self.aside.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
     }
 
     /// What a stage asks its console goes through here, and nothing else
@@ -682,6 +714,13 @@ impl SetupCommands {
         self.question.answered().await;
         self.login.leave(&self.tx).await;
         drop_pending_restore(&self.pending_restore, "the setup went on without its confirmation", &self.tx).await;
+    }
+
+    /// The stage has ended and the console's mode is what it was: a question
+    /// of the stage's that it shows, the import's, goes by itself.
+    pub(super) async fn stage_is_left(&self) {
+        self.question.left().await;
+        self.stage_is_over().await;
     }
 
     /// Whether a question that a command asked waits for its answer here.
@@ -714,14 +753,28 @@ impl SetupCommands {
     /// is over the stage's is asked again (`StageQuestion`): it still waits,
     /// and a key would be typed into it without its mask.
     pub(crate) async fn take(&self, req: ConversationRequest) -> Option<String> {
+        self.sort(req, false).await
+    }
+
+    /// `take` for Learning Mode while it waits for the operator's line, and
+    /// for nothing else: it runs on a configuration that is stored, which
+    /// `/provider` can change, and that command sets it aside (`sets_aside`).
+    pub(crate) async fn take_or_be_set_aside(&self, req: ConversationRequest) -> Option<String> {
+        self.sort(req, true).await
+    }
+
+    async fn sort(&self, req: ConversationRequest, can_be_set_aside: bool) -> Option<String> {
         let over = self.asks_over_the_stage().await;
         if over || matches!(req.request_type, Some(conversation_request::RequestType::SlashCommand(_))) {
             self.question.cover().await;
         }
-        let message = self.sorted(req).await;
+        let message = self.sorted(req, can_be_set_aside).await;
         if message.is_some() {
             self.question.answered().await;
             return message;
+        }
+        if self.sets_aside() {
+            return None;
         }
         let asks = self.asks_over_the_stage().await;
         if over || asks {
@@ -733,7 +786,7 @@ impl SetupCommands {
         None
     }
 
-    async fn sorted(&self, req: ConversationRequest) -> Option<String> {
+    async fn sorted(&self, req: ConversationRequest, can_be_set_aside: bool) -> Option<String> {
         // The console login's open question takes its answers first: a
         // passphrase is never the stage's (the wizard would store it as a
         // name, Learning Mode would send it to the model). A command ends
@@ -755,6 +808,11 @@ impl SetupCommands {
             }
             Some(conversation_request::RequestType::SlashCommand(cmd)) => {
                 cancel_pending_restore(&self.pending_restore, &self.tx).await;
+                if can_be_set_aside && cmd.command.trim() == SETS_ASIDE {
+                    let request = ConversationRequest { request_type: Some(conversation_request::RequestType::SlashCommand(cmd)) };
+                    *self.aside.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(request);
+                    return None;
+                }
                 match setup_command(&cmd.command) {
                     SetupCommand::Backup => handle_backup_command(&cmd.args, &self.tx, &self.pending_restore).await,
                     SetupCommand::Ca => super::ca::handle_ca_command(&cmd.args, &self.tx).await,
@@ -776,7 +834,7 @@ impl SetupCommands {
                             .tx
                             .send(Ok(ConversationResponse {
                                 response_type: Some(conversation_response::ResponseType::System(SystemMessage {
-                                    content: later_notice(&cmd.command),
+                                    content: later_notice(&cmd.command) + &if can_be_set_aside { set_aside_hint() } else { String::new() },
                                     msg_type: SystemMessageType::Info as i32,
                                 })),
                             }))
@@ -1028,6 +1086,17 @@ mod backup_tests {
             assert!(line[0].starts_with(&format!("Not run: {other}.")) && line[0].contains("/backup, /ca, /font, /license, /lock, /login, /native, /network, /reboot, /theme and /web-token are"), "{line:?}");
         }
 
+        // Where Learning Mode waits for a line, `/provider` sets it aside
+        // instead: nothing is answered here, and the command is there for
+        // what follows, once. Any other is told of it.
+        assert_eq!(door.take_or_be_set_aside(command("/model", "")).await, None);
+        assert_eq!(said(&mut rx), vec![format!("{} /provider sets Learning Mode aside, and every command is answered then.", later_notice("/model"))]);
+        assert!(!door.sets_aside());
+        let setup = command("/provider", "--setup ollama");
+        assert_eq!(door.take_or_be_set_aside(setup.clone()).await, None);
+        assert_eq!((said(&mut rx), door.sets_aside()), (vec![], true));
+        assert_eq!((door.set_aside(), door.set_aside()), (Some(setup), None));
+
         // `/login` and `/lock` are the commands themselves: here a machine
         // without STATE, so how the login stands and nothing to lock with.
         assert_eq!(door.take(command("/login", "")).await, None);
@@ -1076,10 +1145,15 @@ mod backup_tests {
             Doorway { door, pending, login, _root: root, rx }
         }
 
+        /// The frames the console was sent since it was last looked at.
+        fn shown(&mut self) -> Vec<ConversationResponse> {
+            std::iter::from_fn(|| self.rx.try_recv().ok()).map(Result::unwrap).collect()
+        }
+
         fn asked(&mut self) -> Vec<String> {
             let mut questions = Vec::new();
-            while let Ok(frame) = self.rx.try_recv() {
-                if let Some(conversation_response::ResponseType::Setup(p)) = frame.unwrap().response_type {
+            for frame in self.shown() {
+                if let Some(conversation_response::ResponseType::Setup(p)) = frame.response_type {
                     let word = p.prompt.split_whitespace().nth(1).unwrap_or_default().to_string();
                     questions.push(if p.field_type == SetupFieldType::Secret as i32 { format!("[{word}]") } else { word });
                 }
@@ -1090,6 +1164,23 @@ mod backup_tests {
 
     fn question(kind: SetupFieldType, prompt: &str) -> SetupPrompt {
         SetupPrompt { field_type: kind as i32, prompt: prompt.to_string(), options: vec![], default_value: String::new() }
+    }
+
+    /// A stage that is left with its question open, as Learning Mode is for
+    /// `/provider` at the import's, takes the question off the console: its
+    /// options stood there for a line that was no answer any more.
+    #[tokio::test]
+    async fn a_stage_that_is_left_takes_its_question_with_it() {
+        let mut way = Doorway::new("left");
+        way.door.stage_is_left().await;
+        assert!(way.shown().is_empty(), "nothing was asked");
+        way.door.question().ask(question(SetupFieldType::Selector, "A pre-built intelligence can be imported:")).await;
+        way.door.stage_is_left().await;
+        let ended = |frame: &ConversationResponse| matches!(frame.response_type, Some(conversation_response::ResponseType::SetupEnded(_)));
+        let frames = way.shown();
+        assert!(frames.len() == 2 && ended(&frames[1]), "{frames:?}");
+        way.door.stage_is_left().await;
+        assert!(way.shown().is_empty());
     }
 
     /// A question that a command asks during the setup takes the place of
@@ -1224,8 +1315,9 @@ mod backup_tests {
     /// configuration wizard, and the two waits Learning Mode and the import
     /// dialogue share, for the operator's line (`wait_for_user_line`) and
     /// between two tries of a seal (`wait_for_the_next_try`). Each hands
-    /// every frame to `SetupCommands::take`, so a stage added later that
-    /// reads the stream its own way, and drops commands again, fails here.
+    /// every frame to `SetupCommands`, so a stage added later that reads the
+    /// stream its own way, and drops commands again, fails here. The first
+    /// of the two waits alone can be set aside: a seal is finished first.
     #[test]
     fn every_stage_before_a_session_takes_its_frames_through_the_one_door() {
         let learning = include_str!("learning_loop.rs");
@@ -1243,7 +1335,9 @@ mod backup_tests {
         let waits = learning.split("#[cfg(test)]").next().unwrap_or(learning).matches("wait_for_user_line(incoming").count();
         assert_eq!(waits, 2, "Learning Mode waits for the operator through the import dialogue's wait");
         assert_eq!(import.matches("incoming.next()").count(), 2, "two reads of the stream in the import flow, one in each wait");
-        assert_eq!(import.matches("commands.take(req).await").count(), 2, "and each hands what it read to the one door");
+        for door in ["commands.take(req).await", "commands.take_or_be_set_aside(req).await"] {
+            assert_eq!(import.matches(door).count(), 1, "and each hands what it read to the one door: {door}");
+        }
         // In the service the stream is read by the wizard and by the session's loop, and nowhere else.
         let readers: Vec<&str> = [
             ("mod.rs", include_str!("mod.rs")),

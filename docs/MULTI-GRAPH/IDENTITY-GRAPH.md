@@ -180,7 +180,13 @@ and answers commands alone: `/provider --setup` names a provider that works, and
 the next message goes on with Learning Mode. A provider that is there and
 refuses a request (a revoked key, a model that is gone, a server that is off)
 fails that message alone: the phase stays open, and goes on once the provider
-answers. `/provider` is not answered meanwhile.
+answers. `/provider` changes the provider meanwhile: it sets Learning Mode aside
+at that console, where every command is answered and no message goes to a model,
+and the next message takes Learning Mode up again at the beginning of the phase
+it was in. Where another console seals the soul meanwhile, that message goes to
+no model: the console says so and goes into the session. Behind the seal, in the
+confirmation phase, `/provider` ends Learning Mode and is answered in the
+session. While a seal is being finished it waits like any other command.
 
 ## Migration ceremony — re-sealing a pre-existing instance
 

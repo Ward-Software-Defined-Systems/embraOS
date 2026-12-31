@@ -252,7 +252,7 @@ async fn load_and_say(
                 say(tx, note, SystemMessageType::Warning).await;
             }
             if loaded == Loaded::Changed && ProviderKind::from_str(&cfg.api_provider) == Some(ProviderKind::Native) {
-                send_brain_status(tx, &cfg, &hands.session_mgr, model.id).await;
+                send_brain_status(tx, db, &cfg, &hands.session_mgr, model.id).await;
             }
         }
         Err(why) => say(tx, why.words(model), SystemMessageType::Error).await,
@@ -1185,8 +1185,8 @@ mod tests {
 
     const INKLING_OPEN: &str = "inkling-2-mini comes with its maker's Model Acceptable Use Policy, which is not accepted on this machine: /native terms inkling-2-mini shows it, and /native accept inkling-2-mini accepts it";
 
-    /// A database that holds a configuration on `provider` with
-    /// `native_model` kept loaded, and takes its saves.
+    /// A database that holds a sealed soul and a configuration on `provider`
+    /// with `native_model` kept loaded, and takes its saves.
     async fn config_db(provider: &str, native_model: &str) -> MockServer {
         let server = MockServer::start().await;
         let mut cfg = serde_json::json!({
@@ -1200,6 +1200,8 @@ mod tests {
         Mock::given(method("GET")).and(path("/config.system/docs/config")).respond_with(envelope(cfg)).mount(&server).await;
         Mock::given(method("GET")).and(path("/config.system")).respond_with(envelope(serde_json::json!({}))).mount(&server).await;
         Mock::given(method("POST")).and(path("/config.system/docs")).respond_with(envelope(serde_json::json!({"_id": "config"}))).mount(&server).await;
+        Mock::given(method("GET")).and(path("/soul.invariant")).respond_with(envelope(serde_json::json!({}))).mount(&server).await;
+        Mock::given(method("POST")).and(path("/soul.invariant/query")).respond_with(envelope(serde_json::json!([{"_id": "soul"}]))).mount(&server).await;
         server
     }
 

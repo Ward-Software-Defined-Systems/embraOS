@@ -349,6 +349,7 @@ impl Rig {
             turns,
             mirror: Outlet::for_a_test(),
             swarm: crate::swarm::hub::Hub::new(),
+            learning_aside: false,
         };
         Self { server, script, history, meta, traces, config, ctx, stop_tx, stop_rx }
     }
@@ -420,6 +421,7 @@ impl Rig {
             turns: self.ctx.turns.clone(),
             mirror: outlet,
             swarm: self.ctx.swarm.clone(),
+            learning_aside: false,
         };
         (ctx, events)
     }
@@ -1371,6 +1373,25 @@ async fn a_message_that_gets_the_gate_first_is_no_briefing_and_no_trigger() {
     let saved = rig.saved();
     let users: Vec<&str> = saved.iter().filter(|(role, _)| role == "user").map(|(_, text)| text.as_str()).collect();
     assert_eq!(users, ["two plus two?", "[Session resumed]", "[Reminder fired] the tea is ready"]);
+}
+
+/// A console that had set Learning Mode aside while another one sealed the
+/// soul: its own next message was Learning Mode's and is no turn, and the
+/// turn that a reminder asked for runs on its stream as on any other's.
+#[tokio::test]
+async fn a_console_that_set_learning_mode_aside_refuses_its_own_message_alone() {
+    let mut rig = Rig::new().await;
+    rig.ctx.learning_aside = true;
+    rig.then(says("Tea, then."));
+    assert_eq!(dones(&rig.trigger(tea(), "[Reminder fired] the tea is ready").await), ["Tea, then."]);
+
+    let (tx, mut rx) = mpsc::channel::<Result<ConversationResponse, Status>>(64);
+    let typed = conversation_request::RequestType::UserMessage(UserMessage { content: "My name is Wren".into(), ..Default::default() });
+    let goes_on = console_request(ConversationRequest { request_type: Some(typed) }, &tx, &rig.ctx, "UTC", "", &rig.stop_rx).await;
+    assert!(goes_on.is_break(), "its conversation ends");
+    let told = rx.recv().await.unwrap().unwrap().response_type;
+    assert!(matches!(&told, Some(ResponseType::System(m)) if m.content.contains("sealed at another console")), "{told:?}");
+    assert_eq!(rig.asked().await.len(), 1, "no model was asked for it");
 }
 
 /// The memorize turn of a guided delete, cut after the model wrote the

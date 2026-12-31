@@ -361,7 +361,12 @@ pub(super) async fn handle_provider_command(
                 return;
             }
 
-            if in_turn.load(Ordering::SeqCst) {
+            // A turn that runs before the seal is Learning Mode's, at
+            // another console: it keeps the provider it began with, and
+            // nothing at its end applies a switch that waited. The switch is
+            // made at once.
+            let before_the_seal = matches!(crate::learning::is_soul_sealed(db).await, Ok(false));
+            if in_turn.load(Ordering::SeqCst) && !before_the_seal {
                 let mut guard = pending_provider.lock().await;
                 let prev = guard.replace(QueuedSwitch { target, asked_at: tx.clone() });
                 let body = match prev {
@@ -590,34 +595,7 @@ pub(super) async fn perform_provider_swap(
         .map(|c| c.timezone.clone())
         .unwrap_or_else(|| "Etc/UTC".to_string());
     let model = model_for_swap_msg.clone();
-    let is_sealed = learning::is_soul_sealed(db).await.unwrap_or(false);
-    let mode = if is_sealed {
-        OperatingMode::Operational
-    } else {
-        OperatingMode::Learning
-    };
-    let message = if is_sealed {
-        let session = active_session
-            .clone()
-            .unwrap_or_else(|| "<none>".to_string());
-        operational_status_line(&name, &session, &tz, &model)
-    } else {
-        format!(
-            "Learning Mode — Name: {} — TZ: {} — Brain: {}",
-            name, tz, model
-        )
-    };
-    let _ = tx
-        .send(Ok(ConversationResponse {
-            response_type: Some(conversation_response::ResponseType::ModeChange(
-                ModeTransition {
-                    from_mode: mode as i32,
-                    to_mode: mode as i32,
-                    message,
-                },
-            )),
-        }))
-        .await;
+    let _ = tx.send(Ok(status_after_a_change(db, &name, active_session.as_deref(), &tz, &model).await)).await;
 }
 
 /// What a switch away from a native model adds: the model stays loaded,
@@ -1763,7 +1741,7 @@ pub(super) async fn handle_setup_model_pick(
             SystemMessageType::Info,
         )
         .await;
-        send_brain_status(tx, &cfg, session_mgr, &alias).await;
+        send_brain_status(tx, db, &cfg, session_mgr, &alias).await;
     } else {
         send(
             format!(
@@ -2232,7 +2210,7 @@ pub(super) async fn handle_model_command(
         SystemMessageType::Info,
     )
     .await;
-    send_brain_status(tx, &cfg, session_mgr, display).await;
+    send_brain_status(tx, db, &cfg, session_mgr, display).await;
 }
 
 /// `/model` on Gemini: the current model and the options, or a switch to
@@ -2295,7 +2273,7 @@ pub(super) async fn handle_gemini_model_command(
         SystemMessageType::Info,
     )
     .await;
-    send_brain_status(tx, &cfg, session_mgr, alias).await;
+    send_brain_status(tx, db, &cfg, session_mgr, alias).await;
 }
 
 /// `/model` on OpenAI: the current model and the options, or a switch to
@@ -2358,7 +2336,7 @@ pub(super) async fn handle_openai_model_command(
         SystemMessageType::Info,
     )
     .await;
-    send_brain_status(tx, &cfg, session_mgr, id).await;
+    send_brain_status(tx, db, &cfg, session_mgr, id).await;
 }
 
 /// `/model` on the active Ollama or LM Studio preset. The server's list is
@@ -2468,7 +2446,7 @@ pub(super) async fn handle_local_model_command(
     };
     crate::provider::health::request_probe();
     send(local_model_set_message(&cfg, preset, &model), SystemMessageType::Info).await;
-    send_brain_status(tx, &cfg, session_mgr, &model).await;
+    send_brain_status(tx, db, &cfg, session_mgr, &model).await;
 }
 
 /// Where a preset's requests go now: the stored endpoint, or the provider

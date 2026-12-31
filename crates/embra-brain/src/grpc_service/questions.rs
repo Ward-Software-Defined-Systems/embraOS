@@ -84,6 +84,15 @@ impl StageQuestion {
         *self.standing.lock().await = Standing::default();
     }
 
+    /// The stage ends without its answer, and the console stays in the mode
+    /// it is in: a console that was asked its question is told that it is over.
+    pub(super) async fn left(&self) {
+        let was = std::mem::take(&mut *self.standing.lock().await);
+        if was.prompt.is_some() {
+            say_ended(&self.tx).await;
+        }
+    }
+
     /// From here on the console may be asked something else.
     pub(super) async fn cover(&self) {
         self.standing.lock().await.covered = true;

@@ -3058,6 +3058,7 @@ mod key_setup_model_step_tests {
                 turns: Turns::for_a_test(),
                 mirror: Outlet::for_a_test(),
                 swarm: crate::swarm::hub::Hub::new(),
+                learning_aside: false,
             };
             let (tx, mut rx) = mpsc::channel::<Result<ConversationResponse, Status>>(64);
             handle_provider_command(arg, &tx, &ctx).await;
@@ -3081,7 +3082,9 @@ mod key_setup_model_step_tests {
     /// console is told, whichever console's request ended then. A session
     /// attached since is of the provider it was made under: the queued
     /// switch is dropped, and said. A switch typed while nothing runs
-    /// overtakes one that still waited.
+    /// overtakes one that still waited. Before the seal none waits: what
+    /// runs then is Learning Mode's turn at another console, which has its
+    /// provider, and at whose end nobody applied the switch.
     #[tokio::test]
     async fn a_queued_switch_is_applied_where_what_ran_ends_and_never_under_a_session() {
         let db_server = MockServer::start().await;
@@ -3118,6 +3121,7 @@ mod key_setup_model_step_tests {
             turns: Turns::for_a_test(),
             mirror: Outlet::for_a_test(),
             swarm: crate::swarm::hub::Hub::new(),
+            learning_aside: false,
         };
         let said_of = |rx: &mut mpsc::Receiver<Result<ConversationResponse, Status>>| {
             let mut said = Vec::new();
@@ -3143,17 +3147,32 @@ mod key_setup_model_step_tests {
         // The console that asks, and nothing of it on any other console's stream.
         let (asker, mut asker_reads) = mpsc::channel::<Result<ConversationResponse, Status>>(64);
 
+        // Something runs, and no soul is sealed: it is made at once.
+        handle_provider_command("anthropic", &asker, &ctx).await;
+        assert!(said_of(&mut asker_reads).iter().any(|line| line.starts_with("Provider switched to anthropic.")));
+        assert_eq!((queued().await, providers_saved().await), (None, vec!["anthropic".to_string()]));
+
+        Mock::given(method("GET"))
+            .and(path("/soul.invariant"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "meta": {}, "data": {}})))
+            .mount(&db_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/soul.invariant/query"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "meta": {}, "data": [{"_id": "soul"}]})))
+            .mount(&db_server)
+            .await;
         // Something runs, no session is attached: the switch is queued.
         handle_provider_command("anthropic", &asker, &ctx).await;
         assert_eq!(said_of(&mut asker_reads), ["Switch queued. Will apply after current turn completes."]);
         assert_eq!(queued().await, Some(ProviderKind::Anthropic));
-        assert!(providers_saved().await.is_empty(), "nothing is switched while it runs");
+        assert_eq!(providers_saved().await.len(), 1, "nothing is switched while it runs");
 
         // It has ended: the switch is applied, once, and the console that asked is told.
         ctx.in_turn.store(false, std::sync::atomic::Ordering::SeqCst);
         apply_queued_switch(&ctx.pending_provider, &ctx.db, &ctx.session_mgr).await;
         assert!(said_of(&mut asker_reads).iter().any(|line| line.starts_with("Provider switched to anthropic.")));
-        assert_eq!(providers_saved().await, ["anthropic"]);
+        assert_eq!(providers_saved().await.len(), 2);
         assert_eq!(queued().await, None);
         apply_queued_switch(&ctx.pending_provider, &ctx.db, &ctx.session_mgr).await;
         assert!(said_of(&mut asker_reads).is_empty(), "nothing is queued: nothing is said or done");
@@ -3166,7 +3185,7 @@ mod key_setup_model_step_tests {
             said_of(&mut asker_reads),
             ["The queued switch to gemini was not applied: session 'main' was attached before it could be. Run /close to close it first, then /provider gemini."]
         );
-        assert_eq!(providers_saved().await, ["anthropic"], "no switch under a session");
+        assert_eq!(providers_saved().await.len(), 2, "no switch under a session");
         assert_eq!(queued().await, None, "and it does not wait for a later turn");
 
         // A switch typed while nothing runs overtakes one that still waited.
@@ -3181,7 +3200,7 @@ mod key_setup_model_step_tests {
         drop(reads);
         *ctx.pending_provider.lock().await = Some(QueuedSwitch { target: ProviderKind::Anthropic, asked_at: gone });
         apply_queued_switch(&ctx.pending_provider, &ctx.db, &ctx.session_mgr).await;
-        assert_eq!(providers_saved().await.len(), 3);
+        assert_eq!(providers_saved().await.len(), 4);
     }
 
     /// Whatever sets the busy mark applies a queued switch when it lets go,
@@ -3191,7 +3210,8 @@ mod key_setup_model_step_tests {
     /// itself (a Guardian check) end in `handle_turn`, the one caller of
     /// the request, which applies the queue on every way out once nothing
     /// runs; a charter's soul clearance is no request and applies it
-    /// itself; Learning Mode's two turns answer no `/provider`.
+    /// itself; Learning Mode's two turns hold up no switch: before the seal
+    /// one is made at once.
     #[test]
     fn every_holder_of_the_busy_mark_applies_a_queued_switch() {
         use std::path::Path;
@@ -3224,7 +3244,7 @@ mod key_setup_model_step_tests {
         assert_eq!(
             holders,
             [
-                // Learning Mode's two turns: no `/provider` is answered there.
+                // Learning Mode's two turns: before the seal no switch waits.
                 ("learning_loop.rs".to_string(), 2),
                 // A Guardian check: a command of a request, so `handle_turn` follows it.
                 ("slash.rs".to_string(), 1),
@@ -3280,6 +3300,7 @@ mod key_setup_model_step_tests {
             turns: Turns::for_a_test(),
             mirror: Outlet::for_a_test(),
             swarm: crate::swarm::hub::Hub::new(),
+            learning_aside: false,
         };
         // The switch: refused, with the way to a model.
         let (tx, mut rx) = mpsc::channel::<Result<ConversationResponse, Status>>(64);

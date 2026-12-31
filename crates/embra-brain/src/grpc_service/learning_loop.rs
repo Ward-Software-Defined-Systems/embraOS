@@ -26,6 +26,51 @@ pub(super) fn soul_sealed_mode_change(config: &config::SystemConfig) -> Conversa
     }
 }
 
+/// The status line of a console in Learning Mode.
+fn learning_status(from: OperatingMode, config: &config::SystemConfig, phase: &learning::LearningPhase) -> ConversationResponse {
+    ConversationResponse {
+        response_type: Some(conversation_response::ResponseType::ModeChange(ModeTransition {
+            from_mode: from as i32,
+            to_mode: OperatingMode::Learning as i32,
+            message: format!(
+                "Learning Mode — Name: {} — Phase: {} — TZ: {} — Brain: {}",
+                config.name,
+                learning::phase_label(phase),
+                config.timezone,
+                display_model_for(&config.api_provider, config)
+            ),
+        })),
+    }
+}
+
+/// The model Learning Mode speaks to, as the stored configuration names it
+/// now. Two consoles are in it at once as a rule, and `/provider` at one of
+/// them changes it for both: a loop that kept the model it began with went
+/// on asking the one that refuses. The name stays this loop's, which a
+/// phase can have changed. A console's status line follows.
+async fn take_the_stored_model(
+    db: &WardsonDbClient,
+    api_key: &str,
+    provider: &mut Arc<dyn LlmProvider>,
+    config: &mut config::SystemConfig,
+    phase: &learning::LearningPhase,
+    tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
+) {
+    let Ok(stored) = config::load_config(db).await else { return };
+    let spoke_to = display_model_for(&config.api_provider, config);
+    match build_provider_from_config(&stored, api_key) {
+        Ok(built) => {
+            *provider = built;
+            let name = std::mem::take(&mut config.name);
+            *config = config::SystemConfig { name, ..stored };
+        }
+        Err(why) => return warn!("Learning Mode goes on with the model it began with: {why}"),
+    }
+    if display_model_for(&config.api_provider, config) != spoke_to {
+        let _ = tx.send(Ok(learning_status(OperatingMode::Learning, config, phase))).await;
+    }
+}
+
 /// Drive the 6-phase Learning Mode over gRPC.
 /// Creates LearningState, runs each phase with Brain calls, detects [PHASE_COMPLETE],
 /// persists extracted documents, and transitions to Operational when complete.
@@ -52,8 +97,8 @@ where
     // every iteration.
     let mut config = config.clone();
 
-    // Construct the right provider once per learning session.
-    // Learning never invokes tools; pass an empty tool manifest so
+    // The provider this loop begins with (`take_the_stored_model`
+    // before each call). Learning never invokes tools; pass an empty tool manifest so
     // the request body omits `tools` / `tool_choice` (the provider
     // handles that gating). Provider selection comes from the
     // persisted config (or its anthropic default for first-run).
@@ -71,10 +116,9 @@ where
     // fallback, the model and effort resolvers and the provider gateway all
     // come with it. An unconfigured preset is the
     // error it names.
-    let provider: Arc<dyn LlmProvider> =
+    let mut provider: Arc<dyn LlmProvider> =
         build_provider_from_config(&config, api_key)
             .map_err(|msg| anyhow::anyhow!(msg))?;
-    let empty_manifest: ToolManifest = provider.build_tool_manifest(&[]);
 
     // Resume support: load any previously persisted documents
     if let Ok(profile) = db.read("memory.user", "user").await {
@@ -93,22 +137,7 @@ where
     // Send mode transition. Sprint 4: include Brain: <model> so the
     // console status bar refreshes during learning (would otherwise
     // sit on the default "opus-5" until next session-attach).
-    let learning_model = display_model_for(&config.api_provider, &config);
-    let _ = tx.send(Ok(ConversationResponse {
-        response_type: Some(conversation_response::ResponseType::ModeChange(
-            ModeTransition {
-                from_mode: OperatingMode::Setup as i32,
-                to_mode: OperatingMode::Learning as i32,
-                message: format!(
-                    "Learning Mode — Name: {} — Phase: {} — TZ: {} — Brain: {}",
-                    config.name,
-                    learning::phase_label(&state.phase),
-                    config.timezone,
-                    learning_model
-                ),
-            }
-        )),
-    })).await;
+    let _ = tx.send(Ok(learning_status(OperatingMode::Setup, &config, &state.phase))).await;
 
     // Wake signal: fires when ANOTHER stream advances the global onboarding
     // stage (i.e. seals the soul) while we sit blocked on the operator's
@@ -151,6 +180,7 @@ where
                     let _ = tx.send(Ok(soul_sealed_mode_change(&config))).await;
                     return Ok(LearningEnd::Sealed);
                 }
+                ImportOutcome::Aside => return Ok(LearningEnd::Aside),
                 ImportOutcome::Disconnected => {
                     debug!("Client disconnected during import dialogue");
                     return Ok(LearningEnd::ConsoleLeft);
@@ -174,21 +204,7 @@ where
                                 }
                             )),
                         })).await;
-                        let _ = tx.send(Ok(ConversationResponse {
-                            response_type: Some(conversation_response::ResponseType::ModeChange(
-                                ModeTransition {
-                                    from_mode: OperatingMode::Learning as i32,
-                                    to_mode: OperatingMode::Learning as i32,
-                                    message: format!(
-                                        "Learning Mode — Name: {} — Phase: {} — TZ: {} — Brain: {}",
-                                        config.name,
-                                        learning::phase_label(&state.phase),
-                                        config.timezone,
-                                        learning_model
-                                    ),
-                                }
-                            )),
-                        })).await;
+                        let _ = tx.send(Ok(learning_status(OperatingMode::Learning, &config, &state.phase))).await;
                     }
                     let _ = tx.send(Ok(ConversationResponse {
                         response_type: Some(conversation_response::ResponseType::System(
@@ -219,7 +235,7 @@ where
                 )),
             })).await;
 
-            match complete_phase(&mut state, db, &mut config, tx, &learning_model).await {
+            match complete_phase(&mut state, db, &mut config, tx).await {
                 PhaseEnd::Advanced => {}
                 PhaseEnd::SealedElsewhere => {
                     let _ = tx.send(Ok(soul_sealed_mode_change(&config))).await;
@@ -232,6 +248,7 @@ where
                     // otherwise be written to as fast as this loop turns.
                     match wait_for_user_line(incoming, &mut stage_rx, db, commands).await? {
                         Wait::Line(_) => continue,
+                        Wait::Aside => return Ok(aside(&state, db, tx, &config, onboarding_stage).await),
                         Wait::Sealed => {
                             let _ = tx.send(Ok(soul_sealed_mode_change(&config))).await;
                             return Ok(LearningEnd::Sealed);
@@ -254,6 +271,8 @@ where
             })).await;
             continue;
         }
+
+        take_the_stored_model(db, api_key, &mut provider, &mut config, &state.phase, tx).await;
 
         // Build system prompt for current phase
         let system_prompt = learning::system_prompt_for_phase(&state, &config);
@@ -297,7 +316,7 @@ where
             provider.as_ref(),
             &messages,
             &system_bundle,
-            &empty_manifest,
+            &provider.build_tool_manifest(&[]),
             LlmRequestOptions {
                 include_reasoning: config.show_reasoning(),
             },
@@ -314,7 +333,7 @@ where
         let (history_entry, phase_complete) = learning_turn_outcome(&answer);
         state.conversation_history.push(Message::assistant(&history_entry));
         let mut ended = if phase_complete {
-            complete_phase(&mut state, db, &mut config, tx, &learning_model).await
+            complete_phase(&mut state, db, &mut config, tx).await
         } else {
             PhaseEnd::Open
         };
@@ -329,7 +348,7 @@ where
             // operator's is waited for.
             if matches!(ended, PhaseEnd::Unfinished) {
                 wait_for_the_next_try(incoming, &mut there, commands).await;
-                ended = complete_phase(&mut state, db, &mut config, tx, &learning_model).await;
+                ended = complete_phase(&mut state, db, &mut config, tx).await;
                 continue;
             }
             // The operator's message is the conversation's; a command is the
@@ -340,6 +359,7 @@ where
             // handler runs its post-learning setup on `Ok`).
             let content = match wait_for_user_line(incoming, &mut stage_rx, db, commands).await? {
                 Wait::Line(content) => content,
+                Wait::Aside => return Ok(aside(&state, db, tx, &config, onboarding_stage).await),
                 Wait::Sealed => {
                     let _ = tx.send(Ok(soul_sealed_mode_change(&config))).await;
                     return Ok(LearningEnd::Sealed);
@@ -350,6 +370,8 @@ where
                 }
             };
             state.operator_says(&content);
+
+            take_the_stored_model(db, api_key, &mut provider, &mut config, &state.phase, tx).await;
 
             // Rebuild system prompt (may include newly extracted docs)
             let system_prompt = learning::system_prompt_for_phase(&state, &config);
@@ -372,7 +394,7 @@ where
                 provider.as_ref(),
                 &messages,
                 &system_bundle,
-                &empty_manifest,
+                &provider.build_tool_manifest(&[]),
                 LlmRequestOptions {
                     include_reasoning: config.show_reasoning(),
                 },
@@ -387,7 +409,7 @@ where
             let (history_entry, phase_complete) = learning_turn_outcome(&answer);
             state.conversation_history.push(Message::assistant(&history_entry));
             ended = if phase_complete {
-                complete_phase(&mut state, db, &mut config, tx, &learning_model).await
+                complete_phase(&mut state, db, &mut config, tx).await
             } else {
                 PhaseEnd::Open
             };
@@ -399,14 +421,7 @@ where
         }
 
         if state.phase == learning::LearningPhase::Complete {
-            // Save learning conversation history
-            let _ = save_learning_history(db, &state.conversation_history).await;
-
-            // Transition to Operational
-            let _ = tx.send(Ok(soul_sealed_mode_change(&config))).await;
-            // We're the driver — soul is sealed. Wake any other stream
-            // blocked in its own learning loop so it advances too.
-            let _ = onboarding_stage.send_replace(OperatingMode::Operational as i32);
+            learning_ends(&state, db, tx, &config, onboarding_stage).await;
             break;
         }
         // Notify phase change
@@ -423,12 +438,47 @@ where
     Ok(LearningEnd::Sealed)
 }
 
+/// This console made the seal, and Learning Mode ends with it: the
+/// conversation is kept, the console is told, and any other one that waits
+/// in a learning loop of its own is woken, so that it advances too.
+async fn learning_ends(
+    state: &learning::LearningState,
+    db: &Arc<WardsonDbClient>,
+    tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
+    config: &config::SystemConfig,
+    onboarding_stage: &watch::Sender<i32>,
+) {
+    let _ = save_learning_history(db, &state.conversation_history).await;
+    let _ = tx.send(Ok(soul_sealed_mode_change(config))).await;
+    let _ = onboarding_stage.send_replace(OperatingMode::Operational as i32);
+}
+
+/// The operator set Learning Mode aside. Behind the seal nothing is left of
+/// it but the model's last words, which a provider that refuses never says:
+/// it ends there, and the command is answered in the session.
+async fn aside(
+    state: &learning::LearningState,
+    db: &Arc<WardsonDbClient>,
+    tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
+    config: &config::SystemConfig,
+    onboarding_stage: &watch::Sender<i32>,
+) -> LearningEnd {
+    if before_the_seal(&state.phase) {
+        return LearningEnd::Aside;
+    }
+    learning_ends(state, db, tx, config, onboarding_stage).await;
+    LearningEnd::Sealed
+}
+
 /// How Learning Mode ended for one console.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LearningEnd {
     /// The soul is sealed, by this console or by another while this one
     /// waited: the console goes on into its session.
     Sealed,
+    /// The operator set it aside for a command, and no soul is sealed: the
+    /// commands are answered, and its next message takes it up again.
+    Aside,
     /// The console closed its stream. Neither a session nor the operational
     /// loop is its due, also where its soul was sealed before it left.
     ConsoleLeft,
@@ -479,7 +529,6 @@ async fn complete_phase(
     db: &Arc<WardsonDbClient>,
     config: &mut config::SystemConfig,
     tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
-    learning_model: &str,
 ) -> PhaseEnd {
     // Once this console has handed a soul over, the seal that stands can be
     // its own, and `seal_soul` says whose it is.
@@ -509,21 +558,7 @@ async fn complete_phase(
                         }
                     )),
                 })).await;
-                let _ = tx.send(Ok(ConversationResponse {
-                    response_type: Some(conversation_response::ResponseType::ModeChange(
-                        ModeTransition {
-                            from_mode: OperatingMode::Learning as i32,
-                            to_mode: OperatingMode::Learning as i32,
-                            message: format!(
-                                "Learning Mode — Name: {} — Phase: {} — TZ: {} — Brain: {}",
-                                config.name,
-                                learning::phase_label(&state.phase),
-                                config.timezone,
-                                learning_model
-                            ),
-                        }
-                    )),
-                })).await;
+                let _ = tx.send(Ok(learning_status(OperatingMode::Learning, config, &state.phase))).await;
             }
             PhaseEnd::Advanced
         }
@@ -636,7 +671,7 @@ async fn close_cut_answer(tx: &mpsc::Sender<Result<ConversationResponse, Status>
         .await;
     send_system(
         tx,
-        "The answer was cut by a failed model call (the error is above). The phase is where it was: write again to go on."
+        "The answer was cut by a failed model call (the error is above). The phase is where it was: write again to go on, or change the provider first with /provider."
             .to_string(),
         SystemMessageType::Warning,
     )
@@ -892,13 +927,18 @@ mod loop_tests {
         task: tokio::task::JoinHandle<anyhow::Result<LearningEnd>>,
     }
 
+    /// The configuration of a machine whose provider is `provider`.
+    fn speaks_to(provider: &MockServer) -> config::SystemConfig {
+        let mut config = minimal_cfg();
+        config.api_provider = "lm_studio".into();
+        config.openai_compat.lm_studio_endpoint = provider.uri();
+        config.openai_compat.lm_studio_model = "scripted".into();
+        config
+    }
+
     impl Console {
         fn attach(provider: &MockServer, db: &MockServer) -> Self {
-            let mut config = minimal_cfg();
-            config.api_provider = "lm_studio".into();
-            config.openai_compat.lm_studio_endpoint = provider.uri();
-            config.openai_compat.lm_studio_model = "scripted".into();
-            Self::attach_with(config, db)
+            Self::attach_with(speaks_to(provider), db)
         }
 
         fn attach_with(config: config::SystemConfig, db: &MockServer) -> Self {
@@ -909,8 +949,7 @@ mod loop_tests {
                 let mut incoming = ReceiverStream::new(said);
                 let in_turn = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let (stop_tx, stop_rx) = watch::channel(0u64);
-                let pending = Arc::new(Mutex::new(None));
-                let commands = SetupCommands::new(&tx, &pending, &Arc::new(crate::grpc_service::login::Flow::nowhere()), &crate::grpc_service::mirror::Outlet::for_a_test());
+                let commands = SetupCommands::for_a_test(&tx);
                 let stage = Arc::new(watch::channel(OperatingMode::Learning as i32).0);
                 let ended = run_learning_loop(
                     &mut incoming,
@@ -941,6 +980,12 @@ mod loop_tests {
                     ..Default::default()
                 })),
             };
+            self.say.send(Ok(request)).await.expect("the loop reads its console");
+        }
+
+        async fn command(&self, command: &str) {
+            let typed = SlashCommand { command: command.to_string(), args: String::new() };
+            let request = ConversationRequest { request_type: Some(conversation_request::RequestType::SlashCommand(typed)) };
             self.say.send(Ok(request)).await.expect("the loop reads its console");
         }
 
@@ -1365,6 +1410,71 @@ mod loop_tests {
         assert_eq!(console.detach().await.expect("no error"), LearningEnd::ConsoleLeft);
     }
 
+    /// A provider that refuses every call holds no console in Learning Mode:
+    /// `/provider` sets it aside, with nothing stored and no model asked. A
+    /// soul that was sealed by then stays sealed, and Learning Mode ends as
+    /// it does with the model's last words.
+    #[tokio::test]
+    async fn provider_sets_learning_mode_aside_where_every_call_is_refused() {
+        let provider = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/v1/chat/completions")).respond_with(ResponseTemplate::new(401).set_body_string("revoked")).mount(&provider).await;
+        let db = MockServer::start().await;
+        let mut console = Console::attach(&provider, &db);
+        console.until("the refusal", |f| system(f, SystemMessageType::Error, "Brain error")).await;
+        console.message("Are you there?").await;
+        console.until("the next refusal", |f| system(f, SystemMessageType::Error, "Brain error")).await;
+        let asked_by_then = asked(&provider).await.len();
+        console.command("/provider").await;
+        let ended = tokio::time::timeout(Duration::from_secs(10), console.task).await.expect("the loop ends").unwrap().unwrap();
+        assert_eq!((ended, asked(&provider).await.len()), (LearningEnd::Aside, asked_by_then));
+        let writes = |r: &wiremock::Request| r.method.as_str() != "GET" && !r.url.path().ends_with("/query");
+        assert!(!db.received_requests().await.unwrap().iter().any(writes), "nothing is written");
+
+        let state = |phase| learning::LearningState { phase, ..learning::LearningState::new() };
+        let (tx, mut frames) = mpsc::channel(8);
+        let (stage, woken) = watch::channel(OperatingMode::Learning as i32);
+        let db = Arc::new(WardsonDbClient::from_url(&db.uri()));
+        for (phase, end) in [
+            (learning::LearningPhase::UserConfiguration, LearningEnd::Aside),
+            (learning::LearningPhase::SoulDefinition, LearningEnd::Aside),
+            (learning::LearningPhase::Confirmation, LearningEnd::Sealed),
+        ] {
+            assert_eq!(aside(&state(phase), &db, &tx, &minimal_cfg(), &stage).await, end);
+            let told = matches!(frames.try_recv(), Ok(Ok(ConversationResponse { response_type: Some(ResponseType::ModeChange(m)) })) if m.to_mode == OperatingMode::Operational as i32);
+            assert_eq!((told, *woken.borrow() == OperatingMode::Operational as i32), (end == LearningEnd::Sealed, end == LearningEnd::Sealed));
+        }
+    }
+
+    /// `/provider` at one console changes the model for every console in
+    /// Learning Mode: the next message of another one goes to the model that
+    /// is stored by then, and its status line names it. It went to the one
+    /// the loop began with, which had refused.
+    #[tokio::test]
+    async fn a_message_goes_to_the_model_that_is_stored_by_then() {
+        let (refuses, works, db) = (MockServer::start().await, MockServer::start().await, MockServer::start().await);
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(401).set_body_string("revoked")).mount(&refuses).await;
+        Mock::given(method("POST")).respond_with(answer("Who are you?")).mount(&works).await;
+        let mut console = Console::attach(&refuses, &db);
+        console.until("the refusal", |f| system(f, SystemMessageType::Error, "Brain error")).await;
+
+        let mut stored_now = speaks_to(&works);
+        stored_now.openai_compat.lm_studio_model = "another".into();
+        stored_now.name = "a name of the stored one".into();
+        let mut doc = serde_json::to_value(&stored_now).unwrap();
+        doc["_id"] = json!("config");
+        Mock::given(method("GET")).and(path("/config.system/docs/config")).respond_with(stored(doc)).mount(&db).await;
+        console.message("Are you there?").await;
+        let frames = console.until("the answer", |f| matches!(f, ResponseType::Done(d) if d.full_response.contains("Who are you?"))).await;
+        let status = frames.iter().find_map(|f| match f {
+            ResponseType::ModeChange(m) => Some(m.message.clone()),
+            _ => None,
+        });
+        let status = status.expect("the status line changes");
+        assert!(status.contains("Brain: another") && !status.contains("a name of the stored one"), "{status}");
+        assert_eq!((asked(&refuses).await.len(), asked(&works).await.len()), (1, 1));
+        console.detach().await.unwrap();
+    }
+
     /// Another console seals the soul while this one is in a turn of a
     /// phase before the seal. The answer that calls the phase complete
     /// writes nothing; this console announces the sealed soul and hands
@@ -1496,7 +1606,7 @@ mod loop_tests {
         Mock::given(method("GET")).and(path("/memory.user/docs/user")).respond_with(stored(json!({"_id": "user", "name": "Operator"}))).mount(&db).await;
         Mock::given(method("GET")).and(path("/memory.identity")).respond_with(ResponseTemplate::new(200)).mount(&db).await;
         Mock::given(method("POST")).and(path("/memory.identity/docs")).respond_with(stored(json!({"_id": "identity"}))).expect(1).mount(&db).await;
-        let mut config_doc = serde_json::to_value(minimal_cfg()).unwrap();
+        let mut config_doc = serde_json::to_value(speaks_to(&provider)).unwrap();
         config_doc["_id"] = json!("config");
         Mock::given(method("GET")).and(path("/config.system")).respond_with(ResponseTemplate::new(200)).mount(&db).await;
         Mock::given(method("GET")).and(path("/config.system/docs/config")).respond_with(stored(config_doc)).mount(&db).await;

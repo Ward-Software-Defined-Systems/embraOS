@@ -2963,6 +2963,7 @@ mod tests {
                 turns: Turns { gate: self.mover.gate.clone(), stop: Arc::new(tokio::sync::watch::channel(0u64).0) },
                 mirror: Arc::new(self.mover.bus.outlet()),
                 swarm: self.hub.clone(),
+                learning_aside: false,
             }
         }
 

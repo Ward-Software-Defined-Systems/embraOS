@@ -82,6 +82,7 @@ impl Brain {
             turns: self.turns.clone(),
             mirror: outlet,
             swarm: crate::swarm::hub::Hub::new(),
+            learning_aside: false,
         };
         Console { ctx: Arc::new(ctx), shown, _reads: reads }
     }
@@ -427,6 +428,92 @@ async fn a_console_whose_learning_mode_cannot_begin_is_told_why_and_comes_back_t
         assert!(within(shown.message()).await.unwrap().is_none(), "{time}: and its conversation ends");
     }
     assert!(brain.mem.docs("sessions.main.meta").is_empty(), "no session was made");
+    serving.abort();
+}
+
+/// The way out for a machine whose provider refuses every call before its
+/// soul is sealed, over the service itself: `/provider` is answered, with a
+/// status line that still says Learning Mode, the provider it is changed to
+/// is the one Learning Mode goes on with, and no session is made on the way.
+/// Where another console seals the soul while it is set aside here, the
+/// message that was to go on with it is a turn of no session.
+#[tokio::test]
+async fn learning_mode_is_set_aside_for_provider_and_goes_on_with_the_one_that_works() {
+    use embra_common::proto::brain::{UserMessage, brain_service_client::BrainServiceClient, brain_service_server::BrainServiceServer};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::{any, method}};
+    let (refuses, works) = (MockServer::start().await, MockServer::start().await);
+    Mock::given(any()).respond_with(ResponseTemplate::new(401).set_body_string("revoked")).mount(&refuses).await;
+    let frame = serde_json::json!({"id": "x", "object": "chat.completion.chunk", "created": 1, "model": "m", "choices": [{"index": 0, "delta": {"content": "Who are you?"}, "finish_reason": "stop"}]});
+    let models = serde_json::json!({"object": "list", "data": [{"id": "scripted", "object": "model"}, {"id": "another", "object": "model"}]});
+    Mock::given(method("GET")).respond_with(ResponseTemplate::new(200).set_body_json(models)).mount(&works).await;
+    Mock::given(any()).respond_with(ResponseTemplate::new(200).set_body_raw(format!("data: {frame}\n\ndata: [DONE]\n\n"), "text/event-stream")).mount(&works).await;
+    let brain = Brain::new().await;
+    for name in ["main", "research"] {
+        for of in ["meta", "history"] {
+            brain.mem.drop_collection(&format!("sessions.{name}.{of}"));
+        }
+    }
+    let speak_to = |server: &MockServer| {
+        let mut config = brain.mem.docs("config.system").remove(0);
+        config["api_provider"] = serde_json::json!("lm_studio");
+        config["openai_compat"] = serde_json::json!({"lm_studio_endpoint": server.uri(), "lm_studio_model": "scripted"});
+        brain.mem.put("config.system", config);
+    };
+    speak_to(&refuses);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let service = BrainGrpcService::new((*brain.db).clone(), "UTC".to_string(), String::new(), mpsc::channel(1).1);
+    let serving = tokio::spawn(tonic::transport::Server::builder().add_service(BrainServiceServer::new(service)).serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener)));
+    let mut client = BrainServiceClient::connect(format!("http://127.0.0.1:{port}")).await.unwrap();
+
+    let (sends, requests) = mpsc::channel(8);
+    let mut shown = client.converse(tokio_stream::wrappers::ReceiverStream::new(requests)).await.unwrap().into_inner();
+    let ask = async |request| sends.send(ConversationRequest { request_type: Some(request) }).await.unwrap();
+    let mut until = async |part: &str| {
+        let mut seen = Vec::new();
+        loop {
+            let one = word(within(shown.message()).await.unwrap().unwrap_or_else(|| panic!("the conversation ended before {part:?}: {seen:?}")));
+            if one.contains(part) {
+                return;
+            }
+            seen.push(one);
+        }
+    };
+    until("Brain error").await;
+    ask(typed("/provider", "")).await;
+    until("Learning Mode is set aside").await;
+    until("Active provider").await;
+    speak_to(&works);
+    ask(conversation_request::RequestType::UserMessage(UserMessage { content: "go on".into(), ..Default::default() })).await;
+    until("Learning Mode goes on").await;
+    assert!(within(shown.message()).await.unwrap().is_none(), "the conversation ends with it");
+
+    let (sends, requests) = mpsc::channel(8);
+    let mut shown = client.converse(tokio_stream::wrappers::ReceiverStream::new(requests)).await.unwrap().into_inner();
+    let ask = async |request| sends.send(ConversationRequest { request_type: Some(request) }).await.unwrap();
+    let mut until = async |part: &str| {
+        let mut seen = Vec::new();
+        while !seen.last().is_some_and(|one: &String| one.contains(part)) {
+            seen.push(word(within(shown.message()).await.unwrap().unwrap_or_else(|| panic!("the next one ended before {part:?}: {seen:?}"))));
+        }
+        seen
+    };
+    until("Who are you?").await;
+    assert!(brain.mem.docs("sessions.main.meta").is_empty(), "no session was made");
+
+    let asked = works.received_requests().await.unwrap().len();
+    ask(typed("/provider", "")).await;
+    until("Learning Mode is set aside").await;
+    ask(typed("/model", "another")).await;
+    let told = until("status:").await;
+    assert!(told.last().unwrap().starts_with("status:Learning Mode") && told.last().unwrap().contains("Brain: another"), "{told:?}");
+    brain.mem.put("soul.invariant", serde_json::json!({"_id": "soul", "purpose": "to be there"}));
+    ask(conversation_request::RequestType::UserMessage(UserMessage { content: "My name is Wren".into(), ..Default::default() })).await;
+    let told = until("The soul was sealed at another console meanwhile").await;
+    assert!(told.last().unwrap().starts_with("warning:"), "{told:?}");
+    assert!(within(shown.message()).await.unwrap().is_none(), "the conversation ends with it");
+    let chats = works.received_requests().await.unwrap()[asked..].iter().filter(|call| call.method.as_str() == "POST").count();
+    assert_eq!(chats, 0, "no model was asked");
     serving.abort();
 }
 

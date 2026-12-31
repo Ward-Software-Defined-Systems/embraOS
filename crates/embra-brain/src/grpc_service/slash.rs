@@ -1484,33 +1484,16 @@ pub(super) async fn handle_gateway_command(
     send_msg(message, SystemMessageType::Info).await;
 }
 
-/// Refresh the status bar after a model switch. Reaching a slash command
-/// implies the soul is sealed (Operational) — the learning loop ignores
-/// slash commands — so an Operational→Operational ModeChange with the new
-/// Brain is correct.
+/// Refresh the status bar after a model switch.
 pub(super) async fn send_brain_status(
     tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
+    db: &WardsonDbClient,
     cfg: &config::SystemConfig,
     session_mgr: &Arc<RwLock<SessionManager>>,
     brain: &str,
 ) {
-    let session = session_mgr
-        .read()
-        .await
-        .active_session
-        .clone()
-        .unwrap_or_else(|| "<none>".to_string());
-    let _ = tx
-        .send(Ok(ConversationResponse {
-            response_type: Some(conversation_response::ResponseType::ModeChange(
-                ModeTransition {
-                    from_mode: OperatingMode::Operational as i32,
-                    to_mode: OperatingMode::Operational as i32,
-                    message: operational_status_line(&cfg.name, &session, &cfg.timezone, brain),
-                },
-            )),
-        }))
-        .await;
+    let session = session_mgr.read().await.active_session.clone();
+    let _ = tx.send(Ok(status_after_a_change(db, &cfg.name, session.as_deref(), &cfg.timezone, brain).await)).await;
 }
 
 /// `/download <path>` — offer a workspace file to the operator's browser:

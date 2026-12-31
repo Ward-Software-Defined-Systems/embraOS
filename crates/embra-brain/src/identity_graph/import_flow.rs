@@ -58,6 +58,8 @@ pub enum ImportOutcome {
     /// Another stream sealed the soul while we waited for input — the
     /// caller announces Operational on its own stream and returns.
     SealedByOtherStream,
+    /// The operator set Learning Mode aside at this console.
+    Aside,
     /// The client went away mid-dialogue. Nothing was written (the offer
     /// flag is deliberately loop-local, so the next learning loop
     /// re-offers).
@@ -193,6 +195,9 @@ pub(crate) enum Wait {
     /// The onboarding stage moved and the soul is sealed: another console
     /// completed onboarding.
     Sealed,
+    /// The operator set Learning Mode aside for a command
+    /// (`SetupCommands::sets_aside`).
+    Aside,
     Disconnected,
 }
 
@@ -211,6 +216,9 @@ where
     S: tokio_stream::Stream<Item = Result<ConversationRequest, Status>> + Unpin,
 {
     loop {
+        if commands.sets_aside() {
+            return Ok(Wait::Aside);
+        }
         let next = tokio::select! {
             msg = incoming.next() => msg,
             _ = stage_rx.changed() => {
@@ -226,7 +234,7 @@ where
                 // typed for a question before it is no line of the
                 // conversation, which goes to the model.
                 let secret = crate::grpc_service::is_a_secret(&req);
-                if let Some(line) = commands.take(req).await {
+                if let Some(line) = commands.take_or_be_set_aside(req).await {
                     if secret {
                         crate::grpc_service::refuse_a_secret(commands.stream()).await;
                         continue;
@@ -363,6 +371,7 @@ where
         let reply = match wait_for_user_line(incoming, stage_rx, db, commands).await? {
             Wait::Line(l) => l,
             Wait::Sealed => return Ok(ImportOutcome::SealedByOtherStream),
+            Wait::Aside => return Ok(ImportOutcome::Aside),
             Wait::Disconnected => return Ok(ImportOutcome::Disconnected),
         };
 
@@ -397,6 +406,7 @@ where
         let confirm = match wait_for_user_line(incoming, stage_rx, db, commands).await? {
             Wait::Line(l) => l,
             Wait::Sealed => return Ok(ImportOutcome::SealedByOtherStream),
+            Wait::Aside => return Ok(ImportOutcome::Aside),
             Wait::Disconnected => return Ok(ImportOutcome::Disconnected),
         };
         if !confirm_accepted(&confirm) {

@@ -304,6 +304,7 @@ async fn run_request(
         turns,
         mirror,
         swarm,
+        learning_aside,
     } = ctx;
     let self_in_turn = in_turn.clone();
     match req.request_type {
@@ -311,6 +312,7 @@ async fn run_request(
             // A turn of `/continue`'s: its message is the brain's own row,
             // never an answer to a setup step, a restore's confirmation or
             // a delete flow's reason.
+            let typed = matches!(handed, Handed::Nothing);
             let (continuing, job, briefing, trigger) = match handed {
                 Handed::Nothing => (false, None, None, None),
                 Handed::Continue => (true, None, None, None),
@@ -350,7 +352,7 @@ async fn run_request(
                         && let Ok(cfg) = config::load_config(db).await
                     {
                         let brain = display_model_for(&cfg.api_provider, &cfg);
-                        send_brain_status(tx, &cfg, session_mgr, &brain).await;
+                        send_brain_status(tx, db, &cfg, session_mgr, &brain).await;
                     }
                     // Complete and Error already cleared the Mutex
                     // (or didn't reinstate it). Either way the flow ends
@@ -447,6 +449,13 @@ async fn run_request(
             // the cross-provider hole: this path never runs
             // check_session_provider, so a real "default" session pinned
             // to another provider would have been silently contaminated.
+            // The message of a console that had set Learning Mode aside is
+            // Learning Mode's: with a soul that was sealed elsewhere since it
+            // is no turn (`SealedMeanwhile`). A turn that a reminder asked
+            // for is one, whichever console's stream it runs on.
+            if typed && *learning_aside && matches!(learning::is_soul_sealed(db).await, Ok(true)) {
+                return Err(SealedMeanwhile.into());
+            }
             let session_name = {
                 let mgr = session_mgr.read().await;
                 match mgr.active_session.clone() {
