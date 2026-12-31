@@ -785,10 +785,13 @@ async fn revise_nodes<'a>(
                             // New tags, new tag_overlap edges: the pass a fresh
                             // node gets, as a merge gives its target. Edges of
                             // tags the pack dropped stay; automatic edges are
-                            // never deleted.
+                            // never deleted. As of the node's own time: with
+                            // this boot's it would be linked to whatever was
+                            // saved around the boot.
                             if rederive && let Some(cfg) = config {
+                                let made_at = doc.get("created_at").and_then(|v| v.as_str()).unwrap_or_default();
                                 let _ = derive_edges(
-                                    db, &node.id, collection, "", &node.tags, now, cfg,
+                                    db, &node.id, collection, "", &node.tags, made_at, cfg,
                                 )
                                 .await;
                             }
@@ -1731,6 +1734,45 @@ mod tests {
             .await;
         Mock::given(method("POST")).and(path("/memory.semantic/docs")).respond_with(data(json!({"_id": "written"}))).mount(&server).await;
         server
+    }
+
+    /// A node whose tags the pack changed takes its automatic edges as of
+    /// its own time. With the boot's it got `temporal` edges to whatever was
+    /// saved in the minutes around that boot.
+    #[tokio::test]
+    async fn a_revised_node_is_linked_by_its_own_time_and_not_by_the_boots() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        const T0: &str = "2026-09-01T00:00:00+00:00";
+        const T1: &str = "2026-09-15T00:00:00+00:00";
+        let held = json!({"_id": "seed_t_a", "content": "same", "category": "fact", "tags": ["old-tag"], "created_at": T0, "updated_at": T0});
+        let pack = parse_pack(&json!({
+            "format": "knowledge.v1", "name": "t",
+            "nodes": [{"id": "seed_t_a", "kind": "semantic", "category": "fact", "content": "same", "tags": ["new-tag"]}],
+            "edges": [],
+        }).to_string()).expect("valid pack");
+        let server = node_store(vec![held], &[]).await;
+        Mock::given(method("PATCH"))
+            .and(path("/memory.semantic/docs/seed_t_a"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "data": {"_id": "seed_t_a"}, "meta": {}})))
+            .mount(&server)
+            .await;
+        let db = WardsonDbClient::from_url(&server.uri());
+        let (revised, absent) = revise_nodes(&db, &pack, Some(&crate::config::tests_support::minimal_cfg()), T1).await;
+        assert_eq!((revised, absent.len()), (1, 0));
+        let at = |text: &str| chrono::DateTime::parse_from_rfc3339(text).unwrap();
+        let windows: Vec<(String, String)> = server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).ok())
+            .filter_map(|body| Some((body["filter"]["created_at"]["$gte"].as_str()?.to_string(), body["filter"]["created_at"]["$lte"].as_str()?.to_string())))
+            .collect();
+        assert!(!windows.is_empty(), "the edges of the time are derived");
+        for (from, to) in windows {
+            assert!(at(&from) < at(T0) && at(T0) < at(&to) && at(&to) < at(T1), "{from} to {to}");
+        }
     }
 
     /// The ids a store was asked to write.
