@@ -470,7 +470,7 @@ fn a_release_is_signed_from_images_that_were_read() {
     }
     // A signature here is the file itself, and every one verifies.
     host.program("openssl", "case \"$1 $2\" in version*) echo 'OpenSSL 3.0.0';; 'pkeyutl -sign') while [ $# -gt 0 ]; do [ \"$1\" != -in ] || cat \"$2\"; shift; done;; esac");
-    let stamp = |build: &str, buildroot: &str| host.write("image/etc/embraos-release", format!("VERSION=1.2.3\nBUILD_ID={build}\nARCH=x86_64\nENGINE=fjall\nBUILT=then\nBUILDROOT={buildroot}\n").as_bytes());
+    let stamp = |build: &str, buildroot: &str| host.write("image/etc/embraos-release", format!("VERSION=1.2.3\nBUILD_ID={build}\nARCH=x86_64\nENGINE=fjall\nBUILT=2026-11-05T10:12:00Z\nBUILDROOT={buildroot}\n").as_bytes());
     for file in ["boot/bzImage", "boot/initramfs.cpio.gz", "boot/firmware.cpio.gz", "boot/ucode.cpio", "boot/embraos-slot.cfg"] {
         host.write(&format!("image/{file}"), b"x");
     }
@@ -499,6 +499,12 @@ fn a_release_is_signed_from_images_that_were_read() {
     medium(&build);
     let (ok, said, written) = run(&[]);
     assert!(ok && written == 6, "{written}: {said}");
+    // `/update` shows the manifest's `built`: the image's time, not the signing's.
+    let manifest = std::fs::read_dir(tree.join("out")).unwrap().flatten().map(|f| f.path()).find(|f| f.to_string_lossy().ends_with(".json")).unwrap();
+    assert!(std::fs::read_to_string(manifest).unwrap().contains(r#""built":"2026-11-05T10:12:00Z","#));
+    host.write("image/etc/embraos-release", format!("VERSION=1.2.3\nBUILD_ID={build}\nARCH=x86_64\nENGINE=fjall\nBUILT=then\nBUILDROOT={buildroot}\n").as_bytes());
+    refused(&[], "does not say when it was built");
+    stamp(&build, &buildroot);
 
     // Another build of the slot image, another Buildroot, another build of the medium.
     let own: &[&[&str]] = &[&[], &["--allow-imported-cas"]];
