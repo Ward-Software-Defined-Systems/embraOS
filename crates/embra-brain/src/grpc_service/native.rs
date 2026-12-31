@@ -143,6 +143,9 @@ pub(super) enum NotLoaded {
     /// does not say so: the brain writes it from the configuration at its
     /// next start.
     Unrecorded(String),
+    /// The configuration asks for the model, whose server had halted, and
+    /// embrad was not brought to start it again.
+    StillHalted(String),
 }
 
 impl NotLoaded {
@@ -153,6 +156,7 @@ impl NotLoaded {
                 "{} is the model the configuration asks for now, and it was not loaded: {why}. The brain writes the record that embrad follows again at its next start.",
                 model.id
             ),
+            NotLoaded::StillHalted(why) => format!("{0} is the model the configuration asks for, and its server was not started again: {why}. /native use {0} tries it once more.", model.id),
         }
     }
 }
@@ -197,7 +201,7 @@ pub(super) async fn load_native_model(
     // either is another record, and embrad loads anew.
     let loaded = match was != Some(cfg.openai_compat.native_context(model)) {
         true => Loaded::Changed,
-        false if native_model::ask_again_if_halted(env).await.map_err(NotLoaded::Unrecorded)? => Loaded::Restarted,
+        false if native_model::ask_again_if_halted(env).await.map_err(NotLoaded::StillHalted)? => Loaded::Restarted,
         false => Loaded::AsItWas,
     };
     crate::provider::health::request_probe();
@@ -2529,6 +2533,9 @@ mod tests {
         assert_eq!(told(&mut rx).await, format!("{notice}\n\nNot loaded: {INKLING_OPEN}. Nothing was changed."));
         // Whatever led there: the load itself names no such model.
         assert_eq!(load_native_model(inkling(), None, &db, &env).await.unwrap_err(), NotLoaded::Refused(INKLING_OPEN.to_string()));
+        // What a refusal names as the way on is what helps there.
+        let ways = [NotLoaded::Unrecorded("STATE is full".into()), NotLoaded::StillHalted("embrad did not let go".into())].map(|why| why.words(inkling()));
+        assert!(ways[0].contains("at its next start") && ways[1].contains(&format!("/native use {}", inkling().id)) && !ways[1].contains("next start"), "{ways:?}");
         assert!(saved_models(&db_server).await.is_empty(), "no configuration was saved");
         assert!(!env.settings.exists(), "nothing was asked of embrad");
 

@@ -87,15 +87,16 @@ pub(crate) fn trigger_turn_text(act: &crate::proactive::ActTrigger) -> String {
     }
 }
 
-/// Why a trigger turn cannot run now, or `None` when it can: the soul is
-/// sealed, a session is active, no turn is running on any stream, no
+/// Why a trigger turn cannot run, or `None` when it can: the soul is
+/// sealed, a session is active, no
 /// setup, restore or delete flow is waiting for an answer at any console
 /// (the trigger runs on one console's stream, and the question may be
 /// another's), the work of no epoch goes on here
 /// (the turn would be saved into the epoch's session, among the swarm's),
-/// and the hourly cap has room.
+/// and the hourly cap has room. A turn that runs is no reason: the trigger
+/// waits for it (`notices::Place::next`).
 pub(super) async fn trigger_refusal(ctx: &ServiceCtx, budget: &mut ActBudget) -> Option<String> {
-    let ServiceCtx { db, session_mgr, in_turn, asked, swarm, .. } = ctx;
+    let ServiceCtx { db, session_mgr, asked, swarm, .. } = ctx;
     if !matches!(learning::is_soul_sealed(db).await, Ok(true)) {
         return Some("the soul is not sealed yet".to_string());
     }
@@ -104,9 +105,6 @@ pub(super) async fn trigger_refusal(ctx: &ServiceCtx, budget: &mut ActBudget) ->
     }
     if session_mgr.read().await.active_session.is_none() {
         return Some("no session is active".to_string());
-    }
-    if in_turn.load(Ordering::SeqCst) {
-        return Some("a turn is running".to_string());
     }
     if let Some(why) = asked.waiting().await {
         return Some(why.to_string());

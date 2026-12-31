@@ -366,13 +366,6 @@ fn classify_and_resolve(
     disp
 }
 
-/// Whether the merge changed the target's embeddable text: only
-/// `merge_content` does, by appending the loser's body. The tags the target
-/// absorbs are not part of that text (`embedding::write::embed_text`).
-fn merge_moves_the_embeddable_text(plan: &MergePlan) -> bool {
-    plan.new_content.is_some()
-}
-
 /// The edges on the source's arms at step 6. The plan redirected or dropped
 /// every edge it saw, so these were written after it was built.
 #[derive(Debug, Default, PartialEq)]
@@ -662,6 +655,13 @@ async fn execute_merge_plan(
     if let Some(content) = &plan.new_content {
         patch.insert("content".into(), json!(content));
     }
+    // The winner's embeddable text moves only when merge_content appended the
+    // loser's body; absorbed tags are not embedded. Its vector goes with the
+    // text in one write, and it is embedded anew at once: a merge that stops
+    // at a later step is run again, and that run finds the text there and
+    // appends none. It embeds a target that is without a vector still.
+    let text_changed = crate::embedding::write::vector_off(&mut patch, tgt.0);
+    let without_a_vector = strategy == MergeStrategy::MergeContent && !tgt_doc["embedding"].is_string();
     if !patch.is_empty() {
         patch.insert("updated_at".into(), json!(Utc::now().to_rfc3339()));
         if let Err(e) = db
@@ -675,6 +675,9 @@ async fn execute_merge_plan(
                 RERUN_ACTION,
             );
         }
+    }
+    if text_changed || without_a_vector {
+        crate::embedding::write::text_changed(db, Some(config), tgt.0, tgt.1).await;
     }
 
     // Step 2 — promotion-pointer repairs.
@@ -825,22 +828,6 @@ async fn execute_merge_plan(
     // The loser is gone — drop its vector so similarity search cannot return a
     // node that no longer resolves.
     crate::embedding::write::forget_node(src.0, src.1).await;
-
-    // The winner's embeddable text — a semantic node's content; a procedural
-    // node's title, description, preconditions and step actions
-    // (`embed_text`) — moves only when merge_content appended the loser's
-    // body; absorbed tags are not embedded. Re-embed from what is on disk
-    // then, and only then. A target that never had a vector is backfill's
-    // job, as everywhere else.
-    if merge_moves_the_embeddable_text(plan) {
-        match db.read(tgt.0, tgt.1).await {
-            Ok(merged) => {
-                crate::embedding::write::embed_node(db, config, tgt.0, tgt.1, &merged, false).await;
-            }
-            // Its new text could not be read back: the vector is of the old one.
-            Err(_) => crate::embedding::write::take_off(db, tgt.0, tgt.1).await,
-        }
-    }
 
     render_success(plan, &counters, src, tgt, strategy)
 }
@@ -1257,33 +1244,6 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-mod re_embed_tests {
-    use super::*;
-
-    /// A merge that only unions tags leaves the target's vector alone; one
-    /// that appended the loser's body re-embeds it.
-    #[test]
-    fn a_merge_re_embeds_the_target_only_when_its_content_moved() {
-        let mut plan = MergePlan {
-            redirects: Vec::new(),
-            delete_conflict_target: Vec::new(),
-            drop_ids: Vec::new(),
-            drop_auto: 0,
-            drop_self_pair: 0,
-            drop_conflict_source: 0,
-            repairs: Vec::new(),
-            tags_to_add: vec!["absorbed".to_string()],
-            unioned_tags: vec!["absorbed".to_string()],
-            new_content: None,
-            warnings: Vec::new(),
-        };
-        assert!(!merge_moves_the_embeddable_text(&plan), "absorbed tags are not embedded");
-        plan.new_content = Some("the loser's body, appended".to_string());
-        assert!(merge_moves_the_embeddable_text(&plan));
-    }
-}
-
 /// Embra#9: every merge left edges that named the deleted source.
 #[cfg(test)]
 mod late_edge_tests {
@@ -1307,6 +1267,38 @@ mod late_edge_tests {
             metadata: serde_json::Value::Null,
             created_at: "2026-10-02T21:43:00Z".to_string(),
         }
+    }
+
+    /// A merge that stops behind its first step has changed the target's
+    /// text, and the run after it finds that text there: the vector of the
+    /// old one goes with the text and not at the end, which one of the two
+    /// never reached and the other passed over. One that only unions tags
+    /// leaves the vector alone, since they are not embedded.
+    #[tokio::test]
+    async fn a_merge_that_stops_after_the_text_leaves_no_vector_of_the_old_one() {
+        let _index = crate::embedding::cache::tests::INDEX_TEST_LOCK.lock().await;
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let config = crate::config::tests_support::minimal_cfg();
+        mem.put(SEM, serde_json::json!({"_id": "src", "content": "it turns at noon", "category": "fact", "tags": []}));
+        mem.put(SEM, serde_json::json!({"_id": "tgt", "content": "the tide", "category": "fact", "tags": [], "embedding": "AAAA", "embedding_model": "m"}));
+        mem.put("memory.edges", serde_json::to_value(edge("d1", SRC, (SEM, "other"), EdgeType::Refines)).unwrap());
+        let merge = |source: &str, strategy: &str| {
+            let args = serde_json::json!({"source_collection": SEM, "source_id": source, "target_collection": SEM, "target_id": "tgt", "strategy": strategy});
+            run_knowledge_merge(&db, &config, serde_json::from_value::<KnowledgeMergeArgs>(args).unwrap())
+        };
+        let target = || mem.docs(SEM).into_iter().find(|doc| doc["_id"] == "tgt").unwrap();
+        mem.put(SEM, serde_json::json!({"_id": "tagged", "content": "the tide", "category": "fact", "tags": ["moon"]}));
+        assert!(merge("tagged", "merge_tags").await.unwrap().contains("\"merged\": true"));
+        assert!(target()["tags"] == serde_json::json!(["moon"]) && target()["embedding"] == "AAAA", "{}", target());
+
+        mem.fail_writes("memory.edges", true);
+        let report = merge("src", "merge_content").await.unwrap();
+        assert!(report.contains("\"merged\": false") && report.contains("step_3"), "{report}");
+        assert!(target()["content"].as_str().unwrap().contains("it turns at noon") && target()["embedding"].is_null(), "{}", target());
+        mem.fail_writes("memory.edges", false);
+        let report = merge("src", "merge_content").await.unwrap();
+        assert!(report.contains("\"merged\": true") && report.contains("re-run guard"), "{report}");
+        assert!(target()["embedding"].is_null(), "the backfill embeds it");
     }
 
     /// The merge moves the pointer of every entry that was promoted to the

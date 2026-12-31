@@ -68,12 +68,10 @@ under `metadata.origin` (`identity_import` for the sealed graph,
   `knowledge_link` (brain-created types only).
 - **The reconcile heals, and restores.** Every boot,
   `ensure_identity_projection` compares the projection against the sealed
-  doc and the graph-shaped `memory.user`, inserting what is missing (an
-  edge whenever its origin's count is short; the nodes when a graph's
-  first node is missing or the collection holds fewer documents than the
-  graph has nodes) — never patching existing docs (access counts survive). A deleted
-  identity edge comes back at the next boot: the sealed doc outranks
-  runtime mutation.
+  doc and the graph-shaped `memory.user`, node by node and edge by edge,
+  and inserts what is missing — never patching existing docs (access
+  counts survive). A deleted identity edge comes back at the next boot:
+  the sealed doc outranks runtime mutation.
 - **Deliberately absent from bulk retrieval.** Identity nodes are not in
   enrichment's prefetch — the full sealed graph already rides the system
   prompt. Retrieval does no graph expansion, so they do not surface
@@ -158,10 +156,14 @@ fails on its way leaves no soul behind, and can be made again: the soul counts
 as sealed once its document stands in the database, and a soul whose hash could
 not be stored is taken back, since a boot halts on one without the other.
 
-No turn runs on a machine without a soul. Where Learning Mode cannot go on,
-since the configured provider cannot be used, the console says why and answers
-commands alone: `/provider --setup` names a provider that works, and the next
-message goes on with Learning Mode.
+No turn runs on a machine without a soul, and a console that attaches there
+makes no session. Where Learning Mode cannot begin, since no provider can be built from the stored
+configuration (no model, no address), the console says why and answers commands
+alone: `/provider --setup` names a provider that works, and the next message
+goes on with Learning Mode. A provider that is there and refuses a request (a
+revoked key, a model that is gone, a server that is off) fails that message
+alone: the phase stays open, and goes on once the provider answers. `/provider`
+is not answered meanwhile.
 
 ## Migration ceremony — re-sealing a pre-existing instance
 
@@ -208,7 +210,7 @@ encrypted: a LUKS2 partition is not mounted from the host.
    headers needed on the curl calls below.
 5. Delete the two learning anchors — note the asymmetry:
    - `curl -X DELETE http://127.0.0.1:8099/soul.invariant` — the whole
-     **collection** (sealed-state gates check collection existence);
+     **collection** (the soul of an early release stands in it under another id);
    - `curl -X DELETE http://127.0.0.1:8099/memory.identity/docs/identity`
      — the **doc** only (the resume-seed reads it by id).
    - `memory.user` — **deliberately untouched.**

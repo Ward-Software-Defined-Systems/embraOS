@@ -292,7 +292,7 @@ where
         );
         // A turn of the learning loop is a turn: marked as running from
         // here to the end of its stream, so that an operator stop reaches it.
-        let (in_turn_guard, mut stop_check) = stop.begin("learning");
+        let (pass, in_turn_guard, mut stop_check) = stop.begin("learning").await;
         let answer = learning_answer(
             provider.as_ref(),
             &messages,
@@ -307,6 +307,7 @@ where
         )
         .await;
         drop(in_turn_guard);
+        drop(pass);
 
         // What goes into the conversation history, and whether the phase is
         // over (`[PHASE_COMPLETE]`, never on a stopped turn).
@@ -358,7 +359,7 @@ where
             let messages: Vec<ApiMessage> = crate::sessions::model_view::fold_stopped_turns(
                 state.conversation_history.iter().map(legacy_message_to_api).collect(),
             );
-            let (in_turn_guard, mut stop_check) = stop.begin("learning");
+            let (pass, in_turn_guard, mut stop_check) = stop.begin("learning").await;
             let answer = learning_answer(
                 provider.as_ref(),
                 &messages,
@@ -373,6 +374,7 @@ where
             )
             .await;
             drop(in_turn_guard);
+            drop(pass);
 
             let (history_entry, phase_complete) = learning_turn_outcome(&answer);
             state.conversation_history.push(Message::assistant(&history_entry));
@@ -528,7 +530,7 @@ async fn complete_phase(
         Err(e) => {
             // A seal that another console wrote first is refused here as a
             // conflict: that is a seal, not a failure. Any other error is
-            // one of this console's own, and left no seal behind.
+            // one of this console's own, and left no soul behind.
             if behind_a_seal && crate::db::error::is_conflict(&e) {
                 return PhaseEnd::SealedElsewhere;
             }
@@ -900,7 +902,7 @@ mod loop_tests {
                     &config,
                     "k",
                     &stage,
-                    TurnStop { in_turn: &in_turn, stop_rx: &stop_rx },
+                    TurnStop { gate: &crate::grpc_service::turn_gate::TurnGate::new(), in_turn: &in_turn, stop_rx: &stop_rx },
                     &commands,
                 )
                 .await;

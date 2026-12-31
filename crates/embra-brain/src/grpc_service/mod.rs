@@ -412,7 +412,7 @@ impl BrainService for BrainGrpcService {
                         return;
                     }
                 };
-                match run_learning_loop(&mut incoming, &db, &loaded_config, &api_key, &onboarding_stage, TurnStop { in_turn: &in_turn, stop_rx: &stop_rx }, &setup_commands).await {
+                match run_learning_loop(&mut incoming, &db, &loaded_config, &api_key, &onboarding_stage, TurnStop { gate: &ctx.turns.gate, in_turn: &in_turn, stop_rx: &stop_rx }, &setup_commands).await {
                     // The console closed its stream in the middle of
                     // Learning Mode. Nothing is complete: no session is
                     // made before the seal, and its conversation ends.
@@ -1052,7 +1052,7 @@ async fn in_a_session(
                     return;
                 }
             },
-            act = triggers.next(), if ctx.mirror.is_attached() => triggers.run(act, tx, ctx, config_tz, api_key, stop_rx).await,
+            act = triggers.next(&ctx.turns.gate), if ctx.mirror.is_attached() => triggers.run(act, tx, ctx, config_tz, api_key, stop_rx).await,
         }
     }
 }

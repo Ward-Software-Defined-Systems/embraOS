@@ -389,6 +389,47 @@ fn api(brain: &Brain) -> BrainGrpcService {
     service
 }
 
+/// A console's whole conversation, over the service itself, on a machine
+/// that is set up and has no soul, and whose provider cannot be built. It is
+/// told why and what helps, its attach makes no session, its commands are
+/// answered, and its message ends the conversation: the one that follows by
+/// itself is told the same, since Learning Mode begins there.
+#[tokio::test]
+async fn a_console_whose_learning_mode_cannot_begin_is_told_why_and_comes_back_to_it() {
+    use embra_common::proto::brain::{UserMessage, brain_service_client::BrainServiceClient, brain_service_server::BrainServiceServer};
+    let brain = Brain::new().await;
+    for name in ["main", "research"] {
+        for of in ["meta", "history"] {
+            brain.mem.drop_collection(&format!("sessions.{name}.{of}"));
+        }
+    }
+    let mut config = brain.mem.docs("config.system").remove(0);
+    config["api_provider"] = serde_json::json!("lm_studio");
+    brain.mem.put("config.system", config);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let service = BrainGrpcService::new((*brain.db).clone(), "UTC".to_string(), String::new(), mpsc::channel(1).1);
+    let serving = tokio::spawn(tonic::transport::Server::builder().add_service(BrainServiceServer::new(service)).serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener)));
+    let mut client = BrainServiceClient::connect(format!("http://127.0.0.1:{port}")).await.unwrap();
+    for time in ["the first", "the next"] {
+        let (sends, requests) = mpsc::channel(8);
+        let mut shown = client.converse(tokio_stream::wrappers::ReceiverStream::new(requests)).await.unwrap().into_inner();
+        let ask = async |request| sends.send(ConversationRequest { request_type: Some(request) }).await.unwrap();
+        ask(attach("")).await;
+        let told = word(within(shown.message()).await.unwrap().expect("the console is told"));
+        assert!(told.starts_with("error:Learning Mode could not go on") && told.contains("LM Studio") && told.contains("/provider --setup"), "{time}: {told}");
+        ask(typed("/help", "")).await;
+        let answered = word(within(shown.message()).await.unwrap().expect("a command is answered"));
+        assert!(answered.starts_with("info:"), "{time}: nothing for the attach before it: {answered}");
+        ask(conversation_request::RequestType::UserMessage(UserMessage { content: "hello?".into(), ..Default::default() })).await;
+        let ended = word(within(shown.message()).await.unwrap().expect("its message is answered"));
+        assert!(ended.starts_with("warning:No soul is sealed"), "{time}: {ended}");
+        assert!(within(shown.message()).await.unwrap().is_none(), "{time}: and its conversation ends");
+    }
+    assert!(brain.mem.docs("sessions.main.meta").is_empty(), "no session was made");
+    serving.abort();
+}
+
 fn to(session: &str) -> tonic::Request<SwitchSessionRequest> {
     tonic::Request::new(SwitchSessionRequest { name: session.into() })
 }
@@ -567,6 +608,8 @@ async fn a_move_is_shown_to_a_console_whose_attach_is_refused_on_its_way() {
     for session in ["main", "research"] {
         answered(&other.ctx, typed("/switch", session)).await;
     }
+    // A machine without a soul makes no session.
+    brain.mem.put("soul.invariant", serde_json::json!({"_id": "soul", "soul": {}}));
     let before = brain.calls().await;
     let asked = asks(&slow, &tx, attach("notes"));
     brain.looked(before).await;

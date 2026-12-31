@@ -1727,8 +1727,9 @@ async fn an_attached_text_file_reads_back_as_its_turn_showed_it_whatever_stands_
 }
 
 /// One picture of a message that cannot be read refuses the message. What
-/// `/attach` had staged for it stays, the text file beside the picture too,
-/// and goes with the next message that is sent.
+/// `/attach` had staged beside it stays, the text file here, and goes with
+/// the next message that is sent. The picture is staged no more, or it
+/// would refuse that one as well, and every one after it.
 #[tokio::test]
 async fn a_message_that_is_refused_for_one_attachment_leaves_what_was_staged() {
     let rig = Rig::new().await;
@@ -1750,18 +1751,83 @@ async fn a_message_that_is_refused_for_one_attachment_leaves_what_was_staged() {
     }
 
     let refused = rig.say("look at both").await;
-    assert!(refused.iter().any(|frame| matches!(frame, ResponseType::System(m) if m.content.contains("could not be read") && m.content.contains("Nothing was sent"))), "{refused:?}");
+    assert!(refused.iter().any(|frame| matches!(frame, ResponseType::System(m) if m.content.contains("could not be read") && m.content.contains("Nothing was sent. It is staged no more"))), "{refused:?}");
     assert!(rig.asked().await.is_empty(), "no model call");
     {
-        let mut sessions = rig.ctx.session_mgr.write().await;
-        assert_eq!((sessions.staged_media(SESSION).len(), sessions.staged_files(SESSION).len()), (1, 1), "both are staged still");
-        sessions.take_staged_media(SESSION);
+        let sessions = rig.ctx.session_mgr.read().await;
+        assert_eq!((sessions.staged_media(SESSION).len(), sessions.staged_files(SESSION).len()), (0, 1), "the file is staged still");
     }
     rig.then(says("Read."));
     assert_eq!(dones(&rig.say("then the map alone").await), ["Read."]);
     assert!(conversation(&rig.asked().await[0])[0].to_string().contains("the old coast"));
     assert!(rig.ctx.session_mgr.read().await.staged_files(SESSION).is_empty(), "it was sent");
+
+    // A file that went before its message did is staged no more either.
+    let (upload, _) = media::text::read_text_file(&path).await.unwrap();
+    rig.ctx.session_mgr.write().await.stage_file(SESSION, upload);
     std::fs::remove_dir_all(&dir).unwrap();
+    let refused = rig.say("and again").await;
+    assert!(said(&refused).iter().any(|m| m.contains("is not available") && m.contains("staged no more")), "{refused:?}");
+    rig.then(says("Without it."));
+    assert_eq!(dones(&rig.say("without it, then").await), ["Without it."]);
+}
+
+/// A turn tells the model what happened since the session's last one, and
+/// where that starts stands on the session's record. Where that one read
+/// fails the turn says that it does not know: the next one starts behind it,
+/// and a reminder that fired would be told by none.
+#[tokio::test]
+async fn a_turn_whose_sessions_record_is_not_read_says_what_it_does_not_know() {
+    /// The record, but for one read of it.
+    struct AllButOne {
+        record: Stored,
+        unread: usize,
+        asked: std::sync::atomic::AtomicUsize,
+    }
+    impl Respond for AllButOne {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            if self.asked.fetch_add(1, Ordering::SeqCst) == self.unread { ResponseTemplate::new(500) } else { self.record.respond(request) }
+        }
+    }
+    let mut told = Vec::new();
+    for unread in 0..8 {
+        let rig = Rig::new().await;
+        let record = AllButOne { record: rig.meta.clone(), unread, asked: Default::default() };
+        Mock::given(method("POST")).and(path(format!("/sessions.{SESSION}.meta/query"))).respond_with(record).with_priority(1).mount(&rig.server).await;
+        rig.then(says("Good morning."));
+        rig.say("hello").await;
+        if let Some(asked) = rig.asked().await.first() {
+            let read = conversation(asked).last().unwrap().to_string();
+            told.push(read.contains("was not read, since the database did not answer") && read.contains("reminder_list") && read.contains("hello"));
+        }
+    }
+    assert_eq!(told.iter().filter(|told| **told).count(), 1, "the one read that says where the events start: {told:?}");
+}
+
+/// The turn a reminder asked for is on record from its start, and the
+/// reminder is settled then: a brain that ends in the middle of the turn
+/// hands it over no second time.
+#[tokio::test]
+async fn a_reminders_turn_settles_it_once_the_turn_is_on_record() {
+    let rig = Rig::new().await;
+    Mock::given(method("PATCH")).and(path("/reminders/docs/tea")).respond_with(data(json!({}))).mount(&rig.server).await;
+    let settled = async || -> Vec<Value> {
+        let seen = rig.server.received_requests().await.unwrap_or_default();
+        seen.iter().filter(|r| r.method.as_str() == "PATCH" && r.url.path() == "/reminders/docs/tea").map(|r| serde_json::from_slice(&r.body).unwrap()).collect()
+    };
+    rig.then_holds();
+    let in_the_middle_of_it = async {
+        rig.script.held.notified().await;
+        while settled().await.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        rig.stop_tx.send_modify(|v| *v += 1);
+    };
+    let trigger = crate::sessions::TriggerTurn { reminder: Some("tea".to_string()), ..tea() };
+    tokio::time::timeout(std::time::Duration::from_secs(120), async { tokio::join!(rig.trigger(trigger, "[Reminder fired] the tea is ready"), in_the_middle_of_it) })
+        .await
+        .expect("it is settled while the model is still asked");
+    assert_eq!(settled().await, [json!({"owed": false})]);
 }
 
 /// The call goes back under the system prompt it had. A turn may change
@@ -2626,8 +2692,10 @@ async fn a_console_that_attaches_while_a_turn_runs_is_told_and_is_sent_the_reply
 /// A machine whose soul is not sealed runs no turn, whatever let a console
 /// past Learning Mode: a message there ran with every tool under one line
 /// of prompt. It reaches no model and is not saved, the console is told, and
-/// its conversation ends, which brings it back into Learning Mode. A
-/// command is answered: `/provider --setup` may be what is needed.
+/// its conversation ends, which brings it back into Learning Mode, with a
+/// session active and with none. A command is answered: `/provider --setup`
+/// may be what is needed, and no session is made that would keep it from
+/// another provider.
 #[tokio::test]
 async fn a_message_on_a_machine_without_a_soul_reaches_no_model_and_ends_the_conversation() {
     let rig = Rig::new().await;
@@ -2651,6 +2719,15 @@ async fn a_message_on_a_machine_without_a_soul_reaches_no_model_and_ends_the_con
     assert!(said(&frames).iter().any(|m| m.contains("No soul is sealed") && m.contains("Learning Mode goes on")), "{frames:?}");
     assert!(rig.asked().await.is_empty(), "no model was asked");
     assert!(rig.history.doc.lock().unwrap()["turns"].as_array().unwrap().is_empty(), "and nothing was saved");
+
+    // As it is on such a machine: no session is active, and a console that
+    // attaches makes none.
+    rig.ctx.session_mgr.write().await.active_session = None;
+    let (goes_on, frames) = sent(attach_to("notes").request_type.unwrap()).await;
+    assert!(goes_on && frames.is_empty(), "{frames:?}");
+    assert_eq!(rig.ctx.session_mgr.read().await.active_session, None);
+    let (goes_on, frames) = sent(conversation_request::RequestType::UserMessage(UserMessage { content: "hello?".into(), ..Default::default() })).await;
+    assert!(!goes_on && said(&frames).iter().any(|m| m.contains("Learning Mode goes on")), "{frames:?}");
 }
 
 /// The licence's question on a configured machine, through the loop's own

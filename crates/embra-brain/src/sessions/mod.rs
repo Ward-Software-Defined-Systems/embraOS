@@ -529,6 +529,21 @@ impl SessionManager {
         }
     }
 
+    /// What was staged and cannot be read is staged no more: kept, it would
+    /// refuse every later message as well. By its id (a picture) or its path
+    /// (a file); whether it was staged at all.
+    pub fn unstage_unread(&mut self, session: &str, which: &str) -> bool {
+        let staged = |sessions: &Self| (sessions.staged_media(session).len(), sessions.staged_files(session).len());
+        let before = staged(self);
+        if let Some(media) = self.pending_media.get_mut(session) {
+            media.retain(|m| m.id != which);
+        }
+        if let Some(files) = self.pending_files.get_mut(session) {
+            files.retain(|u| u.path.display().to_string() != which);
+        }
+        staged(self) != before
+    }
+
     /// True when a resume briefing was started for `name` less than
     /// `cooldown` ago. `Instant` is monotonic, so wall-clock jumps can't
     /// spoof the window.
@@ -892,7 +907,9 @@ impl SessionStore {
             })
             .await;
         match written {
-            Ok(_) => crate::durable::sync_data().await,
+            Ok(_) => {
+                crate::durable::sync_data().await;
+            }
             Err(e) => {
                 tracing::warn!(target: "sessions", session = %name, "the open turn's record was not brought up to date: {e}");
             }

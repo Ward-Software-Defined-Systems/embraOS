@@ -139,16 +139,26 @@ pub(super) async fn look(store: &SessionStore) {
 /// `v0.39.0-phase2` gave a name out again with them on it.
 ///
 /// A name is free a week after its session was deleted, so what that session
-/// left is dated a week and more before this one was made
-/// ([`SESSION_DELETE_RETENTION_DAYS`]). A call of its own is only where the
-/// session was made under a clock that was ahead by as much: one that has
-/// not come to the time of its own making yet is left for a later look.
+/// left is dated a week and more before this one was made, and nothing under
+/// the name is dated in that week ([`SESSION_DELETE_RETENTION_DAYS`]). A call
+/// of its own is dated before it only where the session was made under a
+/// clock that was ahead: its last turn is then dated before its making, or a
+/// call in that week is its own. Such a session keeps everything, since the
+/// two cannot be told apart there; one that lay idle through that week and
+/// was used after it shows neither.
 async fn tell_apart(store: &SessionStore, meta: &SessionMeta) {
-    if meta.last_active < meta.created_at {
-        return;
-    }
     let before = meta.created_at - chrono::Duration::days(SESSION_DELETE_RETENTION_DAYS as i64);
-    match remove_calls(&store.db, &[&meta.name], json!({"started_at": {"$lt": before.to_rfc3339()}})).await {
+    let in_that_week = json!({"filter": {"session": meta.name, "started_at": {"$gte": before.to_rfc3339(), "$lt": meta.created_at.to_rfc3339()}}, "fields": ["_id"], "limit": 1});
+    let removed = if meta.last_active < meta.created_at {
+        Ok(0)
+    } else {
+        match store.db.query(CALLS, &in_that_week).await {
+            Ok(own) if own.is_empty() => remove_calls(&store.db, &[&meta.name], json!({"started_at": {"$lt": before.to_rfc3339()}})).await,
+            Ok(_) => Ok(0),
+            Err(e) => Err(e),
+        }
+    };
+    match removed {
         Ok(calls) => {
             if calls > 0 {
                 tracing::info!(target: "sessions", session = %meta.name, calls, "the tool calls of an earlier session of this name are removed");
@@ -204,10 +214,14 @@ mod tests {
         }
     }
 
+    /// Sessions that were made two hours ago, each with two calls since.
     async fn store_with(names: &[&str], db: &WardsonDbClient, mem: &MemDb) -> SessionStore {
         let store = SessionManager::new(db.clone()).store();
         for name in names {
             store.create(name).await.unwrap();
+            change_record(mem, name, |record| {
+                record["created_at"] = json!((Utc::now() - chrono::Duration::hours(2)).to_rfc3339());
+            });
             calls(mem, name);
         }
         store
@@ -293,7 +307,9 @@ mod tests {
             call(&mem, name, 9 * DAY);
             mem.fail_calls(CALLS, answered, 1);
             assert!(!store.create(name).await.expect("the session is made all the same").own_calls);
-            calls(&mem, name);
+            for _ in 0..2 {
+                call(&mem, name, 0);
+            }
         }
         assert_eq!(left(&mem).len(), 6);
         look(&store).await;
@@ -321,14 +337,15 @@ mod tests {
 
     /// A release up to v0.39.0 gave a removed session's name out again with
     /// its calls on record. The new session keeps its own, the other's go,
-    /// and its record says so from then on: it is told apart once. One whose
-    /// last turn is dated before it was made is left alone, since its clock
-    /// was ahead: a call that old can be its own.
+    /// and its record says so from then on: it is told apart once. One that
+    /// was made under a clock that was ahead keeps all it has, since a call
+    /// that old can be its own: its last turn is dated before it was made, or
+    /// a call is dated in the week in which the name was free.
     #[tokio::test]
     async fn a_name_an_earlier_release_gave_out_again_keeps_the_later_sessions_calls_alone() {
         let (server, mem, db) = MemDb::start().await;
-        let store = store_with(&["again", "ahead", "alone"], &db, &mem).await;
-        for name in ["again", "ahead", "alone"] {
+        let store = store_with(&["again", "ahead", "caught", "alone"], &db, &mem).await;
+        for name in ["again", "ahead", "caught", "alone"] {
             change_record(&mem, name, |record| {
                 assert_eq!(record.remove("own_calls"), Some(json!(true)), "a session of this release has none but its own");
             });
@@ -336,14 +353,15 @@ mod tests {
         change_record(&mem, "ahead", |record| {
             record["created_at"] = json!((Utc::now() + chrono::Duration::days(60)).to_rfc3339());
         });
-        // Deleted eight days ago at the latest, for the name to be free.
-        for (name, back) in [("again", 8 * DAY), ("again", 40 * DAY), ("ahead", 8 * DAY)] {
+        // Deleted eight days ago at the latest, for the name to be free. The
+        // calls of `caught` go on from before its making to after it.
+        for (name, back) in [("again", 8 * DAY), ("again", 40 * DAY), ("ahead", 8 * DAY), ("caught", 30 * DAY), ("caught", 3 * DAY)] {
             call(&mem, name, back);
         }
         look(&store).await;
-        assert_eq!(left(&mem), ["again", "again", "ahead", "ahead", "ahead", "alone", "alone"]);
+        assert_eq!(left(&mem), ["again", "again", "ahead", "ahead", "ahead", "alone", "alone", "caught", "caught", "caught", "caught"]);
         let told_apart = |name: &str| mem.docs(&format!("sessions.{name}.meta"))[0]["own_calls"] == true;
-        assert_eq!(["again", "ahead", "alone"].map(told_apart), [true, false, true]);
+        assert!(["again", "ahead", "caught", "alone"].into_iter().all(told_apart), "each is looked at once");
 
         // A record that cannot be written is asked again, and one that was
         // told apart is not.

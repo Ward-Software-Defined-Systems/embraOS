@@ -40,6 +40,9 @@ pub(crate) struct AwayDigest {
     /// A newer embraOS release first seen in the absence, as the brain's
     /// update check words it (`update_check::seen_since`).
     pub os_update: Option<String>,
+    /// What could not be read: a briefing that left it out would say that
+    /// nothing of it happened.
+    pub unread: Vec<&'static str>,
 }
 
 impl AwayDigest {
@@ -50,6 +53,7 @@ impl AwayDigest {
             && self.crons_ran.is_empty()
             && self.reminders_fired.is_empty()
             && self.os_update.is_none()
+            && self.unread.is_empty()
     }
 }
 
@@ -193,11 +197,12 @@ fn reminders_fired_since(
     fired
 }
 
-/// Read what happened after `since`. A read that fails leaves its section
-/// empty: the briefing goes ahead without it.
+/// Read what happened after `since`, with the sessions as they were read
+/// (`metas`). A read that fails is named in its section's place, and the
+/// briefing goes ahead.
 pub(crate) async fn gather(
     db: &WardsonDbClient,
-    metas: &[SessionMeta],
+    metas: anyhow::Result<Vec<SessionMeta>>,
     since: DateTime<Utc>,
     now: DateTime<Utc>,
     current: &str,
@@ -213,11 +218,13 @@ pub(crate) async fn gather(
         db.query(crate::tools::cron::CRON_RUNS, &runs_body),
         db.fetch_collection("reminders"),
     );
-    let entries = entries.unwrap_or_default();
-    let crons = crons.unwrap_or_default();
-    let runs = runs.unwrap_or_default();
-    let reminders = reminders.unwrap_or_default();
-    let (sessions_created, sessions_deleted) = session_changes(metas, since, current);
+    let mut unread = Vec::new();
+    let entries = read(entries, "the new memory entries (recall)", &mut unread);
+    let metas = read(metas, "the sessions created and deleted (session_list)", &mut unread);
+    let crons = read(crons, "the cron jobs that ran (cron_list)", &mut unread);
+    let runs = read(runs, "the cron runs (cron_list with runs)", &mut unread);
+    let reminders = read(reminders, "the reminders that fired (reminder_list)", &mut unread);
+    let (sessions_created, sessions_deleted) = session_changes(&metas, since, current);
     let memories_at_limit = crate::db::client::window_saturated(entries.len(), MEMORY_LIMIT);
     if memories_at_limit {
         // Not silent: the digest says "at least", and the log says why.
@@ -235,7 +242,27 @@ pub(crate) async fn gather(
         crons_ran: crons_ran_since(&crons, since, &latest_results(&runs)),
         reminders_fired: reminders_fired_since(&reminders, since, now),
         os_update: crate::update_check::seen_since(since),
+        unread,
     }
+}
+
+/// What a read of a digest found. A collection nothing was written into yet
+/// holds nothing; any other failure is kept in `unread` under `what`.
+pub(super) fn read<T>(found: anyhow::Result<Vec<T>>, what: &'static str, unread: &mut Vec<&'static str>) -> Vec<T> {
+    match found {
+        Ok(docs) => docs,
+        Err(e) if crate::db::error::is_not_found(&e) => Vec::new(),
+        Err(e) => {
+            tracing::warn!(target: "sessions", "{what} could not be read for a turn: {e}");
+            unread.push(what);
+            Vec::new()
+        }
+    }
+}
+
+/// The line of a digest that names what could not be read; empty for nothing.
+pub(super) fn not_read(unread: &[&'static str]) -> String {
+    if unread.is_empty() { String::new() } else { format!("Not read, since the database did not answer: {}.\n", unread.join(", ")) }
 }
 
 /// The digest as the briefing turn carries it, times in the operator's
@@ -306,6 +333,7 @@ pub(crate) fn render(digest: &AwayDigest, since: DateTime<Utc>, tz: &str) -> Opt
     if let Some(line) = &digest.os_update {
         section("A newer embraOS release:".to_string(), vec![line.clone()], 1);
     }
+    out.push_str(&not_read(&digest.unread));
     out.push_str("</while_away>");
     Some(out)
 }
@@ -426,9 +454,25 @@ mod tests {
         assert_eq!(render(&AwayDigest::default(), t(SINCE), "UTC"), None);
     }
 
+    /// A briefing that left out what it could not read would tell the
+    /// operator that nothing of it happened. A collection nothing was
+    /// written into yet is no failure.
+    #[tokio::test]
+    async fn what_a_briefing_could_not_read_is_named_in_it() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let digest = async |metas| gather(&db, metas, t(SINCE), t("2026-09-29T18:00:00Z"), "main").await;
+        assert!(digest(Ok(Vec::new())).await.is_empty());
+        mem.put("reminders", json!({"message": "call back", "fired": true, "trigger_at": "2026-09-29T13:00:00Z"}));
+        mem.fail("crons", true);
+        let block = render(&digest(Err(anyhow::anyhow!("no answer"))).await, t(SINCE), "UTC").expect("something to say");
+        assert!(block.contains("- call back"), "{block}");
+        assert!(block.ends_with("Not read, since the database did not answer: the sessions created and deleted (session_list), the cron jobs that ran (cron_list).\n</while_away>"), "{block}");
+    }
+
     #[test]
     fn the_block_lists_each_section_in_the_operators_timezone_and_counts_the_rest() {
         let digest = AwayDigest {
+            unread: Vec::new(),
             memories: (1..=7).map(|i| format!("entry {i}")).collect(),
             memories_at_limit: false,
             sessions_created: vec!["new-one".into()],

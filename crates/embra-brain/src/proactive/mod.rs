@@ -67,10 +67,10 @@ impl TriggerKind {
 pub const TRIGGER_REMINDER_PREFIX: &str = "[Reminder fired]";
 pub const TRIGGER_CRON_PREFIX: &str = "[embraCRON acted]";
 
-/// What the proactive loops have the consoles say. It carries no id,
-/// timestamp or delivery flag: a notification is shown once, on every
-/// console that is attached then, and nothing looks it up afterwards. What
-/// must not repeat is decided before it is built (`health::transition_events`).
+/// What the proactive loops have the consoles say. It carries no timestamp
+/// and no delivery flag: a notification is shown once, on every console
+/// that is attached then, and nothing looks it up afterwards. What must not
+/// repeat is decided before it is built (`health::transition_events`).
 /// `act` is set when the reminder or job that fired asked for a turn, and
 /// `reminder` is the id of a reminder that is settled by being shown
 /// (`tools::settle_reminder`): one with `act` waits for its turn.
@@ -658,6 +658,17 @@ mod tests {
             assert_eq!(told.iter().map(|n| n.message.as_str()).collect::<Vec<_>>(), ["Reminder: the oven"], "{start}: once, however often it looks");
             assert_eq!(told[0].act.as_ref().and_then(|act| act.reminder.as_deref()), Some("r1"), "{start}: with the turn it asks for");
         }
+        // The clock went back behind the time of one that waits for its
+        // console: it is not handed over a second time when that time comes.
+        mem.put("reminders", serde_json::json!({"_id": "r2", "message": "the kettle", "trigger_at": "2999-01-01T00:00:00+00:00", "fired": true, "owed": true}));
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut handed_over = HashSet::from(["r1".to_string(), "r2".to_string()]);
+        deliver_due_reminders(&db, &tx, &mut handed_over).await;
+        mem.put("reminders", serde_json::json!({"_id": "r2", "message": "the kettle", "trigger_at": "2020-01-01T00:00:00+00:00", "fired": true, "owed": true}));
+        deliver_due_reminders(&db, &tx, &mut handed_over).await;
+        assert!(rx.try_recv().is_err(), "each was handed over by this process");
+        crate::tools::settle_reminder(&db, "r2".to_string());
+
         let fired_at = |mem: &crate::db::mem::MemDb| mem.docs("reminders").iter().find(|doc| doc["_id"] == "r1").unwrap()["fired_at"].clone();
         let first = fired_at(&mem);
         crate::tools::settle_reminder(&db, "r1".to_string());

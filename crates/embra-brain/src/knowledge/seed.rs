@@ -27,9 +27,8 @@
 //!
 //! Seed nodes are ORDINARY `memory.semantic`/`memory.procedural` citizens:
 //! retrieval, enrichment, traversal, audit, merge, and update all treat
-//! them like promoted knowledge. They NEVER touch `identity.graph` (its
-//! reconcile counts that collection unfiltered — a foreign writer would
-//! break its sufficiency heuristic).
+//! them like promoted knowledge. They NEVER touch `identity.graph`, the
+//! projection of the sealed identity.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -697,13 +696,6 @@ fn node_revision(stored: &serde_json::Value, seeded: &serde_json::Value) -> Node
     }
 }
 
-/// Whether a patch moves the text a vector is computed from.
-fn text_moved(patch: &serde_json::Map<String, serde_json::Value>) -> bool {
-    patch
-        .keys()
-        .any(|k| matches!(k.as_str(), "content" | "title" | "description" | "steps"))
-}
-
 /// Whether a patch changes the tags the automatic edges are derived from.
 fn tags_moved(patch: &serde_json::Map<String, serde_json::Value>) -> bool {
     patch.contains_key("tags")
@@ -778,8 +770,8 @@ async fn revise_nodes<'a>(
                     pack.name, node.id
                 ),
                 NodeRevision::Changed(mut patch) => {
-                    let reembed = text_moved(&patch);
                     let rederive = tags_moved(&patch);
+                    let reembed = crate::embedding::write::vector_off(&mut patch, collection);
                     patch.insert("seed_revised_at".to_string(), json!(now));
                     match db
                         .patch_document(collection, &node.id, &serde_json::Value::Object(patch))
@@ -787,14 +779,8 @@ async fn revise_nodes<'a>(
                     {
                         Ok(()) => {
                             revised += 1;
-                            // The vector describes the old text until it is
-                            // computed again; the pack's document is the text.
-                            match config {
-                                Some(cfg) if reembed => {
-                                    crate::embedding::write::embed_node(db, cfg, collection, &node.id, &seeded, false).await;
-                                }
-                                None if reembed => crate::embedding::write::take_off(db, collection, &node.id).await,
-                                _ => {}
+                            if reembed {
+                                crate::embedding::write::text_changed(db, config, collection, &node.id).await;
                             }
                             // New tags, new tag_overlap edges: the pass a fresh
                             // node gets, as a merge gives its target. Edges of
@@ -1969,7 +1955,7 @@ mod revision_tests {
             NodeRevision::Changed(patch) => {
                 assert_eq!(patch.len(), 1, "{patch:?}");
                 assert_eq!(patch["content"], json!("new text"));
-                assert!(text_moved(&patch));
+                assert!(crate::embedding::write::vector_off(&mut patch.clone(), "memory.semantic"));
             }
             other => panic!("expected Changed, got {other:?}"),
         }
@@ -2003,7 +1989,7 @@ mod revision_tests {
         match node_revision(&a, &seeded("same")) {
             NodeRevision::Changed(patch) => {
                 assert_eq!(patch.keys().collect::<Vec<_>>(), ["tags"]);
-                assert!(!text_moved(&patch), "a tag change costs no inference pass");
+                assert!(!crate::embedding::write::vector_off(&mut patch.clone(), "memory.semantic"), "a tag change costs no inference pass");
                 assert!(tags_moved(&patch), "a tag change derives the automatic edges again");
             }
             other => panic!("expected Changed, got {other:?}"),

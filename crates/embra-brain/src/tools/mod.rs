@@ -883,7 +883,8 @@ impl SetNameArgs {
                     Err(_) => "config updated; identity document update failed (non-fatal)",
                 }
             }
-            Err(_) => "config updated; no identity document found to sync",
+            Err(e) if crate::db::error::is_not_found(&e) => "config updated; no identity document found to sync",
+            Err(_) => "config updated; the identity document could not be read and keeps the old name",
         };
 
         info!(

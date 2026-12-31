@@ -1167,6 +1167,38 @@ mod dump_file_tests {
 }
 
 #[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    /// The text of a node and the vector of it change in one write. Whatever
+    /// ends behind that write leaves a node without a vector, which the
+    /// backfill embeds, and never one that is ranked by what it no longer
+    /// says. A field the vector is not of leaves it alone.
+    #[tokio::test]
+    async fn an_update_of_the_text_takes_the_vector_with_it_in_one_write() {
+        let _index = crate::embedding::cache::tests::INDEX_TEST_LOCK.lock().await;
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let config = crate::config::tests_support::minimal_cfg();
+        for collection in ["memory.semantic", "memory.procedural"] {
+            mem.put(collection, json!({"_id": "n1", "content": "the tide", "title": "Read the tide", "tags": [], "embedding": "AAAA", "embedding_model": "m"}));
+        }
+        let vector = |collection: &str| mem.docs(collection)[0]["embedding"].clone();
+        for (collection, other) in [("memory.semantic", r#"{"title": "Tides"}"#), ("memory.procedural", r#"{"content": "x"}"#), ("memory.semantic", r#"{"tags": ["moon"]}"#)] {
+            let said = knowledge_update(&format!("{collection}:n1 | {other}"), &db, &config).await;
+            assert!(!said.contains("rejected") && !said.contains("failed"), "{said}");
+            assert_eq!(vector(collection), "AAAA", "{other}");
+        }
+        for (collection, text) in [("memory.semantic", r#"{"content": "it turns at noon"}"#), ("memory.procedural", r#"{"title": "Read the moon"}"#)] {
+            // The node is read, patched, and then the database is gone.
+            mem.fail_calls(collection, 2, 100);
+            knowledge_update(&format!("{collection}:n1 | {text}"), &db, &config).await;
+            mem.fail_calls(collection, 0, 0);
+            assert!(vector(collection).is_null(), "{collection}: {:?}", mem.docs(collection));
+        }
+    }
+}
+
+#[cfg(test)]
 mod unlink_tests {
     use super::*;
     use crate::knowledge::removal::tests::{record_lines, TempDir};
@@ -1405,25 +1437,17 @@ pub async fn knowledge_update(params: &str, db: &WardsonDbClient, config: &Syste
         "updated_at".to_string(),
         json!(chrono::Utc::now().to_rfc3339()),
     );
+    // Re-embed when the node's own embeddable text changed. Editing tags
+    // must not pay for an inference pass; editing `content` must, or the
+    // vector silently describes the pre-edit node.
+    let text_changed = crate::embedding::write::vector_off(obj, coll);
 
     if let Err(e) = db.patch_document(coll, id, &patch).await {
         return format!("knowledge_update failed: {}", e);
     }
 
-    // Re-embed when the node's own embeddable text changed. Editing tags
-    // must not pay for an inference pass; editing `content` must, or the
-    // vector silently describes the pre-edit node.
-    if changed_fields
-        .iter()
-        .any(|f| matches!(f.as_str(), "content" | "title" | "description" | "preconditions" | "steps"))
-    {
-        match db.read(coll, id).await {
-            Ok(updated) => {
-                crate::embedding::write::embed_node(db, config, coll, id, &updated, false).await;
-            }
-            // Its new text could not be read back: the vector is of the old one.
-            Err(_) => crate::embedding::write::take_off(db, coll, id).await,
-        }
+    if text_changed {
+        crate::embedding::write::text_changed(db, Some(config), coll, id).await;
     }
 
     let preview_src = existing

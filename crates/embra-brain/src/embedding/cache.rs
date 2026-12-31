@@ -167,8 +167,11 @@ impl VectorIndex {
     /// this process.
     fn commit_reload(&mut self, loaded: Loaded) {
         let Loaded { mut vecs, model, mut counts } = loaded;
-        if self.loaded && self.model == model {
-            for (key, touch) in self.touched.drain() {
+        // Only a vector taken off counts at the first load as well: what was
+        // read may be the one of the old text, and no count tells of it.
+        let writes_through = self.loaded && self.model == model;
+        for (key, touch) in self.touched.drain() {
+            if writes_through || matches!(touch, Touch::TakeOff) {
                 match touch {
                     Touch::Upsert { vector, new_document } => {
                         vecs.insert(key.clone(), vector);
@@ -416,12 +419,12 @@ pub async fn stats(db: &WardsonDbClient, provider: &dyn EmbeddingProvider) -> (u
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The index is one process-wide static; every test that writes it
     /// holds this lock so two of them never interleave.
-    static INDEX_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub(crate) static INDEX_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// #57: a reload fetches with no lock held; a vector embedded and a node
     /// forgotten in that window survive the commit, and the counts move
@@ -476,6 +479,13 @@ mod tests {
         idx.commit_reload(fetched());
         assert_eq!(idx.vecs.keys().collect::<Vec<_>>(), [&key("b")]);
         assert_eq!(idx.counts["memory.semantic"], 2);
+
+        // At the first load of a boot too.
+        let mut first = VectorIndex::default();
+        first.begin_reload();
+        first.apply_take_off("memory.semantic", "a");
+        first.commit_reload(fetched());
+        assert_eq!(first.vecs.keys().collect::<Vec<_>>(), [&key("b")]);
 
         idx.begin_reload();
         idx.apply_upsert("memory.semantic", "z", vec![0.5], "m", true);

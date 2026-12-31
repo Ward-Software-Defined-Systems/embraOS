@@ -187,6 +187,16 @@ async fn part_of_the_prompt(db: &WardsonDbClient, collection: &str, id: &str, wh
     }
 }
 
+/// An attachment that cannot be read is staged no more, and its console is
+/// told how to go on; empty for one that the message itself named.
+async fn staged_no_more(session_mgr: &RwLock<SessionManager>, session: &str, which: &str) -> &'static str {
+    if session_mgr.write().await.unstage_unread(session, which) {
+        " It is staged no more: send the message again to go on without it."
+    } else {
+        ""
+    }
+}
+
 /// Where an attach lands.
 struct Landing {
     /// The session every console is in before it.
@@ -216,7 +226,7 @@ impl Landing {
             Some(active) => active.clone(),
             None => match store.get_most_recent_active().await {
                 Ok(recent) => recent.map_or_else(|| "main".to_string(), |recent| recent.name),
-                Err(e) => return Err(format!("Which session was used last could not be read ({e}), and none is attached. Reload the page to attach again.")),
+                Err(e) => return Err(format!("Which session was used last could not be read ({e}), and none is attached. /sessions names them, and /switch <name> goes into one.")),
             },
         };
         let seat = swarm.seat();
@@ -441,6 +451,9 @@ async fn run_request(
                 let mgr = session_mgr.read().await;
                 match mgr.active_session.clone() {
                     Some(name) => name,
+                    // A machine without a soul has no session to name: its
+                    // console goes back into Learning Mode.
+                    None if matches!(learning::is_soul_sealed(db).await, Ok(false)) => return Err(NoSoul.into()),
                     None => {
                         let most_recent = mgr
                             .get_most_recent_active()
@@ -848,14 +861,8 @@ async fn run_request(
                     match outcome {
                         Ok(read) => turn_files.push(read),
                         Err(e) => {
-                            let _ = tx.send(Ok(ConversationResponse {
-                                response_type: Some(conversation_response::ResponseType::System(
-                                    SystemMessage {
-                                        content: format!("Attached file '{}' is not available: {}. Nothing was sent.", shown, e),
-                                        msg_type: SystemMessageType::Error as i32,
-                                    }
-                                )),
-                            })).await;
+                            let then = staged_no_more(session_mgr, &session_name, &shown).await;
+                            send_system(tx, format!("Attached file '{shown}' is not available: {e}. Nothing was sent.{then}"), SystemMessageType::Error).await;
                             return Ok(());
                         }
                     }
@@ -887,14 +894,8 @@ async fn run_request(
                         turn_refs.push(media::store::to_attachment_ref(&m, media_store.dir()));
                     }
                     Err(e) => {
-                        let _ = tx.send(Ok(ConversationResponse {
-                            response_type: Some(conversation_response::ResponseType::System(
-                                SystemMessage {
-                                    content: format!("Attachment '{}' could not be read: {}. Nothing was sent.", meta.id, e),
-                                    msg_type: SystemMessageType::Error as i32,
-                                }
-                            )),
-                        })).await;
+                        let then = staged_no_more(session_mgr, &session_name, &meta.id).await;
+                        send_system(tx, format!("Attachment '{}' could not be read: {e}. Nothing was sent.{then}", meta.id), SystemMessageType::Error).await;
                         return Ok(());
                     }
                 }
@@ -967,10 +968,10 @@ async fn run_request(
                 // absence is known and anything happened in it.
                 let away = match briefing.away_since {
                     Some(since) => {
-                        let metas = session_mgr.read().await.list().await.unwrap_or_default();
+                        let metas = session_mgr.read().await.list().await;
                         let digest = crate::sessions::away::gather(
                             db.as_ref(),
-                            &metas,
+                            metas,
                             since,
                             chrono::Utc::now(),
                             &session_name,
@@ -1049,17 +1050,16 @@ async fn run_request(
             // The session's watermark: where the events block starts, and
             // the earliest a call of the cut turn can have started (the
             // turn's own start, once its first call had completed).
-            let cutoff = if carries_events || cut.is_some() {
-                session_mgr
-                    .read()
-                    .await
-                    .get_meta(&session_name)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|m| crate::sessions::events::cutoff(&m))
+            let (cutoff, unread) = if carries_events || cut.is_some() {
+                match session_mgr.read().await.get_meta(&session_name).await {
+                    Ok(meta) => (meta.map(|m| crate::sessions::events::cutoff(&m)), false),
+                    Err(e) => {
+                        warn!(target: "sessions", session = %session_name, "the session's record could not be read for the turn's events: {e}");
+                        (None, true)
+                    }
+                }
             } else {
-                None
+                (None, false)
             };
             let interrupted_block = match (cut, cutoff) {
                 (Some(cut), Some(since)) => {
@@ -1077,6 +1077,8 @@ async fn run_request(
                     let digest = crate::sessions::events::gather(db.as_ref(), since).await;
                     crate::sessions::events::render(&digest, since, &loaded_config.timezone)
                 }
+                // The next turn's block starts after this turn.
+                None if carries_events && unread => Some(crate::sessions::events::not_known()),
                 _ => None,
             };
             // What stands before the files, the files, and what stands after
@@ -1169,8 +1171,9 @@ async fn run_request(
                 store.open_turn(&session_name, &message, history.len()).await
             };
             // From here on a brain that ends in the middle of the turn a
-            // reminder asked for finds it on record as cut.
-            if let Some(id) = of_reminder {
+            // reminder asked for finds it on record as cut. Without the
+            // record it is settled when the turn is over (`notices`).
+            if let Some(id) = of_reminder.filter(|_| open_turn.is_some()) {
                 crate::tools::settle_reminder(db, id);
             }
 
@@ -2352,9 +2355,18 @@ async fn run_request(
             let changes = landing.changes_the_session();
             let Landing { before: _, session: session_name, seat, turned_from } = landing;
 
-            if new_session && let Err(e) = store.create(&session_name).await {
-                send_system(tx, not_created(&session_name, &e), SystemMessageType::Error).await;
-                return Ok(());
+            if new_session {
+                // No session is made before the seal. A console that attaches
+                // on a machine without a soul is one whose Learning Mode could
+                // not go on (`learning_failed_notice`): it has the commands,
+                // and a session would keep `/provider` from another provider.
+                if matches!(learning::is_soul_sealed(db).await, Ok(false)) {
+                    return Ok(());
+                }
+                if let Err(e) = store.create(&session_name).await {
+                    send_system(tx, not_created(&session_name, &e), SystemMessageType::Error).await;
+                    return Ok(());
+                }
             }
 
             // The attach stands: its console is sent this session, and none
@@ -2626,18 +2638,24 @@ pub(super) fn raise_stop(in_turn: &AtomicBool, stop: &watch::Sender<u64>) -> boo
     was_in_turn
 }
 
-/// The two halves of the operator stop, handed to a loop that starts turns
-/// of its own: the mark that a turn is running and the stop counter.
+/// What a loop that starts turns of its own is handed: the gate every turn
+/// goes through, and the two halves of the operator stop, the mark that a
+/// turn is running and the stop counter.
 #[derive(Clone, Copy)]
 pub(super) struct TurnStop<'a> {
+    pub(super) gate: &'a Arc<super::turn_gate::TurnGate>,
     pub(super) in_turn: &'a Arc<AtomicBool>,
     pub(super) stop_rx: &'a watch::Receiver<u64>,
 }
 
 impl TurnStop<'_> {
-    /// [`begin_turn`] with both halves, for a turn of `session`.
-    pub(super) fn begin(self, session: &str) -> (InTurnGuard, StopCheck) {
-        begin_turn(self.in_turn, self.stop_rx, session)
+    /// [`begin_turn`] with both halves, for a turn of `session`, once no
+    /// other turn runs: a console that is past Learning Mode can have one
+    /// while this one is still in it.
+    pub(super) async fn begin(self, session: &str) -> (super::turn_gate::TurnPass, InTurnGuard, StopCheck) {
+        let pass = self.gate.enter(super::turn_gate::Holder::Turn).await;
+        let (guard, check) = begin_turn(self.in_turn, self.stop_rx, session);
+        (pass, guard, check)
     }
 }
 

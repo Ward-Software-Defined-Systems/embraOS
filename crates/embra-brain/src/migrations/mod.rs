@@ -205,7 +205,7 @@ pub async fn run_migrations(db: &WardsonDbClient) -> Result<()> {
 
     // Identity-projection reconcile — also every boot, unversioned (the
     // sealed doc is the source of truth forever; insert-missing-only, so a
-    // healthy boot costs two reads + a count). No-op on legacy flat souls.
+    // healthy boot only reads). No-op on legacy flat souls.
     crate::identity_graph::project::ensure_identity_projection(db).await;
 
     // Seed-knowledge reconcile — every boot, unversioned: a missing node
@@ -213,8 +213,8 @@ pub async fn run_migrations(db: &WardsonDbClient) -> Result<()> {
     // the operator never edited it (an edit sticks; `seed.rs::node_revision`),
     // a deleted pack-listed node comes back, an edge the pack no longer
     // lists goes. Writes memory.semantic/procedural + memory.edges only —
-    // NEVER identity.graph (its reconcile above counts that collection
-    // unfiltered). Warn-don't-fail, no `?`.
+    // NEVER identity.graph, the projection of the sealed identity.
+    // Warn-don't-fail, no `?`.
     crate::knowledge::seed::ensure_seed_knowledge(db).await;
 
     // Shadowed-duplicate healing runs BEFORE the reaped-session sweep so a
@@ -437,7 +437,7 @@ fn hot_path_index_specs() -> Vec<(&'static str, serde_json::Value)> {
             "memory.edges",
             serde_json::json!({"name": "idx_edge_source_id", "field": "source_id"}),
         ),
-        // Boot path, not hot path: the identity reconcile counts its edges
+        // Boot path, not hot path: the identity reconcile reads its edges
         // by `metadata.origin`, and the seed reconcile counts and reads each
         // pack's edges by `metadata.origin` + `metadata.pack`, on every boot.
         // Without an index each was a full scan of memory.edges — 431k

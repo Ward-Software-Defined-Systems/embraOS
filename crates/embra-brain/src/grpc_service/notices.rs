@@ -22,6 +22,7 @@ use tonic::Status;
 use tracing::{error, info, warn};
 
 use super::mirror::MirrorBus;
+use super::turn_gate::TurnGate;
 use super::{ActBudget, ServiceCtx, send_system, trigger_refusal, trigger_turn, trigger_turn_text};
 use crate::activity;
 use crate::db::WardsonDbClient;
@@ -71,6 +72,8 @@ pub(super) async fn say(handed_over: Arc<Mutex<mpsc::Receiver<Notification>>>, b
 /// What the first stream in the line holds.
 pub(super) struct Triggers {
     waiting: mpsc::Receiver<ActTrigger>,
+    /// The one that is next, while it waits for a turn that runs.
+    next: Option<ActTrigger>,
     /// The turns the triggers have started within the hour: the brain's own
     /// count, which goes on where the next stream takes over.
     budget: ActBudget,
@@ -86,7 +89,7 @@ pub(super) struct Line {
 impl Line {
     pub(super) fn new() -> Self {
         let (queue, waiting) = mpsc::channel(TRIGGERS_WAITING);
-        Self { queue, triggers: Arc::new(Mutex::new(Triggers { waiting, budget: ActBudget::new() })) }
+        Self { queue, triggers: Arc::new(Mutex::new(Triggers { waiting, next: None, budget: ActBudget::new() })) }
     }
 
     /// A stream's place in the line: it stands in it once it asks for its
@@ -106,9 +109,11 @@ pub(super) enum Place {
 
 impl Place {
     /// The next trigger this stream has to run. There is none before it is
-    /// the first in the line. A caller that stops waiting loses neither its
+    /// the first in the line, and none while a turn runs, at whichever
+    /// console: it is waited for here, where this stream still takes its
+    /// own console's requests. A caller that stops waiting loses neither its
     /// place nor a trigger.
-    pub(super) async fn next(&mut self) -> ActTrigger {
+    pub(super) async fn next(&mut self, gate: &TurnGate) -> ActTrigger {
         loop {
             match self {
                 Place::InLine(turn) => {
@@ -116,7 +121,15 @@ impl Place {
                     *self = Place::First(triggers);
                 }
                 Place::First(triggers) => {
-                    return match triggers.waiting.recv().await {
+                    if triggers.next.is_none() {
+                        triggers.next = triggers.waiting.recv().await;
+                    }
+                    let mut freed = gate.freed();
+                    while gate.held_by().is_some() {
+                        // The gate outlives every stream.
+                        let _ = freed.changed().await;
+                    }
+                    return match triggers.next.take() {
                         Some(act) => act,
                         // The line holds the queue's other end.
                         None => std::future::pending().await,
@@ -155,7 +168,8 @@ impl Place {
             }
         }
         // A turn that went on record settled its reminder there. One that
-        // did not get so far was refused, and the operator was told.
+        // did not get so far is over too: it was refused, which the operator
+        // was told, or an epoch had taken the session meanwhile.
         if let Some(id) = reminder {
             settle_reminder(&ctx.db, id);
         }
@@ -194,29 +208,37 @@ mod tests {
         let line = Line::new();
         let (mut first, mut second, mut third) = (line.place(), line.place(), line.place());
         line.queue.send(trigger("one")).await.unwrap();
-        assert_eq!(first.next().await.body, "one");
+        let gate = TurnGate::new();
+        assert_eq!(first.next(&gate).await.body, "one");
         for _ in 0..2 {
-            assert!(second.next().now_or_never().is_none() && third.next().now_or_never().is_none(), "it is the first one's");
+            assert!(second.next(&gate).now_or_never().is_none() && third.next(&gate).now_or_never().is_none(), "it is the first one's");
         }
-        assert!(first.next().now_or_never().is_none(), "nothing waits");
+        assert!(first.next(&gate).now_or_never().is_none(), "nothing waits");
         let Place::First(triggers) = &mut first else { panic!("it took one") };
         while triggers.budget.allow(std::time::Instant::now()) {}
 
+        // One that waits for a turn that runs is the next stream's too.
+        let runs = gate.enter(Holder::Turn).await;
         line.queue.send(trigger("two")).await.unwrap();
         line.queue.send(trigger("three")).await.unwrap();
+        for _ in 0..2 {
+            assert!(first.next(&gate).now_or_never().is_none(), "a turn runs");
+        }
         drop(first);
-        assert!(third.next().now_or_never().is_none(), "the second is before it");
-        assert_eq!([second.next().await.body, second.next().await.body], ["two", "three"]);
+        assert!(third.next(&gate).now_or_never().is_none(), "the second is before it");
+        assert!(second.next(&gate).now_or_never().is_none(), "the turn still runs");
+        drop(runs);
+        assert_eq!([second.next(&gate).await.body, second.next(&gate).await.body], ["two", "three"]);
         let Place::First(triggers) = &mut second else { panic!("it took two") };
         assert!(!triggers.budget.allow(std::time::Instant::now()), "the hour's turns are the brain's, whoever ran them");
 
         // One that leaves the line from its middle holds nobody up.
         let mut fourth = line.place();
-        assert!(fourth.next().now_or_never().is_none());
+        assert!(fourth.next(&gate).now_or_never().is_none());
         drop(third);
         drop(second);
         line.queue.send(trigger("four")).await.unwrap();
-        assert_eq!(within(fourth.next()).await.body, "four");
+        assert_eq!(within(fourth.next(&gate)).await.body, "four");
     }
 
     /// A brain's consoles and its notices, as the service has them.
@@ -355,6 +377,31 @@ mod tests {
         drop(held);
         terminal.through("info:[trigger not run]").await;
         settled(&[]).await;
+    }
+
+    /// A turn that runs at another console does not cost a trigger its turn:
+    /// it waits for that one's end, and the console whose stream runs the
+    /// triggers is answered meanwhile. The trigger was refused, "a turn is
+    /// running": of two consoles the idle one took it.
+    #[tokio::test]
+    async fn a_trigger_waits_for_a_turn_that_runs_at_another_console() {
+        let told = Told::new().await;
+        let (mut terminal, mut phone) = (told.console().await, told.console().await);
+        let runs = told.brain.turns.gate.enter(Holder::Turn).await;
+        told.hand_over(notice("Reminder: the oven").with_act(trigger("the oven"))).await;
+        for console in [&mut terminal, &mut phone] {
+            console.through("notification:[NOTICE] Reminder: the oven").await;
+        }
+        terminal.send(typed("/help", "")).await;
+        let answered = terminal.through("info:").await;
+        assert!(!answered.iter().any(|word| word.contains("trigger not run")), "{answered:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(phone.shown.try_recv().is_err(), "the trigger waits");
+        drop(runs);
+        for console in [&mut terminal, &mut phone] {
+            let after = console.through("info:[trigger not run]").await;
+            assert_eq!(after.last().map(String::as_str), Some("info:[trigger not run] the soul is not sealed yet"), "it was decided on once the turn was over");
+        }
     }
 
     /// Notices wait for a console that is attached, and one that has only
