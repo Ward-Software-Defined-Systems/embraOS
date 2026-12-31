@@ -1526,6 +1526,7 @@ fn status_of(status: ledger::Status) -> LedgerStatus {
     LedgerStatus {
         kept: true,
         database: status.database,
+        no_room: status.no_room,
         epoch_id: status.epoch,
         collection: status.collection,
         frozen: status.frozen.unwrap_or_default(),
@@ -1936,6 +1937,7 @@ mod tests {
 
         let status = status_of(ledger::Status {
             database: String::new(),
+            no_room: "DATA is nearly full".into(),
             epoch: vec![1; 16],
             collection: "epoch_01".into(),
             frozen: Some("pause 1.4".into()),
@@ -1950,6 +1952,7 @@ mod tests {
             ],
         });
         assert!(status.kept && status.frozen == "pause 1.4" && status.seal_digest == "d1" && !status.sealed && status.set_aside == 2);
+        assert_eq!((status.database.as_str(), status.no_room.as_str()), ("", "DATA is nearly full"));
         assert_eq!(
             status.held_ledgers.iter().map(|held| (held.epoch_id.clone(), held.database.as_str(), held.frozen.as_str(), held.seal_digest.as_str(), held.sealed)).collect::<Vec<_>>(),
             [(vec![2; 16], "", "pause 0.8", "d2", true), (vec![3; 16], "refused", "", "", false)],

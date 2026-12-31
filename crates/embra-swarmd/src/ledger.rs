@@ -113,17 +113,23 @@ impl std::fmt::Display for Fault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Fault::Unreached(why) => write!(f, "the ledger's database does not answer ({why})"),
-            // Its own words name a flag of its program.
-            Fault::Refused { code, .. } if code == "INSUFFICIENT_STORAGE" => write!(
-                f,
-                "DATA is nearly full on this machine: the ledger's database takes nothing new while less than {} MiB are free there",
-                embra_boot::layout::DATABASE_FLOOR_MIB
-            ),
+            Fault::Refused { code, .. } if code == "INSUFFICIENT_STORAGE" => f.write_str(&nearly_full()),
             Fault::Refused { status, code, message } => write!(f, "the ledger's database refused ({status} {code}: {message})"),
             Fault::Unread(why) => write!(f, "the ledger's database's answer does not read ({why})"),
         }
     }
 }
+
+/// What is said of a database of this machine's that takes nothing new: its
+/// own words name a flag of its program.
+fn nearly_full() -> String {
+    format!("DATA is nearly full on this machine: the ledger's database takes nothing new while less than {} MiB are free there", embra_boot::layout::DATABASE_FLOOR_MIB)
+}
+
+/// How this machine's database begins that refusal. It stands as the error
+/// on the link of the peer whose changes were not taken, and that peer
+/// answered.
+const NO_ROOM: &str = "No room: ";
 
 /// A collection's seal as the database says it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -170,6 +176,9 @@ pub struct Link {
     pub answers: bool,
     /// Why the last try failed, when it did.
     pub error: Option<String>,
+    /// It answered, and this machine's own database had no room for its
+    /// changes.
+    pub no_room_here: bool,
     pub frozen: Option<String>,
     pub streams: Vec<Head>,
     pub sealed: Option<Seal>,
@@ -345,9 +354,11 @@ fn peer_of(said: PeerJson) -> Result<Peer, Fault> {
         let link = share
             .link
             .map(|link| {
+                let no_room_here = link.error.as_deref().is_some_and(|why| why.starts_with(NO_ROOM));
                 Ok::<_, Fault>(Link {
-                    answers: link.reached_at.is_some() && link.error.is_none(),
-                    error: link.error,
+                    answers: link.reached_at.is_some() && (link.error.is_none() || no_room_here),
+                    error: link.error.filter(|_| !no_room_here),
+                    no_room_here,
                     frozen: link.frozen,
                     streams: heads_of(link.streams)?,
                     sealed: link.sealed.map(seal_of).transpose()?,
@@ -836,6 +847,8 @@ pub struct PeerSaid {
 pub struct Status {
     /// Why the ledger's database does not answer, when it does not.
     pub database: String,
+    /// Why it takes nothing new, when it answers and takes nothing.
+    pub no_room: String,
     pub epoch: Vec<u8>,
     pub collection: String,
     pub frozen: Option<String>,
@@ -1577,6 +1590,7 @@ impl<D: Db> Worker<D> {
                 settled: settled_upto(&told, &head.origin, majority(&epoch)).min(head.oseq),
             })
             .collect();
+        let no_room = epoch.machines.iter().any(|of| link_of(of, &collection, &self.peers).is_some_and(|link| link.no_room_here));
         let peers = epoch
             .machines
             .iter()
@@ -1590,6 +1604,7 @@ impl<D: Db> Worker<D> {
             .collect();
         Status {
             database: String::new(),
+            no_room: if no_room { nearly_full() } else { String::new() },
             epoch: epoch.id.clone(),
             collection,
             frozen: frozen_said(&replica),
@@ -1770,6 +1785,8 @@ pub(crate) mod fake {
         pub(crate) made: Vec<String>,
         /// What was asked of it while it did not answer.
         pub(crate) asked_while_down: Vec<&'static str>,
+        /// Its disk is nearly full: what its peers send is not taken.
+        pub(crate) no_room: bool,
         /// Every call it refused, with the code: the real database counts
         /// each among its clients' errors in its `[stats]` line.
         pub(crate) refused: Vec<(&'static str, String)>,
@@ -1852,7 +1869,10 @@ pub(crate) mod fake {
                         link.error = Some("no answer".to_string());
                         continue;
                     };
-                    *link = Link { answers: true, error: None, frozen: theirs.frozen.as_ref().map(|(label, _)| label.clone()), streams: theirs.tells(), sealed: theirs.sealed.clone() };
+                    *link = Link { answers: true, error: None, no_room_here: mine.no_room, frozen: theirs.frozen.as_ref().map(|(label, _)| label.clone()), streams: theirs.tells(), sealed: theirs.sealed.clone() };
+                    if mine.no_room {
+                        continue;
+                    }
                     let Some(here) = mine.collections.get_mut(&collection).filter(|here| here.sealed.is_none()) else { continue };
                     for (origin, documents) in &theirs.streams {
                         let upto = match &here.sealing {
@@ -2177,7 +2197,7 @@ mod tests {
     fn what_the_databases_say_is_told_to_the_protocol_and_counted_by_member() {
         let machines: Vec<Machine> = (0..4u8).map(|machine| Machine { name: format!("m{machine}"), ca_certificate: vec![machine + 1; 40], reach: Vec::new() }).collect();
         let collection = "epoch_aa";
-        let link = |answers: bool, frozen: Option<&str>, streams: &[Head]| Link { answers, error: (!answers).then(|| "refused".to_string()), frozen: frozen.map(str::to_string), streams: streams.to_vec(), sealed: None };
+        let link = |answers: bool, frozen: Option<&str>, streams: &[Head]| Link { answers, error: (!answers).then(|| "refused".to_string()), frozen: frozen.map(str::to_string), streams: streams.to_vec(), ..Link::default() };
         let peer = |machine: usize, link: Option<Link>| Peer { name: peer_name(&machines[machine].ca_certificate), shares: BTreeMap::from([(collection.to_string(), (true, true, link)), ("epoch_bb".to_string(), (true, true, Some(Link { answers: true, streams: vec![head(9, 9)], ..Link::default() })))]), ..Peer::default() };
         let peers = [peer(0, Some(link(true, Some("pause 1.4"), &[head(1, 3)]))), peer(2, Some(link(false, Some("pause 1.4"), &[head(1, 2), head(2, 7)]))), peer(3, None)];
         let own = Replica { origin: [2; NAME_LEN], streams: vec![head(1, 3), head(2, 8)], frozen: Some(("pause 1.4".to_string(), vec![head(1, 3), head(2, 6)])), sealing: Some(Seal { heads: vec![head(2, 8)], ..Seal::default() }), ..Replica::default() };
@@ -2392,6 +2412,8 @@ mod tests {
             assert!(errors.contains(&format!("\"{refusal}\"")), "the database has no refusal {refusal}");
             assert!(code.contains(&format!("\"{refusal}\"")), "this service reads no refusal {refusal}");
         }
+        // The one refusal that is known by its words: a link has no code.
+        assert!(errors.contains(&format!("\"{NO_ROOM}{{free_mb}} MiB are free")), "the database says its want of room another way");
         for field in ["\"_origin\"", "\"_oseq\""] {
             assert!(source("replication/journal.rs").contains(field) && code.contains(field), "{field}");
         }
@@ -2435,12 +2457,16 @@ mod tests {
         assert_eq!((peer.name.as_str(), peer.anchor.as_str(), peer.addresses.len()), ("embra-0011", "aa55", 1));
         let (serve, pull, link) = &peer.shares["epoch_aa"];
         assert_eq!((*serve, *pull), (true, true));
-        assert_eq!(link.clone().unwrap(), Link { answers: true, error: None, frozen: Some("pause 1.7".to_string()), streams: vec![at(0x22, 2)], sealed: None });
+        assert_eq!(link.clone().unwrap(), Link { answers: true, frozen: Some("pause 1.7".to_string()), streams: vec![at(0x22, 2)], ..Link::default() });
         let (_, _, failed) = &peer.shares["epoch_bb"];
         assert!(!failed.as_ref().unwrap().answers, "a try that failed since: it does not answer");
         let never: LinkJson = serde_json::from_value(json!({"head": 0, "streams": [], "restarts": 0})).unwrap();
         let never = peer_of(PeerJson { name: "p".to_string(), anchor: String::new(), addresses: Vec::new(), collections: BTreeMap::from([("c".to_string(), ShareJson { serve: true, pull: true, link: Some(never) })]) }).unwrap();
         assert!(!never.shares["c"].2.as_ref().unwrap().answers, "a peer that was never reached does not answer");
+        // This machine's own want of room, which stands on the peer's link.
+        let full: LinkJson = serde_json::from_value(json!({"reached_at": "2026-12-18T00:00:01Z", "error": "No room: 100 MiB are free on the data directory's filesystem", "head": 9, "streams": [{"origin": b, "oseq": 2, "hash": hash}], "restarts": 0})).unwrap();
+        let full = peer_of(PeerJson { name: "p".to_string(), anchor: String::new(), addresses: Vec::new(), collections: BTreeMap::from([("c".to_string(), ShareJson { serve: true, pull: true, link: Some(full) })]) }).unwrap();
+        assert_eq!(full.shares["c"].2.clone().unwrap(), Link { answers: true, no_room_here: true, streams: vec![at(0x22, 2)], ..Link::default() });
         assert_eq!(peer.shares["epoch_cc"], (true, false, None));
         // A seal's heads as the database is told them.
         assert_eq!(heads_json(&[at(0x11, 5)]), json!({a: {"oseq": 5, "hash": hash}}));

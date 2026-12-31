@@ -778,6 +778,22 @@ mod tests {
         assert_eq!(status.peers.iter().map(|peer| (peer.member, peer.answers, peer.behind)).collect::<Vec<_>>(), [(0, true, 0), (1, true, 0)]);
         assert!(status.frozen.is_empty() && status.seal_digest.is_empty() && !status.sealed);
 
+        // With its own disk nearly full its database takes nothing of the
+        // others'. That is said of this machine, and they answer as before.
+        for full in [true, false] {
+            net.of(&ders[2], |db| db.no_room = full);
+            let mut said = status.clone();
+            for _ in 0..600 {
+                said = machines[2].ledger(ledger_ask::Ask::Status(true)).await.status.unwrap();
+                if said.no_room.starts_with("DATA is nearly full on this machine") == full {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!((!said.no_room.is_empty(), said.database.as_str()), (full, ""), "{said:?}");
+            assert!(said.peers.iter().all(|peer| peer.answers && peer.error.is_empty()), "{said:?}");
+        }
+
         // The leader's next version of the frame is a record of the ledger
         // too, in the leader's stream.
         let mut next = machines[0].snapshot().await.frame.expect("the epoch's frame");
