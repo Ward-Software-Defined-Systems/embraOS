@@ -27,6 +27,7 @@ impl Storage {
         if self.engine.get(&self.meta, meta_key.as_bytes())?.is_some() {
             return Err(AppError::CollectionExists(name.to_string()));
         }
+        self.check_can_add()?;
 
         // Create the docs partition
         let ks_name = format!("{name}#docs");

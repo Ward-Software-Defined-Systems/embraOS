@@ -49,6 +49,13 @@ pub enum AppError {
     )]
     StoragePoisoned,
 
+    /// The data directory's filesystem has less room than `--min-free-mb`
+    /// asks for: a write that adds to it is not taken.
+    #[error(
+        "No room: {free_mb} MiB are free on the data directory's filesystem, and writes that add to it stop below {floor_mb} MiB (--min-free-mb). Reads and deletes go on."
+    )]
+    InsufficientStorage { free_mb: u64, floor_mb: u64 },
+
     /// The server runs without `--replication`: nothing of replication is
     /// answered, and a collection that was replicated takes no write.
     #[error("Replication is off: the server was started without --replication")]
@@ -103,6 +110,9 @@ impl AppError {
             AppError::DocumentTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "DOCUMENT_TOO_LARGE"),
             AppError::QueryTimeout(_) => (StatusCode::REQUEST_TIMEOUT, "QUERY_TIMEOUT"),
             AppError::StoragePoisoned => (StatusCode::SERVICE_UNAVAILABLE, "STORAGE_POISONED"),
+            AppError::InsufficientStorage { .. } => {
+                (StatusCode::INSUFFICIENT_STORAGE, "INSUFFICIENT_STORAGE")
+            }
             AppError::ReplicationOff => (StatusCode::NOT_FOUND, "REPLICATION_OFF"),
             AppError::NotReplicated(_) => (StatusCode::NOT_FOUND, "NOT_REPLICATED"),
             AppError::InvalidReplication(_) => (StatusCode::BAD_REQUEST, "INVALID_REPLICATION"),

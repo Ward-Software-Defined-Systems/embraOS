@@ -212,7 +212,7 @@ impl Storage {
         source: Source<'_>,
         offered: Vec<Offered>,
     ) -> Result<Applied, AppError> {
-        self.check_not_poisoned()?;
+        self.check_can_add()?;
         let replicated = self.replicated(collection)?;
         if offered.len() > PAGE_CHANGES {
             return Err(AppError::InvalidReplication(format!(

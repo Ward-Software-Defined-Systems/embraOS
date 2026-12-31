@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use parking_lot::{Mutex, MutexGuard, RwLock};
@@ -139,6 +139,10 @@ pub struct Storage {
     /// The replicated collections (`replication`): empty unless one was
     /// enabled, and then what every write to such a collection goes through.
     pub replication: Replication,
+    /// Where the data lies, and how much room its filesystem has to have
+    /// for a write that adds to it (`check_can_add`), in bytes. 0: any.
+    data_dir: PathBuf,
+    min_free: AtomicU64,
     /// How often commits were put on the disk (`sync`): each write to a
     /// replicated collection does it once before it is answered.
     pub(crate) syncs: AtomicU64,
@@ -198,6 +202,8 @@ impl Storage {
             partitions: RwLock::new(HashMap::new()),
             write_shards: (0..WRITE_SHARDS).map(|_| Mutex::new(())).collect(),
             replication: Replication::new(),
+            data_dir: data_dir.to_path_buf(),
+            min_free: AtomicU64::new(0),
             syncs: AtomicU64::new(0),
         };
 
@@ -294,6 +300,38 @@ impl Storage {
         Ok(())
     }
 
+    /// The room the data directory's filesystem has to have for a write
+    /// that adds to it (`--min-free-mb`), in bytes.
+    pub fn set_min_free(&self, bytes: u64) {
+        self.min_free.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Asked before every write that adds something: the storage is not
+    /// poisoned, and its filesystem has room (`set_min_free`). A delete and
+    /// a drop ask `check_not_poisoned` alone, since they are how room is
+    /// made.
+    ///
+    /// An engine is never to meet a full disk. fjall 2.11 drops the error
+    /// of its journal's write, and where the document was past its buffer
+    /// the flush behind it has nothing left to fail at: the write was
+    /// answered as made, and was gone at the next start.
+    pub fn check_can_add(&self) -> Result<(), AppError> {
+        self.check_not_poisoned()?;
+        let floor = self.min_free.load(Ordering::Relaxed);
+        if floor == 0 {
+            return Ok(());
+        }
+        // A filesystem that does not say how much room it has is asked
+        // nothing more: the write itself meets whatever is wrong with it.
+        match free_bytes(&self.data_dir) {
+            Ok(free) if free < floor => Err(AppError::InsufficientStorage {
+                free_mb: free / (1024 * 1024),
+                floor_mb: floor / (1024 * 1024),
+            }),
+            _ => Ok(()),
+        }
+    }
+
     /// Get the oldest and newest document timestamps from first/last keys.
     /// Tries UUIDv7 timestamp extraction first; falls back to reading `_received_at`.
     pub fn get_doc_time_range(
@@ -356,6 +394,32 @@ impl Storage {
     pub(crate) fn sync_count(&self) -> u64 {
         self.syncs.load(Ordering::Relaxed)
     }
+}
+
+/// The bytes an unprivileged process can still write on `dir`'s filesystem.
+#[cfg(unix)]
+fn free_bytes(dir: &Path) -> std::io::Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` ends in a NUL and outlives the call, and `stat` is read
+    // only where the call says that it was filled.
+    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let stat = unsafe { stat.assume_init() };
+    Ok(wide(stat.f_bavail) * wide(stat.f_frsize))
+}
+
+/// The fields of a `statvfs` are of other widths from one system to the next.
+#[cfg(unix)]
+fn wide(n: impl Into<u64>) -> u64 {
+    n.into()
+}
+
+#[cfg(not(unix))]
+fn free_bytes(_dir: &Path) -> std::io::Result<u64> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 /// Check that the engine marker matches what the caller asked for.
@@ -459,6 +523,56 @@ mod tests {
         check_engine_marker(tmp.path(), "rocksdb").unwrap();
         write_engine_marker(tmp.path(), "rocksdb").unwrap();
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), "rocksdb");
+    }
+
+    /// Below the floor a write that adds is refused, whatever it adds, and
+    /// what is there is read and deleted as ever: that is how room is made.
+    #[test]
+    fn below_the_floor_of_free_space_nothing_is_added_and_all_else_goes_on() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let storage =
+            Storage::open_with_config(tmp.path(), "fjall", MemoryConfig::default()).unwrap();
+        let doc = |n: u32| serde_json::json!({"_id": format!("d{n}"), "n": n});
+        storage.create_collection("c").unwrap();
+        storage.insert_document("c", doc(1)).unwrap();
+        storage.insert_document("c", doc(2)).unwrap();
+        let by_id = || storage.create_index("c", "by_id", &["_id".to_string()]);
+        by_id().unwrap();
+
+        storage.set_min_free(u64::MAX);
+        // What is there is said to be there, as ever: a client that makes
+        // sure of its collections at every start goes on.
+        let there = storage.create_collection("c").unwrap_err();
+        assert!(matches!(there, AppError::CollectionExists(_)), "{there}");
+        let there = by_id().unwrap_err();
+        assert!(matches!(there, AppError::IndexExists(_)), "{there}");
+        let all = crate::query::filter::parse_filter(&serde_json::json!({})).unwrap();
+        let refused = [
+            storage.create_collection("other").err(),
+            storage.insert_document("c", doc(3)).err(),
+            storage.replace_document("c", "d1", doc(1)).err(),
+            storage
+                .partial_update_document("c", "d1", serde_json::json!({"n": 7}))
+                .err(),
+            storage
+                .update_by_query("c", &all, &serde_json::json!({"$set": {"n": 7}}))
+                .err(),
+            storage.create_index("c", "by_n", &["n".to_string()]).err(),
+        ];
+        for (n, refused) in refused.into_iter().enumerate() {
+            let why = refused.expect("a write that adds is refused");
+            assert!(
+                matches!(why, AppError::InsufficientStorage { .. }),
+                "write {n}: {why}"
+            );
+        }
+        assert_eq!(storage.get_document("c", "d1").unwrap()["n"], 1);
+        storage.delete_document("c", "d1").unwrap();
+        storage.drop_collection("c").unwrap();
+
+        storage.set_min_free(1);
+        storage.create_collection("c").unwrap();
+        storage.insert_document("c", doc(3)).unwrap();
     }
 
     #[test]

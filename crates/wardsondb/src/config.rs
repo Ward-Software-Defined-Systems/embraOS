@@ -105,6 +105,12 @@ pub struct Config {
     #[arg(long, default_value = "2")]
     pub compaction_workers: usize,
 
+    /// Room in MiB that the data directory's filesystem has to have for a
+    /// write that adds to it: below it such a write is a 507, and reads and
+    /// deletes go on (0 = no floor)
+    #[arg(long, default_value = "256")]
+    pub min_free_mb: u64,
+
     /// Comma-separated list of fields to track with bitmap indexes (auto-detected if empty)
     #[arg(long, default_value = "")]
     pub bitmap_fields: String,

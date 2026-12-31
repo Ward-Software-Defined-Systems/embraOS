@@ -27,6 +27,13 @@ Behavior changes an existing client could observe, most significant first.
   alone and the reported count is the documents actually changed at
   commit. A storage error mid-way answers 5xx with the earlier chunks
   applied; nothing is ever half-applied within a chunk.
+- **A write that adds is refused while the disk is nearly full**
+  (`507 INSUFFICIENT_STORAGE`): an insert, a replace, an update, a new
+  collection or index, and another database's changes, while the data
+  directory's filesystem has less than `--min-free-mb` free (default 256;
+  `0`: no floor). Reads, deletes, drops and TTL cleanup go on. With no room
+  left, the fjall engine could answer a document of 8 KiB or more with `201`
+  that was gone after a restart.
 - **A connection whose caller showed no key is closed after 30 seconds**,
   counted from its start and from each answer; one that sent nothing was
   kept for as long as its caller liked. A connection on which a request was

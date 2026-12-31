@@ -60,6 +60,7 @@ wardsondb [OPTIONS]
 | `--memtable-mb <N>` | | `8` | Max memtable size per partition in MiB before flush |
 | `--flush-workers <N>` | | `2` | Background threads for flushing memtables to disk |
 | `--compaction-workers <N>` | | `2` | Background threads for LSM-tree compaction |
+| `--min-free-mb <N>` | | `256` | Free space in MiB that the data directory's filesystem must have for a write that adds to it. Below it such a write is `507 INSUFFICIENT_STORAGE`; reads, deletes, drops and TTL cleanup go on (`0` = no floor) |
 | `--bitmap-fields <CSV>` | | `""` | Comma-separated fields for bitmap scan accelerator (skip auto-detection) |
 | `--bitmap-max-cardinality <N>` | | `1000` | Max distinct values per bitmap column before disabling |
 | `--bitmap-sample-size <N>` | | `10000` | Number of inserts to sample for auto-detection |
@@ -1942,6 +1943,7 @@ By default follows auth policy. Use `--metrics-public` to allow unauthenticated 
 | 400 | `INVALID_REPLICATION` | See [Replication](#errors) |
 | 409 | `COLLECTION_FROZEN`, `COLLECTION_SEALED`, `APPEND_ONLY`, `CHECKPOINT_MOVED` | See [Replication](#errors) |
 | 500 | `INTERNAL_ERROR` | Unexpected server error |
+| 507 | `INSUFFICIENT_STORAGE` | The data directory's filesystem has less free space than `--min-free-mb`. An insert, a replace, an update, a new collection or index and another database's changes are refused; reads, deletes, drops and TTL cleanup go on |
 | 503 | `STORAGE_POISONED` | Storage engine suffered a fatal flush/compaction failure. Writes rejected, reads may continue. Restart required. |
 
 ---

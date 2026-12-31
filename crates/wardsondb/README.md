@@ -270,6 +270,7 @@ curl -X PUT http://localhost:8080/events/ttl \
 | `--metrics-public` | `false` | Allow unauthenticated access to `/_metrics` |
 | `--log-level` | `info` | Log level (trace/debug/info/warn/error) |
 | `--log-file` | `wardsondb.log` | Log file path (non-blocking writer; unwritable path = warn and continue without file logging) |
+| `--min-free-mb` | `256` | Free space in MiB the data directory's filesystem must have for a write that adds to it; below it such a write is `507`, and reads and deletes go on (0 = no floor) |
 | `--bitmap-fields` | | Comma-separated fields for bitmap scan acceleration |
 | `--bitmap-memory-mb` | `0` | Bitmap memory budget in MiB (0 = auto: min(4096, 10% system RAM)) |
 | `--verbose` | `false` | Enable per-request logging (terminal **and** file; off by default — request logs grow without bound over long uptimes) |

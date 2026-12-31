@@ -35,6 +35,7 @@ fn test_config(tmp: &TempDir, port: u16) -> Config {
         cache_size_mb: 64,
         write_buffer_mb: 64,
         memtable_mb: 8,
+        min_free_mb: 0,
         flush_workers: 2,
         compaction_workers: 2,
         bitmap_fields: String::new(),

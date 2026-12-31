@@ -157,6 +157,36 @@ fn write_a_mix(storage: &Storage) {
     assert_eq!(storage.delete_by_query(C, &task).unwrap(), 1);
 }
 
+/// While the disk is nearly full another database's changes are refused, and
+/// so are this one's own. The place the other journal is read to stays where
+/// it was, so that they are taken from there once there is room.
+#[test]
+fn changes_that_find_no_room_are_taken_once_there_is_some() {
+    for engine in engines() {
+        let ((_a_dir, a), (_b_dir, b)) = (replica(engine), replica(engine));
+        a.insert_document(C, json!({"_id": "x", "kind": "note"}))
+            .unwrap();
+        b.set_min_free(u64::MAX);
+        let page = a.changes_after(C, 0, 4).unwrap().changes;
+        for refused in [
+            b.apply_changes(C, Some("a"), page).err(),
+            b.insert_document(C, json!({"kind": "note"})).err(),
+        ] {
+            assert!(
+                matches!(refused, Some(AppError::InsufficientStorage { .. })),
+                "{engine}: {refused:?}"
+            );
+        }
+        assert!(b.replication_status(C).unwrap().pulls.is_empty());
+        // What it is asked to be and is already, it goes on being.
+        b.enable_replication(C, Admit::All, None, None).unwrap();
+
+        b.set_min_free(0);
+        assert_eq!(pull(&b, &a, "a"), [Outcome::Applied], "{engine}");
+        assert_eq!(by_kind(&b, "note"), ["x"], "{engine}");
+    }
+}
+
 /// Every write to a replicated collection is a change of this replica's
 /// stream, in the batch that writes the document: numbered in the order of
 /// the commits, each naming the one before it, each signed, and the

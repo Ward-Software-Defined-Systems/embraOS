@@ -133,7 +133,7 @@ impl Storage {
     }
 
     pub fn insert_document(&self, collection: &str, mut doc: Value) -> Result<Value, AppError> {
-        self.check_not_poisoned()?;
+        self.check_can_add()?;
         self.ensure_collection_exists(collection)?;
         let replicated = self.journal_of(collection)?;
 
@@ -229,7 +229,7 @@ impl Storage {
         id: &str,
         doc: Value,
     ) -> Result<Value, AppError> {
-        self.check_not_poisoned()?;
+        self.check_can_add()?;
         self.ensure_collection_exists(collection)?;
 
         let docs_partition = self.get_docs_partition(collection)?;
@@ -333,7 +333,7 @@ impl Storage {
         id: &str,
         patch: Value,
     ) -> Result<Value, AppError> {
-        self.check_not_poisoned()?;
+        self.check_can_add()?;
         self.ensure_collection_exists(collection)?;
 
         let docs_partition = self.get_docs_partition(collection)?;
@@ -389,7 +389,7 @@ impl Storage {
                 "Bulk insert limited to {MAX_BULK_INSERT} documents per request"
             )));
         }
-        self.check_not_poisoned()?;
+        self.check_can_add()?;
         self.ensure_collection_exists(collection)?;
         let replicated = self.journal_of(collection)?;
 
@@ -717,6 +717,7 @@ impl Storage {
         let mut updated = 0u64;
 
         for chunk in ids.chunks(BULK_MUTATION_CHUNK) {
+            self.check_can_add()?;
             let _shards = self.lock_documents(collection, chunk.iter().map(String::as_str));
             let mut batch = self.write_batch();
             let mut journal = match &replicated {
@@ -820,6 +821,7 @@ impl Storage {
             Utc::now().to_rfc3339(),
         );
 
+        self.check_can_add()?;
         // Create the index partition
         let partition_name = format!("{collection}#idx#{name}");
         let partition = self.create_partition(&partition_name)?;
