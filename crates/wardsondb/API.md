@@ -76,7 +76,7 @@ wardsondb [OPTIONS]
 | `--help` | `-h` | | Print help |
 | `--version` | `-V` | | Print version |
 
-The `--help` output also displays a **FILE DESCRIPTORS** section at the bottom, showing the current `ulimit -n` value and whether it meets the minimum requirement of 4096.
+The `--help` output ends with a **FILE DESCRIPTORS** section that says how to raise the limit. The server checks its own at the start and logs a warning where it is under 4096.
 
 ### Examples
 
@@ -118,8 +118,8 @@ wardsondb --storage-engine rocksdb --no-bitmap
 ### Logging Behavior
 
 - **Terminal** shows startup messages, stats banners (every 10s), and warnings/errors.
-- **Log file** (`wardsondb.log` by default) records everything including per-request logs.
-- Use `--verbose` to also show per-request logs in the terminal.
+- **Log file** (`wardsondb.log` by default) carries the same lines as the terminal.
+- `--verbose` adds a line a request to both.
 
 ### TLS / HTTPS
 
@@ -155,7 +155,6 @@ All endpoints return a JSON envelope:
   "ok": true,
   "data": { ... },
   "meta": {
-    "request_id": "019...",
     "duration_ms": 2.4
   }
 }
@@ -170,7 +169,9 @@ All endpoints return a JSON envelope:
     "duration_ms": 12.1,
     "total_count": 1542,
     "returned_count": 50,
-    "docs_scanned": 1542
+    "docs_scanned": 1542,
+    "has_more": true,
+    "next_cursor": "eyJ2IjoxLCJmIjo..."
   }
 }
 ```
@@ -187,7 +188,7 @@ All endpoints return a JSON envelope:
 }
 ```
 
-Every response includes an `X-Request-Id` header (UUIDv7).
+Every response but a `401` includes an `X-Request-Id` header (UUIDv7).
 
 ---
 
@@ -262,7 +263,7 @@ curl http://localhost:8080/_health
     "status": "degraded",
     "write_pressure": "normal",
     "scan_accelerator_ready": true,
-    "warning": "Storage engine is poisoned: flush/compaction failure. Writes rejected, reads may continue. Restart required."
+    "warning": "Storage engine poisoned: a fatal flush/compaction error occurred. Reads may work, writes will fail. Restart required."
   },
   "meta": {}
 }
@@ -297,9 +298,16 @@ curl http://localhost:8080/_stats
       "queries": 29500,
       "deletes": 500
     },
+    "ttl": {
+      "active_policies": 1,
+      "last_cleanup_run": 1773066600
+    },
     "scan_accelerator": {
       "ready": true,
       "total_positions": 15240,
+      "positions_by_collection": [
+        {"collection": "events", "positions": 15240}
+      ],
       "memory_bytes": 98304,
       "memory_budget_bytes": 4294967296,
       "over_budget": false,
@@ -403,9 +411,9 @@ curl -X DELETE http://localhost:8080/events
 
 ### POST /{collection}/docs — Insert Document
 
-Insert a JSON document. If the request body includes an `_id` field with a non-empty string value, it is used as the document ID. Otherwise, a UUIDv7 is auto-generated. Other system fields are added automatically: `_rev`, `_created_at`, `_updated_at`, and `_received_at` (server-side ingest timestamp, immutable on updates).
+Insert a JSON document. A body without `_id` is given a UUIDv7; an `_id` in it is used as the document ID. Other system fields are added automatically: `_rev`, `_created_at`, `_updated_at`, and `_received_at` (server-side ingest timestamp, immutable on updates).
 
-**Custom `_id` rules:** must be a non-empty string, max 512 bytes, must not start with `_`, must not be `.` or `..`, and must not contain a null byte, a path separator (`/` or `\`) or any control character — such an id could not be addressed by path, and the index keys use `0x00`/`0x01` as separators. The same rule applies to every collection name, document id and index name taken from a URL path: a violation is `400 INVALID_DOCUMENT` before any engine call (path parameters are percent-decoded first, so `a%2Fb` is refused as `a/b`).
+**Custom `_id` rules** (`400 INVALID_DOCUMENT` otherwise): must be a non-empty string, max 512 bytes, must not start with `_`, must not be `.` or `..`, and must not contain a null byte, a path separator (`/` or `\`) or any control character — such an id could not be addressed by path, and the index keys use `0x00`/`0x01` as separators. The same rule, but for the length and the leading `_`, applies to every collection name, document id and index name taken from a URL path: a violation is `400 INVALID_DOCUMENT` before any engine call (path parameters are percent-decoded first, so `a%2Fb` is refused as `a/b`).
 
 ```bash
 curl -X POST http://localhost:8080/events/docs \
@@ -630,6 +638,7 @@ curl -X PATCH http://localhost:8080/events/docs/0195e3a1-... \
 **Errors:**
 - `404 COLLECTION_NOT_FOUND`
 - `404 DOCUMENT_NOT_FOUND`
+- `409 DOCUMENT_CONFLICT` — a `_rev` in the patch that is not the stored revision
 - `400 INVALID_DOCUMENT` — malformed JSON
 
 ### DELETE /{collection}/docs/{id} — Delete Document
@@ -685,7 +694,9 @@ curl -X POST http://localhost:8080/events/query \
     "duration_ms": 5.23,
     "total_count": 142,
     "returned_count": 50,
-    "docs_scanned": 10000
+    "docs_scanned": 10000,
+    "has_more": true,
+    "next_cursor": "eyJ2IjoxLCJmIjo..."
   }
 }
 ```
@@ -841,7 +852,7 @@ Rules and semantics:
 - `next_cursor` is emitted for sorted queries, cursor-resumed queries, and no-sort full scans (which stream in `_id` order, so cursor walks of a whole collection work with no sort at all). Index- or bitmap-served queries **without** a sort don't emit one — pass an explicit sort (e.g. `[{"_id": "asc"}]`) to paginate those.
 - One exception on emission: an `index_sorted` plan whose index has extra fields *after* the sort fields returns exact `has_more` but no `next_cursor` (its within-tie order can't be resumed safely). Extend the sort to cover the index tail, or create an index that ends at the sort fields.
 - A second exception: a page whose boundary document's sort values encode to a token larger than 4 KiB (very long strings, large arrays/objects) also returns exact `has_more` with no `next_cursor` — the server never emits a token it would itself reject on replay. Use `offset` pagination for such data, or sort on a smaller field.
-- Cursor-resumed pages served by an index seek or `_id` seek omit `meta.total_count` (they never see the full match set), as does any **early-exited filtered page** (see **Streaming scans** below) — in every case `total_count` is omitted only when `has_more` is `true`; a response with `has_more` absent/false always carries the exact count.
+- Cursor-resumed pages served by an index seek or `_id` seek omit `meta.total_count` (they never see the full match set), as does any **early-exited filtered page** (see **Streaming scans** below). An `index_sorted` page and a walk resumed by an `_id` seek carry none on their last page either; every other page without `has_more` carries the exact count.
 - `limit` is clamped to `--max-query-limit` per page, as usual.
 
 ### Count Only
@@ -885,10 +896,11 @@ When a query uses a compound index that covers both the filter and sort fields, 
   "meta": {
     "duration_ms": 2.1,
     "returned_count": 50,
-    "docs_scanned": 50,
+    "docs_scanned": 51,
     "index_used": "idx_type_time",
     "scan_strategy": "index_sorted",
-    "has_more": true
+    "has_more": true,
+    "next_cursor": "eyJ2IjoxLCJmIjo..."
   }
 }
 ```
@@ -912,9 +924,10 @@ When a query combines equality on one field with a range on another, and a compo
     "duration_ms": 3.5,
     "returned_count": 50,
     "total_count": 1200,
-    "docs_scanned": 1200,
+    "docs_scanned": 50,
     "index_used": "idx_type_time",
-    "scan_strategy": "compound_range"
+    "scan_strategy": "compound_range",
+    "has_more": true
   }
 }
 ```
@@ -938,7 +951,8 @@ For queries on low-cardinality fields (e.g., `event_type`, `severity`, `network.
     "returned_count": 50,
     "total_count": 420000,
     "docs_scanned": 50,
-    "scan_strategy": "bitmap"
+    "scan_strategy": "bitmap",
+    "has_more": true
   }
 }
 ```
@@ -1248,11 +1262,11 @@ curl -X POST http://localhost:8080/events/distinct \
     "count": 3,
     "truncated": false
   },
-  "meta": {"duration_ms": 12.3, "docs_scanned": 50000, "index_used": "idx_event_type"}
+  "meta": {"duration_ms": 12.3, "docs_scanned": 50000}
 }
 ```
 
-When the field is indexed and no filter is specified, the query uses an **index-only scan** (`docs_scanned: 0`).
+When the field is indexed and no filter is specified, the query uses an **index-only scan** (`docs_scanned: 0`, with `index_used`). With a filter the documents are read.
 
 **Errors:**
 - `404 COLLECTION_NOT_FOUND`
@@ -1282,7 +1296,7 @@ curl -X POST http://localhost:8080/events/indexes \
   -d '{"name": "idx_type_time", "fields": ["event_type", "received_at"]}'
 ```
 
-Provide either `field` (single field) or `fields` (compound index), not both. If `field` is provided, it is treated as a single-element `fields` array internally.
+Provide either `field` (single field) or `fields` (compound index). `field` is treated as a single-element `fields` array internally; given both, `fields` is taken.
 
 **Response (201 Created):**
 ```json
@@ -1325,7 +1339,7 @@ The response always includes `fields` as an array, regardless of whether the ind
   field does NOT conflict with a new single-field index: compound indexes
   only contain documents carrying **all** their component fields, so they
   never serve single-field lookups — the single-field index is the real one
-- `400 INVALID_INDEX` — empty name, empty field/fields, or both `field` and `fields` provided
+- `400 INVALID_INDEX` — an empty name or one with another character, an empty field or list, or neither `field` nor `fields`
 
 ### GET /{collection}/indexes — List Indexes
 
@@ -1874,7 +1888,7 @@ curl http://localhost:8080/events/storage
 }
 ```
 
-`oldest_doc` and `newest_doc` are derived from UUIDv7 key timestamps (O(1) lookup, no full scan). The `scan_accelerator` section is only present when the accelerator is ready.
+`oldest_doc` and `newest_doc` are the times of the first and the last id (O(1) lookup, no full scan): the oldest and the newest document where the ids are generated. For a custom id it is that document's `_received_at`. The `scan_accelerator` section is only present when the accelerator is ready.
 
 ---
 
@@ -1931,7 +1945,6 @@ By default follows auth policy. Use `--metrics-public` to allow unauthenticated 
 | 400 | `INVALID_PIPELINE` | Malformed aggregation pipeline |
 | 400 | `INVALID_INDEX` | Bad index definition |
 | 401 | `UNAUTHORIZED` | Missing or invalid API key (when auth is configured) |
-| 400 | `SCHEMA_VIOLATION` | Document fails JSON Schema validation |
 | 404 | `COLLECTION_NOT_FOUND` | Collection does not exist |
 | 404 | `DOCUMENT_NOT_FOUND` | Document ID not found in collection |
 | 404 | `INDEX_NOT_FOUND` | Index does not exist |

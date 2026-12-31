@@ -30,7 +30,7 @@ A lightweight, high-performance JSON document database built in Rust. Designed f
 
 Measured 2026-07-15 on the pre-merge live-test rig against **real production SIEM
 data**: 37.2 million documents in the database, queries targeting a completed
-**13.16-million-event** daily collection \u2014 HTTPS end-to-end, server-reported
+**13.16-million-event** daily collection — HTTPS end-to-end, server-reported
 `meta.duration_ms`, **medians of 7 runs, with live ingest (~150 docs/s) running in
 the background** throughout. Hardware: AMD Ryzen 7 5800X (8C/16T), 128 GB DDR4,
 Samsung 980 PRO NVMe, Ubuntu 24.04.
@@ -39,21 +39,21 @@ Samsung 980 PRO NVMe, Ubuntu 24.04.
 |-----------|------|---------|----------|
 | Bitmap aggregate: count by event_type | **0.34ms** | 8 groups / 13.16M docs | bitmap_aggregate |
 | Bitmap count: unindexed field (severity=6) | **3.9ms** | 1.16M | bitmap |
-| Bitmap NOT: event_type \u2260 firewall | **8.9ms** | 2.35M | bitmap |
+| Bitmap NOT: event_type ≠ firewall | **8.9ms** | 2.35M | bitmap |
 | Bitmap AND count: type + action | **8.6ms** | 10.58M | bitmap |
-| Compound range: type + time \u2265 6h (2.65M matches) | **385ms** | 2.65M | compound_range |
-| Compound range: action + time \u2265 6h (64K matches) | **11.2ms** | 64K | compound_range |
+| Compound range: type + time ≥ 6h (2.65M matches) | **385ms** | 2.65M | compound_range |
+| Compound range: action + time ≥ 6h (64K matches) | **11.2ms** | 64K | compound_range |
 | Compound range: 0 matches | **1.2ms** | 0 | compound_range |
 | Indexed equality + sort + limit 50 | **0.92ms** | top-50 of 10.58M | index_sorted |
 | Compound EQ windowed page: limit 50 of 10.58M | **1.51s** | 10.58M | compound_eq (exact `total_count` = keys-only walk of all 10.58M index entries) |
 | Indexed count, non-bitmap field (6.1M matches) | **875ms** | 6.10M | index_eq (keys-only) |
 | Distinct values (indexed field, 13.16M keys) | **1.89s** | 2 values | index-only, `docs_scanned: 0` |
-| Get by ID (HTTPS round-trip) | **1.4ms** | \u2014 | primary |
-| Single insert (HTTPS, serial, one connection) | **~780/sec** (1.3ms/op) | \u2014 | \u2014 |
-| Bulk insert (HTTPS, 500/batch \u00d7 8 connections) | **~42,000 docs/sec** | \u2014 | \u2014 |
+| Get by ID (HTTPS round-trip) | **1.4ms** | — | primary |
+| Single insert (HTTPS, serial, one connection) | **~780/sec** (1.3ms/op) | — | — |
+| Bulk insert (HTTPS, 500/batch × 8 connections) | **~42,000 docs/sec** | — | — |
 
 Methodology note: earlier published numbers (3.45M events, Mac Studio M4 Max) were
-storage-layer microbenchmarks; this table is stricter \u2014 full HTTPS round trips on a
+storage-layer microbenchmarks; this table is stricter — full HTTPS round trips on a
 larger dataset while the database ingests. Insert throughput here is end-to-end HTTP
 including TLS and JSON envelopes, not raw storage throughput. Run `cargo bench` for
 reproducible synthetic storage-layer benchmarks.
@@ -273,6 +273,9 @@ curl -X PUT http://localhost:8080/events/ttl \
 | `--min-free-mb` | `256` | Free space in MiB the data directory's filesystem must have for a write that adds to it; below it such a write is `507`, and reads and deletes go on (0 = no floor) |
 | `--bitmap-fields` | | Comma-separated fields for bitmap scan acceleration |
 | `--bitmap-memory-mb` | `0` | Bitmap memory budget in MiB (0 = auto: min(4096, 10% system RAM)) |
+| `--bitmap-max-cardinality` | `1000` | Max distinct values per bitmap column |
+| `--bitmap-sample-size` | `10000` | Number of inserts to sample for the fields the log suggests |
+| `--no-bitmap` | `false` | Disable the bitmap scan accelerator entirely |
 | `--verbose` | `false` | Enable per-request logging (terminal **and** file; off by default — request logs grow without bound over long uptimes) |
 | `--query-timeout` | `30` | Read timeout in seconds for query/aggregate/distinct/get-by-id, a collection's storage info, and its replication status, conflicts and discarded changes (0 = no timeout) |
 | `--max-query-limit` | `100000` | Maximum query `limit`; larger requests are clamped silently |
@@ -301,6 +304,8 @@ Full API documentation: [API.md](API.md)
 | GET | `/_metrics` | Prometheus metrics |
 | GET | `/_collections` | List collections |
 | POST | `/_collections` | Create collection |
+| GET | `/{collection}` | Collection info |
+| DELETE | `/{collection}` | Drop collection |
 
 ### Documents
 | Method | Path | Description |
@@ -414,7 +419,8 @@ The planner selects the best strategy in this order:
 3. **CompoundRange** — compound index: equality prefix + range suffix *(Alpha)*
 4. **IndexEq / IndexRange / IndexIn** — single-field index scans
 5. **BitmapScan** — bitmap accelerator for categorical field filters (document-returning queries)
-6. **FullScan** — last resort, scans all documents
+6. **OrUnion** — a `$or` whose arms are each served by an index
+7. **FullScan** — last resort, scans all documents
 
 ## Memory Tuning
 

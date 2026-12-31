@@ -9,7 +9,7 @@ use clap::Parser;
         WardSONDB requires a high file descriptor limit for production use.\n  \
         macOS defaults to 256, Linux to 1024 — both are too low.\n  \
         Set before launching: ulimit -n 65536\n  \
-        Example: ulimit -n 65536 && wardsondb --tls"
+        Example: ulimit -n 65536 && wardsondb --storage-engine rocksdb --tls"
 )]
 pub struct Config {
     /// Listen port
