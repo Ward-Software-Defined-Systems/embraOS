@@ -1042,6 +1042,21 @@ fn entries_of_node_query_body(collection: &str, node_id: &str) -> serde_json::Va
     })
 }
 
+/// How many entries of one node are taken in one look. A look that is full
+/// is an error: a pointer that was not seen would be left behind.
+const ENTRIES_OF_A_NODE_MAX: usize = 1_000;
+
+/// The ids of every entry whose pointer names a node that is to be removed.
+pub(crate) async fn entries_of_node(db: &WardsonDbClient, collection: &str, node_id: &str) -> anyhow::Result<Vec<String>> {
+    let mut body = entries_of_node_query_body(collection, node_id);
+    body["limit"] = ENTRIES_OF_A_NODE_MAX.into();
+    let found = db.query("memory.entries", &body).await?;
+    if crate::db::client::window_saturated(found.len(), ENTRIES_OF_A_NODE_MAX) {
+        anyhow::bail!("{} or more entries point at it", found.len());
+    }
+    Ok(doc_ids(&found))
+}
+
 /// What `forget` does with the node its entry was promoted to.
 #[derive(Debug, PartialEq)]
 enum NodeFate {

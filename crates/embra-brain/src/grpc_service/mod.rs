@@ -742,6 +742,9 @@ impl BrainService for BrainGrpcService {
         if let Some(why) = swarm::held(&self.swarm, "/new", &name) {
             return Err(Status::failed_precondition(why));
         }
+        if let Some(why) = no_session_before_the_seal(&self.db).await {
+            return Err(Status::failed_precondition(why));
+        }
         // The consoles change session together, never under a turn that
         // runs (`turn_gate`).
         let _pass = self.turn_gate.enter(Holder::Switch).await;

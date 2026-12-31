@@ -649,9 +649,9 @@ pub async fn knowledge_unlink_edge(params: &str, db: &WardsonDbClient) -> String
 /// episodic `memory.entries` cleanup.
 /// `knowledge_unlink_node`: `dry_run` and the directory of its removal
 /// record are parameters, so a test runs it under a temporary one. The
-/// edges are read whole first (`node_edges`); a real run writes the record,
-/// clears the pointers of the entries the node came from, deletes the edges
-/// by id, then the node.
+/// edges are read whole first (`node_edges`), and the entries that point at
+/// the node; a real run writes the record, clears those pointers, deletes the
+/// edges by id, then the node.
 pub async fn knowledge_unlink_node_at(params: &str, db: &WardsonDbClient, dry_run: bool, dumps_dir: &str) -> String {
     let trimmed = params.trim();
     if trimmed.is_empty() {
@@ -692,17 +692,13 @@ pub async fn knowledge_unlink_node_at(params: &str, db: &WardsonDbClient, dry_ru
         Err(e) => return format!("Error: the edges of {coll}:{id} could not be read ({e}); nothing was removed."),
     };
     let summary = RemovalSummary::of(&edges).with_nodes(vec![format!("{coll}:{id}")]);
-    // The entries the node was promoted from: the `derived_from` edges
-    // from the node into `memory.entries`.
-    let source_entries: Vec<String> = edges
-        .iter()
-        .filter(|e| {
-            e.get("edge_type").and_then(|v| v.as_str()) == Some("derived_from")
-                && e.get("source_id").and_then(|v| v.as_str()) == Some(id)
-                && e.get("target_collection").and_then(|v| v.as_str()) == Some("memory.entries")
-        })
-        .filter_map(|e| e.get("target_id").and_then(|v| v.as_str()).map(str::to_string))
-        .collect();
+    // The entries the node was promoted from, by their pointers, as `forget`
+    // finds them: the `derived_from` edges drift, and nothing looks for a
+    // pointer that names a node which is gone.
+    let source_entries = match crate::tools::memory::entries_of_node(db, coll, id).await {
+        Ok(entries) => entries,
+        Err(e) => return format!("Error: the entries promoted to {coll}:{id} could not be read ({e}); nothing was removed."),
+    };
     if dry_run {
         return format!(
             "Would remove node {}:{} (\"{}\"), {} referencing edge(s), and clear promoted_to on {} source entry(ies){}{}",
@@ -721,13 +717,21 @@ pub async fn knowledge_unlink_node_at(params: &str, db: &WardsonDbClient, dry_ru
         Err(e) => return format!("Error: the removal record could not be written ({e}); nothing was removed."),
     };
 
-    // Clear promoted_to on the entries that point at this node. Done before
-    // the edge deletes so a partial failure leaves the system retryable
-    // rather than with a stale pointer to a missing node.
+    // Clear promoted_to on the entries that point at this node, before the
+    // first delete: one that cannot be cleared keeps the node. The database
+    // refuses a change while a delete still goes (DATA nearly full), and the
+    // pointer would name a node that is gone.
     let mut cleared_entries: Vec<String> = Vec::new();
     for entry_id in &source_entries {
-        if db.patch_document("memory.entries", entry_id, &json!({"promoted_to": null})).await.is_ok() {
-            cleared_entries.push(entry_id.clone());
+        match db.patch_document("memory.entries", entry_id, &json!({"promoted_to": null})).await {
+            Ok(_) => cleared_entries.push(entry_id.clone()),
+            // An entry that went meanwhile points at nothing.
+            Err(e) if crate::db::error::is_not_found(&e) => {}
+            Err(e) => {
+                return format!(
+                    "Error: entry {entry_id} still points at {coll}:{id}, since its promoted_to could not be cleared ({e}). The node and its edges were not removed. Run knowledge_unlink_node again."
+                )
+            }
         }
     }
 
@@ -1241,6 +1245,12 @@ mod unlink_tests {
             .respond_with(data(in_edges))
             .mount(&server)
             .await;
+        Mock::given(method("POST"))
+            .and(path("/memory.entries/query"))
+            .and(|req: &Request| body(req)["filter"] == json!({"promoted_to.collection": "memory.semantic", "promoted_to.id": "n1"}))
+            .respond_with(data(json!([{"_id": "e1", "promoted_to": {"collection": "memory.semantic", "id": "n1"}}])))
+            .mount(&server)
+            .await;
         Mock::given(method("PATCH")).and(path("/memory.entries/docs/e1")).respond_with(data(json!({}))).mount(&server).await;
         Mock::given(method("DELETE")).respond_with(data(json!({}))).mount(&server).await;
         server
@@ -1312,6 +1322,40 @@ mod unlink_tests {
         assert!(out.starts_with("Error: the removal record could not be written ("), "{out}");
         assert!(out.ends_with("nothing was removed."), "{out}");
         assert!(writes_seen(&server).await.is_empty());
+    }
+
+    /// An entry is found by its pointer, whatever its edges say. A pointer
+    /// that cannot be read or cleared keeps the node: a delete goes where
+    /// DATA is nearly full, and a change does not.
+    #[tokio::test]
+    async fn an_unlink_that_cannot_clear_a_pointer_deletes_nothing() {
+        use crate::db::mem::MemDb;
+        let (_server, mem, db) = MemDb::start().await;
+        let dir = TempDir::new("unlink-pointer");
+        let pointer = json!({"collection": "memory.semantic", "id": "n1"});
+        mem.put("memory.semantic", json!({"_id": "n1", "content": "the cert refresh works"}));
+        mem.put("memory.edges", json!({"_id": "a1", "edge_type": "tag_overlap", "weight": 0.4, "source_collection": "memory.semantic", "source_id": "n1", "target_collection": "memory.semantic", "target_id": "n2"}));
+        mem.put("memory.entries", json!({"_id": "e1", "content": "one", "promoted_to": pointer}));
+        mem.put("memory.entries", json!({"_id": "e2", "content": "two", "promoted_to": {"collection": "memory.semantic", "id": "n2"}}));
+        let unlink = || knowledge_unlink_node_at("memory.semantic:n1", &db, false, dir.path());
+        let stands = || (mem.docs("memory.semantic").len(), mem.docs("memory.edges").len());
+
+        mem.fail_writes("memory.entries", true);
+        let out = unlink().await;
+        assert!(out.starts_with("Error: entry e1 still points at memory.semantic:n1, since its promoted_to could not be cleared ("), "{out}");
+        assert_eq!(stands(), (1, 1), "{out}");
+        mem.fail_writes("memory.entries", false);
+        mem.fail_calls("memory.entries", 0, 1);
+        let out = unlink().await;
+        assert!(out.starts_with("Error: the entries promoted to memory.semantic:n1 could not be read (") && out.ends_with("nothing was removed."), "{out}");
+        assert_eq!(stands(), (1, 1), "{out}");
+        mem.fail_calls("", 0, 0);
+
+        let out = unlink().await;
+        assert!(out.contains("cleared promoted_to on 1 source entry(ies): e1"), "{out}");
+        assert_eq!(stands(), (0, 0), "{out}");
+        let pointers: Vec<_> = mem.docs("memory.entries").iter().map(|e| e["promoted_to"]["id"].clone()).collect();
+        assert_eq!(pointers, [json!(null), json!("n2")]);
     }
 
     #[tokio::test]

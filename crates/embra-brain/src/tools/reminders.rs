@@ -394,25 +394,36 @@ fn mark_fired(doc: &serde_json::Value, now: &str) -> serde_json::Value {
 /// The operator has been shown the reminder, and the turn it asked for has
 /// begun or is not run: no later start of the brain hands it over again. It
 /// is written beside whatever the caller does, which waits for no database,
-/// and tried again until the database takes it: with DATA full the mark that
-/// it fired waits as well, and says later that it is owed.
+/// and tried again until it stands ([`stands_settled`]).
 pub(crate) fn settle(db: &WardsonDbClient, id: String) {
     const TRIED_AGAIN: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 20 } else { 15_000 });
     let db = db.clone();
     tokio::spawn(async move {
         let mut said = false;
         loop {
-            match db.patch_document("reminders", &id, &serde_json::json!({OWED: false})).await {
-                Err(e) if !crate::db::error::is_not_found(&e) => {
-                    if !std::mem::replace(&mut said, true) {
-                        tracing::warn!(target: "proactive", reminder = %id, "not recorded as shown yet: {e}; a brain that starts before it is says the reminder once more");
-                    }
-                    tokio::time::sleep(TRIED_AGAIN).await;
+            match stands_settled(&db, &id).await {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(e) if crate::db::error::is_not_found(&e) => return,
+                Err(e) if !std::mem::replace(&mut said, true) => {
+                    tracing::warn!(target: "proactive", reminder = %id, "not recorded as shown yet: {e}; a brain that starts before it is says the reminder once more");
                 }
-                _ => return,
+                Err(_) => {}
             }
+            tokio::time::sleep(TRIED_AGAIN).await;
         }
     });
+}
+
+/// Writes that the reminder is owed no more, and whether that stands. With
+/// DATA full the mark that it fired waits as well, and it is made of the
+/// record as a check read it: one that was read before this lands behind it
+/// and says that the reminder is owed. So this stands once the record has
+/// both: no later mark comes to a reminder that has fired.
+async fn stands_settled(db: &WardsonDbClient, id: &str) -> anyhow::Result<bool> {
+    db.patch_document("reminders", id, &serde_json::json!({OWED: false})).await?;
+    let doc = db.read("reminders", id).await?;
+    Ok(has_fired(&doc) && doc[OWED] == false)
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -721,6 +732,31 @@ mod mark_tests {
             settled().await;
             assert_eq!(record()["fired"], true);
         }
+    }
+
+    /// The mark that a reminder fired is made of the record as a check read
+    /// it. One that was read before the reminder was settled lands behind
+    /// that, and said for good that nobody had been shown it: the next start
+    /// of the brain said it once more.
+    #[tokio::test]
+    async fn a_late_mark_does_not_undo_that_a_reminder_was_shown() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let as_read = serde_json::json!({"_id": "r1", "message": "stretch", "trigger_at": "2020-01-01T00:00:00+00:00", "fired": false});
+        mem.put("reminders", as_read.clone());
+        let shown = async || {
+            let owed_no_more = async {
+                while mem.docs("reminders")[0][OWED] != false {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            };
+            // The backstop ends the test, not the behaviour.
+            tokio::time::timeout(std::time::Duration::from_secs(60), owed_no_more).await.expect("the reminder is settled");
+        };
+        settle(&db, "r1".to_string());
+        shown().await;
+        db.update("reminders", "r1", &mark_fired(&as_read, "2020-01-01T00:00:01+00:00")).await.unwrap();
+        shown().await;
+        assert_eq!(mem.docs("reminders")[0]["fired"], true);
     }
 }
 

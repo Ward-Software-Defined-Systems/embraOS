@@ -258,6 +258,7 @@ async fn a_look_that_failed_is_not_told_as_a_session_that_is_not_there() {
 #[tokio::test]
 async fn new_and_close_move_the_other_consoles_into_the_new_session_and_into_none() {
     let brain = Brain::new().await;
+    has_a_soul(&brain);
     let mut typed_at = brain.console();
     let mut other = brain.console();
 
@@ -376,6 +377,11 @@ fn learning_was_saved(brain: &Brain) {
     let at = "2026-10-01T00:00:00Z";
     brain.mem.put("sessions.learning.history", serde_json::json!({"_id": "learning", "turns": [{"role": "user", "content": "hello"}], "completed_at": at}));
     brain.mem.put("sessions.learning.meta", serde_json::json!({"_id": "learning", "name": "learning", "state": "Closed", "created_at": at, "last_active": at}));
+}
+
+/// Gives the machine a sealed soul: one without makes no session.
+fn has_a_soul(brain: &Brain) {
+    brain.mem.put("soul.invariant", serde_json::json!({"_id": "soul", "soul": {}}));
 }
 
 /// The service the API's calls come to, with this brain's sessions,
@@ -634,6 +640,11 @@ async fn a_console_is_sent_one_session_at_a_time() {
         for session in moves {
             answered(&other.ctx, typed("/switch", session)).await;
         }
+        // A session is made on a machine with a soul alone; the moves before
+        // it would brief there.
+        if command == "/new" {
+            has_a_soul(&brain);
+        }
         let own = asks(&slow, &tx, typed(command, args));
         within(async {
             while brain.active().await.as_deref() != now {
@@ -646,6 +657,7 @@ async fn a_console_is_sent_one_session_at_a_time() {
         let status = status_of(now.unwrap_or("<none>"));
         assert!(begin_with(&words[6..], &[answer, &[status.as_str()]].concat()), "{command}: {words:?}");
         let _ = within(own).await.unwrap();
+        brain.mem.drop_collection("soul.invariant");
     }
 
     // So does an attach of its own: what it attached to is the last session
@@ -695,8 +707,7 @@ async fn a_move_is_shown_to_a_console_whose_attach_is_refused_on_its_way() {
     for session in ["main", "research"] {
         answered(&other.ctx, typed("/switch", session)).await;
     }
-    // A machine without a soul makes no session.
-    brain.mem.put("soul.invariant", serde_json::json!({"_id": "soul", "soul": {}}));
+    has_a_soul(&brain);
     let before = brain.calls().await;
     let asked = asks(&slow, &tx, attach("notes"));
     brain.looked(before).await;
@@ -904,7 +915,12 @@ async fn the_apis_calls_move_every_console() {
     assert!(moved[0].starts_with(&status_of("<none>")), "{moved:?}");
     assert_eq!(moved[1], "info:A call to the API closed session 'research'. No session is attached now: /switch <name> or /new <name>.");
 
-    service.create_session(tonic::Request::new(CreateSessionRequest { name: "notes".into() })).await.expect("created");
+    let create = || service.create_session(tonic::Request::new(CreateSessionRequest { name: "notes".into() }));
+    let refused = create().await.unwrap_err();
+    assert_eq!((refused.code(), refused.message()), (tonic::Code::FailedPrecondition, no_session_before_the_seal(&brain.db).await.unwrap()));
+    assert_eq!(brain.active().await, None);
+    has_a_soul(&brain);
+    create().await.expect("created");
     let moved = console.through("info:").await;
     assert_eq!(moved[..2], ["reset:notes", "length:0 notes"]);
     assert_eq!(moved[3], "info:A call to the API created session 'notes' and switched to it.");

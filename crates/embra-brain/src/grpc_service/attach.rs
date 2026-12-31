@@ -117,6 +117,15 @@ pub(super) async fn trigger_refusal(ctx: &ServiceCtx, budget: &mut ActBudget) ->
     None
 }
 
+/// Why no session is made on this machine now: its soul is not sealed, and a
+/// session would keep `/provider` from another provider, which may be what a
+/// console without a soul needs (`LEARNING_ASIDE`, `learning_failed_notice`).
+/// Asked wherever one is made: the attach, `/new`, the API. A look that
+/// failed is no "not sealed".
+pub(super) async fn no_session_before_the_seal(db: &WardsonDbClient) -> Option<&'static str> {
+    matches!(learning::is_soul_sealed(db).await, Ok(false)).then_some("No soul is sealed yet, so no session is made here. Send any message, and Learning Mode goes on.")
+}
+
 /// Guided `/sessions delete <name>` flow state (the pending_key_setup
 /// family). Armed by the `/sessions` slash arm right before it returns the
 /// kickoff synthetic prompt; the UserMessage intercept advances/consumes

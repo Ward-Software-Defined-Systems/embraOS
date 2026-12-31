@@ -6,8 +6,9 @@
 //! (where a configuration is stored at that boot). A record
 //! `knowledge_restore` puts back and the entry the sweep writes back for an
 //! adopted node get no pass.
-//! Best-effort: logs errors and returns Ok(0) on any failure — the memory
-//! document is already saved before this runs.
+//! Best-effort: the memory document is already saved before this runs. A
+//! candidate read that failed leaves its links out and is logged; where the
+//! stored edges cannot be read, or the write fails, none is written.
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};

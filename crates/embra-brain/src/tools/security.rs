@@ -559,7 +559,7 @@ pub(crate) fn authorize_words(target: &str, pubkey: &str) -> String {
 pub(crate) enum SshKeygenAction {
     /// Generate the pair, or show the public key when one exists.
     ShowOrGenerate,
-    /// Delete the pair after showing its public key and fingerprint.
+    /// Delete the pair and show the public key and fingerprint it had.
     Remove,
     /// Remove, then generate a new pair.
     Rotate,
@@ -569,7 +569,7 @@ pub(crate) enum SshKeygenAction {
 /// two words.
 pub(crate) const SSH_KEYGEN_USAGE: &str = "Usage: /ssh-keygen [remove|rotate]\n  \
     (nothing)  generate the ed25519 key pair, or show the public key when one exists\n  \
-    remove     delete the key pair after showing its public key and fingerprint\n  \
+    remove     delete the key pair and show the public key and fingerprint it had\n  \
     rotate     remove the pair, then generate a new one";
 
 /// `/ssh-keygen`'s argument: nothing generates or shows; `remove` and

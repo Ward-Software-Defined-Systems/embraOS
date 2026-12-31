@@ -2747,6 +2747,10 @@ async fn a_message_on_a_machine_without_a_soul_reaches_no_model_and_ends_the_con
     let (goes_on, frames) = sent(attach_to("notes").request_type.unwrap()).await;
     assert!(goes_on && frames.is_empty(), "{frames:?}");
     assert_eq!(rig.ctx.session_mgr.read().await.active_session, None);
+    // Nor does the command for one: its console was let out for `/provider`.
+    let (goes_on, frames) = sent(conversation_request::RequestType::SlashCommand(SlashCommand { command: "/new".into(), args: "notes".into() })).await;
+    assert!(goes_on && said(&frames) == [no_session_before_the_seal(&rig.ctx.db).await.unwrap()], "{frames:?}");
+    assert_eq!(rig.ctx.session_mgr.read().await.active_session, None);
     let (goes_on, frames) = sent(conversation_request::RequestType::UserMessage(UserMessage { content: "hello?".into(), ..Default::default() })).await;
     assert!(!goes_on && said(&frames).iter().any(|m| m.contains("Learning Mode goes on")), "{frames:?}");
 }

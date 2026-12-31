@@ -2365,11 +2365,10 @@ async fn run_request(
             let Landing { before: _, session: session_name, seat, turned_from } = landing;
 
             if new_session {
-                // No session is made before the seal. A console that attaches
-                // on a machine without a soul is one whose Learning Mode could
-                // not go on (`learning_failed_notice`): it has the commands,
-                // and a session would keep `/provider` from another provider.
-                if matches!(learning::is_soul_sealed(db).await, Ok(false)) {
+                // A console that attaches on a machine without a soul is one
+                // whose Learning Mode could not go on
+                // (`learning_failed_notice`): it has the commands.
+                if no_session_before_the_seal(db).await.is_some() {
                     return Ok(());
                 }
                 if let Err(e) = store.create(&session_name).await {

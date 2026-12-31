@@ -905,16 +905,27 @@ pub async fn ensure_seed_knowledge(db: &WardsonDbClient) {
     if packs.is_empty() {
         return;
     }
+    apply_packs(db, &packs).await;
+}
+
+async fn apply_packs(db: &WardsonDbClient, packs: &[SeedPackFile]) {
     // Migrations run BEFORE main.rs loads the config, so the loader loads
-    // its own — best-effort: on a true first boot (no config doc yet) the
-    // derive_edges enrichment of fresh nodes is silently skipped;
-    // `existing_edges` dedupes and makes a later re-derive harmless anyway.
-    let config = crate::config::load_config(db).await.ok();
+    // its own. On a true first boot (no config doc yet) the derive_edges
+    // enrichment of fresh nodes is skipped. A configuration that is there
+    // and was not read is no first boot: a node that is revised without one
+    // loses its vector, and no later boot looks at it again.
+    let config = match crate::config::config_if_set_up(db).await {
+        Ok(config) => config,
+        Err(e) => {
+            warn!(target: "knowledge_seed", "the seed packs wait for the next boot: the configuration could not be read ({e})");
+            return;
+        }
+    };
     // The nodes of every pack, then the edges: an edge may end at a node of
     // another pack, and an edge is written after both of its nodes.
-    let homes = node_collections(&packs);
+    let homes = node_collections(packs);
     let mut nodes_done = Vec::with_capacity(packs.len());
-    for pack_file in &packs {
+    for pack_file in packs {
         nodes_done.push(reconcile_nodes(db, &pack_file.pack, config.as_ref()).await);
     }
     for (pack_file, (healed_nodes, revised_nodes)) in packs.iter().zip(nodes_done) {
@@ -1785,6 +1796,26 @@ mod tests {
             .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/memory.semantic/docs")
             .map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()["_id"].as_str().unwrap_or("").to_string())
             .collect()
+    }
+
+    /// The packs wait for a configuration that reads. Without it a node that
+    /// is revised loses its vector and gets no new one, a new node gets no
+    /// automatic edges, and no later boot looks at either again. A machine
+    /// that was never set up has none to wait for.
+    #[tokio::test]
+    async fn the_packs_wait_for_a_configuration_that_reads() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let files = [pack_file("kg", json!([sem_node("seed_a")]), json!([]))];
+        mem.make("memory.semantic");
+        mem.put("config.system", json!({"_id": "config", "name": "Embra"}));
+        mem.fail("config.system", true);
+        super::apply_packs(&db, &files).await;
+        assert!(mem.docs("memory.semantic").is_empty(), "{:?}", mem.docs("memory.semantic"));
+
+        mem.fail("config.system", false);
+        mem.drop_collection("config.system");
+        super::apply_packs(&db, &files).await;
+        assert_eq!(mem.docs("memory.semantic").iter().map(|doc| doc["_id"].clone()).collect::<Vec<_>>(), ["seed_a"]);
     }
 
     /// A pack's node that was deleted comes back at the next boot. The

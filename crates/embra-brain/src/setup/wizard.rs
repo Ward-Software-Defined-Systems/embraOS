@@ -165,7 +165,7 @@ pub(crate) fn token_answer(answer: &str) -> Result<Option<String>, String> {
         return Ok(None);
     }
     if !crate::grpc_service::one_word(token) {
-        return Err(format!("Not taken: {}", crate::grpc_service::NOT_ONE_WORD));
+        return Err(format!("Not taken: a token has no blank and no line break in it, and what was sent has. Give the token alone, or the word {NO_TOKEN}."));
     }
     Ok(Some(token.to_string()))
 }
