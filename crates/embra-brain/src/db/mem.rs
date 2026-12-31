@@ -241,6 +241,18 @@ impl Respond for MemDb {
                 docs.push(doc);
                 data(json!({"_id": id}))
             }
+            // One whose id is there is passed over, and the rest is written.
+            ("POST", [collection, "docs", "_bulk"]) => {
+                let Some(docs) = collections.get_mut(*collection) else { return absent() };
+                let held = docs.len();
+                for doc in body["documents"].as_array().cloned().unwrap_or_default() {
+                    let doc = self.with_id(doc);
+                    if !docs.iter().any(|held| held["_id"] == doc["_id"]) {
+                        docs.push(doc);
+                    }
+                }
+                data(json!({"inserted": docs.len() - held, "errors": []}))
+            }
             ("GET", [collection, "docs", id]) => match collections.get(*collection).and_then(|docs| docs.iter().find(|doc| doc["_id"] == *id)) {
                 Some(doc) => data(doc.clone()),
                 None => absent(),

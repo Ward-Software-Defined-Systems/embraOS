@@ -131,7 +131,7 @@ impl SoulVerifier {
         debug!("Computed soul hash: {}", computed_hash);
 
         // Read stored hash from STATE
-        let stored_hash = self.read_stored_hash()?;
+        let stored_hash = self.read_stored_hash(&computed_hash)?;
         debug!("Stored soul hash: {}", stored_hash);
 
         Ok((computed_hash, stored_hash))
@@ -199,19 +199,29 @@ impl SoulVerifier {
         }
     }
 
-    fn read_stored_hash(&self) -> Result<String> {
-        if !self.hash_path.exists() {
+    /// The hash the soul is held against: the stored one. Where none is
+    /// stored it is the line of the mark that is the soul's own hash
+    /// (`embra_boot::seal`), since the seal was cut short behind its soul; the
+    /// brain gives it the file. `computed` is the soul's.
+    fn read_stored_hash(&self, computed: &str) -> Result<String> {
+        let path = &self.hash_path;
+        if !path.try_exists().with_context(|| format!("the seal hash at {} could not be checked", path.display()))? {
+            let marked = embra_boot::seal::marked(path).context("Failed to read the mark of a seal that was cut short")?;
+            if marked.iter().any(|hash| hash == computed) {
+                tracing::warn!("the seal was cut short before its hash was stored: the soul is held against its mark");
+                return Ok(computed.to_string());
+            }
             // A soul document exists (the 404 path checks presence with
             // `stored_hash_is_present` and never reads the file), so a
             // missing hash is a lost or tampered STATE, and embrad halts on
             // this report (#14: the recovery is named).
             anyhow::bail!(
                 "No stored soul hash at {} while a soul document exists — restore STATE, or remove the soul with seed-state.sh --wipe data to start over",
-                self.hash_path.display()
+                path.display()
             );
         }
 
-        let hash = std::fs::read_to_string(&self.hash_path)
+        let hash = std::fs::read_to_string(path)
             .context("Failed to read stored soul hash")?
             .trim()
             .to_string();
@@ -310,6 +320,45 @@ mod tests {
         let (valid, _, _, err) = SoulVerifier::new(server.uri(), dir.join("absent.sha256")).verify().await;
         assert!(!valid);
         assert_eq!(err, NO_SOUL_ERROR, "no hash: a first run");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A seal that was cut short behind its soul has its hash on the mark
+    /// alone (`embra_boot::seal`), beside those of other souls that were
+    /// handed over and never came to stand. The soul is taken by its own line
+    /// and by no other, and a mark without a soul is no seal: the boot is a
+    /// first run. Where a hash is stored the mark says nothing.
+    #[tokio::test]
+    async fn a_seal_that_was_cut_short_is_held_against_its_mark() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let soul: serde_json::Value = serde_json::from_str(PARITY_SOUL).unwrap();
+        let doc = serde_json::json!({"ok": true, "data": {"_id": "soul", "soul": soul}, "meta": {}});
+        Mock::given(method("GET")).and(path("/soul.invariant/docs/soul")).respond_with(ResponseTemplate::new(200).set_body_json(doc)).mount(&server).await;
+        let none = MockServer::start().await;
+        let dir = std::env::temp_dir().join(format!("embra-trustd-mark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hash = dir.join("soul.sha256");
+        let mark = embra_boot::seal::mark_of(&hash);
+        let other = "0".repeat(64);
+        let verdict = async |of: &MockServer| {
+            let (valid, _, _, err) = SoulVerifier::new(of.uri(), hash.clone()).verify().await;
+            (valid, err)
+        };
+
+        assert!(verdict(&server).await.1.starts_with("No stored soul hash"), "neither: STATE was lost");
+        std::fs::write(&mark, format!("{other}\n")).unwrap();
+        assert!(verdict(&server).await.1.starts_with("No stored soul hash"), "a mark of another soul alone");
+        std::fs::write(&mark, format!("{other}\n{PARITY_HASH}\n")).unwrap();
+        assert_eq!(verdict(&server).await, (true, String::new()));
+        assert_eq!(verdict(&none).await, (false, NO_SOUL_ERROR.to_string()), "no soul came to stand");
+        std::fs::write(&hash, &other).unwrap();
+        assert_eq!(verdict(&server).await, (false, "Hash mismatch".to_string()), "a stored hash is the one that counts");
+        std::fs::write(&hash, PARITY_HASH).unwrap();
+        assert_eq!(verdict(&server).await, (true, String::new()));
+        assert!(mark.exists(), "trustd writes nothing");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -530,7 +579,7 @@ mod tests {
     #[test]
     fn a_missing_or_empty_hash_does_not_read_as_a_missing_soul() {
         let err = verifier("/nonexistent/soul.sha256")
-            .read_stored_hash()
+            .read_stored_hash(PARITY_HASH)
             .unwrap_err()
             .to_string();
         assert!(!err.contains("no soul") && !err.contains("not found"), "{err}");
@@ -540,7 +589,7 @@ mod tests {
         let empty = dir.join("soul.sha256");
         std::fs::write(&empty, "  \n").unwrap();
         let err = verifier(empty.to_str().unwrap())
-            .read_stored_hash()
+            .read_stored_hash(PARITY_HASH)
             .unwrap_err()
             .to_string();
         let _ = std::fs::remove_dir_all(&dir);

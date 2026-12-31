@@ -120,7 +120,8 @@ pub async fn project_to_kg(
 /// 3. project the operator subgraph.
 ///
 /// Best-effort throughout: the seal already happened (the irreversible
-/// step); everything here is derivable and boot-heals.
+/// step). The boot heals the projection; a profile that stayed flat is
+/// written again by nothing.
 pub async fn complete_graph_transition(
     db: &WardsonDbClient,
     sealed_graph: &IdentityGraph,
@@ -150,7 +151,7 @@ pub async fn complete_graph_transition(
     }
     match db.update("memory.user", "user", &new_doc).await {
         Ok(_) => info!(target: "identity_graph", "memory.user rewritten in graph shape ({} nodes)", user_graph.nodes.len()),
-        Err(e) => warn!(target: "identity_graph", "memory.user graph rewrite failed: {e} — profile stays flat; rerun heals"),
+        Err(e) => warn!(target: "identity_graph", "memory.user graph rewrite failed: {e} — the profile stays flat"),
     }
 
     project_to_kg(db, &user_graph, ORIGIN_USER, EDGE_ORIGIN_USER).await;

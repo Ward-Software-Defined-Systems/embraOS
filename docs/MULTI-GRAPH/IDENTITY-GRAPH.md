@@ -132,16 +132,17 @@ time via the deterministic transformer.
 A disconnect mid-dialogue writes nothing and re-offers on the next
 learning loop.
 
-A console that leaves Learning Mode (a tab closed, a phone that locks) seals
-nothing. The phases that had completed are stored, and the next console takes
-up after them; the phase that was in progress starts again, since its
-conversation is kept in memory alone. A model call that fails ends no phase:
-the phase stays open and the operator's next message is one more turn of it.
-Nor does a phase end that the model calls complete without having written the
-phase's own document in it (the operator's profile, the identity, the soul): a
-document from an earlier phase does not stand in for it. The console says what
-is missing, nothing is stored, and the model is told in front of the operator's
-next message.
+A console that leaves Learning Mode (a tab closed, a phone that locks) ends
+nothing that is under way: a reply that is being written is read to its end, and
+what it completes is stored, and sealed if it is the soul. The phases that had
+completed are stored, and the next console takes up after them; the phase that
+was in progress starts again, since its conversation is kept in memory alone. A
+model call that fails ends no phase: the phase stays open and the operator's
+next message is one more turn of it. Nor does a phase end that the model calls
+complete without having written the phase's own document in it (the operator's
+profile, the identity, the soul): a document from an earlier phase does not
+stand in for it. The console says what is missing, nothing is stored, and the
+model is told in front of the operator's next message.
 
 Two consoles can be in Learning Mode at once: the web console keeps a
 console of its own attached beside a chat client's, and each runs its own
@@ -151,19 +152,35 @@ nothing over it. A console still in a phase before the seal when another
 one seals writes nothing, announces the sealed soul and follows it. A
 phase whose completion fails (the database refused the write) says so and
 stays open: the operator's next message is the next turn, and no turn is
-run without one (`grpc_service/learning_loop.rs::complete_phase`). A seal that
-fails on its way leaves no soul behind, and can be made again: the soul counts
-as sealed once its document stands in the database, and a soul whose hash could
-not be stored is taken back, since a boot halts on one without the other.
+run without one (`grpc_service/learning_loop.rs::complete_phase`). A soul the
+database refuses can be sealed again.
+
+A boot halts on a soul without its hash and on a hash without its soul, so a
+seal is made in an order that a boot can take wherever it is cut. The hash goes
+to STATE first, as a line of the mark of the seals that are being made
+(`soul.sealing`), then the soul into the database; once DATA is written out the
+hash is stored as `soul.sha256`, and the mark goes. embra-trustd takes a soul
+whose hash is not stored yet by its line of the mark, and the brain stores the
+hash at its next look. A mark without a soul is no seal, and Learning Mode goes
+on (`embra-boot/src/seal.rs`, `learning/soul.rs`).
+
+Where the database does not say whether it took the soul, the console is told
+so, and the same seal is tried again until that is known. Commands are answered
+between two tries, `/reboot` among them, and a message goes to no model. A
+machine that starts again in that time is sealed if the soul had reached the
+disk, and goes on with Learning Mode if it had not. Of what a console does
+behind its seal a start makes up for the graph's projection alone: an imported
+graph's name is not taken into the configuration (the intelligence can be asked
+to set it), and the operator's profile stays the flat document it was.
 
 No turn runs on a machine without a soul, and a console that attaches there
-makes no session. Where Learning Mode cannot begin, since no provider can be built from the stored
-configuration (no model, no address), the console says why and answers commands
-alone: `/provider --setup` names a provider that works, and the next message
-goes on with Learning Mode. A provider that is there and refuses a request (a
-revoked key, a model that is gone, a server that is off) fails that message
-alone: the phase stays open, and goes on once the provider answers. `/provider`
-is not answered meanwhile.
+makes no session. Where Learning Mode cannot begin, since no provider can be
+built from the stored configuration (no model, no address), the console says why
+and answers commands alone: `/provider --setup` names a provider that works, and
+the next message goes on with Learning Mode. A provider that is there and
+refuses a request (a revoked key, a model that is gone, a server that is off)
+fails that message alone: the phase stays open, and goes on once the provider
+answers. `/provider` is not answered meanwhile.
 
 ## Migration ceremony — re-sealing a pre-existing instance
 

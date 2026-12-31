@@ -1220,18 +1220,19 @@ mod backup_tests {
         }
     }
 
-    /// The stages before a session read the stream in two places: the
-    /// configuration wizard, and the wait Learning Mode and the import
-    /// dialogue share (`import_flow::wait_for_user_line`). Each hands every
-    /// frame to `SetupCommands::take`, so a stage added later that reads
-    /// the stream its own way, and drops commands again, fails here.
+    /// The stages before a session read the stream in three places: the
+    /// configuration wizard, and the two waits Learning Mode and the import
+    /// dialogue share, for the operator's line (`wait_for_user_line`) and
+    /// between two tries of a seal (`wait_for_the_next_try`). Each hands
+    /// every frame to `SetupCommands::take`, so a stage added later that
+    /// reads the stream its own way, and drops commands again, fails here.
     #[test]
     fn every_stage_before_a_session_takes_its_frames_through_the_one_door() {
         let learning = include_str!("learning_loop.rs");
         let import = include_str!("../identity_graph/import_flow.rs");
         let stages = [
             ("grpc_service/mod.rs (the configuration wizard)", include_str!("mod.rs")),
-            ("identity_graph/import_flow.rs (the wait of Learning Mode and of the import dialogue)", import),
+            ("identity_graph/import_flow.rs (the waits of Learning Mode and of the import dialogue)", import),
         ];
         for (stage, source) in stages {
             assert!(source.contains(".take(req).await"), "{stage} no longer takes its frames through SetupCommands");
@@ -1241,7 +1242,8 @@ mod backup_tests {
         // conversation, and after a phase it could not complete.
         let waits = learning.split("#[cfg(test)]").next().unwrap_or(learning).matches("wait_for_user_line(incoming").count();
         assert_eq!(waits, 2, "Learning Mode waits for the operator through the import dialogue's wait");
-        assert_eq!(import.matches("incoming.next()").count(), 1, "one read of the stream in the import flow, inside the wait");
+        assert_eq!(import.matches("incoming.next()").count(), 2, "two reads of the stream in the import flow, one in each wait");
+        assert_eq!(import.matches("commands.take(req).await").count(), 2, "and each hands what it read to the one door");
         // In the service the stream is read by the wizard and by the session's loop, and nowhere else.
         let readers: Vec<&str> = [
             ("mod.rs", include_str!("mod.rs")),

@@ -344,7 +344,7 @@ async fn serve(boot_key: Option<String>) -> anyhow::Result<()> {
     // Create the gRPC service
     let service = BrainGrpcService::new(db, config_tz, api_key, proactive_rx);
     service.follow_the_swarm();
-    service.clear_after_removed_sessions().await;
+    service.start_hourly_looks().await;
 
     let addr: std::net::SocketAddr = listen.parse()?;
     // Over TLS, with the certificate the trust service mints for this

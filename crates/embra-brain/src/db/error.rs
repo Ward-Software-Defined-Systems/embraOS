@@ -40,6 +40,12 @@ pub fn is_not_found(e: &anyhow::Error) -> bool {
     e.downcast_ref::<WardsonDbError>().is_some_and(WardsonDbError::is_not_found)
 }
 
+/// Whether the database answered the call that failed. One that did not, a
+/// connection that broke for one, can have been carried out all the same.
+pub fn was_answered(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref::<WardsonDbError>(), Some(WardsonDbError::Api { .. } | WardsonDbError::DocumentNotFound { .. } | WardsonDbError::InvalidName(_)))
+}
+
 /// True for a name that the client sends to no server, since nothing there
 /// can have it.
 pub fn is_invalid_name(e: &anyhow::Error) -> bool {

@@ -37,6 +37,32 @@ thread_local! {
     static ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+thread_local! {
+    static AT_A_SYNC: std::cell::RefCell<Option<Box<dyn Fn() -> bool>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Until this is dropped, `at` runs in the place of each sync this thread
+/// asks for, and says how the sync ends: a test looks at what is there at
+/// that moment, or lets it fail.
+#[cfg(test)]
+pub(crate) struct AtASync;
+
+#[cfg(test)]
+impl AtASync {
+    pub(crate) fn runs(at: impl Fn() -> bool + 'static) -> Self {
+        AT_A_SYNC.with(|held| *held.borrow_mut() = Some(Box::new(at)));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for AtASync {
+    fn drop(&mut self) {
+        AT_A_SYNC.with(|held| *held.borrow_mut() = None);
+    }
+}
+
 /// How many times this thread asked for DATA to be written out. A test on
 /// the current-thread runtime reads its own count.
 #[cfg(test)]
@@ -49,10 +75,16 @@ pub(crate) fn asked() -> u64 {
 /// Best effort. A machine without DATA (a development host, a test) has
 /// nothing to write out and says nothing. A sync that fails is said in the
 /// log and the caller goes on: the write itself was answered, and reaches
-/// the disk as it did before.
-pub(crate) async fn sync_data() {
+/// the disk as it did before. `false` for that, to the one caller that goes
+/// by it (`learning::seal_soul`).
+pub(crate) async fn sync_data() -> bool {
     #[cfg(test)]
-    ASKED.with(|asked| asked.set(asked.get() + 1));
+    {
+        ASKED.with(|asked| asked.set(asked.get() + 1));
+        if let Some(answer) = AT_A_SYNC.with(|at| at.borrow().as_ref().map(|at| at())) {
+            return answer;
+        }
+    }
     let started = std::time::Instant::now();
     match tokio::task::spawn_blocking(|| sync_filesystem(Path::new(DATA_MOUNT))).await {
         Ok(Ok(())) => {
@@ -62,10 +94,17 @@ pub(crate) async fn sync_data() {
             } else {
                 tracing::debug!(target: "durable", ms = took.as_millis() as u64, "DATA written out");
             }
+            true
         }
-        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Ok(Err(e)) => tracing::warn!(target: "durable", "DATA could not be written out: {e}"),
-        Err(e) => tracing::warn!(target: "durable", "the sync of DATA did not run: {e}"),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Ok(Err(e)) => {
+            tracing::warn!(target: "durable", "DATA could not be written out: {e}");
+            false
+        }
+        Err(e) => {
+            tracing::warn!(target: "durable", "the sync of DATA did not run: {e}");
+            false
+        }
     }
 }
 

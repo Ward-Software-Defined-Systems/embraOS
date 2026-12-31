@@ -19,7 +19,8 @@
 //! group its service speaks on, where its files are, the operator's setting
 //! and embrad's record of the service; the web console's two pages, with
 //! the URLs the banner prints for each; what a program is handed of its
-//! parent's descriptors; and which URL the updater may fetch from. No runtime
+//! parent's descriptors; which URL the updater may fetch from; and where the
+//! soul's seal stands on STATE. No runtime
 //! and no dependency but `libc`: embra-init runs it from the initramfs,
 //! before anything else exists.
 
@@ -49,6 +50,7 @@ pub mod next_boot;
 pub mod partitions;
 mod private_file;
 pub mod release;
+pub mod seal;
 pub mod slot;
 pub mod virtual_gpu;
 pub mod vt;

@@ -243,6 +243,43 @@ where
     }
 }
 
+/// What the console is told of a seal that is not finished
+/// (`learning::Unfinished`), once.
+pub(crate) fn unfinished_notice(e: &anyhow::Error) -> String {
+    format!("The seal is not finished yet: {e}. It is tried again until it is finished. Commands are answered between two tries, /reboot among them.")
+}
+
+/// The wait between two tries of a seal that is not finished. The console is
+/// answered meanwhile: a command as ever, and a message with the word that it
+/// went to no model. A console that leaves (`there`) ends nothing, since the
+/// steps behind a seal are its maker's.
+pub(crate) async fn wait_for_the_next_try<S>(incoming: &mut S, there: &mut bool, commands: &crate::grpc_service::SetupCommands)
+where
+    S: tokio_stream::Stream<Item = Result<ConversationRequest, Status>> + Unpin,
+{
+    let next_try = tokio::time::sleep(crate::learning::AGAIN_AFTER);
+    tokio::pin!(next_try);
+    loop {
+        let said = tokio::select! {
+            () = &mut next_try => return,
+            said = incoming.next(), if *there => said,
+        };
+        let Some(Ok(req)) = said else {
+            *there = false;
+            continue;
+        };
+        let secret = crate::grpc_service::is_a_secret(&req);
+        if commands.take(req).await.is_none() {
+            continue;
+        }
+        if secret {
+            crate::grpc_service::refuse_a_secret(commands.stream()).await;
+        } else {
+            send_system(commands.stream(), "Your message was not sent: the seal is not finished yet.".to_string(), SystemMessageType::Warning).await;
+        }
+    }
+}
+
 async fn send_system(
     tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
     content: String,
@@ -389,15 +426,29 @@ where
             };
         let canonical = candidate.graph.canonicalize(&canonical_name);
 
-        if let Err(e) = crate::learning::seal_soul(db, &canonical).await {
-            // The seal another console made while this one was asked.
-            if crate::db::error::is_conflict(&e) {
+        let mut there = true;
+        let sealed = loop {
+            let first = state.made_at.is_none();
+            match crate::learning::seal_soul(db, &canonical, &mut state.made_at).await {
+                Err(e) if e.is::<crate::learning::Unfinished>() => {
+                    if first {
+                        send_system(tx, unfinished_notice(&e), SystemMessageType::Warning).await;
+                    }
+                    wait_for_the_next_try(incoming, &mut there, commands).await;
+                }
+                tried => break tried,
+            }
+        };
+        if let Err(e) = sealed {
+            // The seal another console made while this one was asked, of the
+            // same graph it may be.
+            if e.is::<crate::learning::SealedElsewhere>() {
                 return Ok(ImportOutcome::SealedByOtherStream);
             }
             // Nothing irreversible happened — sealing itself failed.
             send_system(
                 tx,
-                format!("Import failed at the seal step: {e}. This instance has no soul yet — choose again."),
+                format!("Import failed at the seal step: {e}. Nothing was sealed by it — choose again."),
                 SystemMessageType::Error,
             )
             .await;
@@ -413,7 +464,7 @@ where
         );
 
         // Post-seal: projection + memory.user graph transition —
-        // best-effort, boot-reconciled.
+        // best-effort, and the boot reconciles the projection.
         super::project::complete_graph_transition(db, &candidate.graph, ORIGIN_IMPORT)
             .await;
 

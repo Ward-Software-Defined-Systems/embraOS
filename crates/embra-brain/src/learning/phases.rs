@@ -271,9 +271,9 @@ pub async fn handle_phase_complete(
             let soul = last_document(own, transform::holds_a_soul).ok_or(NoDocument("the soul document"))?;
             // Graph-era seal (kg-native-identity): the sealed inner
             // value is the deterministic star graph transformed from
-            // the flat identity+soul documents. seal_soul itself is
-            // unchanged — it hashes whatever inner value it receives
-            // (to_string_pretty → SHA-256 → STATE hash file).
+            // the flat identity+soul documents. seal_soul hashes whatever
+            // inner value it receives (to_string_pretty → SHA-256 → STATE
+            // hash file).
             let identity = state
                 .identity
                 .clone()
@@ -283,7 +283,7 @@ pub async fn handle_phase_complete(
             // Phase-2 sync already arbitrated it); the sealed doc and
             // SystemConfig agree at seal time.
             let canonical = graph.canonicalize(&config.name);
-            super::seal_soul(db, &canonical).await?;
+            super::seal_soul(db, &canonical, &mut state.made_at).await?;
             // Kept FLAT in state for the Phase-5 confirmation display —
             // it is what the operator co-authored.
             state.soul = Some(soul);
@@ -293,8 +293,9 @@ pub async fn handle_phase_complete(
                 graph.edges.len()
             );
             // KG projection + memory.user flat→graph transition.
-            // Best-effort AFTER the irreversible seal — every part is
-            // derivable and the boot reconcile heals partial writes.
+            // Best-effort AFTER the irreversible seal: the boot reconcile
+            // heals the projection. A profile that stays flat is healed by
+            // nothing.
             crate::identity_graph::project::complete_graph_transition(
                 db,
                 &graph,

@@ -32,6 +32,9 @@ pub struct LearningState {
     /// ([`NoDocument`]) and is told so in front of the operator's next
     /// message.
     pub document_missing: bool,
+    /// When this console handed its soul to the database: what tells its
+    /// seal from another console's (`seal_soul`).
+    pub made_at: Option<String>,
 }
 
 impl LearningState {
@@ -45,6 +48,7 @@ impl LearningState {
             conversation_history: Vec::new(),
             phase_began: 0,
             document_missing: false,
+            made_at: None,
         }
     }
 

@@ -2,29 +2,134 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use anyhow::Result;
+use embra_boot::seal::{mark_of, marked};
 use sha2::{Digest, Sha256};
 
 use crate::db::WardsonDbClient;
 
 /// Where the seal's hash lives on STATE. `embra-trustd` reads it at every
 /// boot, and a stored hash with no soul document halts the boot.
-pub(crate) const SOUL_HASH_PATH: &str = "/embra/state/soul.sha256";
+pub(crate) use embra_boot::seal::SOUL_HASH_PATH;
 
 /// The soul's collection: one document, `soul`.
 const SOUL: &str = "soul.invariant";
 
-/// Seals `soul`: the document in the database, then its hash on STATE. An
-/// error leaves no seal behind, whole or half, and the seal can be tried
-/// again: a soul whose hash could not be stored is taken back, since the
-/// next boot halts on one without the other. An error for which
-/// `db::error::is_conflict` is true says that another console's soul stands
-/// there.
-pub async fn seal_soul(db: &WardsonDbClient, soul: &serde_json::Value) -> Result<()> {
-    seal_soul_at(db, soul, Path::new(SOUL_HASH_PATH)).await
+/// One seal is made at a time: it alone reads the mark and writes it.
+static SEALING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The database was handed the soul, or may have been, and does not say
+/// whether it took it. The maker of the seal tries it again until that is
+/// known, however long the database is away: the steps behind a seal are its
+/// maker's, and no other console's.
+#[derive(Debug, thiserror::Error)]
+#[error("the database does not say whether it took the soul: {0}")]
+pub struct Unfinished(String);
+
+/// The soul that stands is another console's.
+#[derive(Debug, thiserror::Error)]
+#[error("another console has sealed a soul")]
+pub struct SealedElsewhere;
+
+/// How long the database has for its part of one try, or of one look
+/// ([`finish`]). One that keeps its connections and says nothing would hold
+/// the console, and every other that waits for [`SEALING`], for as long as
+/// its client waits for a word: a quarter of an hour for each request.
+const ANSWERED_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
+
+async fn answered<T>(within: std::time::Duration, asked: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(within, asked).await.unwrap_or_else(|_| Err(anyhow::anyhow!("the database gave no answer within {} seconds", within.as_secs())))
 }
 
-/// `seal_soul` with the hash file named (a test's directory).
-async fn seal_soul_at(db: &WardsonDbClient, soul: &serde_json::Value, hash_path: &Path) -> Result<()> {
+/// How long after an [`Unfinished`] the same seal is tried again.
+#[cfg(not(test))]
+pub(crate) const AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(test)]
+pub(crate) const AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// Seals `soul`: the document in the database, and its hash on STATE.
+///
+/// `made_at` belongs to the console that makes the seal: `None` before its
+/// first try, and handed in again as it came back. It is the time in the
+/// document, and tells this seal from another console's, which can be of the
+/// same imported graph. After an [`Unfinished`] the same call is made again.
+/// Any other error leaves no soul of this console's; [`SealedElsewhere`] says
+/// that another's stands.
+pub async fn seal_soul(db: &WardsonDbClient, soul: &serde_json::Value, made_at: &mut Option<String>) -> Result<()> {
+    seal_soul_at(db, soul, made_at, &hash_path(), ANSWERED_WITHIN).await
+}
+
+/// Whether a soul is sealed: what Learning Mode asks before it goes on
+/// because of one.
+pub async fn a_seal_stands(db: &WardsonDbClient) -> Result<bool> {
+    finish(db, &hash_path()).await;
+    is_soul_sealed(db).await
+}
+
+/// Looks every hour, for as long as the brain runs, for a soul whose hash is
+/// not stored yet ([`finish`]): Learning Mode is over then, and until the
+/// hash is stored the seal reads as unverified and the machine joins no
+/// swarm.
+pub fn keep_finishing(db: std::sync::Arc<WardsonDbClient>) {
+    crate::proactive::supervise("a seal's hash", move || {
+        let db = db.clone();
+        async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                finish(&db, &hash_path()).await;
+            }
+        }
+    });
+}
+
+/// `seal_soul` with the hash file named (a test's directory), and the time
+/// the database has.
+async fn seal_soul_at(db: &WardsonDbClient, soul: &serde_json::Value, made_at: &mut Option<String>, hash_path: &Path, within: std::time::Duration) -> Result<()> {
+    let _one = SEALING.lock().await;
+    let first = made_at.is_none();
+    match try_to_seal(db, soul, made_at, hash_path, within).await {
+        // Handed over, by this try or an earlier one, and not refused: it
+        // stands, or can still come to stand, whatever this look failed at.
+        Err(e) if made_at.is_some() && !e.is::<SealedElsewhere>() => {
+            if first {
+                tracing::warn!("a seal is not finished and is tried again until it is: {e}");
+            }
+            Err(Unfinished(e.to_string()).into())
+        }
+        tried => tried,
+    }
+}
+
+async fn try_to_seal(db: &WardsonDbClient, soul: &serde_json::Value, made_at: &mut Option<String>, hash_path: &Path, within: std::time::Duration) -> Result<()> {
+    // The hash embra-trustd computes again at every boot. Both sides have to
+    // serialize the value the same way, byte for byte, or the next boot
+    // halts: `compute_soul_hash` is the one place on this side, and its
+    // bytes are pinned (`canonical_meridian_seal_hash_is_frozen`).
+    let hash = compute_soul_hash(soul)?;
+    let asked = async {
+        match load_soul_doc(db).await? {
+            Some(doc) => Ok(doc),
+            None => hand_over(db, soul, &hash, &mut *made_at, hash_path).await,
+        }
+    };
+    let stands = answered(within, asked).await?;
+    // A boot takes the soul by its mark, so a hash that cannot be stored now
+    // holds up neither the console nor a boot: `finish` tries it again.
+    if let Err(e) = store_the_hash(&stands, hash_path).await {
+        tracing::warn!("the soul stands, and its seal is not whole yet: {e}");
+    }
+    if made_at.is_none() || stands["sealed_at"].as_str() != made_at.as_deref() || stands["sha256"] != hash.as_str() {
+        return Err(SealedElsewhere.into());
+    }
+    Ok(())
+}
+
+/// Hands `soul` to the database, its hash marked on STATE before it, and
+/// answers the document that stands then: this one, or the one another
+/// console was faster with.
+async fn hand_over(db: &WardsonDbClient, soul: &serde_json::Value, hash: &str, made_at: &mut Option<String>, hash_path: &Path) -> Result<serde_json::Value> {
+    // The hash of a soul that was lost: with another soul beside it the next
+    // boot halts.
+    anyhow::ensure!(!soul_hash_is_stored(hash_path)?, "a soul's hash is stored at {}, and its soul is gone", hash_path.display());
     if !db.collection_exists(SOUL).await? {
         // Two consoles may both find it missing; the second create is told so.
         if let Err(e) = db.create_collection(SOUL).await
@@ -33,68 +138,128 @@ async fn seal_soul_at(db: &WardsonDbClient, soul: &serde_json::Value, hash_path:
             return Err(e);
         }
     }
-
-    // The hash embra-trustd computes again at every boot. Both sides have to
-    // serialize the value the same way, byte for byte, or the next boot
-    // halts: `compute_soul_hash` is the one place on this side, and its
-    // bytes are pinned (`canonical_meridian_seal_hash_is_frozen`).
-    let hash = compute_soul_hash(soul)?;
-
+    // A soul of an earlier try can still be on its way, whatever this one is
+    // answered. Its line stands on the mark, which goes behind a stored hash
+    // alone.
+    let outstanding = made_at.is_some();
+    if !outstanding {
+        // Joined to what is there: so can another console's.
+        let mut lines = marked(hash_path)?;
+        lines.retain(|line| line != hash);
+        lines.push(hash.to_string());
+        write_soul_hash(&mark_of(hash_path), &format!("{}\n", lines.join("\n")))?;
+    }
+    let made_at_first = made_at.get_or_insert_with(|| chrono::Utc::now().to_rfc3339());
     let sealed_doc = serde_json::json!({
         "_id": "soul",
         "soul": soul,
         "sha256": hash,
-        "sealed_at": chrono::Utc::now().to_rfc3339(),
+        "sealed_at": made_at_first,
         "sealed": true,
     });
-
-    if let Err(e) = db.write(SOUL, &sealed_doc).await {
-        // An answer can be lost after the write was made: what stands there
-        // says whether it was. The time in it is this seal's alone.
-        let stands = matches!(read_soul_doc(db).await, Ok(Some(doc)) if doc["sealed_at"] == sealed_doc["sealed_at"] && doc["sha256"] == sealed_doc["sha256"]);
-        if !stands {
-            return Err(e);
-        }
-        tracing::warn!("the soul's write was answered with an error and is there all the same: {e}");
-    }
-
-    // The soul is on the disk before its hash is. The database answers a
-    // write it has handed to the kernel, which writes it out within about
-    // half a minute, while the hash below is written with an fsync at once.
-    // A power cut in between used to leave a hash on STATE with no soul on
-    // DATA, which `embra-trustd` reads as tamper or data loss: the boot
-    // halts, and the way out is to wipe DATA. With DATA written out first, a
-    // cut leaves either no seal at all or a seal that is whole, but for the
-    // instant between this line and the next.
-    crate::durable::sync_data().await;
-
-    // Write hash to STATE partition for boot-time verification by embra-trustd
-    if let Err(e) = write_soul_hash(hash_path, &hash).await {
-        return Err(match db.delete(SOUL, "soul").await {
-            Ok(()) => {
-                crate::durable::sync_data().await;
-                e
+    let Err(e) = db.write(SOUL, &sealed_doc).await else { return Ok(sealed_doc) };
+    // An answer can be lost after the write was made: what stands there says
+    // whether it was.
+    match read_soul_doc(db).await {
+        Ok(Some(stands)) => Ok(stands),
+        Ok(None) => {
+            // An answer that was no and nothing there: refused. Without an
+            // answer the database can still be at the write.
+            if !outstanding && crate::db::error::was_answered(&e) {
+                *made_at = None;
             }
-            Err(kept) => anyhow::anyhow!(
-                "{e}. The soul itself is stored and could not be taken back ({kept}): with a soul and no hash of it the next boot halts"
-            ),
-        });
+            Err(e)
+        }
+        Err(unread) => Err(anyhow::anyhow!("{e}; {unread}")),
     }
-    tracing::info!("Soul hash written to {}", hash_path.display());
-
-    Ok(())
 }
 
-/// The hash file, written atomically (`file_patch::write_atomic_create`: a
-/// same-directory temp, fsync, rename), so a crash mid-write leaves the
-/// old file or none and never a truncated hash that halts every boot.
-pub(crate) async fn write_soul_hash(hash_path: &Path, hash: &str) -> Result<()> {
-    if let Some(parent) = hash_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+/// Stores the hash of a soul that stands by its mark alone: its seal was cut
+/// short behind the soul, in this process or in one before it. Learning Mode
+/// looks for one, the brain's start, and `keep_finishing`. A mark without a
+/// soul stays, since its soul can still be on its way.
+async fn finish(db: &WardsonDbClient, hash_path: &Path) {
+    let _one = SEALING.lock().await;
+    let finished = async {
+        if !marked(hash_path)?.is_empty()
+            && let Some(stands) = answered(ANSWERED_WITHIN, load_soul_doc(db)).await?
+        {
+            store_the_hash(&stands, hash_path).await?;
+        }
+        anyhow::Ok(())
+    };
+    if let Err(e) = finished.await {
+        tracing::warn!("a seal that was cut short is not whole yet: {e}");
     }
-    crate::tools::file_patch::write_atomic_create(hash_path, hash.as_bytes())
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to write soul hash to STATE: {}", e))
+}
+
+/// The last step of a seal: the soul `stands` in the database, and its hash is
+/// stored once DATA is written out. The database answers a write it has handed
+/// to the kernel, which writes it out within about half a minute: a power cut
+/// before that would leave a hash with no soul, which `embra-trustd` reads as
+/// tamper or data loss. The mark goes behind it.
+async fn store_the_hash(stands: &serde_json::Value, hash_path: &Path) -> Result<()> {
+    if !soul_hash_is_stored(hash_path)? {
+        let hash = compute_soul_hash(&stands["soul"])?;
+        // A soul that no seal handed over: the next boot has to halt on it,
+        // and this makes no hash of it.
+        anyhow::ensure!(marked(hash_path)?.contains(&hash), "the soul in the database is none that a seal handed over");
+        anyhow::ensure!(crate::durable::sync_data().await, "DATA could not be written out");
+        write_soul_hash(hash_path, &hash)?;
+        tracing::info!("Soul hash written to {}", hash_path.display());
+    }
+    match std::fs::remove_file(mark_of(hash_path)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(anyhow::anyhow!("its mark could not be removed: {e}")),
+        _ => Ok(()),
+    }
+}
+
+/// `text` as the whole of `path`, on the disk when this returns: a new file
+/// renamed over it (`embra_boot::whole`), so that a crash leaves the old file
+/// or none and never a truncated hash that halts every boot, and its
+/// directory written out, without which the name can be gone after a power
+/// cut.
+fn write_soul_hash(path: &Path, text: &str) -> Result<()> {
+    embra_boot::whole::write(path, text.as_bytes())
+        .and_then(|()| std::fs::File::open(path.parent().unwrap_or(Path::new("/")))?.sync_all())
+        .map_err(|e| anyhow::anyhow!("Failed to write soul hash to STATE: {e}"))
+}
+
+/// The hash file of this machine; a test's own, where it has named one.
+fn hash_path() -> std::path::PathBuf {
+    #[cfg(test)]
+    if let Some(named) = tests_support::NAMED.with(|named| named.borrow().clone()) {
+        return named;
+    }
+    SOUL_HASH_PATH.into()
+}
+
+#[cfg(test)]
+pub(crate) mod tests_support {
+    thread_local! {
+        pub(super) static NAMED: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// From here to its end this thread's seals are made in a directory of
+    /// their own, and not on the machine that runs the test.
+    pub(crate) struct SealsIn(pub(crate) std::path::PathBuf);
+
+    impl SealsIn {
+        pub(crate) fn a_scratch(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("embra-seals-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("a scratch directory");
+            NAMED.with(|named| *named.borrow_mut() = Some(dir.join("soul.sha256")));
+            Self(dir)
+        }
+    }
+
+    impl Drop for SealsIn {
+        fn drop(&mut self) {
+            NAMED.with(|named| *named.borrow_mut() = None);
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 }
 
 const SEAL_UNKNOWN: u8 = 0;
@@ -112,7 +277,7 @@ static LAST_KNOWN_SEAL: AtomicU8 = AtomicU8::new(SEAL_UNKNOWN);
 /// returned. A seal or a ceremony changes the collection, and the next
 /// successful read follows it.
 pub async fn is_soul_sealed(db: &WardsonDbClient) -> Result<bool> {
-    is_soul_sealed_with(db, &LAST_KNOWN_SEAL, Path::new(SOUL_HASH_PATH)).await
+    is_soul_sealed_with(db, &LAST_KNOWN_SEAL, &hash_path()).await
 }
 
 /// The read behind [`is_soul_sealed`]. The collection alone says nothing: a
@@ -157,7 +322,9 @@ pub(crate) async fn is_soul_sealed_with(db: &WardsonDbClient, last_known: &Atomi
 /// [`is_soul_sealed`] is warm before the first client attaches: its error
 /// arm then means a database the migrations already failed on, and no
 /// first-probe failure can start a turn in Learning Mode (Embra #11).
+/// A seal that a brain before this one left unfinished is finished here.
 pub async fn prime_seal_memory(db: &WardsonDbClient) {
+    finish(db, &hash_path()).await;
     match is_soul_sealed(db).await {
         Ok(sealed) => tracing::info!("soul seal read at boot: {}", if sealed { "sealed" } else { "unsealed" }),
         Err(e) => tracing::warn!("soul seal could not be read at boot: {e}"),
@@ -180,7 +347,7 @@ pub enum SoulForTurn {
 }
 
 pub async fn soul_for_turn(db: &WardsonDbClient) -> SoulForTurn {
-    soul_for_turn_at(db, Path::new(SOUL_HASH_PATH)).await
+    soul_for_turn_at(db, &hash_path()).await
 }
 
 /// [`soul_for_turn`] against a given hash file (a test's directory).
@@ -228,8 +395,9 @@ pub(crate) fn soul_hash_is_stored(hash_path: &Path) -> std::io::Result<bool> {
 /// What the seal looks like now (#15): no soul; a soul whose hash matches
 /// the stored one; a soul present with a different stored hash or none; or
 /// a soul that could not be read. trustd verifies at boot and halts on a
-/// mismatch, so the third state is never a boot that was let through — it
-/// is a soul or a hash file changed since. The fourth is a database that
+/// mismatch, so the third state is a soul or a hash file changed since, or a
+/// soul that stands by the mark of its seal (`embra_boot::seal`) and whose
+/// hash is not stored yet. The fourth is a database that
 /// did not answer (Embra #26, #11: a failed read used to print `unsealed`,
 /// the one word that means the turn should not have run). The status
 /// surfaces print it; the mode still follows the document.
@@ -416,29 +584,29 @@ mod hash_file_tests {
         v
     }
 
-    #[tokio::test]
-    async fn the_hash_file_is_written_atomically() {
+    #[test]
+    fn the_hash_file_is_written_atomically() {
         let dir = temp("write");
         let path = dir.join("soul.sha256");
-        write_soul_hash(&path, "abc123").await.unwrap();
+        write_soul_hash(&path, "abc123").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "abc123");
         // A re-seal replaces it, and no temp is left beside it.
-        write_soul_hash(&path, "def456").await.unwrap();
+        write_soul_hash(&path, "def456").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "def456");
         assert_eq!(names(&dir), vec!["soul.sha256".to_string()]);
         // A missing parent is created.
         let nested = dir.join("state").join("soul.sha256");
-        write_soul_hash(&nested, "789").await.unwrap();
+        write_soul_hash(&nested, "789").unwrap();
         assert_eq!(std::fs::read_to_string(&nested).unwrap(), "789");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test]
-    async fn a_failed_hash_write_leaves_no_temp() {
+    #[test]
+    fn a_failed_hash_write_leaves_no_temp() {
         // The parent is a file, so no temp can be created in it.
         let dir = temp("fail");
         std::fs::write(dir.join("state"), "a file where the directory should be").unwrap();
-        let err = write_soul_hash(&dir.join("state").join("soul.sha256"), "abc").await.unwrap_err();
+        let err = write_soul_hash(&dir.join("state").join("soul.sha256"), "abc").unwrap_err();
         assert!(err.to_string().starts_with("Failed to write soul hash to STATE"), "{err}");
         assert_eq!(names(&dir), vec!["state".to_string()], "nothing else was created");
         let _ = std::fs::remove_dir_all(&dir);
@@ -471,118 +639,388 @@ mod seal_memory_tests {
         is_soul_sealed_with(db, &AtomicU8::new(SEAL_UNKNOWN), hash_path).await.expect("the database answers")
     }
 
+    fn others_soul() -> serde_json::Value {
+        json!({"format": "graph.v1", "name": "Aster", "nodes": [], "edges": []})
+    }
+
+    /// A seal whose database has all the time it wants.
+    async fn seal(db: &WardsonDbClient, soul: &serde_json::Value, made_at: &mut Option<String>, hash_path: &Path) -> Result<()> {
+        seal_soul_at(db, soul, made_at, hash_path, std::time::Duration::from_secs(600)).await
+    }
+
+    fn hash_of(soul: &serde_json::Value) -> String {
+        compute_soul_hash(soul).unwrap()
+    }
+
+    /// What stands on STATE of the seals: the hash, and the lines of the
+    /// mark.
+    fn on_state(hash_path: &Path) -> (Option<String>, Vec<String>) {
+        (std::fs::read_to_string(hash_path).ok(), marked(hash_path).expect("the mark is read"))
+    }
+
+    /// Whether a boot goes on from here, as embra-trustd judges it: a soul by
+    /// its stored hash or, where none is stored, by its line of the mark, and
+    /// no soul where no hash is stored.
+    fn a_boot_goes_on(soul: Option<&serde_json::Value>, hash_path: &Path) -> bool {
+        let (stored, lines) = on_state(hash_path);
+        match (soul.map(|doc| hash_of(&doc["soul"])), stored) {
+            (Some(soul), Some(stored)) => stored == soul,
+            (Some(soul), None) => lines.contains(&soul),
+            (None, stored) => stored.is_none(),
+        }
+    }
+
     /// The database answers the soul's write before the kernel has written
     /// it out, and the hash is written with an fsync: a power cut between
-    /// the two left a hash without a soul, and a boot that halts. The seal
-    /// has DATA written out after the soul is handed over and before the
-    /// hash exists.
+    /// the two left a hash without a soul, and a boot that halts. DATA is
+    /// written out with the soul in the database and its hash not stored
+    /// yet.
     #[tokio::test]
     async fn the_soul_is_written_out_before_its_hash_is_stored() {
         let (_server, mem, db) = MemDb::start().await;
         let dir = scratch("order");
         let hash_path = dir.join("soul.sha256");
-        let before = crate::durable::asked();
-        seal_soul_at(&db, &soul(), &hash_path).await.expect("the seal is made");
-        assert_eq!(crate::durable::asked() - before, 1, "DATA is written out once at the seal");
-        assert_eq!(std::fs::read_to_string(&hash_path).unwrap(), compute_soul_hash(&soul()).unwrap());
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let look = {
+            let (seen, mem, hash_path) = (seen.clone(), mem.clone(), hash_path.clone());
+            move || {
+                seen.borrow_mut().push((mem.docs(SOUL).len(), on_state(&hash_path)));
+                true
+            }
+        };
+        let _look = crate::durable::AtASync::runs(look);
+        let mut made_at = None;
+        seal(&db, &soul(), &mut made_at, &hash_path).await.expect("the seal is made");
+        assert_eq!(*seen.borrow(), [(1, (None, vec![hash_of(&soul())]))], "once, between the two");
+        assert_eq!(on_state(&hash_path), (Some(hash_of(&soul())), vec![]), "the hash is stored, and the mark is gone");
         assert_eq!(mem.docs(SOUL)[0]["soul"], soul());
         assert!(sealed(&db, &hash_path).await);
-
-        // Another console's seal is a conflict, and stays as it is.
-        let other = json!({"format": "graph.v1", "name": "Aster", "nodes": [], "edges": []});
-        let err = seal_soul_at(&db, &other, &hash_path).await.unwrap_err();
-        assert!(crate::db::error::is_conflict(&err), "{err}");
-        assert_eq!(mem.docs(SOUL)[0]["soul"], soul());
-        assert_eq!(std::fs::read_to_string(&hash_path).unwrap(), compute_soul_hash(&soul()).unwrap());
+        seal(&db, &soul(), &mut made_at, &hash_path).await.expect("it is this console's own");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A soul the database refuses gets no hash, and leaves its collection
-    /// empty. That read as a seal: the console was told "Soul sealed", every
-    /// turn was refused for want of the document, and nothing short of
-    /// wiping DATA led back into Learning Mode. It is no seal, and the next
-    /// try makes one.
+    /// Two consoles can import the same graph, one while the other is in the
+    /// phases behind its seal, or both at once. One of them is told that the
+    /// seal is another's: taken for its own, it wrote the edges of the graph
+    /// a second time.
+    #[tokio::test]
+    async fn a_seal_of_the_same_graph_belongs_to_the_console_that_made_it() {
+        let (_server, mem, db) = MemDb::start().await;
+        let dir = scratch("same-graph");
+        let hash_path = dir.join("soul.sha256");
+        let (mut first, mut second) = (None, None);
+        seal(&db, &soul(), &mut first, &hash_path).await.expect("the first console's");
+        for soul in [soul(), others_soul()] {
+            let err = seal(&db, &soul, &mut second, &hash_path).await.unwrap_err();
+            assert!(err.is::<SealedElsewhere>(), "{err}");
+        }
+        assert_eq!(second, None, "nothing was handed over");
+        assert_eq!((mem.docs(SOUL).len(), &mem.docs(SOUL)[0]["soul"]), (1, &soul()));
+        assert_eq!(on_state(&hash_path), (Some(hash_of(&soul())), vec![]));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Both have handed it over: the first one's answer is lost, and its
+        // soul comes to stand before the second one's, or finds that there.
+        for (label, first_stands) in [("both-the-first", true), ("both-the-second", false)] {
+            let dir = scratch(label);
+            let (_server, database, db) = Database::start(&dir, Does::TakesItLate).await;
+            let (mut first, mut second) = (None, None);
+            assert!(seal(&db, &soul(), &mut first, &database.hash_path).await.unwrap_err().is::<Unfinished>());
+            database.now(if first_stands { Does::TakesTheLateOneFirst } else { Does::Answers });
+            let told_second = seal(&db, &soul(), &mut second, &database.hash_path).await;
+            database.lands();
+            let told_first = seal(&db, &soul(), &mut first, &database.hash_path).await;
+            let (its_own, anothers) = if first_stands { (told_first, told_second) } else { (told_second, told_first) };
+            assert!(its_own.is_ok() && anothers.unwrap_err().is::<SealedElsewhere>(), "{label}");
+            assert_eq!((database.stands().as_deref(), on_state(&database.hash_path)), (Some("Embra"), (Some(hash_of(&soul())), vec![])), "{label}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A database that takes the soul and then says nothing, with its
+    /// connections open: the try ends all the same, and the seal goes on once
+    /// the database answers.
+    #[tokio::test]
+    async fn a_database_that_says_nothing_ends_a_try_and_not_the_seal() {
+        let dir = scratch("silent");
+        let (_server, database, db) = Database::start(&dir, Does::SaysNothing).await;
+        let mut made_at = None;
+        // (Again where the time was up before the soul was handed over.)
+        let err = loop {
+            let err = seal_soul_at(&db, &soul(), &mut made_at, &database.hash_path, std::time::Duration::from_secs(1)).await.unwrap_err();
+            assert!(err.to_string().ends_with("the database gave no answer within 1 seconds"), "{err}");
+            if made_at.is_some() {
+                break err;
+            }
+        };
+        assert!(err.is::<Unfinished>(), "{err}");
+        database.now(Does::Answers);
+        seal(&db, &soul(), &mut made_at, &database.hash_path).await.expect("it stood all the time");
+        assert_eq!((database.stands().as_deref(), on_state(&database.hash_path)), (Some("Embra"), (Some(hash_of(&soul())), vec![])));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A soul the database refuses leaves its collection empty. That read as
+    /// a seal: the console was told "Soul sealed", every turn was refused for
+    /// want of the document, and nothing short of wiping DATA led back into
+    /// Learning Mode. It is no seal, and the next try makes one.
     #[tokio::test]
     async fn a_seal_that_fails_at_its_document_is_no_seal_and_can_be_tried_again() {
         let (_server, mem, db) = MemDb::start().await;
         let dir = scratch("refused");
         let hash_path = dir.join("soul.sha256");
         mem.fail_writes(SOUL, true);
-        let before = crate::durable::asked();
-        assert!(seal_soul_at(&db, &soul(), &hash_path).await.is_err());
-        assert_eq!(crate::durable::asked(), before, "nothing was handed over, so nothing is written out");
-        assert!(!hash_path.exists(), "no hash without its soul");
+        let mut made_at = None;
+        let err = seal(&db, &soul(), &mut made_at, &hash_path).await.unwrap_err();
+        assert!(!err.is::<Unfinished>() && made_at.is_none(), "it is known that no soul stands: {err}");
+        assert_eq!(on_state(&hash_path).0, None, "no hash without its soul");
         assert!(mem.has(SOUL) && mem.docs(SOUL).is_empty());
         assert!(!sealed(&db, &hash_path).await, "an empty collection is no soul");
         assert!(matches!(soul_for_turn_at(&db, &hash_path).await, SoulForTurn::Unsealed));
+        mem.fail_writes(SOUL, false);
 
         // Beside a stored hash it is a soul that was lost, and no first boot.
+        // Another soul is not put in its place.
         std::fs::write(&hash_path, "0000").unwrap();
         assert!(sealed(&db, &hash_path).await);
         assert!(matches!(soul_for_turn_at(&db, &hash_path).await, SoulForTurn::Refused(_)));
+        let err = seal(&db, &soul(), &mut made_at, &hash_path).await.unwrap_err();
+        assert!(err.to_string().contains("its soul is gone") && mem.docs(SOUL).is_empty(), "{err}");
         std::fs::remove_file(&hash_path).unwrap();
 
-        mem.fail_writes(SOUL, false);
-        seal_soul_at(&db, &soul(), &hash_path).await.expect("the next try");
+        seal(&db, &soul(), &mut made_at, &hash_path).await.expect("the next try");
         assert!(sealed(&db, &hash_path).await);
+        assert_eq!(on_state(&hash_path), (Some(hash_of(&soul())), vec![]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The next boot halts on a soul without its hash. One whose hash cannot
-    /// be stored is taken back, and that is written out as the soul was;
-    /// where it cannot be taken back the error says what the next boot does.
-    #[tokio::test]
-    async fn a_soul_whose_hash_cannot_be_stored_is_taken_back() {
-        let (_server, mem, db) = MemDb::start().await;
-        let dir = scratch("no-hash");
-        // The hash's parent is a file: the hash cannot be written.
-        std::fs::write(dir.join("state"), "a file where the directory should be").unwrap();
-        let hash_path = dir.join("state").join("soul.sha256");
-        let before = crate::durable::asked();
-        let err = seal_soul_at(&db, &soul(), &hash_path).await.unwrap_err().to_string();
-        assert!(err.starts_with("Failed to write soul hash to STATE") && !err.contains("halts"), "{err}");
-        assert_eq!(crate::durable::asked() - before, 2, "the soul was written out before the hash was tried, and its removal after it");
-        assert!(mem.docs(SOUL).is_empty());
-        assert!(!sealed(&db, &dir.join("none")).await);
-
-        // Asked whether the collection is there, handed the soul, and then
-        // asked to take it back.
-        mem.fail_calls(SOUL, 2, 1);
-        let err = seal_soul_at(&db, &soul(), &hash_path).await.unwrap_err().to_string();
-        assert!(err.contains("could not be taken back") && err.contains("the next boot halts"), "{err}");
-        let _ = std::fs::remove_dir_all(&dir);
+    /// What the database makes of a soul that is handed to it.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Does {
+        Answers,
+        /// Takes it, and its answer is lost.
+        LosesTheAnswer,
+        /// Its answer is lost, and it takes the soul later ([`Database::lands`]).
+        TakesItLate,
+        /// Takes it and dies: nothing is answered from there on.
+        Dies,
+        /// Takes the one that is on its way first.
+        TakesTheLateOneFirst,
+        /// Says no.
+        Refuses,
+        /// Takes it, and is silent on that connection from there on.
+        SaysNothing,
     }
 
-    /// An answer that is lost says nothing of the write behind it: what
-    /// stands in the database does.
-    #[tokio::test]
-    async fn a_soul_that_stands_though_its_write_was_answered_with_an_error_is_sealed() {
-        use std::sync::{Arc, Mutex};
-        #[derive(Clone, Default)]
-        struct TakesItAndSaysNo(Arc<Mutex<Option<serde_json::Value>>>);
-        impl wiremock::Respond for TakesItAndSaysNo {
-            fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
-                match (request.method.as_str(), request.url.path()) {
-                    ("POST", "/soul.invariant/docs") => {
-                        *self.0.lock().unwrap() = Some(serde_json::from_slice(&request.body).unwrap());
-                        ResponseTemplate::new(500)
+    /// A database of one soul. At every request, before what the request
+    /// changes and after it, it asks whether a boot would go on: the power
+    /// can go at either.
+    #[derive(Clone)]
+    struct Database {
+        hash_path: std::path::PathBuf,
+        does: std::sync::Arc<std::sync::Mutex<Does>>,
+        soul: std::sync::Arc<std::sync::Mutex<Option<serde_json::Value>>>,
+        on_its_way: std::sync::Arc<std::sync::Mutex<Option<serde_json::Value>>>,
+        looks: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
+    }
+
+    impl Database {
+        async fn start(dir: &Path, does: Does) -> (MockServer, Self, WardsonDbClient) {
+            let database = Self {
+                hash_path: dir.join("soul.sha256"),
+                does: std::sync::Arc::new(std::sync::Mutex::new(does)),
+                soul: Default::default(),
+                on_its_way: Default::default(),
+                looks: Default::default(),
+            };
+            let server = MockServer::start().await;
+            Mock::given(wiremock::matchers::any()).respond_with(database.clone()).mount(&server).await;
+            let db = WardsonDbClient::from_url(&server.uri());
+            (server, database, db)
+        }
+
+        fn look(&self, soul: &Option<serde_json::Value>) {
+            self.looks.lock().unwrap().push(a_boot_goes_on(soul.as_ref(), &self.hash_path));
+        }
+
+        fn now(&self, does: Does) {
+            *self.does.lock().unwrap() = does;
+        }
+
+        /// The soul that was on its way comes to stand, unless one does.
+        fn lands(&self) {
+            let mut soul = self.soul.lock().unwrap();
+            if let Some(late) = self.on_its_way.lock().unwrap().take() {
+                soul.get_or_insert(late);
+            }
+            self.look(&soul);
+        }
+
+        /// The name of the soul that stands, after a last look.
+        fn stands(&self) -> Option<String> {
+            let soul = self.soul.lock().unwrap();
+            self.look(&soul);
+            let looks = self.looks.lock().unwrap();
+            assert!(looks.iter().all(|goes_on| *goes_on), "a boot would have halted: {looks:?}");
+            soul.as_ref().map(|doc| doc["soul"]["name"].as_str().unwrap().to_string())
+        }
+    }
+
+    impl wiremock::Respond for Database {
+        fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+            let mut does = self.does.lock().unwrap();
+            let mut soul = self.soul.lock().unwrap();
+            self.look(&soul);
+            let whole = |doc: serde_json::Value| ResponseTemplate::new(200).set_body_json(json!({"ok": true, "data": doc, "meta": {}}));
+            match (request.method.as_str(), request.url.path()) {
+                _ if *does == Does::Dies && soul.is_some() => ResponseTemplate::new(500),
+                ("POST", "/soul.invariant/docs") => {
+                    let handed: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    if *does == Does::TakesTheLateOneFirst {
+                        *soul = self.on_its_way.lock().unwrap().take();
+                        *does = Does::Answers;
                     }
-                    ("GET", "/soul.invariant/docs/soul") => match self.0.lock().unwrap().clone() {
-                        Some(doc) => ResponseTemplate::new(200).set_body_json(json!({"ok": true, "data": doc, "meta": {}})),
-                        None => ResponseTemplate::new(404),
-                    },
-                    _ => ResponseTemplate::new(200),
+                    if soul.is_some() {
+                        return ResponseTemplate::new(409);
+                    }
+                    if *does == Does::Refuses {
+                        return ResponseTemplate::new(500);
+                    }
+                    match *does {
+                        Does::TakesItLate => *self.on_its_way.lock().unwrap() = Some(handed.clone()),
+                        _ => *soul = Some(handed.clone()),
+                    }
+                    self.look(&soul);
+                    match *does {
+                        Does::Answers => whole(handed),
+                        Does::SaysNothing => whole(handed).set_delay(std::time::Duration::from_secs(3600)),
+                        _ => ResponseTemplate::new(200).set_body_string("an answer that was cut"),
+                    }
                 }
+                ("GET", "/soul.invariant/docs/soul") => soul.clone().map_or_else(|| ResponseTemplate::new(404), whole),
+                ("POST", "/soul.invariant/query") => whole(json!([])),
+                _ => ResponseTemplate::new(200),
             }
         }
-        let server = MockServer::start().await;
-        Mock::given(wiremock::matchers::any()).respond_with(TakesItAndSaysNo::default()).mount(&server).await;
-        let db = WardsonDbClient::from_url(&server.uri());
-        let dir = scratch("lost-answer");
-        let hash_path = dir.join("soul.sha256");
-        seal_soul_at(&db, &soul(), &hash_path).await.expect("it stands");
-        assert_eq!(std::fs::read_to_string(&hash_path).unwrap(), compute_soul_hash(&soul()).unwrap());
+    }
+
+    /// The next boot halts on a soul without its hash, and an answer that is
+    /// lost says nothing of the write behind it. So the hash is on STATE
+    /// before the soul is handed over and stays there until it is stored,
+    /// whatever the database says meanwhile, or another console does. Taken
+    /// off once a look had found no soul, it was missing beside one that came
+    /// to stand after the look.
+    #[tokio::test]
+    async fn no_soul_stands_without_its_hash_or_the_mark_of_it() {
+        let whole = |soul: &serde_json::Value| (Some(hash_of(soul)), vec![]);
+        for (label, does) in [("answers", Does::Answers), ("loses-the-answer", Does::LosesTheAnswer)] {
+            let dir = scratch(label);
+            let (_server, database, db) = Database::start(&dir, does).await;
+            seal(&db, &soul(), &mut None, &database.hash_path).await.expect(label);
+            assert_eq!((database.stands().as_deref(), on_state(&database.hash_path)), (Some("Embra"), whole(&soul())), "{label}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // It dies behind the write: the same seal goes on once it is back.
+        let dir = scratch("dies");
+        let (_server, database, db) = Database::start(&dir, Does::Dies).await;
+        let (mut mine, mut theirs) = (None, None);
+        for _ in 0..2 {
+            let err = seal(&db, &soul(), &mut mine, &database.hash_path).await.unwrap_err();
+            assert!(err.is::<Unfinished>() && err.to_string().starts_with("the database does not say whether it took the soul"), "{err}");
+            assert_eq!(on_state(&database.hash_path), (None, vec![hash_of(&soul())]));
+        }
+        let err = seal(&db, &others_soul(), &mut theirs, &database.hash_path).await.unwrap_err();
+        assert!(!err.is::<Unfinished>() && theirs.is_none(), "the other console handed nothing over and has nothing to wait for: {err}");
+        database.now(Does::Answers);
+        seal(&db, &soul(), &mut mine, &database.hash_path).await.expect("it stood all the time");
+        assert_eq!((database.stands().as_deref(), on_state(&database.hash_path)), (Some("Embra"), whole(&soul())));
         let _ = std::fs::remove_dir_all(&dir);
+
+        // It takes the soul after a look that found none, and another
+        // console hands its own over in between. One of the two stands, and
+        // each console is told which.
+        for (label, first) in [("the-late-one-stands", true), ("the-other-one-stands", false)] {
+            let dir = scratch(label);
+            let (_server, database, db) = Database::start(&dir, Does::TakesItLate).await;
+            let (mut mine, mut theirs) = (None, None);
+            assert!(seal(&db, &soul(), &mut mine, &database.hash_path).await.unwrap_err().is::<Unfinished>());
+            assert_eq!(on_state(&database.hash_path), (None, vec![hash_of(&soul())]), "{label}");
+            database.now(if first { Does::TakesTheLateOneFirst } else { Does::Answers });
+            let other = seal(&db, &others_soul(), &mut theirs, &database.hash_path).await;
+            database.lands();
+            let own = seal(&db, &soul(), &mut mine, &database.hash_path).await;
+            let (stands, told) = if first { (soul(), (other, own)) } else { (others_soul(), (own, other)) };
+            assert!(told.0.unwrap_err().is::<SealedElsewhere>() && told.1.is_ok(), "{label}");
+            assert_eq!((database.stands().as_deref(), on_state(&database.hash_path)), (stands["name"].as_str(), whole(&stands)), "{label}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // A try that is refused says nothing of the one before it, whose
+        // soul comes to stand after both.
+        let dir = scratch("refused-behind-a-late-one");
+        let (_server, database, db) = Database::start(&dir, Does::TakesItLate).await;
+        let mut mine = None;
+        for does in [Does::Refuses, Does::Answers] {
+            assert!(seal(&db, &soul(), &mut mine, &database.hash_path).await.unwrap_err().is::<Unfinished>());
+            database.now(does);
+        }
+        database.lands();
+        seal(&db, &soul(), &mut mine, &database.hash_path).await.expect("it is this console's own");
+        assert_eq!((database.stands().as_deref(), on_state(&database.hash_path)), (Some("Embra"), whole(&soul())));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Nor is it handed over where STATE does not take the hash.
+        let dir = scratch("no-room");
+        let (_server, database, db) = Database::start(&dir, Does::Answers).await;
+        let in_the_way = embra_boot::whole::beside(&mark_of(&database.hash_path));
+        std::fs::create_dir_all(&in_the_way).unwrap();
+        let mut made_at = None;
+        let err = seal(&db, &soul(), &mut made_at, &database.hash_path).await.unwrap_err();
+        assert!(err.to_string().starts_with("Failed to write soul hash to STATE") && made_at.is_none(), "{err}");
+        assert_eq!(database.stands(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A soul that stands by its mark is sealed: a hash that cannot be stored
+    /// holds up neither its console nor a boot, and is stored at a later
+    /// look, of Learning Mode or of the brain's next start. A soul that no
+    /// seal handed over gets none.
+    #[tokio::test]
+    async fn a_hash_that_cannot_be_stored_holds_up_no_seal() {
+        let (_server, mem, db) = MemDb::start().await;
+        let seals = tests_support::SealsIn::a_scratch("later");
+        let hash_path = seals.0.join("soul.sha256");
+        let in_the_way = embra_boot::whole::beside(&hash_path);
+        for label in ["DATA is not written out", "STATE does not take it"] {
+            mem.clear(SOUL);
+            let _ = std::fs::remove_file(&hash_path);
+            let failing = (label.starts_with("DATA")).then(|| crate::durable::AtASync::runs(|| false));
+            if failing.is_none() {
+                std::fs::create_dir_all(&in_the_way).unwrap();
+            }
+            seal(&db, &soul(), &mut None, &hash_path).await.expect(label);
+            assert_eq!(on_state(&hash_path), (None, vec![hash_of(&soul())]), "{label}");
+            assert!(a_boot_goes_on(mem.docs(SOUL).first(), &hash_path) && sealed(&db, &hash_path).await, "{label}");
+            drop(failing);
+            let _ = std::fs::remove_dir(&in_the_way);
+            if label.starts_with("DATA") {
+                assert!(a_seal_stands(&db).await.unwrap());
+            } else {
+                prime_seal_memory(&db).await;
+            }
+            assert_eq!(on_state(&hash_path), (Some(hash_of(&soul())), vec![]), "{label}");
+        }
+
+        // A mark whose soul is not there stays: it can still be on its way.
+        std::fs::remove_file(&hash_path).unwrap();
+        mem.clear(SOUL);
+        std::fs::write(mark_of(&hash_path), hash_of(&soul())).unwrap();
+        finish(&db, &hash_path).await;
+        assert_eq!(on_state(&hash_path), (None, vec![hash_of(&soul())]));
+        mem.put(SOUL, json!({"_id": "soul", "soul": {"name": "somebody else's"}}));
+        finish(&db, &hash_path).await;
+        assert_eq!(on_state(&hash_path), (None, vec![hash_of(&soul())]), "the next boot halts on that one");
     }
 
     /// A seal read that fails answers the last known state, sealed or

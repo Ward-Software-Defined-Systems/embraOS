@@ -201,10 +201,12 @@ impl BrainGrpcService {
         }
     }
 
-    /// Starts the brain's look at the record of the tool calls, for the life
-    /// of the brain (`sessions::removed`).
-    pub async fn clear_after_removed_sessions(&self) {
+    /// Starts the brain's two hourly looks, for the life of the brain: at the
+    /// record of the tool calls (`sessions::removed`), and for a soul whose
+    /// hash is not stored yet (`learning::keep_finishing`).
+    pub async fn start_hourly_looks(&self) {
         crate::sessions::removed::keep_looking(self.session_manager.read().await.store());
+        learning::keep_finishing(self.db.clone());
     }
 
     /// Starts the swarm's two tasks, for the life of the brain: the one
@@ -414,10 +416,10 @@ impl BrainService for BrainGrpcService {
                 };
                 match run_learning_loop(&mut incoming, &db, &loaded_config, &api_key, &onboarding_stage, TurnStop { gate: &ctx.turns.gate, in_turn: &in_turn, stop_rx: &stop_rx }, &setup_commands).await {
                     // The console closed its stream in the middle of
-                    // Learning Mode. Nothing is complete: no session is
-                    // made before the seal, and its conversation ends.
+                    // Learning Mode: no session is made for it, and its
+                    // conversation ends.
                     Ok(LearningEnd::ConsoleLeft) => {
-                        info!("The console left during Learning Mode; the soul is not sealed and its conversation ends there");
+                        info!("The console left during Learning Mode; its conversation ends there");
                         return;
                     }
                     Ok(LearningEnd::Sealed) => {

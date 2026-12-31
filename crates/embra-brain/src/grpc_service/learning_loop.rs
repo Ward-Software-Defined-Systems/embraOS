@@ -1,7 +1,7 @@
 //! Learning Mode: the learning loop and the seal.
 
 use super::*;
-use crate::identity_graph::import_flow::{wait_for_user_line, Wait};
+use crate::identity_graph::import_flow::{unfinished_notice, wait_for_the_next_try, wait_for_user_line, Wait};
 
 /// Build the Learning→Operational `ModeChange` announced when the soul is
 /// sealed. Emitted both by the stream that drives learning to completion AND
@@ -86,7 +86,7 @@ where
         state.phase = learning::LearningPhase::SoulDefinition;
     }
     // If soul is sealed, we shouldn't be here — but check anyway
-    if learning::is_soul_sealed(db).await.unwrap_or(false) {
+    if learning::a_seal_stands(db).await.unwrap_or(false) {
         return Ok(LearningEnd::Sealed);
     }
 
@@ -133,7 +133,7 @@ where
         // Another console may have sealed the soul while this one was in a
         // turn or at the import offer. A phase before the seal has nothing
         // left to do then: its model turn is not run and nothing is written.
-        if before_the_seal(&state.phase) && learning::is_soul_sealed(db).await.unwrap_or(false) {
+        if before_the_seal(&state.phase) && learning::a_seal_stands(db).await.unwrap_or(false) {
             let _ = tx.send(Ok(soul_sealed_mode_change(&config))).await;
             return Ok(LearningEnd::Sealed);
         }
@@ -225,7 +225,7 @@ where
                     let _ = tx.send(Ok(soul_sealed_mode_change(&config))).await;
                     return Ok(LearningEnd::Sealed);
                 }
-                PhaseEnd::Open | PhaseEnd::Failed => {
+                PhaseEnd::Open | PhaseEnd::Failed | PhaseEnd::Unfinished => {
                     // The registry was not written, and this phase has no
                     // conversation to wait in. It is tried again when the
                     // operator says so: a database that is down would
@@ -323,7 +323,15 @@ where
         // operator's. A completion that failed is tried again by the model's
         // answer to the next one, and never by a turn this loop starts on
         // its own: the kickoff above is sent once a phase.
-        while matches!(ended, PhaseEnd::Open | PhaseEnd::Failed) {
+        let mut there = true;
+        while matches!(ended, PhaseEnd::Open | PhaseEnd::Failed | PhaseEnd::Unfinished) {
+            // The same document again: no model is asked, and no word of the
+            // operator's is waited for.
+            if matches!(ended, PhaseEnd::Unfinished) {
+                wait_for_the_next_try(incoming, &mut there, commands).await;
+                ended = complete_phase(&mut state, db, &mut config, tx, &learning_model).await;
+                continue;
+            }
             // The operator's message is the conversation's; a command is the
             // door's (`SetupCommands`), answered or told to wait and never
             // sent to the model. A wake with the soul sealed is another
@@ -421,15 +429,16 @@ pub(super) enum LearningEnd {
     /// The soul is sealed, by this console or by another while this one
     /// waited: the console goes on into its session.
     Sealed,
-    /// The console closed its stream. Nothing is complete, and nothing
-    /// that follows a seal (a session, the operational loop) is its due.
+    /// The console closed its stream. Neither a session nor the operational
+    /// loop is its due, also where its soul was sealed before it left.
     ConsoleLeft,
 }
 
 /// The phases a console runs before the soul is sealed. A console that
 /// finds the soul sealed while it is in one of them is behind another
-/// console's seal; in the two after it (the toolset, the confirmation) the
-/// seal is its own.
+/// console's seal, unless it has handed over a soul itself
+/// (`LearningState::made_at`); in the two after it (the toolset, the
+/// confirmation) the seal is its own.
 fn before_the_seal(phase: &learning::LearningPhase) -> bool {
     matches!(
         phase,
@@ -451,6 +460,9 @@ enum PhaseEnd {
     SealedElsewhere,
     /// Completing it failed, and the state is on the same phase.
     Failed,
+    /// The soul was handed to the database, which does not say whether it
+    /// took it: completing the phase is tried again until it does.
+    Unfinished,
 }
 
 /// Complete the phase the model called complete, and tell the client what
@@ -469,8 +481,10 @@ async fn complete_phase(
     tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
     learning_model: &str,
 ) -> PhaseEnd {
-    let behind_a_seal = before_the_seal(&state.phase);
-    if behind_a_seal && learning::is_soul_sealed(db).await.unwrap_or(false) {
+    // Once this console has handed a soul over, the seal that stands can be
+    // its own, and `seal_soul` says whose it is.
+    let first = state.made_at.is_none();
+    if first && before_the_seal(&state.phase) && learning::a_seal_stands(db).await.unwrap_or(false) {
         return PhaseEnd::SealedElsewhere;
     }
     match learning::handle_phase_complete(state, db, config).await {
@@ -527,13 +541,15 @@ async fn complete_phase(
             .await;
             PhaseEnd::Failed
         }
-        Err(e) => {
-            // A seal that another console wrote first is refused here as a
-            // conflict: that is a seal, not a failure. Any other error is
-            // one of this console's own, and left no soul behind.
-            if behind_a_seal && crate::db::error::is_conflict(&e) {
-                return PhaseEnd::SealedElsewhere;
+        Err(e) if e.is::<learning::Unfinished>() => {
+            if first {
+                send_system(tx, unfinished_notice(&e), SystemMessageType::Warning).await;
             }
+            PhaseEnd::Unfinished
+        }
+        // Another console was faster: that is a seal, and no failure.
+        Err(e) if e.is::<learning::SealedElsewhere>() => PhaseEnd::SealedElsewhere,
+        Err(e) => {
             error!("Phase complete handling failed: {}", e);
             let _ = tx.send(Ok(ConversationResponse {
                 response_type: Some(conversation_response::ResponseType::System(
@@ -1382,6 +1398,83 @@ mod loop_tests {
         assert_eq!(ended, LearningEnd::Sealed, "a seal made elsewhere is a seal: this console goes on into its session");
         assert_eq!(asked(&provider).await.len(), 1);
         db.verify().await;
+    }
+
+    /// The database does not say whether it took the soul. The console waits
+    /// for that without being asked or left alone: it is told once, a command
+    /// and a message are answered, and no model hears of either. The steps
+    /// behind the seal are done once, by the console that made it, also when
+    /// it has left meanwhile: no other console does them, and a later start
+    /// the projection alone.
+    #[tokio::test]
+    async fn a_seal_that_is_not_finished_is_waited_for_and_its_console_is_answered() {
+        const SOUL: &str = "soul.invariant";
+        const EVER: u64 = u64::MAX;
+        for leaves in [false, true] {
+            let seals = learning::tests_support::SealsIn::a_scratch("loop");
+            let (server, mem, _db) = crate::db::mem::MemDb::start().await;
+            mem.put("memory.user", json!({"_id": "user", "name": "Operator", "role": "developer"}));
+            mem.put("memory.identity", json!({"_id": "identity", "name": "Embra", "traits": ["curious"], "voice": "plain"}));
+            mem.make("memory.edges");
+            let provider = MockServer::start().await;
+            let failing = mem.clone();
+            let soul_phase = std::sync::atomic::AtomicBool::new(true);
+            Mock::given(method("POST"))
+                .and(path("/v1/chat/completions"))
+                .respond_with(move |_: &wiremock::Request| {
+                    if !soul_phase.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        return answer("Does all of it hold?");
+                    }
+                    // From here on: three looks at the collection, then the
+                    // soul's write and all that is asked behind it fail.
+                    failing.fail_calls(SOUL, 3, EVER);
+                    completes_with(r#"{"purpose": "To keep the light on.", "values": ["candor"]}"#)
+                })
+                .mount(&provider)
+                .await;
+            let mut console = Console::attach(&provider, &server);
+
+            console.until("the word on the seal", |f| system(f, SystemMessageType::Warning, "The seal is not finished yet")).await;
+            console.message("Is it done?").await;
+            let frames = console.until("the word on the message", |f| system(f, SystemMessageType::Warning, "Your message was not sent")).await;
+            assert!(!frames.iter().any(|f| system(f, SystemMessageType::Warning, "The seal is not finished yet")), "told once: {frames:?}");
+            let command = SlashCommand { command: "/provider".into(), args: String::new() };
+            console.say.send(Ok(ConversationRequest { request_type: Some(conversation_request::RequestType::SlashCommand(command)) })).await.expect("the loop reads its console");
+            console.until("the word on the command", |f| matches!(f, ResponseType::System(m) if m.content.starts_with("Not run: /provider"))).await;
+            assert_eq!(asked(&provider).await.len(), 1, "the soul phase's own turn, and none for the message");
+            assert!(mem.docs(SOUL).is_empty() && !seals.0.join("soul.sha256").exists());
+            assert!(seals.0.join("soul.sealing").exists(), "the hash was on STATE before the soul was handed over");
+
+            let ended = if leaves {
+                drop(console.say);
+                // It has left before the database is back.
+                tokio::time::sleep(learning::AGAIN_AFTER * 4).await;
+                mem.fail_calls(SOUL, 0, 0);
+                let (mut frames, task) = (console.frames, console.task);
+                let ended = async {
+                    while frames.recv().await.is_some() {}
+                    task.await
+                };
+                tokio::time::timeout(Duration::from_secs(10), ended).await.expect("the loop ends").expect("no panic")
+            } else {
+                // The write came to stand all the same: the seal is this
+                // console's own, and not one it finds.
+                let handed = server.received_requests().await.unwrap().into_iter().find(|r| r.url.path() == "/soul.invariant/docs").expect("the soul was handed over");
+                mem.put(SOUL, serde_json::from_slice(&handed.body).unwrap());
+                mem.fail_calls(SOUL, 0, 0);
+                let frames = console.until("the confirmation's answer", |f| matches!(f, ResponseType::Done(d) if d.full_response.contains("hold"))).await;
+                assert!(frames.iter().any(|f| system(f, SystemMessageType::Info, "advancing to")), "{frames:?}");
+                console.detach().await
+            };
+            assert_eq!(ended.expect("no error"), LearningEnd::ConsoleLeft, "at the confirmation, which waits for a word");
+            assert_eq!(mem.docs(SOUL).len(), 1);
+            assert!(seals.0.join("soul.sha256").exists() && !seals.0.join("soul.sealing").exists());
+            let soul = crate::identity_graph::format::parse_sealed(&mem.docs(SOUL)[0]["soul"]).expect("a graph");
+            let edges = mem.docs("memory.edges");
+            let of_the_soul = |doc: &&serde_json::Value| soul.edges.iter().any(|e| doc["source_id"] == e.src.as_str() && doc["target_id"] == e.dst.as_str() && doc["edge_type"] == e.relation.as_str());
+            assert_eq!(edges.iter().filter(of_the_soul).count(), soul.edges.len(), "each edge once, leaves: {leaves}");
+            assert_eq!(mem.docs("memory.user")[0]["format"], "graph.v1", "the profile is a graph now, leaves: {leaves}");
+        }
     }
 
     /// A phase ends in the conversation far more often than on its kickoff,
