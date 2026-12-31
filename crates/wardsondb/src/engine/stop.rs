@@ -31,8 +31,28 @@ impl Stop {
         }
     }
 
-    /// Run `first`, stopped here until `second` is over or had 50 ms.
-    /// `second` begins once `first` is stopped.
+    /// Run `first`, stopped here until `second` is over, however long that
+    /// takes. `second` waits for nothing that `first` holds.
+    pub(crate) fn until(&self, first: impl FnOnce() + Send, second: impl FnOnce()) {
+        /// Lets `first` go on whatever becomes of `second`.
+        struct Go(Arc<AtomicBool>);
+        impl Drop for Go {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let go = Go(self.the_next());
+        std::thread::scope(|scope| {
+            scope.spawn(first);
+            self.wait_for_one();
+            second();
+            drop(go);
+        });
+    }
+
+    /// As [`Self::until`], for a `second` that may have to wait for `first`:
+    /// it has 50 ms to come to that. What a test asserts holds as well where
+    /// `second` comes to nothing in them.
     pub(crate) fn between(&self, first: impl FnOnce() + Send, second: impl FnOnce() + Send) {
         let go = self.the_next();
         std::thread::scope(|scope| {

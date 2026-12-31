@@ -12,7 +12,7 @@ use crate::query::executor::execute_query;
 use crate::query::filter::parse_filter;
 use crate::query::parser::ParsedQuery;
 
-use super::apply::{Outcome, Read};
+use super::apply::{Applied, Outcome, Read};
 use super::change::{Change, Draft, Hash, JournalId, Op, Origin, StreamKey, Version};
 use super::journal::{Offered, mark_key, version_of_doc};
 use super::seal::{ASIDE_CHANGES, STATEMENT_MAX, Seal, SealedHead, digest_of};
@@ -185,6 +185,48 @@ fn changes_that_find_no_room_are_taken_once_there_is_some() {
         b.set_min_free(0);
         assert_eq!(pull(&b, &a, "a"), [Outcome::Applied], "{engine}");
         assert_eq!(by_kind(&b, "note"), ["x"], "{engine}");
+    }
+}
+
+/// A source with nothing new is read on while the disk is nearly full: a
+/// page without a change adds nothing, and refused, it stood on the source's
+/// link as if the source had not answered. A page is held to its own size,
+/// as a batch of a client's is.
+#[test]
+fn a_page_that_brings_nothing_asks_for_no_room() {
+    for engine in engines() {
+        let ((_a_dir, a), (_b_dir, b)) = (replica(engine), replica(engine));
+        let free = |bytes: u64| *b.free_in_a_test.lock() = Some(bytes);
+        const FLOOR: u64 = 256 << 20;
+        b.set_min_free(FLOOR);
+        let page = || a.changes_after(C, 0, 4).unwrap().changes;
+        let read = |head: u64, offered| {
+            let of = Read {
+                source: "a",
+                after: 0,
+                head,
+                journal_id: a.replication_status(C).unwrap().journal_id,
+                own: None,
+            };
+            b.apply_read(C, of, offered)
+        };
+        let no_room = |refused: Result<Applied, AppError>| {
+            matches!(refused, Err(AppError::InsufficientStorage { .. }))
+        };
+
+        free(FLOOR - 1);
+        assert_eq!(read(0, page()).unwrap().outcomes, [], "{engine}");
+        a.insert_document(C, json!({"_id": "x", "text": "t".repeat(1 << 20)}))
+            .unwrap();
+        assert!(no_room(read(1, page())), "{engine}: below the floor");
+        free(FLOOR + (1 << 20));
+        assert!(no_room(read(1, page())), "{engine}: it does not fit");
+        free(FLOOR + (3 << 20));
+        assert_eq!(
+            read(1, page()).unwrap().outcomes,
+            [Outcome::Applied],
+            "{engine}"
+        );
     }
 }
 

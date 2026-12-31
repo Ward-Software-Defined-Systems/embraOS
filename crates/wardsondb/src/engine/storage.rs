@@ -159,7 +159,7 @@ pub struct Storage {
     nearly_full: AtomicBool,
     /// What a test says is free, in place of what the filesystem says.
     #[cfg(test)]
-    free_in_a_test: Mutex<Option<u64>>,
+    pub(crate) free_in_a_test: Mutex<Option<u64>>,
     /// How often commits were put on the disk (`sync`): each write to a
     /// replicated collection does it once before it is answered.
     pub(crate) syncs: AtomicU64,
@@ -364,7 +364,7 @@ impl Storage {
     }
 
     /// `check_can_add` for a write of `bytes`, where that can be much: it has
-    /// to fit above the floor.
+    /// to fit above the floor. A batch asks once it knows what of it is new.
     pub fn check_room_for(&self, bytes: u64) -> Result<(), AppError> {
         self.check_free(self.min_free.load(Ordering::Relaxed), bytes)
     }
@@ -754,6 +754,14 @@ mod tests {
         assert!(no_room(&bulk().unwrap_err()));
         has_free(FLOOR + MIB);
         assert_eq!(bulk().unwrap().0, 2);
+        // The same batch again, with no room: each is said to be there.
+        has_free(0);
+        let (inserted, errors) = bulk().unwrap();
+        assert_eq!((inserted, errors.len()), (0, 2), "{errors:?}");
+        assert!(
+            errors.iter().all(|why| why.contains("already exists")),
+            "{errors:?}"
+        );
     }
 
     /// An index that is made while its collection is written to holds every
@@ -976,7 +984,7 @@ mod tests {
             let ask = || crate::query::executor::execute_query(&storage, "c", &query).unwrap();
             assert_eq!(ask().index_used.as_deref(), Some("by_it"));
             let found = Mutex::new(None);
-            storage.index_manager.query_planned.between(
+            storage.index_manager.query_planned.until(
                 || *found.lock() = Some(ask()),
                 || storage.drop_index("c", "by_it").unwrap(),
             );

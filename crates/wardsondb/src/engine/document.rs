@@ -409,7 +409,7 @@ impl Storage {
                 "Bulk insert limited to {MAX_BULK_INSERT} documents per request"
             )));
         }
-        self.check_can_add()?;
+        self.check_not_poisoned()?;
         self.ensure_collection_exists(collection)?;
         let replicated = self.journal_of(collection)?;
 
@@ -482,11 +482,6 @@ impl Storage {
             }
         }
 
-        // The batch is one, whatever it holds: its documents have to fit, and
-        // as much again for their entries and a replicated one's changes.
-        let bytes: u64 = to_write.iter().map(|(_, _, b, _, _)| b.len() as u64).sum();
-        self.check_room_for(2 * bytes)?;
-
         // Pass two, under the shards of the custom ids (taken in index order,
         // each once): the existence checks and the one commit, so an insert
         // of one of these ids on another thread sees the batch or is seen by
@@ -541,6 +536,15 @@ impl Storage {
                 }
             }
             to_write.retain(|(i, ..)| !existing.contains(i));
+
+            // The batch is one, whatever it holds: its documents have to fit,
+            // and as much again for their entries and a replicated one's
+            // changes. A document that is there is said to be there, as an
+            // insert of it alone is.
+            if !to_write.is_empty() {
+                let bytes: u64 = to_write.iter().map(|(_, _, b, _, _)| b.len() as u64).sum();
+                self.check_room_for(2 * bytes)?;
+            }
 
             let mut batch = self.write_batch();
             let mut journal = None;
