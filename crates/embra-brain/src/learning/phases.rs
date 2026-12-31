@@ -582,16 +582,14 @@ mod tests {
             !prompt.contains("2. Your identity: \n"),
             "empty identity section leaked"
         );
-        assert!(
-            !prompt.contains("becomes immutable once confirmed"),
-            "flat-path seal warning leaked into the import path"
-        );
+        assert!(!prompt.contains("The soul document is ALREADY sealed"), "the other path's sentence leaked into the import's");
         assert!(prompt.contains("A lattice."), "graph prose not rendered");
     }
 
-    /// Conversational path keeps the flat template byte-for-byte: the
-    /// graph branch keys on soul SHAPE, and the conversational flow holds
-    /// the FLAT soul in state for this display.
+    /// The conversational path keeps its own template: the graph branch keys
+    /// on the soul's SHAPE, and the conversation holds the FLAT soul in state
+    /// for this display. Both say of the seal what is so: it was made before
+    /// this phase began, and no answer here takes it back.
     #[test]
     fn confirmation_prompt_flat_soul_takes_the_legacy_template() {
         let config = test_config();
@@ -602,10 +600,7 @@ mod tests {
         state.identity = Some(serde_json::json!({"voice": "direct"}));
         let prompt = system_prompt_for_phase(&state, &config);
         assert!(prompt.contains("2. Your identity:"), "identity section present");
-        assert!(
-            prompt.contains("remind them this becomes immutable"),
-            "flat seal warning present"
-        );
+        assert!(prompt.contains("The soul document is ALREADY sealed") && !prompt.contains("becomes immutable"), "{prompt}");
         assert!(!prompt.contains("imported"), "import wording leaked");
     }
 }

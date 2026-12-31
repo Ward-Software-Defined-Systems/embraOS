@@ -154,8 +154,9 @@ Present a complete summary:
 3. Your soul (invariant): {soul}
 4. Enabled tools: {tools}
 
-Ask {user_name} to confirm each. For the soul document specifically,
-remind them this becomes immutable once confirmed.
+Ask {user_name} to confirm each. The soul document is ALREADY sealed and
+hashed, since the end of the phase that wrote it: say so, and that nothing
+changes it. Do not say that it "will become" immutable.
 
 After confirmation, express that you're ready to begin. This is the
 transition from Learning Mode to operational mode. Make it meaningful —
