@@ -1,5 +1,9 @@
 use thiserror::Error;
 
+/// What an operator can take off DATA.
+pub(crate) const MAKES_ROOM: &str = "Room is made with files in /embra/workspace that are not needed, \
+     a backup (/backup delete) or the files of a native model that is not in use (/native remove)";
+
 #[derive(Error, Debug)]
 pub enum WardsonDbError {
     #[error("WardSONDB HTTP error: {0}")]
@@ -11,10 +15,9 @@ pub enum WardsonDbError {
     /// A 507: the database takes nothing new while DATA is nearly full. Its
     /// own words name a flag of its program; these say what makes room.
     #[error(
-        "DATA is nearly full: the database takes nothing new while less than {} MiB are free there. \
-         Room is made with files in /embra/workspace that are not needed, a backup (/backup delete) \
-         or a native model's files (/native remove)",
-        embra_boot::layout::DATABASE_FLOOR_MIB
+        "DATA is nearly full: the database takes nothing new while less than {} MiB are free there. {}",
+        embra_boot::layout::DATABASE_FLOOR_MIB,
+        MAKES_ROOM
     )]
     DataFull,
 

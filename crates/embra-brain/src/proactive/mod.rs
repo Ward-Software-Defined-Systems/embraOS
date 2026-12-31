@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -207,8 +206,8 @@ pub fn start_proactive_engine(
     let db = db.clone();
     let config_tz = config_tz.to_string();
 
-    // Normal health checks every 5 minutes: WardSONDB + the machine's memory,
-    // then the active LLM provider's endpoint (the first run, ~30 s after
+    // Normal health checks every 5 minutes: WardSONDB, the machine's memory
+    // and the room on DATA, then the active LLM provider's endpoint (the first run, ~30 s after
     // boot, is the model check the config load never did). A `/provider`
     // switch or a finished setup flow re-runs the tick immediately.
     let tx_health = tx.clone();
@@ -224,10 +223,12 @@ pub fn start_proactive_engine(
 
             let mut previous: Option<ProviderProbe> = None;
             // Whether the machine's memory stood at or over its line at the
-            // last reading (`memory_notice`).
-            let mut memory_high = false;
+            // last reading (`memory_notice`), and DATA's room under its own
+            // (`room_notice`).
+            let (mut memory_high, mut room_low) = (false, false);
             loop {
                 run_health_checks(&db_health, &tx_health, &mut memory_high).await;
+                tell_datas_room(&tx_health, &mut room_low, std::path::Path::new(crate::durable::DATA_MOUNT));
                 previous = run_provider_probe(&db_health, &boot_key, previous, &tx_health).await;
                 tokio::select! {
                     _ = tokio::time::sleep(NORMAL_CHECK_INTERVAL) => {}
@@ -241,7 +242,7 @@ pub fn start_proactive_engine(
     // process's to know, and outlives a loop that is started again.
     let tx_reminders = tx.clone();
     let db_reminders = db.clone();
-    let handed_over = Arc::new(tokio::sync::Mutex::new(HashSet::new()));
+    let handed_over = Arc::new(tokio::sync::Mutex::new(crate::tools::HandedOver::new()));
     supervise("reminders", move || {
         let db_reminders = db_reminders.clone();
         let tx_reminders = tx_reminders.clone();
@@ -287,16 +288,19 @@ pub fn start_proactive_engine(
     let tx_cron = tx;
     let db_cron = db.clone();
     let config_tz_cron = config_tz;
+    let off_record = Arc::new(tokio::sync::Mutex::new(crate::tools::cron::OffRecord::new()));
     supervise("cron", move || {
         let db_cron = db_cron.clone();
         let tx_cron = tx_cron.clone();
         let config_tz_cron = config_tz_cron.clone();
+        let off_record = off_record.clone();
         async move {
+            let mut off_record = off_record.lock().await;
             // Initial delay
             tokio::time::sleep(Duration::from_secs(15)).await;
 
             loop {
-                let fired = crate::tools::cron::check_crons(&db_cron, &config_tz_cron).await;
+                let fired = crate::tools::cron::check_crons(&db_cron, &config_tz_cron, &mut off_record).await;
                 for run in fired {
                     push_notification(&tx_cron, cron_notification(&run));
                 }
@@ -316,9 +320,14 @@ pub fn start_proactive_engine(
 /// text, so a cron report that found no room can still be read back
 /// (`system_logs`).
 fn push_notification(tx: &mpsc::Sender<Notification>, notification: Notification) {
+    handed_over(tx, notification);
+}
+
+/// [`push_notification`], and whether the notice found room.
+fn handed_over(tx: &mpsc::Sender<Notification>, notification: Notification) -> bool {
     use mpsc::error::TrySendError;
     let (why, lost) = match tx.try_send(notification) {
-        Ok(()) => return,
+        Ok(()) => return true,
         Err(TrySendError::Full(n)) => ("channel full", n),
         Err(TrySendError::Closed(n)) => ("channel closed", n),
     };
@@ -327,6 +336,16 @@ fn push_notification(tx: &mpsc::Sender<Notification>, notification: Notification
         "proactive notification dropped ({why}): {}",
         lost.message
     );
+    false
+}
+
+/// Hands over a notice that is said once, where `state` changes. One that
+/// found no room is said at the next look: `state` moves with the hand-over.
+fn say_once(tx: &mpsc::Sender<Notification>, state: &mut bool, notice: impl FnOnce(&mut bool) -> Option<Notification>) {
+    let mut next = *state;
+    if notice(&mut next).is_none_or(|notice| handed_over(tx, notice)) {
+        *state = next;
+    }
 }
 
 /// Room for up to `max` notifications, reserved — or `None` when the
@@ -349,7 +368,7 @@ fn reserve_slots(
 /// turn it asked for has begun (`tools::settle_reminder`). With the channel
 /// full, or the brain started again in between, the operator gets it late
 /// instead of not at all.
-async fn deliver_due_reminders(db: &WardsonDbClient, tx: &mpsc::Sender<Notification>, handed_over: &mut HashSet<String>) {
+async fn deliver_due_reminders(db: &WardsonDbClient, tx: &mpsc::Sender<Notification>, handed_over: &mut crate::tools::HandedOver) {
     let Some(slots) = reserve_slots(tx, REMINDER_BATCH_MAX) else {
         debug!("proactive channel full — due reminders wait in the store");
         return;
@@ -471,9 +490,7 @@ async fn run_health_checks(db: &WardsonDbClient, tx: &mpsc::Sender<Notification>
 /// and once when it is back under it (`memory_notice`).
 fn tell_machine_memory(tx: &mpsc::Sender<Notification>, high: &mut bool, proc: &std::path::Path) {
     let reading = crate::tools::status::MachineMemoryReport::read(proc);
-    if let Some(notice) = memory_notice(high, reading.as_ref()) {
-        push_notification(tx, notice);
-    }
+    say_once(tx, high, |high| memory_notice(high, reading.as_ref()));
 }
 
 /// The share of the machine's memory in use, in percent, at which the
@@ -504,9 +521,68 @@ fn memory_notice(high: &mut bool, now: Option<&crate::tools::status::MachineMemo
     Some(Notification::new(Priority::Normal, message))
 }
 
+/// The room that is left on DATA at a health check: said once when it falls
+/// under `DATA_RESERVE_MIB`, and once when it is back (`room_notice`).
+fn tell_datas_room(tx: &mpsc::Sender<Notification>, low: &mut bool, data: &std::path::Path) {
+    let free = crate::tools::file_copy::available_bytes(data).ok();
+    say_once(tx, low, |low| room_notice(low, free.map(|bytes| bytes / embra_boot::layout::MIB)));
+}
+
+/// What the operator is told of DATA's room: once when less than
+/// `DATA_RESERVE_MIB` is free, before the database takes nothing new, and
+/// once when twice that is free again. Between the two it says nothing: the
+/// database's own tidying moves the figure by some tens of MiB.
+fn room_notice(low: &mut bool, free_mib: Option<u64>) -> Option<Notification> {
+    use embra_boot::layout::{DATA_RESERVE_MIB, DATABASE_FLOOR_MIB};
+    let free = free_mib?;
+    let now_low = free < DATA_RESERVE_MIB * if *low { 2 } else { 1 };
+    if now_low == *low {
+        return None;
+    }
+    *low = now_low;
+    let message = if now_low {
+        format!("DATA has {free} MiB free. With less than {DATABASE_FLOOR_MIB} MiB the database takes nothing new: no memory, no new session, no reminder. {}.", crate::db::error::MAKES_ROOM)
+    } else {
+        format!("DATA has room again: {free} MiB free.")
+    };
+    Some(Notification::new(Priority::Normal, message))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// DATA's room is said once when it runs low, not again while it is
+    /// low, and once when there is plenty again.
+    #[test]
+    fn datas_room_is_said_once_when_it_runs_low_and_once_when_it_is_back() {
+        let mut low = false;
+        let mut at = |free| room_notice(&mut low, Some(free)).map(|notice| notice.message);
+        assert_eq!(at(256), None);
+        let told = at(255).expect("under the line");
+        for part in ["DATA has 255 MiB free", "less than 128 MiB", "/embra/workspace", "/backup delete", "/native remove"] {
+            assert!(told.contains(part), "{part}: {told}");
+        }
+        assert_eq!([at(90), at(256), at(511)], [None, None, None], "still low: told once");
+        assert_eq!(at(512).as_deref(), Some("DATA has room again: 512 MiB free."));
+        assert_eq!(at(300), None);
+        assert!(room_notice(&mut low, None).is_none());
+
+        // What a file system says of itself, and nothing where there is none.
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut low = true;
+        tell_datas_room(&tx, &mut low, std::path::Path::new("/no/such/place"));
+        assert!(rx.try_recv().is_err() && low);
+
+        // One that finds no room with the consoles is said at the next look.
+        let (tx, mut rx) = mpsc::channel(1);
+        assert!(handed_over(&tx, note("first")));
+        let mut low = false;
+        say_once(&tx, &mut low, |low| room_notice(low, Some(100)));
+        assert_eq!((rx.try_recv().unwrap().message.as_str(), low), ("first", false));
+        say_once(&tx, &mut low, |low| room_notice(low, Some(100)));
+        assert!(low && rx.try_recv().unwrap().message.starts_with("DATA has 100 MiB free"));
+    }
 
     fn note(text: &str) -> Notification {
         Notification::new(Priority::Normal, text)
@@ -647,7 +723,7 @@ mod tests {
         mem.put("reminders", serde_json::json!({"_id": "r0", "message": "long ago", "trigger_at": "2020-01-01T00:00:00+00:00", "fired": true}));
         async fn started(db: &WardsonDbClient, checks: usize) -> Vec<Notification> {
             let (tx, mut rx) = mpsc::channel(8);
-            let mut handed_over = HashSet::new();
+            let mut handed_over = crate::tools::HandedOver::new();
             for _ in 0..checks {
                 deliver_due_reminders(db, &tx, &mut handed_over).await;
             }
@@ -662,7 +738,7 @@ mod tests {
         // console: it is not handed over a second time when that time comes.
         mem.put("reminders", serde_json::json!({"_id": "r2", "message": "the kettle", "trigger_at": "2999-01-01T00:00:00+00:00", "fired": true, "owed": true}));
         let (tx, mut rx) = mpsc::channel(8);
-        let mut handed_over = HashSet::from(["r1".to_string(), "r2".to_string()]);
+        let mut handed_over = crate::tools::HandedOver::from(["r1", "r2"].map(|id| (id.to_string(), String::new())));
         deliver_due_reminders(&db, &tx, &mut handed_over).await;
         mem.put("reminders", serde_json::json!({"_id": "r2", "message": "the kettle", "trigger_at": "2020-01-01T00:00:00+00:00", "fired": true, "owed": true}));
         deliver_due_reminders(&db, &tx, &mut handed_over).await;

@@ -411,7 +411,7 @@ fn render_tree_report(
 // libc's `fsblkcnt_t` / `f_frsize` are narrower on other targets — keep the
 // portable shape (embra-web's read_disk_info does the same).
 #[allow(clippy::unnecessary_cast)]
-fn available_bytes(dir: &Path) -> Result<u64, String> {
+pub(crate) fn available_bytes(dir: &Path) -> Result<u64, String> {
     use std::os::unix::ffi::OsStrExt;
     let c_path = std::ffi::CString::new(dir.as_os_str().as_bytes())
         .map_err(|_| format!("path contains an interior NUL byte: {}", dir.display()))?;
