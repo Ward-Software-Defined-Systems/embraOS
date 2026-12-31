@@ -1,4 +1,4 @@
-//! Line framing for server-sent event streams, shared by the three
+//! Line framing for server-sent event streams, shared by the four
 //! provider parsers.
 //!
 //! A response body arrives in chunks cut wherever the network cut them. A

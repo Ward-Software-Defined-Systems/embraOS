@@ -678,6 +678,7 @@ impl Storage {
                 "collection '{collection}' has a TTL policy: a replicated collection takes none"
             )));
         }
+        self.check_can_add()?;
         let key = StreamKey::generate().map_err(internal)?;
         let journal_id = JournalId::random().map_err(internal)?;
         let append_only = append_only.unwrap_or(false);

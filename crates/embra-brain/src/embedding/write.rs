@@ -50,14 +50,85 @@ pub fn embed_text(doc: &serde_json::Value, collection: &str) -> String {
     parts.join("\n")
 }
 
+/// Whether the vector of a node of `collection` is of this field
+/// ([`embed_text`]).
+pub fn is_embedded(collection: &str, field: &str) -> bool {
+    match collection {
+        "memory.procedural" => matches!(field, "title" | "description" | "preconditions" | "steps"),
+        _ => field == "content",
+    }
+}
+
+/// Takes the node's vector off in the very write that changes its text, for
+/// a patch that names a field the vector is of; whether it did. Nothing that
+/// ends behind that write (the operator's stop, an answer that was lost, a
+/// power cut) leaves the vector of a text that is gone. [`text_changed`]
+/// follows it.
+pub fn vector_off(patch: &mut serde_json::Map<String, serde_json::Value>, collection: &str) -> bool {
+    let changes = patch.keys().any(|field| is_embedded(collection, field));
+    if changes {
+        for field in ["embedding", "embedding_model", "embedding_updated_at"] {
+            patch.insert(field.to_string(), serde_json::Value::Null);
+        }
+    }
+    changes
+}
+
+/// What follows a write that changed a node's text and took its vector off
+/// ([`vector_off`]): the old vector leaves the index as well, and the node is
+/// embedded from what is on disk. Without a configuration it is the
+/// backfill's.
+pub async fn text_changed(db: &WardsonDbClient, cfg: Option<&SystemConfig>, collection: &str, id: &str) {
+    cache::take_off(collection, id).await;
+    if let Some(cfg) = cfg
+        && let Ok(doc) = db.read(collection, id).await
+    {
+        embed_node(db, cfg, collection, id, &doc, false).await;
+    }
+}
+
 /// Embed one node and patch the three additive fields onto it. Returns
 /// whether the node's vector is stored now.
 ///
 /// Best-effort by construction: every failure path logs and returns. Callers
 /// invoke this AFTER the document is durably written, and say whether the
 /// document is NEW (promotion, seed insert) or an existing one being
-/// re-embedded — see `cache::upsert`.
+/// re-embedded — see `cache::upsert`. An existing one that gets no vector
+/// loses the one it had ([`take_off`]).
 pub async fn embed_node(
+    db: &WardsonDbClient,
+    cfg: &SystemConfig,
+    collection: &str,
+    id: &str,
+    doc: &serde_json::Value,
+    new_document: bool,
+) -> bool {
+    let stored = embed_and_store(db, cfg, collection, id, doc, new_document).await;
+    if !stored && !new_document {
+        take_off(db, collection, id).await;
+    }
+    stored
+}
+
+/// Take a node's vector off: its text has changed and no vector of the new
+/// one is there. Kept, the old one ranked the node by its old words, since a
+/// vector stands in for the match of words, and the backfill took the node
+/// for done. Without one it is found by its words, and the next backfill
+/// embeds it.
+async fn take_off(db: &WardsonDbClient, collection: &str, id: &str) {
+    // A node that never had one (no model, embeddings off) is not written to.
+    let had_one = !matches!(db.read(collection, id).await, Ok(doc) if !doc["embedding"].is_string());
+    let none = json!({"embedding": null, "embedding_model": null, "embedding_updated_at": null});
+    if had_one && let Err(e) = db.patch_document(collection, id, &none).await {
+        tracing::warn!(target: "kg::embedding", "the vector of {collection}:{id} is of its old text and could not be taken off: /embeddings backfill --force embeds it again: {e}");
+    }
+    // Out of the index last: a load that began before the write has read the
+    // old one, and is told.
+    cache::take_off(collection, id).await;
+}
+
+/// The work of [`embed_node`].
+async fn embed_and_store(
     db: &WardsonDbClient,
     cfg: &SystemConfig,
     collection: &str,
@@ -106,6 +177,48 @@ pub async fn forget_node(collection: &str, id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A node whose text changed while no vector of it could be made (here:
+    /// no model) has none, on disk and in the index, and the backfill counts
+    /// it as one to embed. A node that had none is not written to.
+    #[tokio::test]
+    async fn an_edited_node_without_a_new_vector_loses_the_old_one() {
+        let _index = cache::tests::INDEX_TEST_LOCK.lock().await;
+        let (server, mem, db) = crate::db::mem::MemDb::start().await;
+        let config = crate::config::tests_support::minimal_cfg();
+        assert!(super::super::provider(&config).await.is_none(), "no model on a test host");
+        mem.put("memory.semantic", json!({"_id": "a", "content": "the new text", "embedding": "AAAA", "embedding_model": "m", "embedding_updated_at": "2026-12-01T00:00:00Z"}));
+        mem.put("memory.semantic", json!({"_id": "b", "content": "never embedded"}));
+        for id in ["a", "b"] {
+            assert!(!embed_node(&db, &config, "memory.semantic", id, &json!({"content": "x"}), false).await);
+        }
+        let held = mem.docs("memory.semantic");
+        assert!(held[0]["embedding"].is_null() && held[0]["embedding_model"].is_null() && held[0]["content"] == "the new text", "{held:?}");
+        assert!(held[1].get("embedding").is_none(), "{held:?}");
+        let patches = server.received_requests().await.unwrap().iter().filter(|r| r.method.as_str() == "PATCH").count();
+        assert_eq!(patches, 1);
+        // A new document has no old vector: nothing is asked for it.
+        let before = server.received_requests().await.unwrap().len();
+        assert!(!embed_node(&db, &config, "memory.semantic", "c", &json!({"content": "x"}), true).await);
+        assert_eq!(server.received_requests().await.unwrap().len(), before);
+    }
+
+    /// The fields that take a vector off are the ones it is of.
+    #[test]
+    fn a_patch_takes_the_vector_off_where_it_names_a_field_the_vector_is_of() {
+        let full = json!({"content": "the fact", "title": "the task", "description": "how", "preconditions": ["before"], "steps": [{"action": "do it"}], "tags": ["t"], "confidence": 1});
+        for collection in ["memory.semantic", "memory.procedural"] {
+            for field in full.as_object().unwrap().keys() {
+                let mut without = full.clone();
+                without.as_object_mut().unwrap().remove(field);
+                let of_it = embed_text(&without, collection) != embed_text(&full, collection);
+                let mut patch = serde_json::Map::from_iter([(field.clone(), json!("new"))]);
+                assert_eq!((is_embedded(collection, field), vector_off(&mut patch, collection)), (of_it, of_it), "{collection} {field}");
+                assert_eq!(patch.len(), if of_it { 4 } else { 1 }, "{patch:?}");
+                assert!(!of_it || patch["embedding"].is_null());
+            }
+        }
+    }
 
     #[test]
     fn semantic_embeds_content_only() {

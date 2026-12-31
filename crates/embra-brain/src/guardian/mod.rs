@@ -189,7 +189,11 @@ fn availability_now(doc: &ToolDoc) -> Availability {
 /// `web_search` capability then degrades to a structured "not configured"
 /// envelope rather than failing the call.
 pub(crate) fn read_brave_key() -> Option<String> {
-    std::fs::read_to_string(BRAVE_KEY_PATH)
+    read_key_at(Path::new(BRAVE_KEY_PATH))
+}
+
+fn read_key_at(stored: &Path) -> Option<String> {
+    std::fs::read_to_string(stored)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -207,25 +211,39 @@ async fn upsert(db: &WardsonDbClient, doc: &ToolDoc) -> Result<(), String> {
     }
 }
 
-async fn load_doc(db: &WardsonDbClient, name: &str) -> Option<ToolDoc> {
-    db.read(COLLECTION, name)
-        .await
-        .ok()
-        .and_then(|v| ToolDoc::from_value(&v).ok())
+/// The record of `name`, or none where there is none. A read that failed
+/// and a record that does not read are errors, in words for whoever asked:
+/// taken for "no such tool", one had the shipped module installed over the
+/// operator's own, whose source was lost, and a proposal take a working
+/// tool's name.
+async fn load_doc(db: &WardsonDbClient, name: &str) -> Result<Option<ToolDoc>, String> {
+    let record = match db.read(COLLECTION, name).await {
+        Ok(record) => record,
+        Err(e) if crate::db::error::is_not_found(&e) => return Ok(None),
+        Err(e) => return Err(format!("guardian: the record of '{name}' could not be read ({e})")),
+    };
+    ToolDoc::from_value(&record).map(Some).map_err(|e| format!("guardian: the record of '{name}' does not read ({e})"))
 }
 
 /// Every tool on record, by name. The ids of this collection are the tool
 /// names, so name order is the order an unsorted query returned.
-async fn all_docs(db: &WardsonDbClient) -> Vec<ToolDoc> {
-    let mut docs: Vec<ToolDoc> = db
-        .fetch_collection(COLLECTION)
-        .await
-        .unwrap_or_default()
+async fn all_docs(db: &WardsonDbClient) -> Result<Vec<ToolDoc>, String> {
+    let records = match db.fetch_collection(COLLECTION).await {
+        Ok(records) => records,
+        // No tool was ever defined.
+        Err(e) if crate::db::error::is_not_found(&e) => Vec::new(),
+        Err(e) => return Err(format!("guardian: the tools on record could not be read ({e})")),
+    };
+    let mut docs: Vec<ToolDoc> = records
         .iter()
-        .filter_map(|v| ToolDoc::from_value(v).ok())
+        .filter_map(|record| {
+            ToolDoc::from_value(record)
+                .inspect_err(|e| warn!("guardian: the record of '{}' does not read and is left out: {e}", record["_id"].as_str().unwrap_or("?")))
+                .ok()
+        })
         .collect();
     docs.sort_by(|a, b| a.name.cmp(&b.name));
-    docs
+    Ok(docs)
 }
 
 // ── boot reconcile ──
@@ -245,7 +263,7 @@ pub async fn reconcile_on_boot(db: &WardsonDbClient) -> anyhow::Result<()> {
     // earlier build left on DATA is removed, configuration and all.
     let _ = std::fs::remove_dir_all(base().join("cargo-home"));
 
-    let docs = all_docs(db).await;
+    let docs = all_docs(db).await.map_err(|why| anyhow::anyhow!(why))?;
     let total = docs.len();
     let mut loaded = 0usize;
     for doc in docs {
@@ -335,22 +353,21 @@ pub async fn handle_guardian_slash(
         "reject" => reject(db, rest.trim()).await,
         "list" => list_human(db).await,
         "status" => match load_doc(db, rest.trim()).await {
-            Some(d) => {
+            Err(why) => why,
+            Ok(Some(d)) => {
                 let mut out = status_human(&d, &availability_now(&d));
                 let takes_secrets = |c: &String| {
                     c == embra_guardian::abi::CAP_HTTP_REQUEST || c == embra_guardian::abi::CAP_WEBSOCKET
                 };
                 if d.caps.iter().any(takes_secrets) {
-                    let hosts = crate::config::load_config(db)
-                        .await
-                        .ok()
-                        .and_then(|cfg| cfg.guardian_secrets)
-                        .map(|m| m.keys().cloned().collect::<Vec<_>>())
-                        .unwrap_or_default();
-                    let line = if hosts.is_empty() {
-                        "secrets: none stored (/guardian secret <host> <header> <value>)".to_string()
-                    } else {
-                        format!("secrets: for {} (names only; values never shown)", hosts.join(", "))
+                    let line = match crate::config::config_if_set_up(db).await {
+                        Err(e) => format!("secrets: the configuration could not be read ({e})"),
+                        Ok(cfg) => match cfg.and_then(|cfg| cfg.guardian_secrets).filter(|secrets| !secrets.is_empty()) {
+                            None => "secrets: none stored (/guardian secret <host> <header> <value>)".to_string(),
+                            Some(secrets) => {
+                                format!("secrets: for {} (names only; values never shown)", secrets.keys().cloned().collect::<Vec<_>>().join(", "))
+                            }
+                        },
                     };
                     out = out.replacen("--- build log tail ---", &format!("{line}\n--- build log tail ---"), 1);
                 }
@@ -365,10 +382,11 @@ pub async fn handle_guardian_slash(
                 }
                 out
             }
-            None => format!("guardian: no such tool '{}'", rest.trim()),
+            Ok(None) => format!("guardian: no such tool '{}'", rest.trim()),
         },
         "show" => match load_doc(db, rest.trim()).await {
-            Some(d) => {
+            Err(why) => why,
+            Ok(Some(d)) => {
                 let mut header = String::new();
                 if let Some(r) = &d.replicant {
                     header.push_str(&format!(
@@ -387,7 +405,7 @@ pub async fn handle_guardian_slash(
                 header.push_str(&format!("// source sha256: {}\n", d.source_sha256));
                 format!("{header}// guardian-tool: {}\n{}", d.name, d.source)
             }
-            None => format!("guardian: no such tool '{}'", rest.trim()),
+            Ok(None) => format!("guardian: no such tool '{}'", rest.trim()),
         },
         "delete" => delete(db, rest.trim()).await,
         "rebuild" => rebuild(db, rest, stopped).await,
@@ -415,6 +433,10 @@ pub async fn handle_guardian_slash(
 /// STATE 0600 like the other provider keys and is **never echoed back** —
 /// status replies only ever say SET / NOT set. v1 provider: `brave`.
 fn key_cmd(rest: &str) -> String {
+    key_cmd_at(rest, Path::new(BRAVE_KEY_PATH))
+}
+
+fn key_cmd_at(rest: &str, stored: &Path) -> String {
     let (provider, token) = match rest.split_once(char::is_whitespace) {
         Some((p, t)) => (p.trim(), t.trim()),
         None => (rest.trim(), ""),
@@ -422,10 +444,10 @@ fn key_cmd(rest: &str) -> String {
     match provider {
         "brave" => {
             if token.is_empty() {
-                return if read_brave_key().is_some() {
+                return if read_key_at(stored).is_some() {
                     "guardian: Brave Search API key is SET — web_search-capable \
                      tools can search. Re-run `/guardian key brave <token>` to \
-                     replace it."
+                     replace it, or `/guardian key brave remove` to remove it."
                         .to_string()
                 } else {
                     "guardian: Brave Search API key is NOT set. Set it with \
@@ -434,7 +456,21 @@ fn key_cmd(rest: &str) -> String {
                         .to_string()
                 };
             }
-            match crate::config::write_credential_state(BRAVE_KEY_PATH, token) {
+            if !crate::grpc_service::one_word(token) {
+                return format!("guardian: not stored: {} The stored key, if there is one, is as it was.", crate::grpc_service::NOT_ONE_WORD);
+            }
+            if token == "remove" {
+                return match std::fs::remove_file(stored) {
+                    Ok(()) => "guardian: Brave Search API key removed from STATE. \
+                               web_search-capable tools return a 'not configured' result."
+                        .to_string(),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        "guardian: no Brave Search API key is set, so there is none to remove.".to_string()
+                    }
+                    Err(e) => format!("guardian: the Brave key was not removed — {e}"),
+                };
+            }
+            match crate::config::write_credential_state(&stored.to_string_lossy(), token) {
                 Ok(()) => "guardian: Brave Search API key saved (STATE, 0600). \
                            web_search-capable tools can now search."
                     .to_string(),
@@ -442,8 +478,8 @@ fn key_cmd(rest: &str) -> String {
             }
         }
         "" => "Usage: /guardian key brave <token>  (sets the Brave Search API \
-               key; omit the token to check status). Brave is the only v1 \
-               search provider."
+               key; omit the token to check status) | /guardian key brave \
+               remove. Brave is the only v1 search provider."
             .to_string(),
         other => {
             format!("guardian: unknown key provider '{other}'. v1 supports: brave.")
@@ -1001,7 +1037,10 @@ async fn define(
         &now,
     );
     doc.replicant = record.clone();
-    doc.shipped = carried_shipped(load_doc(db, &module.name).await.as_ref());
+    doc.shipped = match load_doc(db, &module.name).await {
+        Ok(earlier) => carried_shipped(earlier.as_ref()),
+        Err(why) => return format!("{why}: nothing was defined."),
+    };
     if let Err(e) = upsert(db, &doc).await {
         return format!("guardian: could not persist '{}' — {e}", module.name);
     }
@@ -1255,17 +1294,52 @@ fn replicant_record(v: &replicant::ReplicantVerdict, model: &str, now: &str) -> 
     }
 }
 
+/// The record of a proposal the gate let through. It says for good that the
+/// module is the intelligence's own (`proposal_is_blocked_by`).
+fn proposal(module: &ValidatedModule, tv: &str, now: &str, judged: ReplicantRecord) -> ToolDoc {
+    let mut doc = ToolDoc::building(&module.name, &module.description, module.input_schema.clone(), &module.source, module.caps.clone(), tv, now);
+    doc.status = ToolStatus::Proposed;
+    doc.proposed = true;
+    doc.replicant = Some(judged);
+    doc
+}
+
+/// How long a call may run: a tool that fetches, searches or holds a
+/// connection waits on the network inside its budget, and its deadline is
+/// that budget and the guest's own time. A tool with a connection waits for
+/// frames in the connection's budget, and for a fetch beside it when it also
+/// fetches.
+fn call_deadline(caps: &[String], fetch_budget: std::time::Duration, ws_budget: std::time::Duration) -> std::time::Duration {
+    use embra_guardian::abi::{CAP_HTTP_GET, CAP_HTTP_REQUEST, CAP_WEB_SEARCH, CAP_WEBSOCKET};
+    let wants = |cap: &&str| caps.iter().any(|declared| declared == cap);
+    let mut budget = std::time::Duration::ZERO;
+    if [CAP_HTTP_GET, CAP_HTTP_REQUEST, CAP_WEB_SEARCH].iter().any(wants) {
+        budget += fetch_budget;
+    }
+    if wants(&CAP_WEBSOCKET) {
+        budget += ws_budget;
+    }
+    match budget.is_zero() {
+        true => embra_guardian::host::DEFAULT_DEADLINE,
+        false => embra_guardian::host::deadline_for_budget(budget),
+    }
+}
+
 /// Why a proposal may not take a name that has a record: a working or
 /// building tool is the operator's, and a pending proposal waits for the
 /// operator's verdict and is not replaced under them (#11). A failed build
-/// may be proposed again.
-fn proposal_is_blocked_by(status: &ToolStatus) -> Option<&'static str> {
-    match status {
+/// may be proposed again where the module was the intelligence's own: the
+/// record holds the module's source, and it can be the operator's only one.
+fn proposal_is_blocked_by(existing: &ToolDoc) -> Option<&'static str> {
+    match existing.status {
         ToolStatus::Ready | ToolStatus::Building => Some(
             "already exists; choose a different name, or ask the operator to /guardian delete it first",
         ),
         ToolStatus::Proposed => Some(
             "is a pending proposal; the operator decides it with /guardian approve or /guardian reject before another is made under this name",
+        ),
+        ToolStatus::Failed if !existing.proposed => Some(
+            "is on record with a build that failed, and not as a proposal of yours: its source is not replaced; choose a different name, or ask the operator to /guardian delete it first",
         ),
         ToolStatus::Failed => None,
     }
@@ -1303,8 +1377,9 @@ pub async fn propose(
 
     // A proposal never clobbers a working (or building) operator tool, and
     // never replaces a pending proposal under the operator.
-    if let Some(existing) = load_doc(db, &module.name).await
-        && let Some(why) = proposal_is_blocked_by(&existing.status)
+    let existing = load_doc(db, &module.name).await.map_err(|why| DispatchError::Handler(format!("{why}. No proposal recorded — try again.")))?;
+    if let Some(existing) = existing
+        && let Some(why) = proposal_is_blocked_by(&existing)
     {
         return Err(DispatchError::Handler(format!(
             "guardian: a tool named '{}' {why} (status: {}).",
@@ -1346,17 +1421,7 @@ pub async fn propose(
     // allow | escalate → persist as Proposed with the verdict attached.
     let tv = toolchain_version();
     let now = chrono::Utc::now().to_rfc3339();
-    let mut doc = ToolDoc::building(
-        &module.name,
-        &module.description,
-        module.input_schema.clone(),
-        &module.source,
-        module.caps.clone(),
-        &tv,
-        &now,
-    );
-    doc.status = ToolStatus::Proposed;
-    doc.replicant = Some(replicant_record(&verdict, &model, &now));
+    let doc = proposal(&module, &tv, &now, replicant_record(&verdict, &model, &now));
     if let Err(e) = upsert(db, &doc).await {
         return Err(DispatchError::Handler(format!(
             "guardian: could not persist proposal '{}' — {e}",
@@ -1402,8 +1467,9 @@ async fn approve(
         return "Usage: /guardian approve <name>".to_string();
     }
     let doc = match load_doc(db, name).await {
-        Some(d) => d,
-        None => return format!("guardian: no such proposal '{name}'."),
+        Ok(Some(d)) => d,
+        Ok(None) => return format!("guardian: no such proposal '{name}'."),
+        Err(why) => return why,
     };
     match doc.status {
         ToolStatus::Ready => return format!("guardian: '{name}' is already built and ready."),
@@ -1497,16 +1563,17 @@ async fn reject(db: &Arc<WardsonDbClient>, name: &str) -> String {
         return "Usage: /guardian reject <name>".to_string();
     }
     match load_doc(db, name).await {
-        Some(d) if d.status == ToolStatus::Proposed => {
+        Err(why) => why,
+        Ok(Some(d)) if d.status == ToolStatus::Proposed => {
             let _ = db.delete(COLLECTION, name).await;
             format!("guardian: proposal '{name}' rejected and removed.")
         }
-        Some(d) => format!(
+        Ok(Some(d)) => format!(
             "guardian: '{name}' is not a pending proposal (status: {}). Use /guardian delete to \
              remove a built tool.",
             format!("{:?}", d.status).to_lowercase()
         ),
-        None => format!("guardian: no such proposal '{name}'."),
+        Ok(None) => format!("guardian: no such proposal '{name}'."),
     }
 }
 
@@ -1687,8 +1754,10 @@ async fn rebuild_named(
                 Try again when it is done."
             .to_string();
     }
-    let Some(doc) = load_doc(db, name).await else {
-        return format!("guardian: no such tool '{name}'.");
+    let doc = match load_doc(db, name).await {
+        Ok(Some(doc)) => doc,
+        Ok(None) => return format!("guardian: no such tool '{name}'."),
+        Err(why) => return why,
     };
     let tv = toolchain_version();
     match rebuild_decision(&doc, &tv, is_loaded(name)) {
@@ -1731,7 +1800,11 @@ async fn rebuild_named(
 async fn rebuild_all(db: &Arc<WardsonDbClient>) -> String {
     let tv = toolchain_version();
     let (mut queue, mut proposals, mut building, mut current) = (Vec::new(), 0usize, 0usize, 0usize);
-    for d in all_docs(db).await {
+    let docs = match all_docs(db).await {
+        Ok(docs) => docs,
+        Err(why) => return format!("{why}: nothing is rebuilt."),
+    };
+    for d in docs {
         match rebuild_decision(&d, &tv, is_loaded(&d.name)) {
             RebuildDecision::Rebuild => queue.push(d.name),
             RebuildDecision::UpToDate => current += 1,
@@ -1785,8 +1858,13 @@ async fn rebuild_all(db: &Arc<WardsonDbClient>) -> String {
 /// One tool of a batch, start to finish. The record is read again here:
 /// the batch may reach it minutes after it was queued.
 async fn rebuild_in_batch(db: &Arc<WardsonDbClient>, name: &str) {
-    let Some(doc) = load_doc(db, name).await else {
-        return;
+    let doc = match load_doc(db, name).await {
+        Ok(Some(doc)) => doc,
+        Ok(None) => return,
+        Err(why) => {
+            error!("{why}: it is not rebuilt");
+            return;
+        }
     };
     if rebuild_decision(&doc, &toolchain_version(), is_loaded(name)) != RebuildDecision::Rebuild {
         return;
@@ -1972,7 +2050,15 @@ async fn ensure_shipped_tool(db: &Arc<WardsonDbClient>, tool: &ShippedTool, decl
         }
     };
     let current = tool.source_sha256();
-    let existing = load_doc(db, tool.name).await;
+    // A record that could not be read is not a missing one: an install would
+    // take the operator's own module of the name with it.
+    let existing = match load_doc(db, tool.name).await {
+        Ok(existing) => existing,
+        Err(why) => {
+            error!("{why}: the shipped tool of the name is left as it is this boot");
+            return;
+        }
+    };
     let decision = shipped_decision(
         existing.as_ref(),
         &current,
@@ -2113,7 +2199,10 @@ fn list_row(d: &ToolDoc, avail: &Availability) -> String {
 }
 
 async fn list_human(db: &WardsonDbClient) -> String {
-    let docs = all_docs(db).await;
+    let docs = match all_docs(db).await {
+        Ok(docs) => docs,
+        Err(why) => return why,
+    };
     if docs.is_empty() {
         return "guardian: no dynamic tools defined.".to_string();
     }
@@ -2176,6 +2265,10 @@ async fn build_and_register(db: Arc<WardsonDbClient>, module: ValidatedModule) {
     }
 }
 
+/// The pause before a record that could not be read is read again for its
+/// build's outcome.
+const OUTCOME_RETRY: std::time::Duration = if cfg!(test) { std::time::Duration::from_millis(5) } else { std::time::Duration::from_secs(2) };
+
 /// Persist a build's outcome: `artifact_sha256` is the hash of the loaded
 /// artifact on success and `None` on a failure, which trusts no artifact.
 async fn mark(
@@ -2190,7 +2283,23 @@ async fn mark(
     // Load-merge so fields not derivable from the module — the replicant
     // verdict and the original created_at — survive proposed→building→
     // ready/failed. Falls back to a fresh doc if none is persisted yet.
-    let mut d = load_doc(db, &m.name).await.unwrap_or_else(|| {
+    // A read that fails is tried again and never taken for no record: that
+    // would write the verdict and the mark of a shipped tool away.
+    let mut tries = 0;
+    let earlier = loop {
+        match load_doc(db, &m.name).await {
+            Ok(earlier) => break earlier,
+            Err(why) if tries == 5 => {
+                error!("{why}: how its build ended is not on record, and the next boot marks it failed");
+                return;
+            }
+            Err(_) => {
+                tries += 1;
+                tokio::time::sleep(OUTCOME_RETRY).await;
+            }
+        }
+    };
+    let mut d = earlier.unwrap_or_else(|| {
         ToolDoc::building(
             &m.name,
             &m.description,
@@ -2231,7 +2340,7 @@ fn stamp_availability(v: &mut Value, d: &ToolDoc, avail: &Availability) {
 
 /// `guardian_list` — machine-readable inventory for the model.
 pub async fn list_for_model(db: &WardsonDbClient) -> Result<String, String> {
-    let docs = all_docs(db).await;
+    let docs = all_docs(db).await?;
     let arr: Vec<Value> = docs
         .iter()
         .map(|d| {
@@ -2269,7 +2378,8 @@ pub async fn guardian_call(
 ) -> Result<String, DispatchError> {
     match action {
         "status" => match load_doc(db, tool).await {
-            Some(d) => {
+            Err(why) => Err(DispatchError::Handler(why)),
+            Ok(Some(d)) => {
                 let mut v = serde_json::json!({
                     "name": d.name,
                     "status": format!("{:?}", d.status).to_lowercase(),
@@ -2281,7 +2391,7 @@ pub async fn guardian_call(
                 stamp_availability(&mut v, &d, &availability_now(&d));
                 Ok(v.to_string())
             }
-            None => Err(DispatchError::Handler(format!(
+            Ok(None) => Err(DispatchError::Handler(format!(
                 "guardian: no such tool '{tool}'"
             ))),
         },
@@ -2296,8 +2406,9 @@ pub async fn guardian_call(
                 Some(t) => t,
                 None => {
                     return Err(DispatchError::Handler(match load_doc(db, tool).await {
-                        Some(d) => not_callable_message(&d, &availability_now(&d)),
-                        None => format!(
+                        Err(why) => format!("{why}, and it is not loaded"),
+                        Ok(Some(d)) => not_callable_message(&d, &availability_now(&d)),
+                        Ok(None) => format!(
                             "guardian: tool '{tool}' is not callable (status: not found). \
                              Use guardian_list to see what exists."
                         ),
@@ -2326,9 +2437,15 @@ pub async fn guardian_call(
                 compiled.caps.iter().any(|c| c == embra_guardian::abi::CAP_WEB_SEARCH);
             let wants_ws = compiled.caps.iter().any(|c| c == embra_guardian::abi::CAP_WEBSOCKET);
             // Before setup there is no config: public hosts only and no
-            // secrets, never a failed call.
+            // secrets, never a failed call. One that could not be read is
+            // another thing: a call without it would carry a stored secret
+            // out, with nothing to know it by.
             let cfg = if wants_http || wants_request || wants_search || wants_ws {
-                crate::config::load_config(db).await.ok()
+                crate::config::config_if_set_up(db).await.map_err(|e| {
+                    DispatchError::Handler(format!(
+                        "guardian: the call was not made. The operator's stored secrets and private hosts are in the configuration, and it could not be read ({e}). Try again in a moment."
+                    ))
+                })?
             } else {
                 None
             };
@@ -2419,18 +2536,7 @@ pub async fn guardian_call(
             }
             let input_str = serde_json::to_string(&input).unwrap_or_else(|_| "{}".into());
             let module = compiled.module.clone();
-            // A tool that fetches waits on the network inside its budget;
-            // its deadline is the fetch budget plus the guest's own time.
-            // A tool with a connection waits for frames inside its call's
-            // budget, and for a fetch beside it when it also fetches.
-            let deadline = if wants_ws {
-                let fetch = if wants_http || wants_request { budget } else { std::time::Duration::ZERO };
-                embra_guardian::host::deadline_for_budget(ws_budget + fetch)
-            } else if wants_http || wants_request {
-                embra_guardian::host::deadline_for_budget(budget)
-            } else {
-                embra_guardian::host::DEFAULT_DEADLINE
-            };
+            let deadline = call_deadline(&compiled.caps, budget, ws_budget);
             let started = std::time::Instant::now();
             let res = tokio::task::spawn_blocking(move || {
                 rt.host().call(
@@ -2822,6 +2928,49 @@ mod tests {
         );
         d.status = status;
         d
+    }
+
+    /// The boot installs a shipped tool where there is no record of its
+    /// name. A read that failed was taken for that: the operator's own module
+    /// was written over, and its source was on record nowhere else. It is
+    /// left as it is, by the boot, by a proposal of that name and by a
+    /// definition, and no surface says that there is no such tool.
+    #[tokio::test]
+    async fn a_record_that_cannot_be_read_is_not_a_missing_one() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let db = Arc::new(db);
+        let shipped = &embra_guardian::shipped::SHIPPED[0];
+        let mut own = doc(ToolStatus::Ready, "1.98.1");
+        own.name = shipped.name.to_string();
+        own.source = "// the operator's own".to_string();
+        let mut record = own.to_value();
+        record["_id"] = serde_json::json!(shipped.name);
+        mem.put(COLLECTION, record.clone());
+
+        mem.fail_calls(COLLECTION, 0, 1);
+        ensure_shipped_tool(&db, shipped, &[]).await;
+        assert_eq!(mem.refused(), 1);
+        assert_eq!(mem.docs(COLLECTION), [record.clone()]);
+
+        mem.fail(COLLECTION, true);
+        let unread = |answer: String| assert!(answer.contains("could not be read") && !answer.contains("no such") && !answer.contains("not found") && !answer.contains("no dynamic tools"), "{answer}");
+        let never = || std::future::pending::<()>();
+        for command in ["status x", "show x", "approve x", "reject x", "list", "rebuild x", "rebuild all"] {
+            unread(handle_guardian_slash(&command.replace('x', shipped.name), &db, never()).await);
+        }
+        let DispatchError::Handler(why) = guardian_call(&db, "status", shipped.name, Value::Null).await.unwrap_err() else { panic!("a sentence") };
+        unread(why);
+        unread(list_for_model(&db).await.unwrap_err());
+        let cfg = crate::config::tests_support::minimal_cfg();
+        // A module that passes the first gate, under a name no shipped tool has.
+        let module = embra_guardian::GUARDIAN_TEMPLATE;
+        if embra_guardian::validate(module, &reserved_names()).is_ok() {
+            let DispatchError::Handler(why) = propose(&db, &cfg, module).await.unwrap_err() else { panic!("a sentence") };
+            unread(why.clone());
+            assert!(why.contains("No proposal recorded"), "{why}");
+        }
+        mem.fail(COLLECTION, false);
+        assert_eq!(mem.docs(COLLECTION), [record]);
     }
 
     /// What loads at boot is the artifact the record names (#12): the bytes
@@ -3325,10 +3474,66 @@ mod replicant_gate_tests {
     }
 
     #[test]
-    fn a_pending_proposal_cannot_be_overwritten() {
-        assert!(proposal_is_blocked_by(&ToolStatus::Proposed).is_some_and(|w| w.contains("pending proposal")));
-        assert!(proposal_is_blocked_by(&ToolStatus::Ready).is_some_and(|w| w.contains("already exists")));
-        assert!(proposal_is_blocked_by(&ToolStatus::Building).is_some());
-        assert!(proposal_is_blocked_by(&ToolStatus::Failed).is_none(), "a failed build may be proposed again");
+    fn a_proposal_takes_no_name_but_that_of_its_own_failed_build() {
+        let blocked = |status, proposed| {
+            let mut doc = ToolDoc::building("t", "d", serde_json::json!({}), "src", vec![], "1.98.1", "2026-10-08T12:00:00Z");
+            (doc.status, doc.proposed) = (status, proposed);
+            proposal_is_blocked_by(&doc)
+        };
+        assert!(blocked(ToolStatus::Proposed, true).is_some_and(|w| w.contains("pending proposal")));
+        assert!(blocked(ToolStatus::Ready, true).is_some_and(|w| w.contains("already exists")));
+        assert!(blocked(ToolStatus::Building, true).is_some());
+        assert!(blocked(ToolStatus::Failed, true).is_none(), "a failed build may be proposed again");
+        // The operator's own module, a shipped one, and a record from before
+        // it was kept whose the module is.
+        assert!(blocked(ToolStatus::Failed, false).is_some_and(|w| w.contains("not as a proposal of yours")));
+
+        // A proposal is on record as the intelligence's own.
+        let module = ValidatedModule { name: "t".into(), description: "d".into(), input_schema: serde_json::json!({}), caps: vec![], source: "src".into() };
+        let judged = ReplicantRecord { verdict: "allow".into(), touched_lines: vec![], rationale: "none".into(), model: "m".into(), judged_at: "2026-10-08T12:00:00Z".into() };
+        let mut made = proposal(&module, "1.98.1", "2026-10-08T12:00:00Z", judged);
+        assert_eq!(made.status, ToolStatus::Proposed);
+        made.status = ToolStatus::Failed;
+        assert!(proposal_is_blocked_by(&made).is_none());
+    }
+
+    /// A call has the time of everything it may wait for: a search kept none
+    /// for its pages.
+    #[test]
+    fn a_calls_deadline_covers_whatever_the_tool_declares() {
+        use embra_guardian::abi::{CAP_HTTP_GET, CAP_HTTP_REQUEST, CAP_WEB_SEARCH, CAP_WEBSOCKET, KNOWN_CAPS};
+        let secs = std::time::Duration::from_secs;
+        let own = embra_guardian::host::DEFAULT_DEADLINE;
+        let of = |caps: &[&str]| call_deadline(&caps.iter().map(|cap| cap.to_string()).collect::<Vec<_>>(), secs(10), secs(30)) - own;
+        assert_eq!(of(&[]), secs(0));
+        for fetches in [CAP_HTTP_GET, CAP_HTTP_REQUEST, CAP_WEB_SEARCH] {
+            assert_eq!((of(&[fetches]), of(&[fetches, CAP_WEBSOCKET])), (secs(10), secs(40)), "{fetches}");
+        }
+        assert_eq!((of(&[CAP_WEBSOCKET]), of(KNOWN_CAPS)), (secs(30), secs(40)));
+    }
+
+    /// `remove` takes the search key away, as it does a host's secret and a
+    /// git token: it was stored as the key.
+    #[test]
+    fn the_search_key_can_be_removed() {
+        let dir = std::env::temp_dir().join(format!("embra-brave-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stored = dir.join("api_key_brave");
+        let run = |rest: &str| super::key_cmd_at(rest, &stored);
+        assert!(run("brave remove").contains("there is none to remove"));
+        assert!(run("brave made-up-key").contains("saved") && run("brave").contains("is SET"));
+        assert_eq!(super::read_key_at(&stored).as_deref(), Some("made-up-key"));
+        assert!(run("brave remove").contains("removed from STATE") && run("brave").contains("NOT set"));
+        assert!(!stored.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The search key is one word, as every token is.
+    #[test]
+    fn a_search_key_with_something_behind_it_is_not_stored() {
+        for sent in ["brave made-up-key\nand a request", "brave made-up-key and-more"] {
+            let said = super::key_cmd(sent);
+            assert!(said.starts_with("guardian: not stored: ") && !said.contains("made-up-key"), "{said}");
+        }
     }
 }

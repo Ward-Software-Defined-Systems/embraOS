@@ -204,6 +204,9 @@ done
 # installed from it would read the release as another build of its own
 # version: until 2026-11-13 nothing here compared the two.
 IMAGE_BUILD_ID="$(echo "$REL" | sed -n 's/^BUILD_ID=//p' | head -n1)"
+# When the image was built, for the manifest: /update shows it as `built`.
+BUILT="$(echo "$REL" | sed -n 's/^BUILT=\([0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}T[0-9:]\{8\}Z\)$/\1/p' | head -n1)"
+[ -n "$BUILT" ] || { echo "ERROR: the release stamp of $ROOTFS does not say when it was built (BUILT)" >&2; exit 1; }
 [ "$IMAGE_BUILD_ID" = "$BUILD_ID" ] || {
     echo "ERROR: $ROOTFS is build '${IMAGE_BUILD_ID:-unnamed}' and $TAG is build $BUILD_ID: a release's slot image is built from the tagged commit, in a tree without uncommitted changes (-dirty names one that had some)" >&2
     exit 1
@@ -388,7 +391,6 @@ MANIFEST="$STAGE/$MANIFEST_NAME"
 cp "$ROOTFS" "$STAGE/$FILE"
 COPY_SHA="$( (sha256sum "$STAGE/$FILE" 2>/dev/null || shasum -a 256 "$STAGE/$FILE") | cut -d' ' -f1)"
 [ "$COPY_SHA" = "$SHA" ] || { echo "ERROR: the copy of $ROOTFS is not the image that was checked (sha256 $COPY_SHA, checked $SHA): it changed during the run" >&2; exit 1; }
-BUILT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 REPO_URL="https://github.com/Ward-Software-Defined-Systems/embraOS"
 printf '{"format":"update.v1","version":"%s","tag":"%s","build_id":"%s","arch":"%s","engine":"%s","schema_version":%s,"kernel":"%s","rootfs":{"file":"%s","url":"%s/releases/download/%s/%s","size":%s,"sha256":"%s"},"built":"%s","notes_url":"%s/releases/tag/%s"}\n' \
     "$VERSION" "$TAG" "$BUILD_ID" "$ARCH" "$ENGINE" "$SCHEMA" "$KERNEL" "$FILE" "$REPO_URL" "$TAG" "$FILE" "$SIZE" "$SHA" "$BUILT" "$REPO_URL" "$TAG" > "$MANIFEST"

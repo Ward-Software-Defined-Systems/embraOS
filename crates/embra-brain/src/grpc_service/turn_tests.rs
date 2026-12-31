@@ -2,10 +2,10 @@
 //! database that are one mock: what a turn asks the model, what it writes
 //! and what it tells the client. The provider is the LM Studio preset
 //! pointed at the mock. The database answers 404 to what a test did not
-//! mount, which is "no such document" and "no seal", so a turn here runs on
-//! the placeholder prompt of an unsealed instance. The session's two
-//! documents are kept as the database keeps them: a query answers what the
-//! last write left, so a second turn reads what the first one saved.
+//! mount, which is "no such document"; the instance has a soul, since no
+//! turn runs without one. The session's two documents are kept as the
+//! database keeps them: a query answers what the last write left, so a
+//! second turn reads what the first one saved.
 //!
 //! A message stays under `knowledge::enrichment`'s minimum length, so no
 //! turn here asks the knowledge graph anything.
@@ -323,6 +323,10 @@ impl Rig {
         traces.mount(&server, "tools.turn_trace").await;
         let script = Script::default();
         Mock::given(method("POST")).and(path(CHAT)).respond_with(script.clone()).mount(&server).await;
+        let soul = json!({"_id": "soul", "soul": {"purpose": "To count what is asked."}});
+        Mock::given(method("GET")).and(path("/soul.invariant")).respond_with(ResponseTemplate::new(200)).mount(&server).await;
+        Mock::given(method("GET")).and(path("/soul.invariant/docs/soul")).respond_with(data(soul)).mount(&server).await;
+        Mock::given(method("POST")).and(path("/soul.invariant/query")).respond_with(data(json!([{"_id": "soul"}]))).mount(&server).await;
 
         let mut sessions = SessionManager::new(WardsonDbClient::from_url(&server.uri()));
         sessions.active_session = Some(SESSION.to_string());
@@ -345,6 +349,7 @@ impl Rig {
             turns,
             mirror: Outlet::for_a_test(),
             swarm: crate::swarm::hub::Hub::new(),
+            learning_aside: false,
         };
         Self { server, script, history, meta, traces, config, ctx, stop_tx, stop_rx }
     }
@@ -416,6 +421,7 @@ impl Rig {
             turns: self.ctx.turns.clone(),
             mirror: outlet,
             swarm: self.ctx.swarm.clone(),
+            learning_aside: false,
         };
         (ctx, events)
     }
@@ -543,7 +549,8 @@ impl Rig {
             }
             frames
         });
-        console_request(request, &tx, &self.ctx, "UTC", "", &self.stop_rx).await;
+        let goes_on = console_request(request, &tx, &self.ctx, "UTC", "", &self.stop_rx).await;
+        assert!(goes_on.is_continue(), "no request ends the conversation of a console whose machine has a soul");
         drop(tx);
         reader.await.expect("the reader ends with the request")
     }
@@ -1326,7 +1333,7 @@ async fn a_briefing_or_a_trigger_decided_on_before_the_seat_is_not_run_in_the_ep
 
 /// A reminder that asked for a turn, for the tests.
 fn tea() -> crate::sessions::TriggerTurn {
-    crate::sessions::TriggerTurn { kind: crate::proactive::TriggerKind::Reminder, headline: "tea".to_string(), body: "the tea is ready".to_string() }
+    crate::sessions::TriggerTurn { kind: crate::proactive::TriggerKind::Reminder, headline: "tea".to_string(), body: "the tea is ready".to_string(), reminder: None }
 }
 
 /// A briefing and a trigger ride their own turns. A console's message that
@@ -1366,6 +1373,25 @@ async fn a_message_that_gets_the_gate_first_is_no_briefing_and_no_trigger() {
     let saved = rig.saved();
     let users: Vec<&str> = saved.iter().filter(|(role, _)| role == "user").map(|(_, text)| text.as_str()).collect();
     assert_eq!(users, ["two plus two?", "[Session resumed]", "[Reminder fired] the tea is ready"]);
+}
+
+/// A console that had set Learning Mode aside while another one sealed the
+/// soul: its own next message was Learning Mode's and is no turn, and the
+/// turn that a reminder asked for runs on its stream as on any other's.
+#[tokio::test]
+async fn a_console_that_set_learning_mode_aside_refuses_its_own_message_alone() {
+    let mut rig = Rig::new().await;
+    rig.ctx.learning_aside = true;
+    rig.then(says("Tea, then."));
+    assert_eq!(dones(&rig.trigger(tea(), "[Reminder fired] the tea is ready").await), ["Tea, then."]);
+
+    let (tx, mut rx) = mpsc::channel::<Result<ConversationResponse, Status>>(64);
+    let typed = conversation_request::RequestType::UserMessage(UserMessage { content: "My name is Wren".into(), ..Default::default() });
+    let goes_on = console_request(ConversationRequest { request_type: Some(typed) }, &tx, &rig.ctx, "UTC", "", &rig.stop_rx).await;
+    assert!(goes_on.is_break(), "its conversation ends");
+    let told = rx.recv().await.unwrap().unwrap().response_type;
+    assert!(matches!(&told, Some(ResponseType::System(m)) if m.content.contains("sealed at another console")), "{told:?}");
+    assert_eq!(rig.asked().await.len(), 1, "no model was asked for it");
 }
 
 /// The memorize turn of a guided delete, cut after the model wrote the
@@ -1721,6 +1747,110 @@ async fn an_attached_text_file_reads_back_as_its_turn_showed_it_whatever_stands_
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// One picture of a message that cannot be read refuses the message. What
+/// `/attach` had staged beside it stays, the text file here, and goes with
+/// the next message that is sent. The picture is staged no more, or it
+/// would refuse that one as well, and every one after it.
+#[tokio::test]
+async fn a_message_that_is_refused_for_one_attachment_leaves_what_was_staged() {
+    let rig = Rig::new().await;
+    let dir = std::env::temp_dir().join(format!("embra-turn-staged-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("map.md");
+    std::fs::write(&path, "the old coast").unwrap();
+    let (upload, _) = media::text::read_text_file(&path).await.unwrap();
+    // The store has no such picture.
+    let gone: media::MediaMeta = serde_json::from_value(json!({
+        "id": "att-20260820T153012Z-0000dead", "file": "att-20260820T153012Z-0000dead.png", "media_type": "image/png", "width": 2, "height": 2,
+        "byte_size": 70, "name": "a.png", "origin": "attached", "session": SESSION, "created_at": "", "sha256": ""
+    }))
+    .unwrap();
+    {
+        let mut sessions = rig.ctx.session_mgr.write().await;
+        sessions.stage_file(SESSION, upload);
+        sessions.stage_media(SESSION, gone);
+    }
+
+    let refused = rig.say("look at both").await;
+    assert!(refused.iter().any(|frame| matches!(frame, ResponseType::System(m) if m.content.contains("could not be read") && m.content.contains("Nothing was sent. It is staged no more"))), "{refused:?}");
+    assert!(rig.asked().await.is_empty(), "no model call");
+    {
+        let sessions = rig.ctx.session_mgr.read().await;
+        assert_eq!((sessions.staged_media(SESSION).len(), sessions.staged_files(SESSION).len()), (0, 1), "the file is staged still");
+    }
+    rig.then(says("Read."));
+    assert_eq!(dones(&rig.say("then the map alone").await), ["Read."]);
+    assert!(conversation(&rig.asked().await[0])[0].to_string().contains("the old coast"));
+    assert!(rig.ctx.session_mgr.read().await.staged_files(SESSION).is_empty(), "it was sent");
+
+    // A file that went before its message did is staged no more either.
+    let (upload, _) = media::text::read_text_file(&path).await.unwrap();
+    rig.ctx.session_mgr.write().await.stage_file(SESSION, upload);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let refused = rig.say("and again").await;
+    assert!(said(&refused).iter().any(|m| m.contains("is not available") && m.contains("staged no more")), "{refused:?}");
+    rig.then(says("Without it."));
+    assert_eq!(dones(&rig.say("without it, then").await), ["Without it."]);
+}
+
+/// A turn tells the model what happened since the session's last one, and
+/// where that starts stands on the session's record. Where that one read
+/// fails the turn says that it does not know: the next one starts behind it,
+/// and a reminder that fired would be told by none.
+#[tokio::test]
+async fn a_turn_whose_sessions_record_is_not_read_says_what_it_does_not_know() {
+    /// The record, but for one read of it.
+    struct AllButOne {
+        record: Stored,
+        unread: usize,
+        asked: std::sync::atomic::AtomicUsize,
+    }
+    impl Respond for AllButOne {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            if self.asked.fetch_add(1, Ordering::SeqCst) == self.unread { ResponseTemplate::new(500) } else { self.record.respond(request) }
+        }
+    }
+    let mut told = Vec::new();
+    for unread in 0..8 {
+        let rig = Rig::new().await;
+        let record = AllButOne { record: rig.meta.clone(), unread, asked: Default::default() };
+        Mock::given(method("POST")).and(path(format!("/sessions.{SESSION}.meta/query"))).respond_with(record).with_priority(1).mount(&rig.server).await;
+        rig.then(says("Good morning."));
+        rig.say("hello").await;
+        if let Some(asked) = rig.asked().await.first() {
+            let read = conversation(asked).last().unwrap().to_string();
+            told.push(read.contains("was not read, since the database did not answer") && read.contains("reminder_list") && read.contains("hello"));
+        }
+    }
+    assert_eq!(told.iter().filter(|told| **told).count(), 1, "the one read that says where the events start: {told:?}");
+}
+
+/// The turn a reminder asked for is on record from its start, and the
+/// reminder is settled then: a brain that ends in the middle of the turn
+/// hands it over no second time.
+#[tokio::test]
+async fn a_reminders_turn_settles_it_once_the_turn_is_on_record() {
+    let rig = Rig::new().await;
+    Mock::given(method("PATCH")).and(path("/reminders/docs/tea")).respond_with(data(json!({}))).mount(&rig.server).await;
+    let settled = async || -> Vec<Value> {
+        let seen = rig.server.received_requests().await.unwrap_or_default();
+        seen.iter().filter(|r| r.method.as_str() == "PATCH" && r.url.path() == "/reminders/docs/tea").map(|r| serde_json::from_slice(&r.body).unwrap()).collect()
+    };
+    rig.then_holds();
+    let in_the_middle_of_it = async {
+        rig.script.held.notified().await;
+        while settled().await.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        rig.stop_tx.send_modify(|v| *v += 1);
+    };
+    let trigger = crate::sessions::TriggerTurn { reminder: Some("tea".to_string()), ..tea() };
+    tokio::time::timeout(std::time::Duration::from_secs(120), async { tokio::join!(rig.trigger(trigger, "[Reminder fired] the tea is ready"), in_the_middle_of_it) })
+        .await
+        .expect("it is settled while the model is still asked");
+    assert_eq!(settled().await, [json!({"owed": false})]);
+}
+
 /// The call goes back under the system prompt it had. A turn may change
 /// what that prompt is built from (`set_name` stores another name): the
 /// continued call is still the one that failed, whole, on every provider,
@@ -1736,13 +1866,6 @@ async fn a_continued_call_goes_back_under_the_system_prompt_it_had() {
     ];
     for (provider, prefix, says) in cases {
         let rig = if prefix.is_empty() { Rig::new().await } else { Rig::on(provider).await };
-        // A sealed instance: its prompt is built from the stored name.
-        Mock::given(method("GET")).and(path("/soul.invariant")).respond_with(ResponseTemplate::new(200)).mount(&rig.server).await;
-        Mock::given(method("GET"))
-            .and(path("/soul.invariant/docs/soul"))
-            .respond_with(data(json!({"_id": "soul", "soul": {"purpose": "To count what is asked."}})))
-            .mount(&rig.server)
-            .await;
         let asked = async || if prefix.is_empty() { rig.asked().await } else { rig.asked_at(prefix).await };
         rig.then(refuses(400, r#"{"error": {"message": "busy"}}"#))
             .then(refuses(400, r#"{"error": {"message": "busy"}}"#))
@@ -2587,6 +2710,47 @@ async fn a_console_that_attaches_while_a_turn_runs_is_told_and_is_sent_the_reply
     assert_eq!(rig.asked().await.len(), 1, "the attach asked the model nothing beside the running turn");
 }
 
+/// A machine whose soul is not sealed runs no turn, whatever let a console
+/// past Learning Mode: a message there ran with every tool under one line
+/// of prompt. It reaches no model and is not saved, the console is told, and
+/// its conversation ends, which brings it back into Learning Mode, with a
+/// session active and with none. A command is answered: `/provider --setup`
+/// may be what is needed, and no session is made that would keep it from
+/// another provider.
+#[tokio::test]
+async fn a_message_on_a_machine_without_a_soul_reaches_no_model_and_ends_the_conversation() {
+    let rig = Rig::new().await;
+    session_is_there(&rig).await;
+    Mock::given(method("GET")).and(path("/soul.invariant")).respond_with(ResponseTemplate::new(404)).with_priority(1).mount(&rig.server).await;
+    let sent = async |request: conversation_request::RequestType| {
+        let (tx, mut rx) = mpsc::channel::<Result<ConversationResponse, Status>>(64);
+        let goes_on = console_request(ConversationRequest { request_type: Some(request) }, &tx, &rig.ctx, "UTC", "", &rig.stop_rx).await;
+        drop(tx);
+        let mut frames = Vec::new();
+        while let Some(frame) = rx.recv().await {
+            frames.push(frame.expect("a frame").response_type.expect("a typed frame"));
+        }
+        (goes_on.is_continue(), frames)
+    };
+    let (goes_on, frames) = sent(conversation_request::RequestType::SlashCommand(SlashCommand { command: "/help".into(), args: String::new() })).await;
+    assert!(goes_on && !frames.is_empty(), "{frames:?}");
+
+    let (goes_on, frames) = sent(conversation_request::RequestType::UserMessage(UserMessage { content: "hello?".into(), ..Default::default() })).await;
+    assert!(!goes_on, "the conversation ends");
+    assert!(said(&frames).iter().any(|m| m.contains("No soul is sealed") && m.contains("Learning Mode goes on")), "{frames:?}");
+    assert!(rig.asked().await.is_empty(), "no model was asked");
+    assert!(rig.history.doc.lock().unwrap()["turns"].as_array().unwrap().is_empty(), "and nothing was saved");
+
+    // As it is on such a machine: no session is active, and a console that
+    // attaches makes none.
+    rig.ctx.session_mgr.write().await.active_session = None;
+    let (goes_on, frames) = sent(attach_to("notes").request_type.unwrap()).await;
+    assert!(goes_on && frames.is_empty(), "{frames:?}");
+    assert_eq!(rig.ctx.session_mgr.read().await.active_session, None);
+    let (goes_on, frames) = sent(conversation_request::RequestType::UserMessage(UserMessage { content: "hello?".into(), ..Default::default() })).await;
+    assert!(!goes_on && said(&frames).iter().any(|m| m.contains("Learning Mode goes on")), "{frames:?}");
+}
+
 /// The licence's question on a configured machine, through the loop's own
 /// step for a request a console sent. While the text this release carries
 /// is not accepted there, a message reaches no model and is not saved, a
@@ -2597,8 +2761,7 @@ async fn a_console_that_attaches_while_a_turn_runs_is_told_and_is_sent_the_reply
 async fn a_console_reaches_no_model_until_the_license_is_accepted() {
     let mut rig = Rig::new().await;
     session_is_there(&rig).await;
-    // A sealed instance with a conversation from before: an attach of one briefs.
-    let sealed = Mock::given(method("GET")).and(path("/soul.invariant")).respond_with(ResponseTemplate::new(200)).mount_as_scoped(&rig.server).await;
+    // An instance with a conversation from before: an attach of one briefs.
     let earlier = json!([{"role": "user", "content": "earlier"}, {"role": "assistant", "content": "an earlier reply"}]);
     rig.history.doc.lock().unwrap()["turns"] = earlier.clone();
     let (root, the_license) = crate::license::test_support::machine("console-request", true);
@@ -2635,19 +2798,18 @@ async fn a_console_reaches_no_model_until_the_license_is_accepted() {
     assert!(said(&frames)[0].starts_with("Accepted on this machine and recorded: "), "{frames:?}");
     assert!(rig.asked().await.is_empty());
 
-    // An attach briefs as it did. (The briefing itself has no soul to read
-    // on this rig and ends there; that it was begun is the attach's part.)
+    // An attach briefs as it did.
+    rig.then(says("Good to see you again."));
     let frames = rig.console(attach_to(SESSION)).await;
     assert!(!frames.iter().any(|f| matches!(f, ResponseType::Setup(_))), "asked once: {frames:?}");
     assert!(briefing_begun().await, "the attach after the answer briefs");
-    assert!(rig.asked().await.is_empty());
+    assert_eq!(rig.asked().await.len(), 1);
 
-    // And a message is a turn: on this rig's unsealed instance again, where a turn reaches the model.
-    drop(sealed);
+    // And a message is a turn.
     rig.then(says("Nothing happened while you were away."));
     let frames = rig.console(message("what did I miss?")).await;
     assert_eq!(dones(&frames), ["Nothing happened while you were away."], "{frames:?}");
-    assert_eq!(rig.asked().await.len(), 1);
+    assert_eq!(rig.asked().await.len(), 2);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -2724,7 +2886,7 @@ async fn two_turns_never_run_at_once_and_the_second_reads_what_the_first_saved()
 
 /// A `/stop` typed at a console whose own stream is idle reaches the turn
 /// that another stream runs: a reminder's or a job's on the console that
-/// holds the notifications, another console's. It was answered "nothing to
+/// runs it, another console's. It was answered "nothing to
 /// stop" while that turn ran on. The deadline is one no loaded machine
 /// reaches when the stop is heard.
 #[tokio::test]
@@ -2804,6 +2966,69 @@ async fn a_question_is_answered_by_the_console_that_was_asked_it_alone() {
     assert_eq!(rig.asked().await.len(), 1, "the answer reaches no model");
 }
 
+/// What was typed under a mask reaches no model. A command ends the key
+/// setup, and the console is told that its question is over (`SetupEnded`).
+/// The key that comes all the same, marked as a secret's answer, starts no
+/// turn: it is stored nowhere, sent to no provider and not said back.
+/// `/provider` alone leaves the key step, and says nothing of an end. A
+/// setup of a local server is ended by `/provider` as well.
+#[tokio::test]
+async fn what_was_typed_for_a_secret_reaches_no_model_once_its_question_is_over() {
+    const TYPED: &str = "made-up-value-0123";
+    let rig = Rig::new().await;
+    let secret = || conversation_request::RequestType::UserMessage(UserMessage { content: TYPED.to_string(), secret_answer: true, ..Default::default() });
+    let ends = |frames: &[ResponseType]| frames.iter().filter(|f| matches!(f, ResponseType::SetupEnded(_))).count();
+    let refused = |frames: &[ResponseType]| {
+        assert!(matches!(frames, [ResponseType::System(m)] if m.content == super::questions::SECRET_NOT_SENT && m.msg_type == SystemMessageType::Warning as i32), "one line and no turn: {frames:?}");
+        assert!(!format!("{frames:?}").contains(TYPED), "never said back");
+    };
+
+    *rig.ctx.pending_key_setup.lock().await = Some(super::provider_setup::KeySetupStep::Key(ProviderKind::Gemini));
+    assert_eq!(ends(&rig.command("/provider", "").await), 0, "a look at the providers leaves the question");
+    assert!(rig.ctx.pending_key_setup.lock().await.is_some());
+    assert_eq!(ends(&rig.command("/help", "").await), 1, "another command ends it, and the console is told");
+    assert!(rig.ctx.pending_key_setup.lock().await.is_none());
+    refused(&rig.send(secret()).await);
+
+    *rig.ctx.pending_openai_compat_setup.lock().await = Some(super::provider_setup::OpenAiCompatSetupState {
+        preset: crate::provider::openai_compat::OpenAiCompatPreset::Ollama,
+        current_endpoint: None,
+        current_bearer: None,
+        current_model: None,
+        step: super::provider_setup::OpenAiCompatSetupStep::AwaitingEndpoint,
+        model_only: false,
+        gateway: None,
+        native: None,
+    });
+    assert_eq!(ends(&rig.command("/provider", "").await), 1);
+    refused(&rig.send(secret()).await);
+
+    // A deletion that waits for its reason is not given the key for one.
+    *rig.ctx.pending_session_delete.lock().await =
+        Some(super::attach::PendingSessionDelete { name: "notes".to_string(), phase: super::attach::DeleteFlowPhase::AwaitingReason });
+    refused(&rig.send(secret()).await);
+    assert!(rig.ctx.pending_session_delete.lock().await.take().is_some(), "it waits on");
+
+    assert!(rig.asked().await.is_empty(), "no provider was asked anything");
+    assert!(!serde_json::to_string(&rig.server.received_requests().await.unwrap_or_default().iter().map(|r| String::from_utf8_lossy(&r.body).into_owned()).collect::<Vec<_>>()).unwrap().contains(TYPED), "and no write holds it");
+    rig.then(says("Hello."));
+    assert_eq!(dones(&rig.say("hello").await), ["Hello."], "a message is a turn as ever");
+}
+
+/// A token is one word. A paste can bring more behind it (a password
+/// manager's whole entry, a request on the next line), and stored as it came
+/// it took the place of a token that worked.
+#[tokio::test]
+async fn a_token_with_something_behind_it_is_not_stored() {
+    let rig = Rig::new().await;
+    for sent in ["made-up-value\nalice\nhttps://example.org", "made-up-value and more"] {
+        let frames = rig.command("/github-token", sent).await;
+        assert_eq!(said(&frames), [format!("Not stored: {NOT_ONE_WORD} The stored token, if there is one, is as it was.")]);
+    }
+    let asked = rig.server.received_requests().await.unwrap_or_default();
+    assert!(asked.iter().all(|r| r.method.as_str() == "GET" || r.url.path().ends_with("/query")), "nothing was written");
+}
+
 /// A turn's frames went to the console that started it and to no other. A
 /// console that asked at its attach (`SessionAttach.mirror`) is sent
 /// another console's turn as it runs: the row the turn is saved under,
@@ -2834,6 +3059,73 @@ async fn a_console_that_asked_is_sent_another_consoles_turn_between_its_two_brac
     );
     assert_eq!(shown[1..n - 1], first[..], "between the two: what the turn's own console was sent, frame for frame");
     assert!(first.iter().any(|f| matches!(f, ResponseType::Tool(_))), "a tool call among them: {first:?}");
+}
+
+/// A turn that is over on the bus is over before the next one begins there,
+/// however slowly the console that started it takes its last frames: what
+/// the bus says of the running turn (`MirrorBus::live`) is one turn's.
+#[tokio::test]
+async fn the_next_turn_begins_on_the_bus_once_the_one_before_has_ended_there() {
+    let rig = Rig::new().await;
+    let (second, mut events) = rig.another_console();
+    rig.ctx.mirror.set_all(true);
+    second.mirror.set_all(true);
+    rig.then(says("Four.")).then(says("Six."));
+    let message = |text: &str| conversation_request::RequestType::UserMessage(UserMessage { content: text.to_string(), ..Default::default() });
+
+    let (slow, mut frames) = mpsc::channel(1);
+    let first = async {
+        let request = ConversationRequest { request_type: Some(message("two plus two?")) };
+        handle_request(request, &slow, &rig.ctx, "UTC", "", &rig.stop_rx).await.unwrap();
+        drop(slow);
+    };
+    let next = async {
+        while !matches!(events.recv().await.unwrap(), mirror::BusEvent::Begin { .. }) {}
+        rig.send_at(&second, message("and three plus three?")).await
+    };
+    let reads = async {
+        while rig.saved().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // The first turn is saved, and its console has taken one frame of it
+        // at most. The next would begin in this time.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        while frames.recv().await.is_some() {}
+    };
+    let (_, then, _) = tokio::join!(first, next, reads);
+    assert_eq!(dones(&then), ["Six."]);
+    let brackets: Vec<&str> = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            mirror::BusEvent::Begin { .. } => Some("begin"),
+            mirror::BusEvent::End { .. } => Some("end"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(brackets, ["end", "begin", "end"], "behind the first one's begin");
+}
+
+/// The turn a reminder asked for shows its row on every console, once: on
+/// the one whose stream runs it, too, where the notice can stand far above by
+/// then.
+#[tokio::test]
+async fn a_reminders_turn_shows_its_row_on_every_console() {
+    let rig = Rig::new().await;
+    let (second, events) = rig.another_console();
+    second.mirror.set_all(true);
+    let (sink, mut frames) = mpsc::channel(256);
+    let _shown = mirror::Shown::start(second.mirror.clone(), events, sink);
+    rig.then(says("Take the bread out."));
+
+    let trigger = crate::sessions::TriggerTurn { kind: crate::proactive::TriggerKind::Reminder, headline: "the oven".into(), body: "the oven".into(), reminder: None };
+    let own = rig.trigger(trigger, "[Reminder fired] the oven").await;
+    let shown = shown_to_the_end(&mut frames).await;
+
+    let row = |frame: &ResponseType| matches!(frame, ResponseType::System(m) if m.msg_type == SystemMessageType::MirrorBegin as i32 && m.content == "[user] [Reminder fired] the oven");
+    for frames in [&own, &shown] {
+        assert_eq!((row(&frames[0]), frames.iter().filter(|frame| row(frame)).count()), (true, 1), "first, and once: {frames:?}");
+        assert_eq!(dones(frames), ["Take the bread out."]);
+    }
+    assert_eq!(rig.saved()[0].1, "[Reminder fired] the oven");
 }
 
 /// A saved turn says how many messages the history holds now, to its own

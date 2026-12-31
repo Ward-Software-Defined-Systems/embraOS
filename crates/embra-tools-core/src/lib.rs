@@ -19,8 +19,8 @@ pub mod swarm_scene;
 pub mod theme;
 pub use json_tokens::{JsonToken, JsonTokenKind, tokenize_line};
 pub use mask::{
-    CREDENTIAL_HEADERS, MASK_CHAR, MASKED_HEADERS, MASKED_VALUE, mask_credential_headers, mask_secret_argument,
-    mask_secret_argument_keeping_length,
+    CREDENTIAL_HEADERS, INPUT_TEXT_LAYERS, MASK_CHAR, MASKED_HEADERS, MASKED_VALUE, command_word, holds_a_secret, mask_credential_headers,
+    mask_secret_argument, mask_secret_argument_keeping_length, split_command,
 };
 
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,17 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Largest file the chat takes (an image, a document, a text file), in raw
+/// bytes: the brain's store, the web console's upload route, and its page,
+/// which asks before it sends anything. `embra-term.js` has a copy, which a
+/// test of embra-web's compares.
+pub const MEDIA_UPLOAD_MAX: usize = 12 * 1024 * 1024;
+
+/// Why the chat takes no file of `bytes`, or `None` where it does.
+pub fn upload_too_large(bytes: u64) -> Option<String> {
+    (bytes > MEDIA_UPLOAD_MAX as u64).then(|| format!("the file is {:.1} MiB, and the chat takes up to {} MiB", bytes as f64 / 1_048_576.0, MEDIA_UPLOAD_MAX >> 20))
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum DispatchError {

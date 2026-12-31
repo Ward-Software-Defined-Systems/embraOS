@@ -181,6 +181,10 @@ pub struct This {
     /// no epoch and holds that one apart. Empty for none.
     #[serde(default)]
     pub not_taken_up: Text,
+    /// Why its service cannot store what it is handed now, in the service's
+    /// words (DATA under its reserve). Empty while it stores.
+    #[serde(default)]
+    pub store_fault: Text,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -906,6 +910,7 @@ impl Feed {
         }
         hold(&mut state.this.build, BUILD_MAX);
         hold_text(&mut state.this.not_taken_up, HELD_APART_MAX);
+        hold_text(&mut state.this.store_fault, REASON_MAX);
         hold_verdict(state.this.judgment.as_deref_mut());
         if state.peers.len() > PEERS_MAX {
             // The machines heard longest ago go.
@@ -1149,6 +1154,7 @@ mod tests {
                 forming_since_ms: 0,
                 build: "0.36.0-phase2 0a1b2c3d4e".into(),
                 not_taken_up: Text::default(),
+                store_fault: Text::default(),
             },
             peers: vec![Peer { id: "c7".into(), name: "Cerulean".into(), address: "192.0.2.112".into(), release: "0.33.0".into(), standing: PeerStanding::Known, seen_ms: 1_784_505_599_000, build: "0.36.0-phase2 0a1b2c3d4e".into() }],
             epoch: Some(Epoch {
@@ -1251,7 +1257,7 @@ mod tests {
         let expected = [
             r#"{"t":"snapshot","seq":41,"now_ms":1784505600000,"phase":"running","#,
             r#""this":{"id":"e3","name":"Embra","address":"192.0.2.110:3347","release":"0.33.0","role":"leader","n":0,"open":false,"held":false,"lost":"","judgment":null,"forming_since_ms":0,"#,
-            r#""build":"0.36.0-phase2 0a1b2c3d4e","not_taken_up":{"text":"","bytes":0,"cut":false}},"#,
+            r#""build":"0.36.0-phase2 0a1b2c3d4e","not_taken_up":{"text":"","bytes":0,"cut":false},"store_fault":{"text":"","bytes":0,"cut":false}},"#,
             r#""peers":[{"id":"c7","name":"Cerulean","address":"192.0.2.112","release":"0.33.0","standing":"known","seen_ms":1784505599000,"build":"0.36.0-phase2 0a1b2c3d4e"}],"#,
             r#""epoch":{"id":"0303","name":"atlas","goal":{"text":"Map the three archives and say where they disagree.","bytes":51,"cut":false},"#,
             r#""leader":0,"order":[0,1],"term":1,"bound":12,"started_ms":1784505000000,"ended_ms":0,"end":"none","reason":{"text":"","bytes":0,"cut":false},"taken_from":null,"reading_log":false,"#,
@@ -1281,7 +1287,7 @@ mod tests {
                 SwarmMsg::Epoch { seq: 47, at_ms: 7, phase: Phase::Idle, this: Box::default(), epoch: None, charter: Text::default(), note: text("voided") },
                 [
                     r#"{"t":"epoch","seq":47,"at_ms":7,"phase":"idle","this":{"id":"","name":"","address":"","release":"","role":"none","n":0,"open":false,"held":false,"lost":"","judgment":null,"forming_since_ms":0,"#,
-                    r#""build":"","not_taken_up":{"text":"","bytes":0,"cut":false}},"#,
+                    r#""build":"","not_taken_up":{"text":"","bytes":0,"cut":false},"store_fault":{"text":"","bytes":0,"cut":false}},"#,
                     r#""epoch":null,"charter":{"text":"","bytes":0,"cut":false},"note":{"text":"voided","bytes":6,"cut":false}}"#,
                 ]
                 .concat(),

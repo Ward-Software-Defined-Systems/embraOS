@@ -178,7 +178,16 @@ async fn recv_or_pending(sig: &mut Option<Signal>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+
+    /// Waits until the child `pid` of this process has ended, and leaves its
+    /// exit for whoever collects it.
+    fn until_it_ended(pid: u32) {
+        use nix::sys::wait::{waitid, Id, WaitPidFlag};
+        let child = nix::unistd::Pid::from_raw(pid as i32);
+        while let Err(e) = waitid(Id::Pid(child), WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT) {
+            assert_eq!(e, nix::errno::Errno::EINTR, "{pid} is a child of this process");
+        }
+    }
 
     /// An orphan that reparents here (the test makes itself a subreaper, as
     /// PID 1 is one by nature) is reaped; afterwards there is nothing to
@@ -191,19 +200,15 @@ mod tests {
         nix::sys::prctl::set_child_subreaper(true).unwrap();
         // The child forks a grandchild and exits at once; the grandchild
         // outlives it, reparents to this process and exits a little later.
-        let mut child = std::process::Command::new("sh")
-            .args(["-c", "sleep 0.2 & exit 0"])
-            .spawn()
-            .unwrap();
-        child.wait().unwrap();
-        std::thread::sleep(Duration::from_millis(700));
+        let child = std::process::Command::new("sh").args(["-c", "sleep 0.2 >/dev/null & echo $!"]).output().unwrap();
+        until_it_ended(String::from_utf8_lossy(&child.stdout).trim().parse().expect("the grandchild's pid"));
         assert!(reap_orphans(&[]) >= 1, "the orphan was reaped");
         assert_eq!(reap_orphans(&[]), 0, "nothing is left");
         // A supervised pid is left for tokio: a child that has exited and
         // is on the list stops the sweep at it.
         let mut kept = std::process::Command::new("true").spawn().unwrap();
         let pid = kept.id();
-        std::thread::sleep(Duration::from_millis(200));
+        until_it_ended(pid);
         assert_eq!(reap_orphans(&[pid]), 0, "the supervised exit is not taken");
         assert!(kept.wait().unwrap().success(), "and is still there to collect");
     }
@@ -217,13 +222,13 @@ mod tests {
         let mut helper = std::process::Command::new("true").spawn().unwrap();
         let pid = helper.id();
         crate::net::helpers().push(pid);
-        std::thread::sleep(Duration::from_millis(200));
+        until_it_ended(pid);
         assert_eq!(reap(Vec::new()), 0, "the helper's exit is not taken");
         assert!(helper.wait().unwrap().success(), "and is still there for its owner");
         crate::net::helpers().retain(|p| *p != pid);
         // Off the list, an exited child is anybody's: the sweep takes it.
         let stray = std::process::Command::new("true").spawn().unwrap();
-        std::thread::sleep(Duration::from_millis(200));
+        until_it_ended(stray.id());
         assert_eq!(reap(Vec::new()), 1, "a child nobody owns is reaped");
         drop(stray);
     }

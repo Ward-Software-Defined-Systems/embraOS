@@ -10,6 +10,7 @@ pub(crate) mod login;
 mod mirror;
 mod native;
 mod network;
+mod notices;
 mod provider_setup;
 mod questions;
 mod slash;
@@ -30,6 +31,8 @@ mod session_move_tests;
 pub(crate) use attach::*;
 use learning_loop::*;
 pub(crate) use provider_setup::*;
+pub(crate) use questions::{is_a_secret, refuse_a_secret, said_back};
+pub(crate) use slash::{NOT_ONE_WORD, one_word};
 use slash::*;
 pub(crate) use turn::*;
 use mirror::{Moved, MirrorBus, Outlet};
@@ -105,7 +108,9 @@ pub struct BrainGrpcService {
     session_manager: Arc<RwLock<SessionManager>>,
     config_tz: String,
     api_key: String,
-    proactive_rx: Arc<Mutex<mpsc::Receiver<Notification>>>,
+    /// The line the consoles' streams stand in for the turns that a
+    /// reminder or a job asks for (`notices`).
+    triggers: notices::Line,
     start_time: std::time::Instant,
     /// True while a tool-iteration loop is in flight. `/provider`
     /// switches block on this and queue via `pending_provider`. Wired
@@ -173,12 +178,17 @@ impl BrainGrpcService {
         // already-sealed never enters those loops, so the seed is moot there.
         let (stage_tx, _) = watch::channel(OperatingMode::Setup as i32);
 
+        let mirror = MirrorBus::new();
+        let triggers = notices::Line::new();
+        let (handed_over, bus, line, says_from) = (Arc::new(Mutex::new(proactive_rx)), mirror.clone(), triggers.clone(), (*db).clone());
+        crate::proactive::supervise("notices", move || notices::say(handed_over.clone(), bus.clone(), line.clone(), says_from.clone()));
+
         Self {
             db,
             session_manager,
             config_tz,
             api_key,
-            proactive_rx: Arc::new(Mutex::new(proactive_rx)),
+            triggers,
             start_time: std::time::Instant::now(),
             in_turn: Arc::new(AtomicBool::new(false)),
             pending_provider: Arc::new(Mutex::new(None)),
@@ -186,9 +196,17 @@ impl BrainGrpcService {
             onboarding_stage: Arc::new(stage_tx),
             stop_generation: Arc::new(watch::channel(0u64).0),
             turn_gate: TurnGate::new(),
-            mirror: MirrorBus::new(),
+            mirror,
             swarm: crate::swarm::hub::hub().unwrap_or_else(crate::swarm::hub::Hub::new),
         }
+    }
+
+    /// Starts the brain's two hourly looks, for the life of the brain: at the
+    /// record of the tool calls (`sessions::removed`), and for a soul whose
+    /// hash is not stored yet (`learning::keep_finishing`).
+    pub async fn start_hourly_looks(&self) {
+        crate::sessions::removed::keep_looking(self.session_manager.read().await.store());
+        learning::keep_finishing(self.db.clone());
     }
 
     /// Starts the swarm's two tasks, for the life of the brain: the one
@@ -235,6 +253,7 @@ impl BrainGrpcService {
                 turns: Turns { gate: mover.gate.clone(), stop: stop.clone() },
                 mirror: Arc::new(bus.outlet()),
                 swarm: mover.hub.clone(),
+                learning_aside: false,
             };
             swarm::Runner::new(mover.clone(), ctx, api_key.clone(), std::path::PathBuf::from(learning::SOUL_HASH_PATH), crate::swarm::act::Paths::in_force()).run()
         });
@@ -257,7 +276,7 @@ impl BrainService for BrainGrpcService {
         let session_mgr = self.session_manager.clone();
         let config_tz = self.config_tz.clone();
         let api_key = self.api_key.clone();
-        let proactive_rx = self.proactive_rx.clone();
+        let triggers = self.triggers.clone();
         let in_turn = self.in_turn.clone();
         let pending_provider = self.pending_provider.clone();
         // This console's questions: its stream's own slots, on the
@@ -279,7 +298,7 @@ impl BrainService for BrainGrpcService {
         tokio::spawn(async move {
             let mut config_tz = config_tz;
             let mut api_key = api_key;
-            let ctx = ServiceCtx {
+            let mut ctx = ServiceCtx {
                 db: db.clone(),
                 session_mgr: session_mgr.clone(),
                 in_turn: in_turn.clone(),
@@ -294,6 +313,7 @@ impl BrainService for BrainGrpcService {
                 turns,
                 mirror: outlet.clone(),
                 swarm: swarm_hub,
+                learning_aside: false,
             };
 
             // Before a session (the wizard and Learning Mode below) a
@@ -336,7 +356,8 @@ impl BrainService for BrainGrpcService {
 
                 // Spawn wizard task
                 let wizard_db = db.clone();
-                let wizard_grpc_tx = tx.clone();
+                let relay = setup_commands.question().relay();
+                let wizard_grpc_tx = relay.sink.clone();
                 let mut wizard_handle = tokio::spawn(async move {
                     config::run_config_wizard_grpc(&wizard_grpc_tx, &mut wizard_rx, &wizard_db).await
                 });
@@ -345,7 +366,10 @@ impl BrainService for BrainGrpcService {
                 // console has no business in the stages that follow: one
                 // that closed its stream is gone, and a wizard that failed
                 // left nothing to learn or to talk on.
-                match drive_wizard(&mut incoming, &mut wizard_handle, &wizard_tx, &setup_commands, &db, &onboarding_stage).await {
+                let end = drive_wizard(&mut incoming, &mut wizard_handle, &wizard_tx, &setup_commands, &db, &onboarding_stage).await;
+                relay.flush().await;
+                setup_commands.stage_is_over().await;
+                match end {
                     WizardEnd::Configured { api_key: key, timezone } => {
                         api_key = key;
                         config_tz = timezone;
@@ -371,6 +395,7 @@ impl BrainService for BrainGrpcService {
             }
 
             // Stage 2: Learning Mode (if soul not sealed)
+            let mut learned = true;
             let soul_sealed = learning::is_soul_sealed(&db).await.unwrap_or(false);
             if !soul_sealed {
                 info!("Soul not sealed — entering Learning Mode");
@@ -391,16 +416,17 @@ impl BrainService for BrainGrpcService {
                         return;
                     }
                 };
-                match run_learning_loop(&mut incoming, &db, &loaded_config, &api_key, &onboarding_stage, TurnStop { in_turn: &in_turn, stop_rx: &stop_rx }, &setup_commands).await {
+                match run_learning_loop(&mut incoming, &db, &loaded_config, &api_key, &onboarding_stage, TurnStop { gate: &ctx.turns.gate, in_turn: &in_turn, stop_rx: &stop_rx }, &setup_commands).await {
                     // The console closed its stream in the middle of
-                    // Learning Mode. Nothing is complete: no session is
-                    // made before the seal, and its conversation ends.
+                    // Learning Mode: no session is made for it, and its
+                    // conversation ends.
                     Ok(LearningEnd::ConsoleLeft) => {
-                        info!("The console left during Learning Mode; the soul is not sealed and its conversation ends there");
+                        info!("The console left during Learning Mode; its conversation ends there");
                         return;
                     }
                     Ok(LearningEnd::Sealed) => {
                         info!("Learning Mode complete — transitioning to Operational");
+                        setup_commands.stage_is_over().await;
                         // Reload config in case it was updated
                         if let Ok(cfg) = config::load_config(&db).await {
                             api_key = cfg.api_key;
@@ -420,8 +446,22 @@ impl BrainService for BrainGrpcService {
                             info!("Session 'main' activated for Operational mode");
                         }
                     }
+                    // The provider refuses, as a rule. The commands are
+                    // answered here, the one that set it aside first, and
+                    // no turn: the next message ends this conversation, and
+                    // the console comes back into Learning Mode (`NoSoul`).
+                    Ok(LearningEnd::Aside) => {
+                        info!("Learning Mode is set aside at this console, for a command");
+                        setup_commands.stage_is_left().await;
+                        send_system(&tx, LEARNING_ASIDE.to_string(), SystemMessageType::Info).await;
+                        learned = false;
+                    }
+                    // A provider that cannot be built, as a rule: the same.
                     Err(e) => {
                         error!("Learning Mode failed: {}", e);
+                        setup_commands.stage_is_left().await;
+                        send_system(&tx, learning_failed_notice(&e), SystemMessageType::Error).await;
+                        learned = false;
                     }
                 }
             }
@@ -431,96 +471,14 @@ impl BrainService for BrainGrpcService {
             // answered, and for as long as this stream lives.
             let _shown = mirror::Shown::start(outlet, mirror_bus.subscribe(), tx.clone());
 
-            answer_the_attach_passed_by(&setup_commands, &tx, &ctx, &config_tz, &api_key, &stop_rx).await;
-
-            // Try to get proactive notifications (only one Converse stream gets them)
-            let mut proactive = proactive_rx.try_lock().ok();
-            let mut act_budget = ActBudget::new();
-
-            // Stage 3: Main conversation loop (Operational mode)
-            loop {
-                tokio::select! {
-                    msg = incoming.next() => {
-                        match msg {
-                            Some(Ok(req)) => {
-                                console_request(req, &tx, &ctx, &config_tz, &api_key, &stop_rx).await;
-                            }
-                            Some(Err(e)) => {
-                                warn!("Stream error: {}", e);
-                                break;
-                            }
-                            None => {
-                                // The client closed its side (the console
-                                // exiting, a browser tab gone); on record at
-                                // info since Embra #21.
-                                info!("Client stream ended: the client closed its side of the conversation");
-                                break;
-                            }
-                        }
-                    }
-                    // Forward proactive notifications if we hold the lock
-                    notif = async {
-                        if let Some(ref mut rx) = proactive {
-                            rx.recv().await
-                        } else {
-                            std::future::pending().await
-                        }
-                    } => {
-                        if let Some(notif) = notif {
-                            activity::emit(activity::Event::Notification {
-                                priority: notif.priority_label().to_string(),
-                            });
-                            let _ = tx.send(Ok(ConversationResponse {
-                                response_type: Some(conversation_response::ResponseType::System(
-                                    SystemMessage {
-                                        content: format!("[{}] {}", notif.priority_label(), notif.message),
-                                        msg_type: SystemMessageType::Notification as i32,
-                                    }
-                                )),
-                            })).await;
-                            // A reminder or job that asked for a turn gets
-                            // one here, between turns, on the stream that
-                            // holds the receiver, the trigger handed to the
-                            // turn itself (`Handed::Trigger`): a message
-                            // another console sent meanwhile is no trigger.
-                            // A refused trigger is still the notice above,
-                            // plus the reason.
-                            if let Some(act) = notif.act {
-                                let refusal = trigger_refusal(&ctx, &mut act_budget).await;
-                                match refusal {
-                                    Some(why) => {
-                                        warn!(target: "proactive", kind = act.kind.as_str(), "trigger turn not run: {}", why);
-                                        let _ = tx.send(Ok(ConversationResponse {
-                                            response_type: Some(conversation_response::ResponseType::System(
-                                                SystemMessage {
-                                                    content: format!("[trigger not run] {}", why),
-                                                    msg_type: SystemMessageType::Info as i32,
-                                                }
-                                            )),
-                                        })).await;
-                                    }
-                                    None => {
-                                        info!(target: "proactive", kind = act.kind.as_str(), "trigger turn starting");
-                                        let content = trigger_turn_text(&act);
-                                        let trigger = crate::sessions::TriggerTurn { kind: act.kind, headline: act.headline, body: act.body };
-                                        if let Err(e) = trigger_turn(trigger, content, &tx, &ctx, &config_tz, &api_key, &stop_rx).await {
-                                            error!("Error handling trigger turn: {}", e);
-                                            let _ = tx.send(Ok(ConversationResponse {
-                                                response_type: Some(conversation_response::ResponseType::System(
-                                                    SystemMessage {
-                                                        content: format!("Error: {}", e),
-                                                        msg_type: SystemMessageType::Error as i32,
-                                                    }
-                                                )),
-                                            })).await;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            // Without a soul there is no session to attach to.
+            ctx.learning_aside = !learned;
+            if learned {
+                answer_the_attach_passed_by(&setup_commands, &tx, &ctx, &config_tz, &api_key, &stop_rx).await;
             }
+
+            let incoming = tokio_stream::iter(setup_commands.set_aside().map(Ok)).chain(incoming);
+            in_a_session(incoming, triggers.place(), &tx, &ctx, &config_tz, &api_key, &stop_rx).await;
         });
 
         let output_stream = ReceiverStream::new(rx);
@@ -989,9 +947,10 @@ impl BrainService for BrainGrpcService {
             Ok(doc) => Ok(Response::new(GetIdentityResponse {
                 identity_json: serde_json::to_string_pretty(&doc).unwrap_or_default(),
             })),
-            Err(_) => Ok(Response::new(GetIdentityResponse {
+            Err(e) if crate::db::error::is_not_found(&e) => Ok(Response::new(GetIdentityResponse {
                 identity_json: String::new(),
             })),
+            Err(e) => Err(Status::internal(format!("Failed to load the identity: {e}"))),
         }
     }
 
@@ -1067,6 +1026,50 @@ struct ServiceCtx {
     /// Where the swarm stands on this instance (embraOS-Epoch-Swarm): the
     /// brain's one hub, the same on every stream.
     swarm: Arc<crate::swarm::hub::Hub>,
+    /// Learning Mode was set aside at this console, for a command: its next
+    /// message is Learning Mode's, and no session's.
+    learning_aside: bool,
+}
+
+/// A console in a session, until it closes its side: its requests one after
+/// the other, and between them the turns that a reminder or a job asked for,
+/// while this stream is the one that runs them (`notices`).
+async fn in_a_session(
+    mut incoming: impl Stream<Item = Result<ConversationRequest, Status>> + Unpin,
+    mut triggers: notices::Place,
+    tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
+    ctx: &ServiceCtx,
+    config_tz: &str,
+    api_key: &str,
+    stop_rx: &watch::Receiver<u64>,
+) {
+    loop {
+        tokio::select! {
+            request = incoming.next() => match request {
+                Some(Ok(request)) => {
+                    if console_request(request, tx, ctx, config_tz, api_key, stop_rx).await.is_break() {
+                        info!("The message was not for a session: the console's conversation ends, and its next one goes on where the machine stands");
+                        return;
+                    }
+                    // An attach says it itself, ahead of the briefing it
+                    // may bring; one that was refused, or a client that
+                    // sends none, is said here.
+                    ctx.mirror.set_attached();
+                }
+                Some(Err(e)) => {
+                    warn!("Stream error: {}", e);
+                    return;
+                }
+                None => {
+                    // The client closed its side (the console exiting, a
+                    // browser tab gone); on record at info since Embra #21.
+                    info!("Client stream ended: the client closed its side of the conversation");
+                    return;
+                }
+            },
+            act = triggers.next(&ctx.turns.gate), if ctx.mirror.is_attached() => triggers.run(act, tx, ctx, config_tz, api_key, stop_rx).await,
+        }
+    }
 }
 
 /// One request a console sent, in the operational loop.
@@ -1084,6 +1087,11 @@ struct ServiceCtx {
 /// a message. Only what a console sends comes this way. A trigger's turn,
 /// and the turn `/continue` hands over, are the brain's own and go to
 /// `handle_request` as they did.
+///
+/// `Break` where the console's conversation ends with this request: it asked
+/// for a turn on a machine without a soul ([`NoSoul`]), or its message was
+/// Learning Mode's, which another console has ended since
+/// ([`SealedMeanwhile`]).
 async fn console_request(
     req: ConversationRequest,
     tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
@@ -1091,14 +1099,19 @@ async fn console_request(
     config_tz: &str,
     api_key: &str,
     stop_rx: &watch::Receiver<u64>,
-) {
+) -> std::ops::ControlFlow<()> {
+    use std::ops::ControlFlow::{Break, Continue};
     let attach = matches!(req.request_type, Some(conversation_request::RequestType::SessionAttach(_)));
-    let Some(req) = ctx.license.hold(req, tx).await else { return };
+    let Some(req) = ctx.license.hold(req, tx).await else { return Continue(()) };
     if ctx.login.take(&req, tx).await {
-        return;
+        return Continue(());
     }
-    let Some(req) = swarm::hold(req, tx, ctx).await else { return };
+    let Some(req) = swarm::hold(req, tx, ctx).await else { return Continue(()) };
     if let Err(e) = handle_request(req, tx, ctx, config_tz, api_key, stop_rx).await {
+        if e.is::<NoSoul>() || e.is::<SealedMeanwhile>() {
+            send_system(tx, e.to_string(), SystemMessageType::Warning).await;
+            return Break(());
+        }
         error!("Error handling request: {}", e);
         let _ = tx
             .send(Ok(ConversationResponse {
@@ -1113,6 +1126,34 @@ async fn console_request(
         ctx.license.after_attach(tx).await;
         ctx.login.after_attach(tx, ctx.license.open()).await;
     }
+    Continue(())
+}
+
+/// A turn was asked for on a machine whose soul is not sealed. No model is
+/// asked: a turn there would have every tool and no constitution. The
+/// console's conversation ends, and the one it begins next, by itself, goes
+/// on in Learning Mode.
+#[derive(Debug, thiserror::Error)]
+#[error("No soul is sealed on this machine yet, so this message was sent to no model. Learning Mode goes on.")]
+struct NoSoul;
+
+/// The next message of a console that had set Learning Mode aside, on a
+/// machine whose soul another console has sealed since. It was to go on with
+/// Learning Mode, and is no turn of the session. The console's conversation
+/// ends, and the one it begins next, by itself, is in the session.
+#[derive(Debug, thiserror::Error)]
+#[error("The soul was sealed at another console meanwhile, and Learning Mode is over. This message was sent to no model: this console goes on in the session.")]
+struct SealedMeanwhile;
+
+/// What a console is told when the operator set Learning Mode aside.
+const LEARNING_ASIDE: &str = "Learning Mode is set aside at this console, and commands are answered: /provider, /model and /local-ai-gateway change which model it speaks to. No message is sent to a model meanwhile. Send any message, and Learning Mode goes on, from the beginning of the phase it was in.";
+
+/// What a console is told when Learning Mode ended with an error.
+fn learning_failed_notice(why: &anyhow::Error) -> String {
+    format!(
+        "Learning Mode could not go on: {why}. No soul is sealed yet, so no message is sent to a model here. \
+         If the provider is the cause, `/provider --setup` names one that works. Then send any message, and Learning Mode goes on."
+    )
 }
 
 /// The attach a console sent while the setup or Learning Mode ran, answered
@@ -1130,12 +1171,24 @@ async fn answer_the_attach_passed_by(
 ) {
     if let Some(attach) = setup_commands.attach_passed_by() {
         let attach = ConversationRequest { request_type: Some(conversation_request::RequestType::SessionAttach(attach)) };
-        console_request(attach, tx, ctx, config_tz, api_key, stop_rx).await;
+        let _ = console_request(attach, tx, ctx, config_tz, api_key, stop_rx).await;
     }
 }
 
+/// The status line of a console after its model changed. The mode goes by the
+/// seal: a command is answered before it too, at a console that set Learning
+/// Mode aside. A look that failed is no "not sealed".
+async fn status_after_a_change(db: &WardsonDbClient, name: &str, session: Option<&str>, tz: &str, model: &str) -> ConversationResponse {
+    let (mode, message) = match learning::is_soul_sealed(db).await {
+        Ok(false) => (OperatingMode::Learning, format!("Learning Mode — Name: {name} — TZ: {tz} — Brain: {model}")),
+        _ => (OperatingMode::Operational, operational_status_line(name, session.unwrap_or("<none>"), tz, model)),
+    };
+    let change = ModeTransition { from_mode: mode as i32, to_mode: mode as i32, message };
+    ConversationResponse { response_type: Some(conversation_response::ResponseType::ModeChange(change)) }
+}
+
 /// The Operational status line the console's status bar parses
-/// (`embra-console/src/terminal/mod.rs`): one literal for the five sites
+/// (`embra-console/src/terminal/mod.rs`): one literal for the sites
 /// that build it (#38). The model is passed explicitly, because the
 /// provider-switch site renders the provider being switched to.
 fn operational_status_line(name: &str, session: &str, tz: &str, model: &str) -> String {

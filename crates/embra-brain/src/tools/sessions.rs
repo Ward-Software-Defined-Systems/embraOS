@@ -2,6 +2,8 @@ use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 
 use crate::db::WardsonDbClient;
+use crate::db::error::{is_invalid_name, is_not_found};
+use crate::sessions::removed::{CALLS, is_removed};
 
 use futures::StreamExt;
 use super::ensure_collection;
@@ -43,9 +45,10 @@ const SESSION_READ_OUTPUT_BUDGET: usize = 64 * 1024;
 const SESSION_CORPUS_TURN_CAP: usize = 2000;
 
 /// Get all session collection prefixes (including learning session).
-async fn session_names(db: &WardsonDbClient) -> Vec<String> {
-    let collections = db.list_collections().await.unwrap_or_default();
-    collections
+async fn session_names(db: &WardsonDbClient) -> anyhow::Result<Vec<String>> {
+    Ok(db
+        .list_collections()
+        .await?
         .iter()
         .filter(|c| c.starts_with("sessions.") && c.ends_with(".meta"))
         .map(|c| {
@@ -55,7 +58,7 @@ async fn session_names(db: &WardsonDbClient) -> Vec<String> {
                 .unwrap_or(c)
                 .to_string()
         })
-        .collect()
+        .collect())
 }
 
 // The single-doc query body (FIX-5 explicit limit + oldest-first sort)
@@ -86,37 +89,66 @@ fn meta_says_deleted(meta: &serde_json::Value) -> bool {
 /// operator can restore it. To the intelligence it is gone: left out of
 /// `session_list` and of a search over all sessions, and refused by name by
 /// every tool that reads or writes a session.
-async fn session_is_deleted(db: &WardsonDbClient, name: &str) -> bool {
-    meta_doc(db, name).await.is_some_and(|meta| meta_says_deleted(&meta))
+///
+/// What such a tool answers, or none where it may read on. A record that
+/// could not be read does not say that the session is there to be read.
+async fn closed_session(db: &WardsonDbClient, name: &str) -> Option<String> {
+    match meta_doc(db, name).await {
+        Ok(Some(meta)) if meta_says_deleted(&meta) => Some(deleted_session_notice(name)),
+        Ok(_) => None,
+        Err(e) => Some(format!("Session '{name}' could not be looked up: {e}")),
+    }
+}
+
+/// The one document of a session's collection, or none: the collection is
+/// not there, or no collection can have the name. A read that failed is an
+/// error, and no tool answers "none" for it: the model takes that at its
+/// word.
+async fn session_doc(db: &WardsonDbClient, name: &str, of: &str) -> anyhow::Result<Option<serde_json::Value>> {
+    let collection = format!("sessions.{name}.{of}");
+    let docs = match db.query(&collection, &history_query_body()).await {
+        Ok(docs) => docs,
+        Err(e) if is_not_found(&e) || is_invalid_name(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if docs.len() > 1 {
+        tracing::warn!(target: "sessions", collection = %collection, count = docs.len(), "a session's collection holds multiple documents; only the first is read");
+    }
+    Ok(docs.into_iter().next())
 }
 
 /// A session's one meta document, or none.
-async fn meta_doc(db: &WardsonDbClient, name: &str) -> Option<serde_json::Value> {
-    db.query(&format!("sessions.{}.meta", name), &history_query_body()).await.ok()?.into_iter().next()
+async fn meta_doc(db: &WardsonDbClient, name: &str) -> anyhow::Result<Option<serde_json::Value>> {
+    session_doc(db, name, "meta").await
 }
 
-/// Whether nothing is left of a deleted session but its collections. The
-/// database removes its documents once its time is over, one collection at
-/// a time, and the next boot drops what is empty then: the record is gone,
-/// and the history is gone or still marked. A look that fails says nothing.
-async fn session_was_removed(db: &WardsonDbClient, name: &str) -> bool {
-    let first = |of: &str| {
-        let collection = format!("sessions.{name}.{of}");
-        async move {
-            match db.query(&collection, &crate::sessions::deletion_mark_query()).await {
-                Ok(docs) => Some(docs.into_iter().next()),
-                Err(e) if crate::db::error::is_not_found(&e) => Some(None),
-                Err(_) => None,
-            }
-        }
+/// What a tool that reads by a session's name answers where there is no
+/// session of that name for the intelligence: the operator has deleted it,
+/// or nothing is left of it, or there never was one. The calls of a removed
+/// session stay on record until the brain's next look (`sessions::removed`),
+/// so its name alone would still find them.
+async fn not_a_session(db: &WardsonDbClient, name: &str) -> Option<String> {
+    if let Some(answer) = closed_session(db, name).await {
+        return Some(answer);
+    }
+    is_removed(db, name).await.then(|| format!("There is no session '{name}': session_list names those there are."))
+}
+
+/// The same for a document read by its place: one of a session's own
+/// collections, or a tool call on the record that all sessions share.
+/// `None` where the document is of no session, or of one there is.
+pub(super) async fn of_no_session(db: &WardsonDbClient, collection: &str, doc: &serde_json::Value) -> Option<String> {
+    let name = match collection {
+        CALLS => doc["session"].as_str()?,
+        own => own.strip_prefix("sessions.")?.rsplit_once('.')?.0,
     };
-    matches!(first("meta").await, Some(None)) && first("history").await.is_some_and(|doc| doc.is_none_or(|doc| doc["deleted_at"].is_string()))
+    not_a_session(db, name).await
 }
 
 /// The sessions there are for the intelligence, by name: none the operator
 /// has deleted.
-pub(crate) async fn live_session_names(db: &WardsonDbClient) -> Vec<String> {
-    let names = session_names(db).await;
+pub(crate) async fn live_session_names(db: &WardsonDbClient) -> anyhow::Result<Vec<String>> {
+    let names = session_names(db).await?;
     // The futures are built first and the closure is gone before anything
     // is awaited: a closure that returns a borrowing future, held inside a
     // future that must be `Send`, trips the compiler (rust-lang/rust#64552).
@@ -124,13 +156,14 @@ pub(crate) async fn live_session_names(db: &WardsonDbClient) -> Vec<String> {
         .iter()
         .map(|name| async move {
             match meta_doc(db, name).await {
-                Some(meta) => meta_says_deleted(&meta),
-                None => session_was_removed(db, name).await,
+                Ok(Some(meta)) => meta_says_deleted(&meta),
+                Ok(None) => is_removed(db, name).await,
+                Err(_) => false,
             }
         })
         .collect();
     let deleted: Vec<bool> = futures::stream::iter(reads).buffered(SESSION_READ_FANOUT).collect().await;
-    names.into_iter().zip(deleted).filter(|(_, gone)| !gone).map(|(name, _)| name).collect()
+    Ok(names.into_iter().zip(deleted).filter(|(_, gone)| !gone).map(|(name, _)| name).collect())
 }
 
 /// What a session tool answers for a session the operator has deleted.
@@ -169,11 +202,69 @@ mod removed_session_tests {
         mem.make("sessions.bare.meta");
         mem.fail("sessions.unread.meta", true);
 
-        assert_eq!(live_session_names(&db).await, ["bare", "kept", "unread"]);
+        assert_eq!(live_session_names(&db).await.unwrap(), ["bare", "kept", "unread"]);
         let list = session_list(&db).await;
         let mut rows: Vec<&str> = list.lines().skip(3).filter_map(|row| row.split_whitespace().next()).collect();
         rows.sort();
         assert_eq!(rows, ["bare", "kept", "unread"], "{list}");
+    }
+}
+
+#[cfg(test)]
+mod unread_tests {
+    //! A read that failed is said as itself: the model takes "none" at its
+    //! word.
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn no_session_tool_answers_none_for_a_read_that_failed() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let store = crate::sessions::SessionManager::new(db.clone()).store();
+        for name in ["one", "two"] {
+            store.create(name).await.unwrap();
+            store.append_turn(name, &[crate::brain::Message::user("the tide table"), crate::brain::Message::assistant("noted")], None, None, None).await.unwrap();
+        }
+        let said = |answer: &str| {
+            assert!(answer.contains("could not be"), "{answer}");
+            assert!(!["No ", "not found", "no entries", "no history", "Nothing"].iter().any(|none| answer.contains(none)), "{answer}");
+        };
+        mem.fail("sessions.one.history", true);
+        said(&session_read(&db, "one").await);
+        said(&session_delta(&db, "one 0").await);
+        said(&session_meta(&db, "one").await);
+        said(&session_summarize(&db, "one").await);
+        said(&session_summary_save(&db, r#"one | {"summary": "s"}"#).await);
+        said(&session_extract(&db, "one", false).await);
+        said(&crate::tools::session_summary(&db, "one").await);
+        // A search goes on with what can be read, and names what it did not see.
+        let found = session_search(&db, "tide", None, false).await;
+        assert!(found.contains("two turn #1") && found.contains("Not searched, since it could not be read: the history of 'one'"), "{found}");
+        said(session_search(&db, "nowhere", None, false).await.split_once("phrase.").unwrap().1);
+        mem.fail("sessions.one.history", false);
+
+        // Without its record nobody can tell whether the operator deleted it.
+        mem.fail("sessions.one.meta", true);
+        for answer in [session_read(&db, "one").await, session_meta(&db, "one").await, session_search(&db, "tide", Some("one"), false).await] {
+            said(&answer);
+            assert!(!answer.contains("tide"), "{answer}");
+        }
+        let list = session_list(&db).await;
+        let row = list.lines().find(|row| row.starts_with("one ")).expect("it is still listed");
+        assert!(row.contains("unread") && row.contains(" ? "), "{row}");
+        mem.fail("sessions.one.meta", false);
+
+        mem.put(CALLS, json!({"session": "one", "tool_name": "file_read", "input_preview": "tide.txt", "result_preview": "", "turn_index": 0}));
+        assert!(session_search(&db, "tide.txt", None, true).await.contains("one turn #1-2 [tool/file_read]"));
+        mem.put(CALLS, json!({"session": "one", "tool_name": "calculate", "input_preview": "low water", "result_preview": "", "turn_index": 2}));
+        assert!(session_search(&db, "low water", None, true).await.contains("one turn #5-6 [tool/calculate]"), "the third exchange's");
+        mem.fail(CALLS, true);
+        said(session_search(&db, "tide.txt", None, true).await.split_once("phrase.").unwrap().1);
+
+        mem.fail("_collections", true);
+        said(&session_list(&db).await);
+        said(session_search(&db, "tide", None, false).await.split_once(", and nothing").unwrap().0);
+        assert!(turns_on_record(&db).await.is_err());
     }
 }
 
@@ -227,41 +318,26 @@ mod deleted_session_tests {
 /// order of the results is kept (#48).
 const SESSION_READ_FANOUT: usize = 8;
 
-/// The one history document of a session, or none. The single-document
-/// invariant is load-bearing: any extra documents are silently dropped,
-/// so a violation is made loud (FIX-5). The one read behind `fetch_turns`.
-async fn fetch_history_doc(db: &WardsonDbClient, name: &str) -> Option<serde_json::Value> {
-    let collection = format!("sessions.{}.history", name);
-    let results = db
-        .query(&collection, &history_query_body())
-        .await
-        .unwrap_or_default();
-    if results.len() > 1 {
-        tracing::warn!(
-            target: "sessions",
-            collection = %collection,
-            count = results.len(),
-            "history collection holds multiple documents; only the first is read"
-        );
-    }
-    results.into_iter().next()
-}
-
 /// How many turns a session holds: what its meta document says, where every
 /// save writes it. The history is read for a document from before the count
 /// alone.
-async fn turn_count(db: &WardsonDbClient, name: &str, meta: Option<&serde_json::Value>) -> usize {
+async fn turn_count(db: &WardsonDbClient, name: &str, meta: Option<&serde_json::Value>) -> anyhow::Result<usize> {
     match meta.and_then(|meta| meta.get("turn_count")).and_then(|v| v.as_u64()) {
-        Some(count) => count as usize,
-        None => fetch_turns(db, name).await.1,
+        Some(count) => Ok(count as usize),
+        None => Ok(fetch_turns(db, name).await?.1),
     }
 }
 
 /// How many turns all sessions hold, a deleted one's until it is gone.
-pub(crate) async fn turns_on_record(db: &WardsonDbClient) -> usize {
-    let names = session_names(db).await;
-    let counts: Vec<_> = names.iter().map(|name| async move { turn_count(db, name, meta_doc(db, name).await.as_ref()).await }).collect();
-    futures::stream::iter(counts).buffered(SESSION_READ_FANOUT).collect::<Vec<usize>>().await.into_iter().sum()
+pub(crate) async fn turns_on_record(db: &WardsonDbClient) -> anyhow::Result<usize> {
+    let names = session_names(db).await?;
+    let counts: Vec<_> = names.iter().map(|name| async move { turn_count(db, name, meta_doc(db, name).await?.as_ref()).await }).collect();
+    futures::stream::iter(counts).buffered(SESSION_READ_FANOUT).collect::<Vec<anyhow::Result<usize>>>().await.into_iter().sum()
+}
+
+/// What a tool answers where a session's history could not be read.
+fn history_unread(name: &str, why: &anyhow::Error) -> String {
+    format!("The history of session '{name}' could not be read: {why}")
 }
 
 /// The turns of a session, and how many they are. A turn is what a session
@@ -269,9 +345,9 @@ pub(crate) async fn turns_on_record(db: &WardsonDbClient) -> usize {
 /// a saved turn is there for the model (the steps of its tools, what it was
 /// sent, its reasoning, an attached file's text), can be most of a document
 /// of 16 MiB, and is let go here.
-async fn fetch_turns(db: &WardsonDbClient, name: &str) -> (Vec<serde_json::Value>, usize) {
-    let turns = fetch_history_doc(db, name).await.and_then(|mut doc| doc.get_mut("turns").map(serde_json::Value::take));
-    let Some(serde_json::Value::Array(mut turns)) = turns else { return (Vec::new(), 0) };
+async fn fetch_turns(db: &WardsonDbClient, name: &str) -> anyhow::Result<(Vec<serde_json::Value>, usize)> {
+    let turns = session_doc(db, name, "history").await?.and_then(|mut doc| doc.get_mut("turns").map(serde_json::Value::take));
+    let Some(serde_json::Value::Array(mut turns)) = turns else { return Ok((Vec::new(), 0)) };
     for turn in turns.iter_mut().filter_map(|turn| turn.as_object_mut()) {
         turn.retain(|field, _| matches!(field.as_str(), "role" | "content" | "attachments"));
         for file in turn.get_mut("attachments").and_then(|files| files.as_array_mut()).into_iter().flatten() {
@@ -279,7 +355,7 @@ async fn fetch_turns(db: &WardsonDbClient, name: &str) -> (Vec<serde_json::Value
         }
     }
     let len = turns.len();
-    (turns, len)
+    Ok((turns, len))
 }
 
 /// Format a single turn for output. `max_bytes = None` renders the full
@@ -657,7 +733,10 @@ mod parse_range_tests {
 
 /// List all sessions with metadata and turn counts.
 pub async fn session_list(db: &WardsonDbClient) -> String {
-    let names = session_names(db).await;
+    let names = match session_names(db).await {
+        Ok(names) => names,
+        Err(e) => return format!("The sessions could not be listed: {e}"),
+    };
 
     if names.is_empty() {
         return "No sessions found.".into();
@@ -668,19 +747,16 @@ pub async fn session_list(db: &WardsonDbClient) -> String {
     let reads: Vec<_> = names
         .iter()
         .map(|name| async move {
-            let meta = meta_doc(db, name).await;
-            let gone = match &meta {
-                Some(meta) => meta_says_deleted(meta),
-                None => session_was_removed(db, name).await,
+            let bare = |status: &str| (status.to_string(), "—".to_string(), "—".to_string(), "—".to_string());
+            let (fields, turns) = match meta_doc(db, name).await {
+                Ok(Some(meta)) if meta_says_deleted(&meta) => return None,
+                Ok(Some(meta)) => (meta_display_fields(name, &meta, "—"), turn_count(db, name, Some(&meta)).await.ok()),
+                Ok(None) if is_removed(db, name).await => return None,
+                Ok(None) => (bare("unknown"), turn_count(db, name, None).await.ok()),
+                Err(_) => (bare("unread"), None),
             };
-            if gone {
-                return None;
-            }
-            let (status, provider, last_active, created_at) = match &meta {
-                Some(meta) => meta_display_fields(name, meta, "—"),
-                None => ("unknown".into(), "—".into(), "—".into(), "—".into()),
-            };
-            Some(SessionRow { name: name.clone(), status, provider, turns: turn_count(db, name, meta.as_ref()).await, last_active, created_at })
+            let (status, provider, last_active, created_at) = fields;
+            Some(SessionRow { name: name.clone(), status, provider, turns, last_active, created_at })
         })
         .collect();
     let rows: Vec<Option<SessionRow>> = futures::stream::iter(reads).buffered(SESSION_READ_FANOUT).collect().await;
@@ -734,7 +810,8 @@ struct SessionRow {
     /// The provider the session is pinned to, as `/provider` takes it
     /// (`recorded_provider_in`); `—` for `learning`.
     provider: String,
-    turns: usize,
+    /// None where they could not be read, a `?` in the table.
+    turns: Option<usize>,
     last_active: String,
     created_at: String,
 }
@@ -756,7 +833,7 @@ fn session_table(sessions: &[SessionRow]) -> String {
             s.name,
             s.status,
             s.provider,
-            s.turns,
+            s.turns.map_or("?".to_string(), |turns| turns.to_string()),
             truncate_str(&s.last_active, 19),
             truncate_str(&s.created_at, 19)
         ));
@@ -776,10 +853,13 @@ pub async fn session_read(db: &WardsonDbClient, param: &str) -> String {
     let name = parts[0];
     let range_str = if parts.len() > 1 { parts[1].trim() } else { "" };
 
-    if session_is_deleted(db, name).await {
-        return deleted_session_notice(name);
+    if let Some(answer) = closed_session(db, name).await {
+        return answer;
     }
-    let (turns, total) = fetch_turns(db, name).await;
+    let (turns, total) = match fetch_turns(db, name).await {
+        Ok(read) => read,
+        Err(e) => return history_unread(name, &e),
+    };
     if total == 0 {
         return format!("No conversation history found for session '{}'.", name);
     }
@@ -853,21 +933,30 @@ pub async fn session_search(
 
     let names_to_search = match session {
         Some(s) if !s.is_empty() => {
-            if session_is_deleted(db, s).await {
-                return deleted_session_notice(s);
+            if let Some(answer) = not_a_session(db, s).await {
+                return answer;
             }
             vec![s.to_string()]
         }
-        _ => live_session_names(db).await,
+        _ => match live_session_names(db).await {
+            Ok(names) => names,
+            Err(e) => return format!("The sessions could not be listed, and nothing was searched: {e}"),
+        },
     };
 
     let mut results = Vec::new();
+    // What the search did not see: a session's history, or its tool calls.
+    let mut unread: Vec<String> = Vec::new();
 
     // The histories a few at a time, in order (#48): each is let go once it
     // was searched, and only those few can be read past the last find.
-    let reads: Vec<_> = names_to_search.iter().map(|name| async move { (name, fetch_turns(db, name).await.0) }).collect();
+    let reads: Vec<_> = names_to_search.iter().map(|name| async move { (name, fetch_turns(db, name).await) }).collect();
     let mut histories = futures::stream::iter(reads).buffered(SESSION_READ_FANOUT);
-    while let Some((name, turns)) = histories.next().await {
+    while let Some((name, read)) = histories.next().await {
+        let turns = read.map(|(turns, _)| turns).unwrap_or_else(|e| {
+            unread.push(format!("the history of '{name}' ({e})"));
+            Vec::new()
+        });
         for (i, turn) in turns.iter().enumerate() {
             let content = turn
                 .get("content")
@@ -903,10 +992,15 @@ pub async fn session_search(
         // concatenation and tag the result line with [tool/<name>] so
         // the caller can distinguish it from a content match.
         if include_tool_metadata {
-            let trace_docs = db
-                .query("tools.turn_trace", &trace_search_body(name))
-                .await
-                .unwrap_or_default();
+            let trace_docs = match db.query(CALLS, &trace_search_body(name)).await {
+                Ok(docs) => docs,
+                // No tool has run on this instance.
+                Err(e) if is_not_found(&e) => Vec::new(),
+                Err(e) => {
+                    unread.push(format!("the tool calls of '{name}' ({e})"));
+                    Vec::new()
+                }
+            };
             if crate::db::client::window_saturated(trace_docs.len(), TRACE_SEARCH_WINDOW) {
                 tracing::warn!(
                     target: "wardsondb::window",
@@ -938,10 +1032,14 @@ pub async fn session_search(
                 if let Some((anchor_pos, anchor_len)) = plan.match_turn(&haystack_lower) {
                     let snippet = snippet_around(&haystack, anchor_pos, anchor_len, 50);
 
+                    // Numbered as a match in the text is, and as
+                    // `session_read` counts: by message. The trace counts
+                    // exchanges, a message and its answer each.
                     results.push(format!(
-                        "{} turn #{} [tool/{}]: ...{}...",
+                        "{} turn #{}-{} [tool/{}]: ...{}...",
                         name,
-                        turn_index + 1,
+                        2 * turn_index + 1,
+                        2 * turn_index + 2,
                         tool_name,
                         snippet
                     ));
@@ -957,9 +1055,10 @@ pub async fn session_search(
         }
     }
 
+    let not_searched = if unread.is_empty() { String::new() } else { format!("\nNot searched, since it could not be read: {}.", unread.join("; ")) };
     if results.is_empty() {
         return format!(
-            "No matches found for '{}'. Unquoted terms AND-match (all must appear in the same turn); wrap in double quotes for literal phrase.",
+            "No matches found for '{}'. Unquoted terms AND-match (all must appear in the same turn); wrap in double quotes for literal phrase.{not_searched}",
             plan.display
         );
     }
@@ -973,6 +1072,7 @@ pub async fn session_search(
         output.push_str(r);
         output.push('\n');
     }
+    output.push_str(not_searched.trim_start());
     output
 }
 
@@ -1041,22 +1141,17 @@ pub async fn session_meta(db: &WardsonDbClient, param: &str) -> String {
     }
 
     let name = param.trim();
-    let meta_col = format!("sessions.{}.meta", name);
-    let meta_docs = db
-        .query(&meta_col, &crate::sessions::history_query_body())
-        .await
-        .unwrap_or_default();
-    if meta_docs.first().is_some_and(meta_says_deleted) {
-        return deleted_session_notice(name);
-    }
-
-    let (status, provider, last_active, created_at) = if let Some(meta) = meta_docs.into_iter().next() {
-        meta_display_fields(name, &meta, "unknown")
-    } else {
-        return format!("Session '{}' not found.", name);
+    let (status, provider, last_active, created_at) = match meta_doc(db, name).await {
+        Ok(Some(meta)) if meta_says_deleted(&meta) => return deleted_session_notice(name),
+        Ok(Some(meta)) => meta_display_fields(name, &meta, "unknown"),
+        Ok(None) => return format!("Session '{}' not found.", name),
+        Err(e) => return format!("Session '{name}' could not be looked up: {e}"),
     };
 
-    let (turns, total) = fetch_turns(db, name).await;
+    let (turns, total) = match fetch_turns(db, name).await {
+        Ok(read) => read,
+        Err(e) => return history_unread(name, &e),
+    };
 
     let user_msgs = turns
         .iter()
@@ -1065,19 +1160,10 @@ pub async fn session_meta(db: &WardsonDbClient, param: &str) -> String {
     let assistant_msgs = total - user_msgs;
 
     // Check for summary
-    let summary_col = format!("sessions.{}.summary", name);
-    let summary_status = if db.collection_exists(&summary_col).await.unwrap_or(false) {
-        let summary_docs = db
-            .query(&summary_col, &crate::sessions::history_query_body())
-            .await
-            .unwrap_or_default();
-        if summary_docs.is_empty() {
-            "not generated"
-        } else {
-            "available"
-        }
-    } else {
-        "not generated"
+    let summary_status = match session_doc(db, name, "summary").await {
+        Ok(Some(_)) => "available".to_string(),
+        Ok(None) => "not generated".to_string(),
+        Err(e) => format!("unknown (it could not be read: {e})"),
     };
 
     format!(
@@ -1111,11 +1197,14 @@ pub async fn session_delta(db: &WardsonDbClient, param: &str) -> String {
         Ok(n) => n,
         Err(_) => return "since_turn must be a non-negative integer.".into(),
     };
-    if session_is_deleted(db, name).await {
-        return deleted_session_notice(name);
+    if let Some(answer) = closed_session(db, name).await {
+        return answer;
     }
 
-    let (turns, total) = fetch_turns(db, name).await;
+    let (turns, total) = match fetch_turns(db, name).await {
+        Ok(read) => read,
+        Err(e) => return history_unread(name, &e),
+    };
     if total == 0 {
         return format!("No conversation history found for session '{}'.", name);
     }
@@ -1777,63 +1866,63 @@ pub async fn session_summarize(db: &WardsonDbClient, param: &str) -> String {
     }
 
     let name = param.trim();
-    if session_is_deleted(db, name).await {
-        return deleted_session_notice(name);
+    if let Some(answer) = closed_session(db, name).await {
+        return answer;
     }
 
     // Cache check: see if summary already exists and is current
-    let summary_col = format!("sessions.{}.summary", name);
-    if db.collection_exists(&summary_col).await.unwrap_or(false) {
-        let summary_docs = db
-            .query(&summary_col, &crate::sessions::history_query_body())
-            .await
-            .unwrap_or_default();
+    // (one that cannot be read is written anew, from the history).
+    if let Ok(Some(summary_doc)) = session_doc(db, name, "summary").await {
+        let cached_count = summary_doc
+            .get("turn_count_at_generation")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
 
-        if let Some(summary_doc) = summary_docs.into_iter().next() {
-            let cached_count = summary_doc
-                .get("turn_count_at_generation")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as usize;
+        let current_count = match meta_doc(db, name).await {
+            Ok(meta) => turn_count(db, name, meta.as_ref()).await,
+            Err(e) => Err(e),
+        }
+        .unwrap_or_default();
 
-            let current_count = turn_count(db, name, meta_doc(db, name).await.as_ref()).await;
+        if cached_count == current_count && cached_count > 0 {
+            // Return cached summary
+            let summary = summary_doc
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .unwrap_or("(no summary text)");
+            let topics = summary_doc
+                .get("key_topics")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            let decisions = summary_doc
+                .get("key_decisions")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
 
-            if cached_count == current_count && cached_count > 0 {
-                // Return cached summary
-                let summary = summary_doc
-                    .get("summary")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("(no summary text)");
-                let topics = summary_doc
-                    .get("key_topics")
-                    .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    })
-                    .unwrap_or_default();
-                let decisions = summary_doc
-                    .get("key_decisions")
-                    .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    })
-                    .unwrap_or_default();
-
-                return format!(
-                    "Cached summary for '{}' (generated at {} turns, current: {}):\n\n{}\n\nKey topics: {}\nKey decisions: {}",
-                    name, cached_count, current_count, summary, topics, decisions
-                );
-            }
+            return format!(
+                "Cached summary for '{}' (generated at {} turns, current: {}):\n\n{}\n\nKey topics: {}\nKey decisions: {}",
+                name, cached_count, current_count, summary, topics, decisions
+            );
         }
     }
 
     // Not cached or stale — fetch transcript and return context for Brain
-    let (turns, total) = fetch_turns(db, name).await;
+    let (turns, total) = match fetch_turns(db, name).await {
+        Ok(read) => read,
+        Err(e) => return history_unread(name, &e),
+    };
     if total == 0 {
         return format!("No conversation history found for session '{}'.", name);
     }
@@ -1878,8 +1967,8 @@ pub async fn session_summary_save(db: &WardsonDbClient, param: &str) -> String {
 
     let name = param[..pipe_pos].trim();
     let json_str = param[pipe_pos + 3..].trim();
-    if session_is_deleted(db, name).await {
-        return deleted_session_notice(name);
+    if let Some(answer) = closed_session(db, name).await {
+        return answer;
     }
 
     // Parse the summary JSON
@@ -1889,7 +1978,10 @@ pub async fn session_summary_save(db: &WardsonDbClient, param: &str) -> String {
     };
 
     // Get current turn count and compute source hash
-    let (turns, total) = fetch_turns(db, name).await;
+    let (turns, total) = match fetch_turns(db, name).await {
+        Ok(read) => read,
+        Err(e) => return history_unread(name, &e),
+    };
     if total == 0 {
         return format!("Session '{}' has no history to summarize.", name);
     }
@@ -2014,10 +2106,13 @@ pub async fn session_extract(db: &WardsonDbClient, param: &str, approved: bool) 
     let name = parts[0];
     let range_str = if parts.len() > 1 { parts[1].trim() } else { "" };
 
-    if session_is_deleted(db, name).await {
-        return deleted_session_notice(name);
+    if let Some(answer) = closed_session(db, name).await {
+        return answer;
     }
-    let (turns, total) = fetch_turns(db, name).await;
+    let (turns, total) = match fetch_turns(db, name).await {
+        Ok(read) => read,
+        Err(e) => return history_unread(name, &e),
+    };
     if total == 0 {
         return format!("No conversation history found for session '{}'.", name);
     }
@@ -2097,7 +2192,7 @@ mod session_table_tests {
             name: name.into(),
             status: "Detached".into(),
             provider: recorded_provider_in(name, &meta).unwrap_or("—").to_string(),
-            turns: 14,
+            turns: Some(14),
             last_active: "2026-10-08T18:40:00.123456+00:00".into(),
             created_at: "2026-10-01T12:00:00+00:00".into(),
         };
@@ -2408,7 +2503,10 @@ impl TurnTraceArgs {
             // asked of another session's records it named one of its turns
             // only where the two sessions' numbers happened to agree.
             Some(other) if other != ctx.session_name => {
-                let newest = match ctx.db.query("tools.turn_trace", &crate::tool_calls::newest_query_body(&other)).await {
+                if let Some(answer) = not_a_session(ctx.db, &other).await {
+                    return Ok(answer);
+                }
+                let newest = match ctx.db.query(CALLS, &crate::tool_calls::newest_query_body(&other)).await {
                     Ok(docs) => crate::tool_calls::newest_turn(&docs),
                     Err(e) => return Ok(format!("turn_trace query failed (session='{other}'): {e}")),
                 };
@@ -2426,7 +2524,7 @@ impl TurnTraceArgs {
             None => (ctx.session_name.to_string(), ctx.turn_index.saturating_sub(back)),
         };
         let filter = crate::tool_calls::turn_query_body(&sess, target_index, n);
-        let docs = match ctx.db.query("tools.turn_trace", &filter).await {
+        let docs = match ctx.db.query(CALLS, &filter).await {
             Ok(d) => d,
             Err(e) => {
                 return Ok(format!(
@@ -2457,7 +2555,9 @@ mod turn_trace_tests {
     #[tokio::test]
     async fn another_sessions_turns_are_counted_back_from_its_own_newest_turn() {
         let (_server, mem, db) = crate::db::mem::MemDb::start().await;
-        mem.make("tools.turn_trace");
+        mem.make(CALLS);
+        let store = crate::sessions::SessionManager::new(db.clone()).store();
+        store.create("ops").await.unwrap();
         for (session, turn, tool, at) in [
             ("ops", 7, "git_status", "2026-12-10T20:00:00+00:00"),
             ("ops", 9, "file_read", "2026-12-10T21:00:00+00:00"),
@@ -2465,7 +2565,7 @@ mod turn_trace_tests {
             ("main", 3, "recall", "2026-12-10T19:00:00+00:00"),
             ("main", 9, "remember", "2026-12-10T22:00:00+00:00"),
         ] {
-            mem.put("tools.turn_trace", json!({"session": session, "turn_index": turn, "name": tool, "started_at": at}));
+            mem.put(CALLS, json!({"session": session, "turn_index": turn, "name": tool, "started_at": at}));
         }
         let config: crate::config::SystemConfig = serde_json::from_value(json!({
             "name": "Embra", "api_key": "k", "timezone": "UTC", "deployment_mode": "phase1",
@@ -2499,10 +2599,46 @@ mod turn_trace_tests {
         assert_eq!(names(&ask(Some("ops"), 2).await), ["git_status"], "its turn 7");
         assert_eq!(ask(Some("ops"), 1).await, "turn_trace (session='ops', turn_index=8): no entries.", "its turn 8 called no tool");
         assert_eq!(ask(Some("ops"), 10).await, "turn_trace (session='ops'): its newest recorded turn is 9; no turn lies 10 before it.");
-        assert_eq!(ask(Some("elsewhere"), 0).await, "turn_trace (session='elsewhere'): no entries.");
+        for name in ["elsewhere", "no name of a session's"] {
+            assert_eq!(ask(Some(name), 0).await, format!("There is no session '{name}': session_list names those there are."));
+        }
         // This session, named or not, is counted from the turn it is in.
         assert_eq!(names(&ask(Some("main"), 1).await), ["recall"], "its turn 3");
         assert_eq!(names(&ask(None, 1).await), ["recall"]);
+
+        // A deleted session's calls are read by its name no more: not while
+        // it can be restored, and not between the hour the database removed
+        // it and the one its calls are removed in. The search says the same.
+        let search = |tool: &'static str| {
+            let db = &db;
+            async move { session_search(db, tool, Some("ops"), true).await }
+        };
+        assert!(search("tool:").await.contains("ops turn #"), "found while there is such a session");
+        // By its place, whatever names it: a call's record says its id.
+        let place = |collection: &str| {
+            let id = mem.docs(collection).iter().find(|doc| collection != CALLS || doc["session"] == "ops").unwrap()["_id"].as_str().unwrap().to_string();
+            (db.clone(), format!("{collection} {id}"))
+        };
+        let read = |(db, what): (WardsonDbClient, String)| async move { crate::tools::get(&db, &what).await };
+        let (call, history) = (place(CALLS), place("sessions.ops.history"));
+        for at in [&call, &history] {
+            assert!(read(at.clone()).await.contains("_id"), "read while there is such a session");
+        }
+        store.soft_delete("ops", "done with it").await.unwrap();
+        for answer in [ask(Some("ops"), 0).await, search("tool:").await, read(call.clone()).await, read(history).await] {
+            assert!(answer.contains("was deleted by the operator") && answer.contains("/sessions restore ops"), "{answer}");
+        }
+        for of in ["meta", "history"] {
+            mem.clear(&format!("sessions.ops.{of}"));
+        }
+        for answer in [ask(Some("ops"), 0).await, search("tool:").await, read(call).await] {
+            assert_eq!(answer, "There is no session 'ops': session_list names those there are.");
+        }
+        let other = mem.docs(CALLS).iter().find(|doc| doc["session"] == "main").unwrap()["_id"].as_str().unwrap().to_string();
+        store.create("main").await.unwrap();
+        mem.put(CALLS, json!({"_id": other, "session": "main", "tool_name": "recall"}));
+        assert!(read((db.clone(), format!("{CALLS} {other}"))).await.contains("recall"), "another session's is read as ever");
+        assert_eq!(mem.docs(CALLS).iter().filter(|doc| doc["session"] == "ops").count(), 3, "they are still on record");
     }
 }
 
@@ -2804,7 +2940,7 @@ mod history_read_tests {
             {"role": "assistant", "content": "done", "reasoning": "a thought", "steps": [{"model": {"text": "done"}}, {"tools": []}]},
         ]);
         let (_server, db) = database(&[("one".into(), json!({}), saved)]).await;
-        let (turns, total) = fetch_turns(&db, "one").await;
+        let (turns, total) = fetch_turns(&db, "one").await.unwrap();
         assert_eq!(total, 2);
         assert_eq!(turns, [
             json!({"role": "user", "content": "read it", "attachments": [
@@ -2834,7 +2970,7 @@ mod history_read_tests {
         let two = json!([{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}]);
         let sessions = [("counted".to_string(), json!({"turn_count": 2}), two.clone()), ("older".to_string(), json!({}), two)];
         let (server, db) = database(&sessions).await;
-        assert_eq!(super::turns_on_record(&db).await, 4);
+        assert_eq!(super::turns_on_record(&db).await.unwrap(), 4);
         assert_eq!(histories_read(&server).await, 1, "the older session's alone");
         let listed = session_list(&db).await;
         assert!(listed.contains("counted") && listed.contains("older"), "{listed}");

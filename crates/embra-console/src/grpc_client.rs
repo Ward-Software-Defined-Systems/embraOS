@@ -54,6 +54,8 @@ pub enum ConsoleEvent {
     ThinkingState { is_thinking: bool, name: String, current_tool: Option<String> },
     ModeTransition { to_mode: i32, message: String },
     SetupPrompt { field_type: String, prompt: String, options: Vec<String>, default_value: String },
+    /// The last prompt's question is over, unanswered (a command ended it).
+    SetupEnded,
     /// Live reasoning/CoT shard from the brain. Routed exclusively to
     /// the expression panel surface; never appended to the response
     /// buffer or persisted. Cleared on user submit, ResponseDone,
@@ -184,6 +186,7 @@ impl BrainClient {
                                         default_value: s.default_value,
                                     }
                                 }
+                                brain::conversation_response::ResponseType::SetupEnded(_) => ConsoleEvent::SetupEnded,
                                 brain::conversation_response::ResponseType::ReasoningDelta(r) => {
                                     ConsoleEvent::ReasoningDelta(r.text)
                                 }

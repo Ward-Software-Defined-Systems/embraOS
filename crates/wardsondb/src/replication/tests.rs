@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use crate::engine::backend::StorageBackend;
 use crate::engine::storage::{MemoryConfig, Storage};
 use crate::error::AppError;
+use crate::query::aggregate::{AggregateRequest, execute_aggregate};
 use crate::query::executor::execute_query;
 use crate::query::filter::parse_filter;
 use crate::query::parser::ParsedQuery;
@@ -155,6 +156,36 @@ fn write_a_mix(storage: &Storage) {
     storage.delete_document(C, "b").unwrap();
     let task = parse_filter(&json!({"kind": "task"})).unwrap();
     assert_eq!(storage.delete_by_query(C, &task).unwrap(), 1);
+}
+
+/// While the disk is nearly full another database's changes are refused, and
+/// so are this one's own. The place the other journal is read to stays where
+/// it was, so that they are taken from there once there is room.
+#[test]
+fn changes_that_find_no_room_are_taken_once_there_is_some() {
+    for engine in engines() {
+        let ((_a_dir, a), (_b_dir, b)) = (replica(engine), replica(engine));
+        a.insert_document(C, json!({"_id": "x", "kind": "note"}))
+            .unwrap();
+        b.set_min_free(u64::MAX);
+        let page = a.changes_after(C, 0, 4).unwrap().changes;
+        for refused in [
+            b.apply_changes(C, Some("a"), page).err(),
+            b.insert_document(C, json!({"kind": "note"})).err(),
+        ] {
+            assert!(
+                matches!(refused, Some(AppError::InsufficientStorage { .. })),
+                "{engine}: {refused:?}"
+            );
+        }
+        assert!(b.replication_status(C).unwrap().pulls.is_empty());
+        // What it is asked to be and is already, it goes on being.
+        b.enable_replication(C, Admit::All, None, None).unwrap();
+
+        b.set_min_free(0);
+        assert_eq!(pull(&b, &a, "a"), [Outcome::Applied], "{engine}");
+        assert_eq!(by_kind(&b, "note"), ["x"], "{engine}");
+    }
 }
 
 /// Every write to a replicated collection is a change of this replica's
@@ -1135,6 +1166,88 @@ fn what_others_wrote_past_a_seal_is_set_aside_in_pieces() {
         let late = set_aside.iter().filter(|one| one.change.origin == own);
         assert_eq!(late.count(), 1);
         assert_eq!(status.discarded, set_aside.len() as u64);
+    }
+}
+
+/// What an index has no entry for is counted from the collection's documents
+/// and the index of one instant, also while changes are set aside and read
+/// again. Every document here has the field.
+#[test]
+fn an_index_finds_no_document_without_its_field_while_changes_come_and_go() {
+    for engine in engines() {
+        let PastASeal {
+            dir: _dir,
+            b,
+            feed,
+            heads,
+            ..
+        } = past_a_seal(engine);
+        waits_for(&b, &heads, &json!("the end"));
+        let kinds = AggregateRequest {
+            pipeline: vec![json!({"$group": {"_id": "kind", "n": {"$count": {}}}})],
+        };
+        std::thread::scope(|scope| {
+            let changes = scope.spawn(|| {
+                let replicated = b.replicated(C).unwrap();
+                b.set_aside_the_others(&replicated).unwrap();
+                b.thaw_replication(C).unwrap();
+                read_the_feed(&b, &feed);
+                b.seal_replication(C, heads, json!("the end")).unwrap();
+            });
+            while !changes.is_finished() {
+                let result = execute_aggregate(&b, C, &kinds).unwrap();
+                let by = result.scan_strategy.as_deref();
+                assert_eq!(by, Some("index_only_aggregate"));
+                let without = result.docs.iter().find(|group| group["_id"].is_null());
+                assert_eq!(without, None, "{engine}");
+            }
+        });
+    }
+}
+
+/// The same between a commit and its count: a group by an index waits for a
+/// change that is being applied.
+#[test]
+fn a_group_by_an_index_waits_for_a_change_that_is_being_applied() {
+    for engine in engines() {
+        let ((_a_dir, a), (_b_dir, b)) = (replica(engine), replica(engine));
+        b.create_index(C, "by_kind", &["kind".to_string()]).unwrap();
+        for id in ["x", "y"] {
+            a.insert_document(C, json!({"_id": id, "kind": "note"}))
+                .unwrap();
+        }
+        pull(&b, &a, "a");
+        a.delete_document(C, "x").unwrap();
+        let page = a.changes_after(C, 2, 4).unwrap().changes;
+        let kinds = AggregateRequest {
+            pipeline: vec![json!({"$group": {"_id": "kind", "n": {"$count": {}}}})],
+        };
+        let mut groups = Vec::new();
+        b.scan_accelerator.before_a_hook.between(
+            || drop(b.apply_changes(C, Some("a"), page).unwrap()),
+            || groups = execute_aggregate(&b, C, &kinds).unwrap().docs,
+        );
+        assert_eq!(groups, [json!({"_id": "note", "n": 1})], "{engine}");
+    }
+}
+
+/// A change that is applied reaches the scan accelerator before the next
+/// write of its document does.
+#[test]
+fn the_accelerator_is_told_of_an_applied_change_before_the_next_write() {
+    for engine in engines() {
+        let ((_a_dir, a), (_b_dir, b)) = (replica(engine), replica(engine));
+        let accelerator = &b.scan_accelerator;
+        accelerator.configure_fields(vec!["n".into()]);
+        accelerator.set_ready(true);
+        a.insert_document(C, json!({"_id": "x", "n": 1})).unwrap();
+        let page = a.changes_after(C, 0, 4).unwrap().changes;
+        accelerator.before_a_hook.between(
+            || drop(b.apply_changes(C, Some("a"), page).unwrap()),
+            || drop(b.replace_document(C, "x", json!({"n": 2})).unwrap()),
+        );
+        let held = accelerator.count_by_field(C, "n", None);
+        assert_eq!(held, Some(vec![("n2".to_string(), 1)]), "{engine}");
     }
 }
 

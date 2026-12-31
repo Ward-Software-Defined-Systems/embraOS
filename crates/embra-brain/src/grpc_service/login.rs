@@ -39,8 +39,11 @@ pub(crate) const NO_LOGIN: &str = "No login on this machine";
 /// The choice that leaves it for the next boot (a configured machine's
 /// question alone).
 pub(crate) const LATER: &str = "Ask me at the next boot";
-/// The new passphrase's prompt.
-pub(crate) const NEW_PROMPT: &str = "The console passphrase: at least 8 characters, not beginning with /. An empty answer goes back.";
+/// The new passphrase's prompt. No console sends an empty line, so the way
+/// back is a word ([`BACK`]), too short to be a passphrase.
+pub(crate) const NEW_PROMPT: &str = "The console passphrase: at least 8 characters, not beginning with /. The word back goes back.";
+/// The answer to [`NEW_PROMPT`] that sets none.
+const BACK: &str = "back";
 /// The prompt that asks for it again.
 pub(crate) const AGAIN_PROMPT: &str = "The same passphrase again:";
 /// The current passphrase's prompt, before a change, a longer idle time or
@@ -49,7 +52,7 @@ pub(crate) const CURRENT_PROMPT: &str = "The current console passphrase:";
 
 const DIFFER: &str = "The two passphrases differ: nothing was set. Type it again.";
 const LEFT: &str = "The console login's question is closed: nothing was changed.";
-const WRONG: &str = "That is not the console passphrase: nothing was changed.";
+const WRONG: &str = "That is not the console passphrase: nothing was changed. Type it again; a command ends the question.";
 const KEPT: &str = "The console login was settled at another console meanwhile: it is kept, and nothing was changed here.";
 
 /// Whether this boot's question on a configured machine was asked, at any
@@ -156,7 +159,7 @@ async fn answer(step: Step, text: &str, login: &Login, tx: &Tx) -> Step {
             }
         }
         Step::New { first_boot, change } => {
-            if text.trim().is_empty() {
+            if text.trim().is_empty() || text.trim().eq_ignore_ascii_case(BACK) {
                 if change.is_none() && login.standing() == Standing::Unset {
                     ask_choice(tx, first_boot).await;
                     return Step::Choice { first_boot };
@@ -226,9 +229,13 @@ async fn answer(step: Step, text: &str, login: &Login, tx: &Tx) -> Step {
                     Step::Idle
                 }
             },
+            // Asked for again, as every refused secret is: the console masks
+            // the answer to a question and nothing else, and a second try
+            // without one would go to the model.
             Checked::Wrong => {
                 say(tx, WRONG.to_string(), SystemMessageType::Error).await;
-                Step::Idle
+                ask_secret(tx, CURRENT_PROMPT).await;
+                Step::Current { then }
             }
             Checked::NoneSet => {
                 say(tx, format!("Nothing was changed: {}.", summary(&login.standing())), SystemMessageType::Info).await;
@@ -284,6 +291,18 @@ impl Flow {
         Flow::of(Login::at("/nonexistent/embra-console-login", "/nonexistent/embra-console-lock"))
     }
 
+    /// Ends the question that is open, where the console no longer shows it.
+    pub(crate) async fn leave(&self, tx: &Tx) {
+        if !matches!(std::mem::take(&mut *self.step.lock().await), Step::Idle) {
+            say(tx, LEFT.to_string(), SystemMessageType::Info).await;
+        }
+    }
+
+    /// Whether a question waits for its answer on this stream.
+    pub(crate) async fn is_open(&self) -> bool {
+        !matches!(*self.step.lock().await, Step::Idle)
+    }
+
     /// A message while a question is open is its answer, and is taken here
     /// (`true`); a command ends the question first, since it is no answer.
     pub(crate) async fn take(&self, req: &ConversationRequest, tx: &Tx) -> bool {
@@ -299,6 +318,7 @@ impl Flow {
             }
             Some(conversation_request::RequestType::SlashCommand(_)) => {
                 *step = Step::Idle;
+                super::questions::say_ended(tx).await;
                 say(tx, LEFT.to_string(), SystemMessageType::Info).await;
                 false
             }

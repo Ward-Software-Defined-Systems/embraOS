@@ -484,20 +484,26 @@ async fn resolve_base_ref(dir: &str, base: &str) -> Result<String, String> {
     ))
 }
 
+/// `field` of the stored configuration; none on a machine that was never
+/// set up. A read that failed is an error, in words for the tool's answer:
+/// a token was called "not set" for one.
+async fn stored_field(db: &WardsonDbClient, field: &str) -> Result<Option<serde_json::Value>, String> {
+    match db.read("config.system", "config").await {
+        Ok(mut doc) => Ok(doc.get_mut(field).map(serde_json::Value::take)),
+        Err(e) if crate::db::error::is_not_found(&e) => Ok(None),
+        Err(e) => Err(format!("Whether a git token is stored could not be read: {e}")),
+    }
+}
+
 /// Resolve GITHUB_TOKEN: env var first, then WardSONDB config.system.github_token.
-pub async fn resolve_github_token(db: &WardsonDbClient) -> Option<String> {
+pub async fn resolve_github_token(db: &WardsonDbClient) -> Result<Option<String>, String> {
     if let Ok(t) = std::env::var("GITHUB_TOKEN")
         && !t.is_empty()
     {
-        return Some(t);
+        return Ok(Some(t));
     }
-    if let Ok(doc) = db.read("config.system", "config").await
-        && let Some(t) = doc.get("github_token").and_then(|v| v.as_str())
-        && !t.is_empty()
-    {
-        return Some(t.to_string());
-    }
-    None
+    let stored = stored_field(db, "github_token").await?;
+    Ok(stored.and_then(|v| v.as_str().filter(|t| !t.is_empty()).map(str::to_string)))
 }
 
 /// The configuration pair that injects GITHUB_TOKEN for HTTPS GitHub
@@ -517,20 +523,10 @@ fn github_token_config(token: &Option<String>) -> Vec<(String, String)> {
 /// (set via `/git-token <host> <token>`). Empty map when unconfigured.
 pub async fn resolve_git_tokens(
     db: &WardsonDbClient,
-) -> std::collections::BTreeMap<String, String> {
-    if let Ok(doc) = db.read("config.system", "config").await
-        && let Some(map) = doc.get("git_tokens").and_then(|v| v.as_object())
-    {
-        return map
-            .iter()
-            .filter_map(|(host, v)| {
-                v.as_str()
-                    .filter(|t| !t.is_empty())
-                    .map(|t| (host.clone(), t.to_string()))
-            })
-            .collect();
-    }
-    std::collections::BTreeMap::new()
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let stored = stored_field(db, "git_tokens").await?;
+    let tokens = stored.as_ref().and_then(|v| v.as_object()).into_iter().flatten();
+    Ok(tokens.filter_map(|(host, v)| v.as_str().filter(|t| !t.is_empty()).map(|t| (host.clone(), t.to_string()))).collect())
 }
 
 /// Normalize an operator-supplied git host for `git_tokens` storage:
@@ -567,12 +563,13 @@ fn host_token_config(tokens: &std::collections::BTreeMap<String, String>) -> Vec
 /// The git auth configuration for a network operation (clone, push,
 /// pull): the github.com rewrite plus one per configured host, for
 /// [`git_command_with`]. BTreeMap iteration keeps host order
-/// deterministic.
-pub async fn git_auth_config(db: &WardsonDbClient) -> Vec<(String, String)> {
-    let token = resolve_github_token(db).await;
+/// deterministic. Without the stored tokens the host would refuse the
+/// operation, and the refusal would name the wrong cause: it is not run.
+pub async fn git_auth_config(db: &WardsonDbClient) -> Result<Vec<(String, String)>, String> {
+    let token = resolve_github_token(db).await?;
     let mut pairs = github_token_config(&token);
-    pairs.extend(host_token_config(&resolve_git_tokens(db).await));
-    pairs
+    pairs.extend(host_token_config(&resolve_git_tokens(db).await?));
+    Ok(pairs)
 }
 
 /// The report of a clone that failed: git's stderr as it came, and after an
@@ -635,6 +632,13 @@ pub async fn git_clone(db: &WardsonDbClient, url: &str, subpath: Option<&str>) -
         return format!("Directory already exists: {}", dest);
     }
 
+    // The tokens ride the configuration environment (no token in URLs,
+    // config files or argv).
+    let auth = match git_auth_config(db).await {
+        Ok(auth) => auth,
+        Err(why) => return format!("git clone was not run. {why}"),
+    };
+
     // Ensure the destination's parent directory exists so nested subpaths
     // like `repos/foo/bar` work on first use. git itself goes by the path
     // from here on.
@@ -643,10 +647,6 @@ pub async fn git_clone(db: &WardsonDbClient, url: &str, subpath: Option<&str>) -
     {
         return format!("git clone failed: {e}");
     }
-
-    // The tokens ride the configuration environment (no token in URLs,
-    // config files or argv).
-    let auth = git_auth_config(db).await;
 
     match run_git_within(
         GIT_NETWORK_TIMEOUT,
@@ -844,7 +844,10 @@ pub async fn git_push(db: &WardsonDbClient, path: &str) -> String {
         Err(e) => return e,
     };
 
-    let auth = git_auth_config(db).await;
+    let auth = match git_auth_config(db).await {
+        Ok(auth) => auth,
+        Err(why) => return format!("git push was not run. {why}"),
+    };
 
     match run_git_within(GIT_NETWORK_TIMEOUT, git_command_with(&auth).args(["-C", &dir, "push"]), "git", "git push").await {
         Ok(run) => {
@@ -864,7 +867,10 @@ pub async fn git_pull(db: &WardsonDbClient, path: &str) -> String {
         Err(e) => return e,
     };
 
-    let auth = git_auth_config(db).await;
+    let auth = match git_auth_config(db).await {
+        Ok(auth) => auth,
+        Err(why) => return format!("git pull was not run. {why}"),
+    };
 
     match run_git_within(GIT_NETWORK_TIMEOUT, git_command_with(&auth).args(["-C", &dir, "pull"]), "git", "git pull").await {
         Ok(run) => {
@@ -913,7 +919,10 @@ pub async fn git_fetch(db: &WardsonDbClient, path: &str, remote: &str, branch: O
         Err(e) => return e,
     };
 
-    let auth = git_auth_config(db).await;
+    let auth = match git_auth_config(db).await {
+        Ok(auth) => auth,
+        Err(why) => return format!("git fetch was not run. {why}"),
+    };
     let url = remote_is_url(remote);
     let before = if url { None } else { fetched_refs(&dir, remote).await };
 

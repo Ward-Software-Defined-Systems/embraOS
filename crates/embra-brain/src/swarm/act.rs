@@ -262,7 +262,19 @@ fn build_words(build: &str) -> String {
     }
 }
 
+/// What `/swarm` answers: where the swarm stands here, and whatever it
+/// stands at, why the service cannot store what it is handed, where it
+/// cannot: what this instance writes waits here then.
 pub(crate) fn standing_text(hub: &Hub, cards: &[Card]) -> String {
+    let mut text = stands(hub, cards);
+    if let Some(why) = hub.store_fault() {
+        text.push('\n');
+        text.push_str(&embra_tools_core::swarm_page::store_fault_word(&shown(&why, embra_tools_core::swarm::REASON_MAX)));
+    }
+    text
+}
+
+fn stands(hub: &Hub, cards: &[Card]) -> String {
     const WHAT: &str = "embraOS-Epoch-Swarm (experimental)";
     let standing = hub.standing();
     let now = std::time::Instant::now();
@@ -599,6 +611,9 @@ async fn set(db: &WardsonDbClient, change: impl FnOnce(&mut super::SwarmSettings
 pub(crate) async fn ask(hub: &Hub, form: &str, control: Control) -> Reply {
     let Some(link) = hub.link() else { return refusal(form, "the swarm service does not answer") };
     match link.control(wire::ControlRequest { control: Some(control) }).await {
+        Ok(reply) if reply.ok && !reply.waits.is_empty() => {
+            Reply::said(format!("{} {}", sentence(&reply.message), embra_tools_core::swarm_page::store_fault_word(&reply.waits)))
+        }
         Ok(reply) if reply.ok => Reply::said(sentence(&reply.message)),
         Ok(reply) => refusal(form, reply.message),
         Err(why) => refusal(form, why),
@@ -869,14 +884,17 @@ async fn step_out(planned: Planned, form: &str, deps: &Deps<'_>) -> Done {
                 return Done::Said(Reply::refusal(format!("The setting could not be written to {} ({e}). Nothing changed.", deps.paths.settings.display())));
             }
             let kernel_line = matches!(hub.standing(), Standing::Off(Off::KernelLine));
-            let mdns = embra_boot::net_settings::read(&deps.paths.network).unwrap_or_default().0.mdns;
+            let mdns = embra_boot::net_settings::read(&deps.paths.network).map(|(network, _)| network.mdns);
             said(match (on, was == Some(switch)) {
                 (true, _) if kernel_line => "embraOS-Epoch-Swarm (experimental) is switched on in the settings, and off on the kernel line for this boot (embra.swarm=0): its service runs from a boot without that knob.",
                 (true, true) => "embraOS-Epoch-Swarm (experimental) is on already: /swarm shows where it stands.",
                 (true, false) => "embraOS-Epoch-Swarm (experimental) is switched on. Its service starts within a few seconds: other embraOS instances on the network can then find this one, and until you open it (/swarm open) or invite them (/swarm form) only a machine it was paired with before under the same name can invite it. /swarm shows where it stands.",
                 (false, true) => "embraOS-Epoch-Swarm (experimental) is off already.",
-                (false, false) if mdns => "embraOS-Epoch-Swarm (experimental) is switched off. Within a few seconds its links and its bus close, and nothing of the swarm listens on the network; its service goes on answering for mDNS, which is on (/network mdns off ends that).",
-                (false, false) => "embraOS-Epoch-Swarm (experimental) is switched off. Its service stops within a few seconds, and nothing of it listens on the network.",
+                (false, false) => match mdns {
+                    Ok(true) => "embraOS-Epoch-Swarm (experimental) is switched off. Within a few seconds its links and its bus close, and nothing of the swarm listens on the network; its service goes on answering for mDNS, which is on (/network mdns off ends that).",
+                    Ok(false) => "embraOS-Epoch-Swarm (experimental) is switched off. Its service stops within a few seconds, and nothing of it listens on the network.",
+                    Err(_) => "embraOS-Epoch-Swarm (experimental) is switched off. Within a few seconds its links and its bus close, and nothing of the swarm listens on the network. The network's settings could not be read (/network says why): where mDNS is on, the service goes on answering for it.",
+                },
             })
         }
         Step::SetBound(bound) => {
@@ -1154,6 +1172,29 @@ mod tests {
         assert_eq!(embra_tools_core::swarm::BUILD_MAX, embra_swarm::builds::BUILD_MAX_BYTES, "the page holds a build to the protocol's own bound");
     }
 
+    /// A service that cannot store what it is handed (DATA under its
+    /// reserve) is said by `/swarm`, whatever the swarm stands at, for as
+    /// long as the service says it: what this instance writes waits here,
+    /// and nothing but the service's log said so.
+    #[tokio::test]
+    async fn a_service_that_stores_nothing_is_said_wherever_the_swarm_stands() {
+        let rig = Rig::new("store-fault").await;
+        let (hub, _link) = idle_hub();
+        let says = |seq: u64, phase: wire::Phase, why: &str| {
+            let this = wire::ThisMachine { id: vec![1; 32], name: "atlas".into(), build: BUILD.into(), store_fault: why.into(), ..Default::default() };
+            event(seq, Change::Epoch(wire::EpochChange { phase: phase as i32, this: Some(this), epoch: None, charter: Vec::new(), note: String::new() }))
+        };
+        let word = "\nThe swarm service cannot store what it is handed now: DATA has less than 256 MiB free, and no entry is stored until it has more. What this instance writes goes to the other members once it is on the disk, and waits here until then.";
+        assert!(!rig.run(&hub, "").await.text.contains("cannot store"));
+        for (seq, phase) in [(20, wire::Phase::Idle), (21, wire::Phase::Forming)] {
+            hub.told(says(seq, phase, "DATA has less than 256 MiB free, and no entry is stored until it has more"));
+            let said = rig.run(&hub, "").await.text;
+            assert!(said.ends_with(word), "{phase:?}: {said}");
+        }
+        hub.told(says(22, wire::Phase::Idle, ""));
+        assert!(!rig.run(&hub, "").await.text.contains("cannot store"));
+    }
+
     fn peer(id: u8, name: &str, last: u8) -> wire::FoundPeer {
         wire::FoundPeer { id: vec![id; 32], name: name.into(), reach: Some(wire::Endpoint { ip: vec![192, 0, 2, last], scope: 0, port: 3347 }), open: true, ..Default::default() }
     }
@@ -1238,6 +1279,12 @@ mod tests {
         let off = rig.run(&hub, "off").await;
         assert!(off.text.contains("Within a few seconds its links and its bus close") && off.text.contains("its service goes on answering for mDNS"), "{}", off.text);
         assert!(!off.text.contains("Its service stops"), "{}", off.text);
+        // Settings that cannot be read do not say that it is off.
+        std::fs::remove_file(&rig.paths.network).unwrap();
+        std::fs::create_dir(&rig.paths.network).unwrap();
+        rig.run(&hub, "on").await;
+        let off = rig.run(&hub, "off").await;
+        assert!(off.text.ends_with("The network's settings could not be read (/network says why): where mDNS is on, the service goes on answering for it."), "{}", off.text);
 
         hub.set_status(Some(embra_boot::swarm::Status::because(embra_boot::swarm::ServiceState::Disabled, "the kernel line")));
         assert!(rig.run(&hub, "on").await.text.contains("off on the kernel line for this boot (embra.swarm=0)"));

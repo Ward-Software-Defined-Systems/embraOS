@@ -100,7 +100,8 @@ async fn main() {
     };
     let storage = Storage::open_with_config(data_dir, &config.storage_engine, mem_config)
         .expect("Failed to open database");
-    info!(data_dir = %config.data_dir, engine = storage.engine_name, "Database opened");
+    storage.set_min_free(config.min_free_mb.saturating_mul(1024 * 1024));
+    info!(data_dir = %config.data_dir, engine = storage.engine_name, min_free_mb = config.min_free_mb, "Database opened");
 
     // Replication is off unless asked for. A collection that was replicated
     // under an earlier start is then read as before and takes no write.
@@ -147,11 +148,13 @@ async fn main() {
                 .set_max_memory_bytes(resolve_bitmap_memory_limit(config.bitmap_memory_mb));
 
             // Try loading from disk first — but a snapshot is only served if
-            // it agrees with storage on the document count. It is at most
-            // one persist-interval stale, and serving a stale one silently
-            // drops every doc written after the last persist from bitmap
-            // results (S2-2). On any disagreement, rebuild from storage.
-            let loaded = storage.scan_accelerator.load_from_disk(data_dir, "_all");
+            // nothing was written after it, and if it was made for these
+            // fields: a stale one answers without what came later. On any
+            // disagreement, rebuild from storage.
+            let loaded =
+                storage
+                    .scan_accelerator
+                    .load_from_disk(data_dir, "_all", storage.opened_at);
             let consistent = loaded && {
                 // Per-collection reconcile (F1 upgraded S2-2's total-count
                 // check): every collection's membership must match storage's
@@ -172,6 +175,7 @@ async fn main() {
             };
             if consistent {
                 storage.scan_accelerator.set_ready(true);
+                storage.scan_accelerator.hold_to_budget();
             } else {
                 // Sets ready itself once the rebuild (+ delta drain) is done.
                 rebuild_all_accelerators(&storage);
@@ -181,6 +185,7 @@ async fn main() {
         // With no explicit fields, the profiler samples inserts and logs a
         // --bitmap-fields recommendation; nothing activates without the flag.
     } else {
+        storage.scan_accelerator.turn_off();
         info!("Scan accelerator disabled (--no-bitmap)");
     }
 
@@ -205,34 +210,44 @@ async fn main() {
 
     // Spawn bitmap persistence + compaction task (every 60 seconds).
     //
-    // The persist call and `recompute_cached_memory` both do unbounded
-    // in-memory work plus blocking `fs::write`, so they run inside
-    // `spawn_blocking` to keep them off the async worker pool. The outer
-    // interval driver stays on the runtime so the 60s cadence is accurate.
+    // A snapshot is of a database at rest: it is written once the sequence
+    // is what it was a tick before, so every hook of a commit has run, and
+    // under a load that never rests no pass writes one that no start would
+    // take. The tick after a long pass comes a full minute later.
+    //
+    // The persist call and `hold_to_budget` both do unbounded in-memory
+    // work, the first with blocking `fs::write`, so they run inside
+    // `spawn_blocking` to keep them off the async worker pool.
     if !config.no_bitmap {
         let persist_state = state.clone();
         let data_dir_owned = config.data_dir.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(tokio::time::Duration::from_secs(60));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             tick.tick().await; // Skip first immediate tick
+            let mut a_tick_ago = None;
             loop {
                 tick.tick().await;
                 if !persist_state.storage.scan_accelerator.is_ready() {
                     continue;
                 }
 
+                let sequence = persist_state.storage.sequence();
+                let at_rest = a_tick_ago.replace(sequence) == Some(sequence);
                 let persist_task_state = persist_state.clone();
                 let dir = std::path::PathBuf::from(&data_dir_owned);
                 let persist_result = tokio::task::spawn_blocking(move || {
-                    let result = persist_task_state
-                        .storage
-                        .scan_accelerator
-                        .persist_to_disk(&dir, "_all");
-                    persist_task_state
-                        .storage
-                        .scan_accelerator
-                        .recompute_cached_memory();
-                    result
+                    let storage = &persist_task_state.storage;
+                    if storage.scan_accelerator.hold_to_budget() || !at_rest {
+                        return Ok(());
+                    }
+                    storage.scan_accelerator.persist_to_disk(
+                        &dir,
+                        "_all",
+                        sequence,
+                        &|| storage.sequence(),
+                        &|bytes| storage.check_room_for(bytes).is_ok(),
+                    )
                 })
                 .await;
 
@@ -451,17 +466,16 @@ fn a_year_from_today() -> (i32, u8, u8) {
 fn rebuild_all_accelerators(storage: &Storage) {
     const BATCH_SIZE: usize = 10_000;
 
-    let collections = match storage.list_collections() {
-        Ok(c) => c,
-        Err(e) => {
-            warn!(error = %e, "Failed to list collections for accelerator rebuild");
-            return;
-        }
-    };
-
     // Hooks queue their deltas from here until finish_rebuild drains them —
     // the maps are cleared and re-filled without live writers in them.
     storage.scan_accelerator.begin_rebuild();
+
+    // Listed behind that: a collection that is made from here on has all of
+    // its writes in the queue.
+    let collections = match storage.list_collections() {
+        Ok(c) => c,
+        Err(e) => return give_up_the_rebuild(storage, "", &e.to_string()),
+    };
 
     // Re-create columns after the clear
     let fields = storage.scan_accelerator.config_read().bitmap_fields.clone();
@@ -473,16 +487,15 @@ fn rebuild_all_accelerators(storage: &Storage) {
     let mut total_docs: usize = 0;
 
     for col in &collections {
+        if storage.scan_accelerator.is_over_budget() {
+            break; // it holds nothing any more, and says so itself
+        }
         let docs_partition = match storage.get_docs_partition(&col.name) {
             Ok(p) => p,
-            Err(e) => {
-                warn!(collection = col.name, error = %e, "Skipping collection for rebuild");
-                continue;
-            }
+            Err(e) => return give_up_the_rebuild(storage, &col.name, &e.to_string()),
         };
         use engine::backend::StorageBackend;
         let mut batch: Vec<(String, serde_json::Value)> = Vec::with_capacity(BATCH_SIZE);
-        let mut over_budget = false;
 
         let scan = storage.engine.scan_full(&docs_partition, &mut |_, value| {
             if let Ok(doc) = serde_json::from_slice::<serde_json::Value>(value)
@@ -495,21 +508,13 @@ fn rebuild_all_accelerators(storage: &Storage) {
                 storage.scan_accelerator.rebuild_batch(&col.name, &batch);
                 batch.clear();
                 if storage.scan_accelerator.is_over_budget() {
-                    over_budget = true;
                     return std::ops::ControlFlow::Break(());
                 }
             }
             std::ops::ControlFlow::Continue(())
         });
         if let Err(e) = scan {
-            warn!(collection = col.name, error = ?e, "Skipping collection for rebuild");
-            continue;
-        }
-        if over_budget {
-            info!(
-                docs_indexed = total_docs,
-                "Bitmap rebuild stopped early: memory budget exceeded"
-            );
+            return give_up_the_rebuild(storage, &col.name, &e.to_string());
         }
         if !batch.is_empty() {
             total_docs += batch.len();
@@ -522,6 +527,19 @@ fn rebuild_all_accelerators(storage: &Storage) {
         elapsed_ms = start.elapsed().as_millis(),
         "Scan accelerator rebuilt (batched)"
     );
+    storage.scan_accelerator.finish_rebuild();
+}
+
+/// A collection could not be read for the rebuild, or (`""`) the list of
+/// them. Without it the accelerator would answer as if it were empty: it is
+/// off until the next start.
+fn give_up_the_rebuild(storage: &Storage, collection: &str, why: &str) {
+    warn!(
+        collection,
+        error = why,
+        "The scan accelerator is off until the next start: this collection could not be read for its rebuild"
+    );
+    storage.scan_accelerator.turn_off();
     storage.scan_accelerator.finish_rebuild();
 }
 
@@ -649,6 +667,49 @@ fn system_ram_bytes() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::storage::MemoryConfig;
+
+    /// The collections are listed once the rebuild has begun. One that is
+    /// made before that and behind the list was in no part of the
+    /// accelerator: its hooks ran before the maps were emptied, and nobody
+    /// read it.
+    #[test]
+    fn a_rebuild_lists_the_collections_once_it_has_begun() {
+        use std::sync::atomic::Ordering;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let storage =
+            Storage::open_with_config(tmp.path(), "fjall", MemoryConfig::default()).unwrap();
+        let accelerator = &storage.scan_accelerator;
+        accelerator.configure_fields(vec!["kind".to_string()]);
+        accelerator.set_ready(true);
+        storage.create_collection("early").unwrap();
+        let go = accelerator.before_a_hook.the_next();
+        std::thread::scope(|scope| {
+            // A rebuild begins once the hooks under way are through.
+            let doc = serde_json::json!({"kind": "x"});
+            scope.spawn(|| storage.insert_document("early", doc).unwrap());
+            accelerator.before_a_hook.wait_for_one();
+            scope.spawn(|| rebuild_all_accelerators(&storage));
+            while accelerator.is_ready() {
+                std::thread::yield_now();
+            }
+            storage.create_collection("late").unwrap();
+            let mut batch = storage.write_batch();
+            batch
+                .insert(
+                    &storage.get_docs_partition("late").unwrap(),
+                    b"d",
+                    br#"{"_id": "d", "kind": "x"}"#,
+                )
+                .unwrap();
+            storage.commit_batch(batch).unwrap();
+            go.store(true, Ordering::Release);
+        });
+        for collection in ["early", "late"] {
+            let held = accelerator.count_by_field(collection, "kind", None);
+            assert_eq!(held, Some(vec![("sx".to_string(), 1)]), "{collection}");
+        }
+    }
 
     /// The self-signed certificate's window ends a year from the day it is
     /// generated, never on a date written into the source.

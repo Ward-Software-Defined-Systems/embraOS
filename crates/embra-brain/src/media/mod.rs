@@ -41,7 +41,7 @@ pub use store::{MediaMeta, MediaOrigin, MediaStore};
 /// every `GetMedia` response stays under, so
 /// `embra_common::GRPC_MAX_MESSAGE_BYTES` (16 MiB) always fits it plus
 /// framing.
-pub const MEDIA_UPLOAD_MAX: usize = 12 * 1024 * 1024;
+pub use embra_tools_core::MEDIA_UPLOAD_MAX;
 /// Largest generated picture taken from its provider (raw bytes). One over
 /// [`MEDIA_UPLOAD_MAX`] is not stored as it came: it is encoded again to
 /// fit ([`ingest::fit_generated`]). Gemini writes a `4K` picture without

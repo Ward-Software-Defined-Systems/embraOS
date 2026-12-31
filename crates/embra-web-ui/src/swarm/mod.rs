@@ -247,6 +247,22 @@ fn SaidLine() -> impl IntoView {
     }
 }
 
+/// The swarm service's own word while it cannot store what it is handed:
+/// over every view, since none of them shows that what this instance writes
+/// waits here.
+#[component]
+fn StoreFault() -> impl IntoView {
+    let page = expect_context::<Page>();
+    let why = Memo::new(move |_| page.feed.with(|feed| feed.as_ref().filter(|feed| feed.live).map(|feed| feed.state.this.store_fault.text.clone()).unwrap_or_default()));
+    view! {
+        <div class="sw-said" role="status" aria-live="polite">
+            {move || why.with(|why| (!why.is_empty()).then(|| embra_tools_core::swarm_page::store_fault_word(why))).map(|said| view! {
+                <div class="sw-said-line failed"><span class="sw-said-text">{said}</span></div>
+            })}
+        </div>
+    }
+}
+
 /// The swarm page on the machine's own display (`?kiosk=1`).
 fn display_console(page: Page) {
     use embra_tools_core::swarm_page::{Go, came_by_itself, display_extra, swarm_display_goes};
@@ -351,6 +367,7 @@ pub fn SwarmApp() -> impl IntoView {
                     })}
                 </div>
             </header>
+            <StoreFault />
             <SaidLine />
             <main class="sw-main">
                 {move || match view_now.get() {

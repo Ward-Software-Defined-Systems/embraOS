@@ -27,6 +27,7 @@ impl Storage {
         if self.engine.get(&self.meta, meta_key.as_bytes())?.is_some() {
             return Err(AppError::CollectionExists(name.to_string()));
         }
+        self.check_can_add()?;
 
         // Create the docs partition
         let ks_name = format!("{name}#docs");
@@ -53,10 +54,6 @@ impl Storage {
         self.collections.write().insert(name.to_string());
 
         self.persist()?;
-
-        if self.scan_accelerator.has_columns() {
-            self.scan_accelerator.set_ready(true);
-        }
 
         Ok(CollectionInfo {
             name: name.to_string(),
@@ -135,6 +132,8 @@ impl Storage {
 
     pub fn drop_collection(&self, name: &str) -> Result<(), AppError> {
         self.check_not_poisoned()?;
+        // An index that is being made of it is made to its end first.
+        let _alone = self.making_indexes.lock();
         let meta_key = format!("collection:{name}");
         if self.engine.get(&self.meta, meta_key.as_bytes())?.is_none() {
             return Err(AppError::CollectionNotFound(name.to_string()));
@@ -186,6 +185,7 @@ impl Storage {
         // cached PartitionId valid across drops; a re-created collection
         // reuses the same partition.
         self.collections.write().remove(name);
+        let write = self.write_under_way();
         if let Err(e) = self.commit_batch(batch) {
             self.collections.write().insert(name.to_string());
             if let Some(replicated) = replicated {
@@ -199,13 +199,15 @@ impl Storage {
         }
 
         self.doc_counts.remove(name);
+        drop(write);
+        // Behind the hooks of the writes that came before the drop: one that
+        // ran after this one's would bring its document back.
+        drop(self.between_writes());
         // Surgical: only this collection's positions and bits leave the
         // accelerator — every other collection stays accelerated (this used
         // to clear() the whole thing and delete the persisted snapshot,
-        // leaving bitmaps off until restart). The snapshot on disk is
-        // rewritten by the 60s persist task; a crash before that leaves a
-        // stale snapshot whose membership for this collection the
-        // per-collection load reconcile rejects — rebuild, not wrong data.
+        // leaving bitmaps off until restart). The snapshot on disk is of a
+        // state before this write, and no start takes it.
         self.scan_accelerator.on_drop_collection(name);
 
         self.persist()?;

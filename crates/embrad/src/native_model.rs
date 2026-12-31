@@ -2202,6 +2202,7 @@ mod tests {
     /// the GPU the list gives, and the status names it.
     #[tokio::test]
     async fn on_a_machine_with_a_gpu_the_server_waits_for_the_list_and_runs_the_model_on_its_gpu() {
+        let _children = crate::supervisor::test_support::CHILDREN.lock().await;
         let rig = Rig::new("gpu", "exec sleep 30");
         rig.has_gpu();
         rig.program_does("exec sleep 30", NAMES_STRIX);
@@ -2231,6 +2232,7 @@ mod tests {
     /// always did.
     #[tokio::test]
     async fn the_first_record_of_a_boot_is_written_before_the_services_and_starts_nothing() {
+        let _children = crate::supervisor::test_support::CHILDREN.lock().await;
         let rig = Rig::new("announce", "exec sleep 30");
         rig.has_gpu();
         rig.program_does("exec sleep 30", NAMES_STRIX);
@@ -2286,6 +2288,7 @@ mod tests {
     /// no such block is given none in either boot.
     #[tokio::test]
     async fn embra_nativedraft_on_starts_a_model_that_carries_the_block_with_the_draft() {
+        let _children = crate::supervisor::test_support::CHILDREN.lock().await;
         assert!(MODEL.drafts, "the rig's model carries the block");
         assert_eq!(draft_args(MODEL), ["--spec-type", "draft-mtp"]);
         let inkling = native::by_id("inkling-2-mini").unwrap();
@@ -2311,6 +2314,7 @@ mod tests {
     /// `embra.nativegpu=off`: no wait and no GPU, on the same machine.
     #[tokio::test]
     async fn embra_nativegpu_off_starts_the_server_at_once_on_the_processor() {
+        let _children = crate::supervisor::test_support::CHILDREN.lock().await;
         let rig = Rig::new("nogpu", "exec sleep 30");
         rig.has_gpu();
         rig.program_does("exec sleep 30", NAMES_STRIX);
@@ -2330,6 +2334,7 @@ mod tests {
     /// processor next; settings that change give the GPU its turn again.
     #[tokio::test]
     async fn a_server_that_ends_before_it_answers_on_its_gpu_is_started_next_on_the_processor() {
+        let _children = crate::supervisor::test_support::CHILDREN.lock().await;
         let rig = Rig::new("gpufail", "exit 3");
         rig.has_gpu();
         rig.program_does("exit 3", NAMES_STRIX);
@@ -2437,6 +2442,7 @@ mod tests {
     /// the same start, and the model runs on the GPU the second answer lists.
     #[tokio::test]
     async fn a_start_asks_once_more_for_a_gpu_the_answer_left_out_and_takes_the_one_the_second_answer_lists() {
+        let _children = crate::supervisor::test_support::CHILDREN.lock().await;
         let rig = Rig::new("gpumiss", "exec sleep 30");
         rig.has_gpu();
         rig.program_does("exec sleep 30", &rig.asked_by_turn(1, NAMES_NONE_ZEN4, NAMES_STRIX));
@@ -2459,6 +2465,7 @@ mod tests {
     /// start costs one more question, and no later start asks or waits.
     #[tokio::test]
     async fn a_vulkan_device_that_is_missing_twice_is_the_programs_word_for_the_boot() {
+        let _children = crate::supervisor::test_support::CHILDREN.lock().await;
         let rig = Rig::new("gpugone", "exec sleep 30");
         rig.has_render_node("renderD128", "i915");
         rig.program_does("exec sleep 30", NAMES_NONE_ZEN4);
@@ -2490,6 +2497,7 @@ mod tests {
     /// nothing: one question a boot, as before.
     #[tokio::test]
     async fn a_virtual_machines_card_that_offers_no_vulkan_is_asked_about_once_a_boot() {
+        let _children = crate::supervisor::test_support::CHILDREN.lock().await;
         let rig = Rig::new("gpuvirt", "exec sleep 30");
         rig.has_render_node("renderD128", "virtio-pci");
         rig.program_does("exec sleep 30", NAMES_NONE_ZEN4);
@@ -2509,6 +2517,7 @@ mod tests {
     /// start. `embra.nativegpu=off` asks for nothing of the kind.
     #[tokio::test]
     async fn nvidias_device_without_a_cuda_device_on_the_list_is_asked_for_again_at_every_start() {
+        let _children = crate::supervisor::test_support::CHILDREN.lock().await;
         let rig = Rig::new("cudamiss", "exec sleep 30");
         rig.has_nvidia();
         rig.program_does("exec sleep 30", &rig.asked_by_turn(1, NAMES_HASWELL, NAMES_CUDA));
@@ -2552,6 +2561,7 @@ mod tests {
     /// What is missing is read from the kernel's nodes and from the answer.
     #[test]
     fn a_gpu_is_missing_when_its_node_is_there_and_the_answer_has_nothing_for_it() {
+        let _children = crate::supervisor::test_support::CHILDREN.blocking_lock();
         let rig = Rig::new("missing", "exit 0");
         let answer = |script: &str| -> String {
             script.lines().filter_map(|line| line.strip_prefix("echo '")).map(|rest| rest.split('\'').next().unwrap_or("")).collect::<Vec<_>>().join("\n")

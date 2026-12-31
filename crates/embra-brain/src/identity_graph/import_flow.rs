@@ -58,6 +58,8 @@ pub enum ImportOutcome {
     /// Another stream sealed the soul while we waited for input — the
     /// caller announces Operational on its own stream and returns.
     SealedByOtherStream,
+    /// The operator set Learning Mode aside at this console.
+    Aside,
     /// The client went away mid-dialogue. Nothing was written (the offer
     /// flag is deliberately loop-local, so the next learning loop
     /// re-offers).
@@ -193,6 +195,9 @@ pub(crate) enum Wait {
     /// The onboarding stage moved and the soul is sealed: another console
     /// completed onboarding.
     Sealed,
+    /// The operator set Learning Mode aside for a command
+    /// (`SetupCommands::sets_aside`).
+    Aside,
     Disconnected,
 }
 
@@ -211,6 +216,9 @@ where
     S: tokio_stream::Stream<Item = Result<ConversationRequest, Status>> + Unpin,
 {
     loop {
+        if commands.sets_aside() {
+            return Ok(Wait::Aside);
+        }
         let next = tokio::select! {
             msg = incoming.next() => msg,
             _ = stage_rx.changed() => {
@@ -222,7 +230,15 @@ where
         };
         match next {
             Some(Ok(req)) => {
-                if let Some(line) = commands.take(req).await {
+                // No stage that waits here asks for a secret: one that was
+                // typed for a question before it is no line of the
+                // conversation, which goes to the model.
+                let secret = crate::grpc_service::is_a_secret(&req);
+                if let Some(line) = commands.take_or_be_set_aside(req).await {
+                    if secret {
+                        crate::grpc_service::refuse_a_secret(commands.stream()).await;
+                        continue;
+                    }
                     return Ok(Wait::Line(line));
                 }
             }
@@ -231,6 +247,43 @@ where
                 return Err(e.into());
             }
             None => return Ok(Wait::Disconnected),
+        }
+    }
+}
+
+/// What the console is told of a seal that is not finished
+/// (`learning::Unfinished`), once.
+pub(crate) fn unfinished_notice(e: &anyhow::Error) -> String {
+    format!("The seal is not finished yet: {e}. It is tried again until it is finished. Commands are answered between two tries, /reboot among them.")
+}
+
+/// The wait between two tries of a seal that is not finished. The console is
+/// answered meanwhile: a command as ever, and a message with the word that it
+/// went to no model. A console that leaves (`there`) ends nothing, since the
+/// steps behind a seal are its maker's.
+pub(crate) async fn wait_for_the_next_try<S>(incoming: &mut S, there: &mut bool, commands: &crate::grpc_service::SetupCommands)
+where
+    S: tokio_stream::Stream<Item = Result<ConversationRequest, Status>> + Unpin,
+{
+    let next_try = tokio::time::sleep(crate::learning::AGAIN_AFTER);
+    tokio::pin!(next_try);
+    loop {
+        let said = tokio::select! {
+            () = &mut next_try => return,
+            said = incoming.next(), if *there => said,
+        };
+        let Some(Ok(req)) = said else {
+            *there = false;
+            continue;
+        };
+        let secret = crate::grpc_service::is_a_secret(&req);
+        if commands.take(req).await.is_none() {
+            continue;
+        }
+        if secret {
+            crate::grpc_service::refuse_a_secret(commands.stream()).await;
+        } else {
+            send_system(commands.stream(), "Your message was not sent: the seal is not finished yet.".to_string(), SystemMessageType::Warning).await;
         }
     }
 }
@@ -265,22 +318,9 @@ fn confirm_options() -> Vec<String> {
     vec![CONFIRM_NO.to_string(), CONFIRM_YES.to_string()]
 }
 
-async fn send_selector(
-    tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
-    prompt: String,
-    options: Vec<String>,
-    default_value: String,
-) {
-    let _ = tx
-        .send(Ok(ConversationResponse {
-            response_type: Some(conversation_response::ResponseType::Setup(SetupPrompt {
-                field_type: SetupFieldType::Selector as i32,
-                prompt,
-                options,
-                default_value,
-            })),
-        }))
-        .await;
+async fn send_selector(commands: &crate::grpc_service::SetupCommands, prompt: String, options: Vec<String>, default_value: String) {
+    let prompt = SetupPrompt { field_type: SetupFieldType::Selector as i32, prompt, options, default_value };
+    commands.question().ask(prompt).await;
 }
 
 /// The import offer. Called once per learning loop when the phase reaches
@@ -299,6 +339,23 @@ where
     S: tokio_stream::Stream<Item = Result<ConversationRequest, Status>> + Unpin,
 {
     let (candidates, issues) = scan_import_dirs();
+    offer(tx, incoming, stage_rx, db, config, state, commands, (candidates, issues)).await
+}
+
+#[expect(clippy::too_many_arguments, reason = "the inputs of `offer_import`, and what its scan found, each used once")]
+async fn offer<S>(
+    tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
+    incoming: &mut S,
+    stage_rx: &mut watch::Receiver<i32>,
+    db: &WardsonDbClient,
+    config: &SystemConfig,
+    state: &mut LearningState,
+    commands: &crate::grpc_service::SetupCommands,
+    (candidates, issues): (Vec<ImportCandidate>, Vec<String>),
+) -> anyhow::Result<ImportOutcome>
+where
+    S: tokio_stream::Stream<Item = Result<ConversationRequest, Status>> + Unpin,
+{
     if !issues.is_empty() {
         send_system(
             tx,
@@ -318,7 +375,7 @@ where
 
     loop {
         send_selector(
-            tx,
+            commands,
             "A pre-built intelligence can be imported instead of building \
              identity and soul conversationally. Importing seals the chosen \
              graph as this instance's identity."
@@ -331,6 +388,7 @@ where
         let reply = match wait_for_user_line(incoming, stage_rx, db, commands).await? {
             Wait::Line(l) => l,
             Wait::Sealed => return Ok(ImportOutcome::SealedByOtherStream),
+            Wait::Aside => return Ok(ImportOutcome::Aside),
             Wait::Disconnected => return Ok(ImportOutcome::Disconnected),
         };
 
@@ -351,7 +409,7 @@ where
 
         send_system(tx, summary_message(candidate), SystemMessageType::Info).await;
         send_selector(
-            tx,
+            commands,
             format!(
                 "Seal '{}' permanently as this instance's identity and soul? \
                  The soul seal is IRREVERSIBLE.",
@@ -365,6 +423,7 @@ where
         let confirm = match wait_for_user_line(incoming, stage_rx, db, commands).await? {
             Wait::Line(l) => l,
             Wait::Sealed => return Ok(ImportOutcome::SealedByOtherStream),
+            Wait::Aside => return Ok(ImportOutcome::Aside),
             Wait::Disconnected => return Ok(ImportOutcome::Disconnected),
         };
         if !confirm_accepted(&confirm) {
@@ -393,12 +452,31 @@ where
                 }
             };
         let canonical = candidate.graph.canonicalize(&canonical_name);
+        super::project::note_the_name(db, &canonical_name).await;
 
-        if let Err(e) = crate::learning::seal_soul(db, &canonical).await {
+        let mut there = true;
+        let sealed = loop {
+            let first = state.made_at.is_none();
+            match crate::learning::seal_soul(db, &canonical, &mut state.made_at).await {
+                Err(e) if e.is::<crate::learning::Unfinished>() => {
+                    if first {
+                        send_system(tx, unfinished_notice(&e), SystemMessageType::Warning).await;
+                    }
+                    wait_for_the_next_try(incoming, &mut there, commands).await;
+                }
+                tried => break tried,
+            }
+        };
+        if let Err(e) = sealed {
+            // The seal another console made while this one was asked, of the
+            // same graph it may be.
+            if e.is::<crate::learning::SealedElsewhere>() {
+                return Ok(ImportOutcome::SealedByOtherStream);
+            }
             // Nothing irreversible happened — sealing itself failed.
             send_system(
                 tx,
-                format!("Import failed at the seal step: {e}. Nothing was written — choose again."),
+                format!("Import failed at the seal step: {e}. Nothing was sealed by it — choose again."),
                 SystemMessageType::Error,
             )
             .await;
@@ -413,8 +491,8 @@ where
             "identity graph imported and sealed"
         );
 
-        // Post-seal: projection + memory.user graph transition —
-        // best-effort, boot-reconciled.
+        // Post-seal: projection + memory.user graph transition, and the
+        // name — best-effort, and the next start does what is left of it.
         super::project::complete_graph_transition(db, &candidate.graph, ORIGIN_IMPORT)
             .await;
 
@@ -442,6 +520,51 @@ where
 mod import_flow_tests {
     use super::*;
     use crate::identity_graph::format::{GraphEdge, GraphNode};
+
+    /// The name an imported graph brings is noted ahead of its seal: the
+    /// power can go between the two, and the next start gives the instance
+    /// its name by that note. A seal that is refused leaves it, for a soul
+    /// that may stand all the same, and one that is made has it taken.
+    #[tokio::test]
+    async fn an_imported_name_is_noted_ahead_of_its_seal() {
+        let _seals = crate::learning::tests_support::SealsIn::a_scratch("imported-name");
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        for collection in ["soul.invariant", "memory.edges"] {
+            mem.make(collection);
+        }
+        let mut stored = serde_json::to_value(crate::config::tests_support::minimal_cfg()).unwrap();
+        stored["_id"] = serde_json::json!("config");
+        mem.put("config.system", stored);
+        let config = crate::config::load_config(&db).await.unwrap();
+        let (tx, mut shown) = mpsc::channel(256);
+        tokio::spawn(async move { while shown.recv().await.is_some() {} });
+        let commands = crate::grpc_service::SetupCommands::for_a_test(&tx);
+        let stage = watch::channel(0);
+        for refused in [true, false] {
+            mem.fail_writes("soul.invariant", refused);
+            let brings = || candidate(Some("Meridian"), "meridian.graph.json");
+            let mut says = vec![candidate_label(&brings()), CONFIRM_YES.to_string()];
+            if refused {
+                says.push(BUILD_CONVERSATIONALLY.to_string());
+            }
+            let message = |content: String| {
+                Ok(ConversationRequest {
+                    request_type: Some(conversation_request::RequestType::UserMessage(embra_common::proto::brain::UserMessage { content, ..Default::default() })),
+                })
+            };
+            let mut incoming = tokio_stream::iter(says.into_iter().map(message));
+            let mut state = LearningState::new();
+            let outcome = offer(&tx, &mut incoming, &mut stage.1.clone(), &db, &config, &mut state, &commands, (vec![brings()], vec![])).await.unwrap();
+            let held = crate::config::load_config(&db).await.unwrap();
+            if refused {
+                assert!(matches!(outcome, ImportOutcome::Conversational));
+                assert_eq!((held.name.as_str(), held.name_with_the_seal.as_deref()), (config.name.as_str(), Some("Meridian")));
+            } else {
+                assert!(matches!(outcome, ImportOutcome::Imported { .. }));
+                assert_eq!((held.name.as_str(), held.name_with_the_seal), ("Meridian", None));
+            }
+        }
+    }
 
     fn candidate(name: Option<&str>, file: &str) -> ImportCandidate {
         ImportCandidate {

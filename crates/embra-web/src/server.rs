@@ -16,6 +16,7 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::extract::{ConnectInfo, DefaultBodyLimit};
@@ -32,7 +33,7 @@ use crate::api_tools::api_tools_list;
 use crate::assets::{static_handler, swarm_static_handler};
 use crate::ca::api_ca_cert;
 use crate::console_url::api_console_url;
-use crate::media::{MEDIA_BODY_LIMIT, api_media_get, api_media_put};
+use crate::media::{api_media_get, api_media_put};
 use crate::files::api_file_get;
 use crate::sessions::api_sessions_list;
 use crate::stop::api_stop;
@@ -144,10 +145,35 @@ fn door_takes(local: SocketAddr, mdns: impl FnOnce() -> bool) -> bool {
     }
 }
 
+/// The operator's mDNS switch. Settings that cannot be read say nothing of
+/// it: what they said last holds.
+pub(crate) struct MdnsSwitch(AtomicBool);
+
+/// This process's: the certificate's look (`tls`) reads the settings at the
+/// start and every few seconds, and says here what stands in them.
+pub(crate) static MDNS: MdnsSwitch = MdnsSwitch::unheard();
+
+impl MdnsSwitch {
+    const fn unheard() -> MdnsSwitch {
+        MdnsSwitch(AtomicBool::new(false))
+    }
+
+    pub(crate) fn heard(&self, on: bool) {
+        self.0.store(on, Ordering::Relaxed);
+    }
+
+    fn now(&self, settings: &std::path::Path) -> bool {
+        if let Ok((settings, _)) = embra_boot::net_settings::read(settings) {
+            self.heard(settings.mdns);
+        }
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 /// [`door_takes`] with the operator's switch as it is now: read from the
 /// network's settings, for a connection to a link-local address alone.
 fn door_takes_now(local: SocketAddr) -> bool {
-    door_takes(local, || embra_boot::net_settings::read(std::path::Path::new(embra_boot::net_settings::SETTINGS_PATH)).unwrap_or_default().0.mdns)
+    door_takes(local, || MDNS.now(std::path::Path::new(embra_boot::net_settings::SETTINGS_PATH)))
 }
 
 /// One of the two doors: a listening socket embrad opened and handed over,
@@ -253,13 +279,10 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/api/theme", post(crate::theme::api_theme_set))
         .route("/api/font", post(crate::font::api_font_set))
         // Media store door. Registered explicitly — the SPA fallback
-        // below answers any unknown path with index.html/200. The body
-        // limit overrides axum's 2 MiB default so the brain's own size
-        // cap is what an oversize upload hits (with a clear message).
-        .route(
-            "/api/media",
-            put(api_media_put).layer(DefaultBodyLimit::max(MEDIA_BODY_LIMIT)),
-        )
+        // below answers any unknown path with index.html/200. The handler
+        // takes the body as it arrives and counts it itself: an upload over
+        // the limit is read to its end and then refused with the reason.
+        .route("/api/media", put(api_media_put))
         .route("/api/media/{id}", get(api_media_get))
         // A workspace file as a download (`file_offer`, `/download`).
         .route("/api/files/{*path}", get(api_file_get))
@@ -338,10 +361,7 @@ pub(crate) fn swarm_router(state: AppState) -> Router {
         )
         .route("/api/theme", post(crate::theme::api_theme_set))
         .route("/api/font", post(crate::font::api_font_set))
-        .route(
-            "/api/media",
-            put(api_media_put).layer(DefaultBodyLimit::max(MEDIA_BODY_LIMIT)),
-        )
+        .route("/api/media", put(api_media_put))
         .route("/api/media/{id}", get(api_media_get))
         .route("/api/files/{*path}", get(api_file_get))
         .route("/api/console-url", get(api_console_url))
@@ -691,6 +711,19 @@ mod tests {
     /// there is closed before a word of TLS. Over IPv4 every address.
     #[tokio::test]
     async fn over_ipv6_a_door_answers_only_while_mdns_is_on_and_on_the_links_own_address_alone() {
+        // Settings that cannot be read say nothing of the switch.
+        let dir = std::env::temp_dir().join(format!("embra-web-mdns-switch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (settings, unreadable) = (dir.join("network.conf"), dir.join("a-directory"));
+        std::fs::create_dir_all(&unreadable).unwrap();
+        let switch = MdnsSwitch::unheard();
+        assert!(!switch.now(&unreadable), "nothing was heard yet");
+        for on in ["on", "off", "on"] {
+            std::fs::write(&settings, format!("mdns={on}\n")).unwrap();
+            assert_eq!([switch.now(&settings), switch.now(&unreadable)], [on == "on"; 2], "{on}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+
         for (local, off, on) in [
             ("192.0.2.5:3345", true, true),
             ("[::ffff:192.0.2.5]:3345", true, true),

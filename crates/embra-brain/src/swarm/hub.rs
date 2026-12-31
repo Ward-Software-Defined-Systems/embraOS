@@ -23,10 +23,11 @@ use tokio::sync::{Notify, watch};
 use super::budget::HourlyBudget;
 use super::charter::sha256_of;
 use super::clearance::Checked;
-use super::texts::End;
+use super::texts::{self, End};
 use super::view::{Asked, View};
 use super::{MsgId, Off, Pause, Place, Role, Standing, frame, kinds, standing_of};
 use embra_tools_core::swarm as page;
+use embra_tools_core::swarm_page::store_fault_word;
 
 /// The swarm service, as the brain asks it. The loop's implementation is
 /// the gRPC client on loopback; a test has its own.
@@ -129,6 +130,9 @@ const KEPT_MAX: usize = 64;
 /// What `swarm_status` shows of one message at most, in characters; the
 /// whole text is read by its id.
 pub(crate) const LISTED_SHOWN: usize = 2048;
+/// How much of a kind: the frame's rules bound the kinds it declares, and an
+/// entry that is refused may name any other.
+const KIND_SHOWN: usize = 64;
 /// One message read whole: what a tool result holds of it at most.
 pub(crate) const WHOLE_SHOWN: usize = 256 << 10;
 
@@ -635,6 +639,13 @@ impl Hub {
         let inner = self.lock();
         let view = inner.view.as_ref()?;
         (view.phase == wire::Phase::Idle && !view.this.not_taken_up.is_empty()).then(|| view.this.not_taken_up.clone())
+    }
+
+    /// Why the service cannot store what it is handed now, in its own
+    /// words: what this instance writes waits here until it can.
+    pub(crate) fn store_fault(&self) -> Option<String> {
+        let inner = self.lock();
+        inner.view.as_ref().map(|view| view.this.store_fault.clone()).filter(|why| !why.is_empty())
     }
 
     /// The epoch the service took back after its swarm directory was lost:
@@ -1469,10 +1480,10 @@ pub(crate) fn said_at(wall_ms: u64) -> Option<String> {
 /// not in effect, when it is not.
 fn listed(view: &View, entry: &wire::WireEntry) -> Value {
     let at = entry.at.as_ref().map(MsgId::of);
-    let text = page::shown_block(&String::from_utf8_lossy(&entry.preview), LISTED_SHOWN);
+    let text = texts::readable(&String::from_utf8_lossy(&entry.preview), LISTED_SHOWN, true);
     let mut row = json!({
         "id": at.map(|id| id.to_string()),
-        "kind": entry.kind,
+        "kind": texts::shown(&entry.kind, KIND_SHOWN),
         "from": at.map(|id| view.name_of(id.author)),
         "to": view.to_of(&entry.to),
         "body": text.text,
@@ -1491,7 +1502,7 @@ fn listed(view: &View, entry: &wire::WireEntry) -> Value {
         });
     }
     if !entry.refused.is_empty() {
-        row["not_in_effect"] = json!(page::shown(&entry.refused, page::REASON_MAX).text);
+        row["not_in_effect"] = json!(texts::shown(&entry.refused, page::REASON_MAX));
     }
     if let Some(id) = at {
         row["held_by"] = json!(view.held_by(id));
@@ -1570,7 +1581,7 @@ fn state_words(view: &View, standing: &Standing) -> String {
                     wire::Outcome::Voided => "ended: voided by an operator",
                     wire::Outcome::Unspecified => "ended",
                 };
-                if epoch.reason.is_empty() { how.to_string() } else { format!("{how} ({})", page::shown(&epoch.reason, 400).text) }
+                if epoch.reason.is_empty() { how.to_string() } else { format!("{how} ({})", texts::shown(&epoch.reason, 400)) }
             }
             None => "ended".to_string(),
         },
@@ -1630,17 +1641,21 @@ fn status_of(view: &View, standing: &Standing, used: u32, limit: usize) -> Value
         rows.reverse();
         rows
     };
+    let mut said = json!({
+        "id": super::epoch_id(&epoch.id),
+        "name": epoch.name,
+        "goal": epoch.goal,
+        "state": state_words(view, standing),
+        "role": view.role(),
+        "leader": view.name_of(epoch.leader),
+        "bound": epoch.bound,
+        "turns_this_hour": used,
+    });
+    if !view.this.store_fault.is_empty() {
+        said["store_fault"] = json!(store_fault_word(&view.this.store_fault));
+    }
     json!({
-        "epoch": {
-            "id": super::epoch_id(&epoch.id),
-            "name": epoch.name,
-            "goal": epoch.goal,
-            "state": state_words(view, standing),
-            "role": view.role(),
-            "leader": view.name_of(epoch.leader),
-            "bound": epoch.bound,
-            "turns_this_hour": used,
-        },
+        "epoch": said,
         "members": members,
         "tasks": tasks,
         "frame": frame::as_json(&view.frame, |member| view.name_of(member)),
@@ -1753,10 +1768,10 @@ pub(crate) fn whole(view: &View, read: &wire::ReadEntry) -> Option<Value> {
     // which says what the version changed, while that row is kept.
     let said = || view.entry(id).filter(|_| body.kind == rules::RATIFY).map(|entry| String::from_utf8_lossy(&entry.preview).into_owned());
     let payload = if record { said().unwrap_or_else(|| rules::record_said(&body.kind, &body.payload, None, |member| view.name_of(member))) } else { String::from_utf8_lossy(&body.payload).into_owned() };
-    let text = page::shown_block(&payload, WHOLE_SHOWN);
+    let text = texts::readable(&payload, WHOLE_SHOWN, true);
     let mut row = json!({
         "id": id.to_string(),
-        "kind": body.kind,
+        "kind": texts::shown(&body.kind, KIND_SHOWN),
         "from": view.name_of(body.author),
         "to": view.to_of(&body.to),
         "body": text.text,
@@ -1799,6 +1814,8 @@ pub(crate) mod test_support {
         pub told: Mutex<Vec<wire::BrainUp>>,
         /// What the next `send` is refused with, when it is.
         pub refuse: Mutex<Option<String>>,
+        /// Why what is written waits for the disk, when it does.
+        pub waits: Mutex<String>,
         /// The entries `read` answers with.
         pub entries: Mutex<Vec<wire::ReadEntry>>,
         /// What the ledger was asked, and what it answers, in order: with
@@ -1828,12 +1845,12 @@ pub(crate) mod test_support {
                 return Err("the swarm service does not answer".to_string());
             }
             if let Some(refused) = self.refuse.lock().unwrap().take() {
-                return Ok(wire::SendReply { at: None, refused });
+                return Ok(wire::SendReply { at: None, refused, waits: String::new() });
             }
             self.sent.lock().unwrap().push(request);
             let mut seq = self.next_seq.lock().unwrap();
             *seq += 1;
-            Ok(wire::SendReply { at: Some(wire::EntryRef { author: self.me, seq: *seq }), refused: String::new() })
+            Ok(wire::SendReply { at: Some(wire::EntryRef { author: self.me, seq: *seq }), refused: String::new(), waits: self.waits.lock().unwrap().clone() })
         }
 
         async fn control(&self, request: wire::ControlRequest) -> Result<wire::ControlReply, String> {
@@ -1841,12 +1858,12 @@ pub(crate) mod test_support {
                 return Err("the swarm service does not answer".to_string());
             }
             if let Some(refused) = self.refuse.lock().unwrap().take() {
-                return Ok(wire::ControlReply { ok: false, message: refused, at: None });
+                return Ok(wire::ControlReply { ok: false, message: refused, at: None, waits: String::new() });
             }
             self.controls.lock().unwrap().push(request);
             let mut seq = self.next_seq.lock().unwrap();
             *seq += 1;
-            Ok(wire::ControlReply { ok: true, message: "done".to_string(), at: Some(wire::EntryRef { author: self.me, seq: *seq }) })
+            Ok(wire::ControlReply { ok: true, message: "done".to_string(), at: Some(wire::EntryRef { author: self.me, seq: *seq }), waits: self.waits.lock().unwrap().clone() })
         }
 
         async fn read(&self, request: wire::ReadRequest) -> Result<wire::ReadReply, String> {
@@ -2821,6 +2838,13 @@ mod tests {
         let read = wire::ReadEntry { body: Some(body), ..Default::default() };
         let shown = hub.with_view(|view| whole(view, &read)).flatten().unwrap();
         assert_eq!(shown["body"].as_str(), Some("frame version 1: terms K7; kinds none"), "the frame it set, not its bytes");
+        // An entry that is refused may name any word as its kind.
+        let mut odd = entry(1, 9, &"k".repeat(5_000), &[], None, "x");
+        odd.refused = "the frame declares no such kind".into();
+        hub.told(event(14, Change::Entry(odd)));
+        let listed = hub.status(Some("messages"), 20, Instant::now()).unwrap().unwrap();
+        let kinds: Vec<usize> = listed["messages"].as_array().unwrap().iter().map(|row| row["kind"].as_str().unwrap().chars().count()).collect();
+        assert_eq!(kinds, [4, 65], "a kind is a word, cut like one");
         // Read whole, a version of the frame is that frame, meanings and all.
         assert_eq!(shown["frame"], json!({"version": 1, "terms": [{"term": "K7", "meaning": "m", "by": "atlas"}], "kinds": []}));
     }

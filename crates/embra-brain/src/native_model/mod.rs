@@ -697,17 +697,12 @@ pub(crate) fn gate(wanted: &Result<Option<Wanted>, String>, status: Option<&Stat
     }
     let wanted = match wanted {
         // Settings for a model this release's catalogue does not have: no
-        // server will come for it, and the two ways on are said. Neither is
-        // run before a session: a first boot that stopped in Learning Mode
-        // before its soul was sealed, on a release that had the model, gets
-        // no model's answer under this one (a limitation the manual states;
-        // the setup is not run again over a configuration that is stored,
-        // and only the import of an identity graph, offered again where it
-        // stopped in the identity phase, seals a soul without a model).
+        // server will come for it, and the two ways on are said. In Learning
+        // Mode both are answered once `/provider` has set it aside.
         Err(why) => {
             return Refusal::of(match stale_model(why) {
                 Some(model) => format!(
-                    "{model} is no model of this release's catalogue, so no model server runs for it: /native use <model> asks for a model the catalogue has, or /provider <name>, with no session open, switches to another provider (both once setup is complete)"
+                    "{model} is no model of this release's catalogue, so no model server runs for it: /native use <model> asks for a model the catalogue has, or /provider <name>, with no session open, switches to another provider (in Learning Mode, type /provider first)"
                 ),
                 None => format!("the native model's settings cannot be read ({why})"),
             });
@@ -1163,7 +1158,7 @@ mod tests {
         // cannot be read says its own reason.
         assert_eq!(
             no(&Err("model=qwen3.5-4b: not a native model this release knows".into()), status(ServiceState::Unavailable, None, "")),
-            "qwen3.5-4b is no model of this release's catalogue, so no model server runs for it: /native use <model> asks for a model the catalogue has, or /provider <name>, with no session open, switches to another provider (both once setup is complete)"
+            "qwen3.5-4b is no model of this release's catalogue, so no model server runs for it: /native use <model> asks for a model the catalogue has, or /provider <name>, with no session open, switches to another provider (in Learning Mode, type /provider first)"
         );
         assert_eq!(
             no(&Err("context=many: not a number of tokens".into()), status(ServiceState::Off, None, "")),

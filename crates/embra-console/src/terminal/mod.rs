@@ -575,18 +575,17 @@ fn handle_console_event(event: ConsoleEvent, app: &mut AppState) {
         }
         ConsoleEvent::ModeTransition { to_mode, message } => {
             // Mode change resets per-turn UI context — drop any pending
-            // reasoning from the prior phase, and any secret prompt: the
-            // step that asked is over.
+            // reasoning from the prior phase.
             app.clear_live_reasoning();
-            app.secret_prompt = false;
             // A move into another mode ends the question of the mode before:
             // the first boot's setup that another console finished leaves
             // no selector whose default an Enter would send as a message. A
-            // status line in the same mode leaves open a question this
-            // console was asked (`/provider --setup`'s steps).
+            // status line in the same mode (another console's `/switch`
+            // sends one) leaves open a question this console was asked
+            // (`/provider --setup`'s steps), the mask of a secret with it:
+            // the brain still waits for the key.
             if !app.is_in_mode(to_mode) {
-                app.selector = None;
-                app.setup_default = None;
+                app.end_question();
             }
             // Parse name from message (format: "... — Name: <name> — ...")
             if let Some(name_part) = message.split("Name: ").nth(1) {
@@ -641,8 +640,15 @@ fn handle_console_event(event: ConsoleEvent, app: &mut AppState) {
         ConsoleEvent::SetupPrompt { field_type, prompt, options, default_value } => {
             app.messages.push(DisplayMessage::system_with_tz(&prompt, &app.config_tz));
 
+            // The question before this one is over. A secret that is asked
+            // for once more keeps what stands in the box.
+            let secret = field_type == "secret";
+            if !secret {
+                app.end_question();
+            }
+            app.selector = None;
             // Each prompt says whether its answer is a secret (#20).
-            app.secret_prompt = field_type == "secret";
+            app.secret_prompt = secret;
 
             if (field_type == "confirm" || field_type == "selector") && !options.is_empty() {
                 app.selector = Some(Selector::new(options));
@@ -660,6 +666,7 @@ fn handle_console_event(event: ConsoleEvent, app: &mut AppState) {
 
             app.scroll_offset = 0;
         }
+        ConsoleEvent::SetupEnded => app.end_question(),
         ConsoleEvent::ReasoningDelta(text) => {
             append_live_reasoning(&mut app.live_reasoning, &text);
         }
@@ -726,6 +733,34 @@ fn append_live_reasoning(buffer: &mut String, shard: &str) {
     buffer.push_str(shard);
 }
 
+/// A slash command for the brain, from its line.
+fn slash_command(line: &str) -> ConversationRequest {
+    let (command, args) = embra_tools_core::split_command(line);
+    ConversationRequest {
+        request_type: Some(conversation_request::RequestType::SlashCommand(SlashCommand { command: command.to_string(), args: args.to_string() })),
+    }
+}
+
+/// What was typed, as the message to the brain, with its row in the
+/// transcript. The answer to a prompt for a secret is marked as one
+/// (`UserMessage.secret_answer`) and its row names its length alone. A
+/// command that carries a secret is sent as the command it is, by whatever
+/// way it came (a paste that ends in a blank line, `/ml`, the page's
+/// editor): as a message its token would go to the model.
+fn typed_message(app: &mut AppState, content: String) -> ConversationRequest {
+    if !app.secret_prompt && embra_tools_core::holds_a_secret(&content) {
+        app.clear_live_reasoning();
+        return slash_command(content.trim());
+    }
+    let secret_answer = std::mem::take(&mut app.secret_prompt);
+    let shown = if secret_answer { secret_row_text(&content) } else { content.clone() };
+    app.messages.push(DisplayMessage::new_with_tz("user", &shown, &app.config_tz));
+    app.clear_live_reasoning();
+    ConversationRequest {
+        request_type: Some(conversation_request::RequestType::UserMessage(UserMessage { content, secret_answer, ..Default::default() })),
+    }
+}
+
 async fn handle_key_event(
     key: KeyEvent,
     app: &mut AppState,
@@ -759,7 +794,7 @@ async fn handle_key_event(
                 app.clear_live_reasoning();
                 let _ = in_tx.send(ConversationRequest {
                     request_type: Some(conversation_request::RequestType::UserMessage(
-                        UserMessage { content: choice, attachment_ids: Vec::new(), file_paths: Vec::new() }
+                        UserMessage { content: choice, ..Default::default() }
                     )),
                 }).await;
             } else if let Some(pasted) = app.pasted_lines.take() {
@@ -781,19 +816,7 @@ async fn handle_key_event(
                         )),
                     }).await;
                 } else {
-                    // Send pasted content; a secret's row names its length.
-                    let shown = if std::mem::take(&mut app.secret_prompt) {
-                        secret_row_text(&content)
-                    } else {
-                        content.clone()
-                    };
-                    app.messages.push(DisplayMessage::new_with_tz("user", &shown, &app.config_tz));
-                    app.clear_live_reasoning();
-                    let _ = in_tx.send(ConversationRequest {
-                        request_type: Some(conversation_request::RequestType::UserMessage(
-                            UserMessage { content, attachment_ids: Vec::new(), file_paths: Vec::new() }
-                        )),
-                    }).await;
+                    let _ = in_tx.send(typed_message(app, content)).await;
                 }
             } else if app.multiline_mode {
                 // Multi-line mode: check if the last line is "." (send terminator)
@@ -833,18 +856,7 @@ async fn handle_key_event(
                                 )),
                             }).await;
                         } else {
-                            let shown = if std::mem::take(&mut app.secret_prompt) {
-                                secret_row_text(&input)
-                            } else {
-                                input.clone()
-                            };
-                            app.messages.push(DisplayMessage::new_with_tz("user", &shown, &app.config_tz));
-                            app.clear_live_reasoning();
-                            let _ = in_tx.send(ConversationRequest {
-                                request_type: Some(conversation_request::RequestType::UserMessage(
-                                    UserMessage { content: input, attachment_ids: Vec::new(), file_paths: Vec::new() }
-                                )),
-                            }).await;
+                            let _ = in_tx.send(typed_message(app, input)).await;
                         }
                     }
                 } else {
@@ -875,16 +887,15 @@ async fn handle_key_event(
                 // question stands (`/ca import` at the wizard's name
                 // question), so its default stands with it. In a session a
                 // command ends the flow that asked, and the default with it.
-                let question_stands = input.starts_with('/') && !matches!(app.mode, AppMode::Operational { .. });
+                let is_command = app.is_a_command(&input);
+                let question_stands = is_command && !matches!(app.mode, AppMode::Operational { .. });
                 if !question_stands {
                     app.setup_default = None;
                 }
 
                 // Check for slash commands
-                if input.starts_with('/') {
-                    let parts: Vec<&str> = input.splitn(2, ' ').collect();
-                    let cmd = parts[0];
-                    let args = if parts.len() > 1 { parts[1] } else { "" };
+                if is_command {
+                    let (cmd, args) = embra_tools_core::split_command(&input);
 
                     // Handle /ml toggle locally (needs mutable app state)
                     if cmd == "/ml" {
@@ -971,29 +982,14 @@ async fn handle_key_event(
                     } else {
                         // Send to brain via gRPC
                         app.clear_live_reasoning();
-                        let _ = in_tx.send(ConversationRequest {
-                            request_type: Some(conversation_request::RequestType::SlashCommand(
-                                SlashCommand { command: cmd.to_string(), args: args.to_string() }
-                            )),
-                        }).await;
+                        let _ = in_tx.send(slash_command(&input)).await;
                     }
                 } else {
-                    // Regular message. An answer to a secret prompt is sent
-                    // as typed and echoed as its length alone; a slash
-                    // command above left the prompt armed, as the brain
-                    // keeps its key step through one (#20).
-                    let shown = if std::mem::take(&mut app.secret_prompt) {
-                        secret_row_text(&input)
-                    } else {
-                        input.clone()
-                    };
-                    app.messages.push(DisplayMessage::new_with_tz("user", &shown, &app.config_tz));
-                    app.clear_live_reasoning();
-                    let _ = in_tx.send(ConversationRequest {
-                        request_type: Some(conversation_request::RequestType::UserMessage(
-                            UserMessage { content: input, attachment_ids: Vec::new(), file_paths: Vec::new() }
-                        )),
-                    }).await;
+                    // Regular message, or the answer to the prompt that
+                    // stands. A slash command above left a prompt for a
+                    // secret as it is: whether the command ended the
+                    // question is the brain's to say (`SetupEnded`).
+                    let _ = in_tx.send(typed_message(app, input)).await;
                 }
             }
         }
@@ -1707,6 +1703,17 @@ mod tool_row_tests {
         ask(&mut app);
         mode(&mut app, 3, "Operational — Name: Atlas — Session: notes — TZ: Etc/UTC — Brain: m");
         assert_eq!((app.selector.is_some(), app.setup_default.as_deref()), (true, Some("I do not accept")));
+        // The mask goes with the rest: a key asked for stays masked while
+        // another console moves the session, and no longer than the mode.
+        let ask_a_key = |app: &mut AppState| {
+            handle_console_event(ConsoleEvent::SetupPrompt { field_type: "secret".to_string(), prompt: "Enter your API key:".to_string(), options: vec![], default_value: String::new() }, app);
+        };
+        app.end_question();
+        ask_a_key(&mut app);
+        mode(&mut app, 3, "Operational — Name: Atlas — Session: other — TZ: Etc/UTC — Brain: m");
+        assert!(app.secret_prompt, "a status line keeps the mask");
+        mode(&mut app, 2, "Learning Mode — Name: Atlas — Phase: Identity — TZ: Etc/UTC — Brain: m");
+        assert!(!app.secret_prompt, "another mode ends it");
     }
 
     #[test]
@@ -1992,6 +1999,122 @@ mod key_tests {
         assert!(submit(&mut app).await.is_none(), "an empty line sends nothing");
     }
 
+    /// A command that carries a secret is that command by whatever way it
+    /// came: a paste that ends in a blank line, a paste behind what was
+    /// typed, `/ml`, the page's editor (which pastes). As a message its token
+    /// went to the model and into the transcript of every console. Any other
+    /// text of several lines stays the message it is, one that begins with a
+    /// slash too.
+    #[tokio::test]
+    async fn a_command_with_a_secret_is_a_command_by_whatever_way_it_came() {
+        let sent = |request: Option<ConversationRequest>| match request.and_then(|r| r.request_type) {
+            Some(conversation_request::RequestType::SlashCommand(c)) => (c.command, c.args),
+            Some(conversation_request::RequestType::UserMessage(m)) => ("message".to_string(), m.content),
+            other => panic!("nothing went out: {other:?}"),
+        };
+        let token = ("/github-token".to_string(), "made-up-value".to_string());
+        let mut app = AppState::new();
+        app.mode = AppMode::Operational { session_name: "main".to_string() };
+        for pasted in ["/github-token made-up-value\n\n", "/github-token\nmade-up-value", "\n/github-token made-up-value\n"] {
+            apply_paste(&mut app, pasted);
+            assert_eq!(sent(submit(&mut app).await), token, "{pasted:?}");
+        }
+        for c in "/github-token ".chars() {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE).await;
+        }
+        apply_paste(&mut app, "made-up-value\n\n");
+        assert_eq!(sent(submit(&mut app).await), token);
+        for line in ["/ml", "/git-token git.example.org made-up-value"] {
+            for c in line.chars() {
+                press(&mut app, KeyCode::Char(c), KeyModifiers::NONE).await;
+            }
+            submit(&mut app).await;
+        }
+        press(&mut app, KeyCode::Char('.'), KeyModifiers::NONE).await;
+        assert_eq!(sent(submit(&mut app).await), ("/git-token".to_string(), "git.example.org made-up-value".to_string()));
+        assert!(app.messages.iter().all(|row| !row.content.contains("made-up-value")), "and no row shows it");
+
+        apply_paste(&mut app, "/embra/workspace/log.txt says:\nout of room");
+        assert_eq!(sent(submit(&mut app).await), ("message".to_string(), "/embra/workspace/log.txt says:\nout of room".to_string()));
+    }
+
+    /// A token can begin with a slash. Under a mask it is the answer, masked
+    /// as any other, unless what stands behind the slash has the form of a
+    /// command's name. And what was typed or pasted under a mask goes with
+    /// the mask: the question can end at another console.
+    #[tokio::test]
+    async fn a_secret_that_begins_with_a_slash_is_masked_and_sent_and_one_left_in_the_box_goes_with_its_mask() {
+        let mut app = AppState::new();
+        let ask = |app: &mut AppState, kind: &str| {
+            handle_console_event(ConsoleEvent::SetupPrompt { field_type: kind.to_string(), prompt: "A question:".to_string(), options: vec![], default_value: String::new() }, app);
+        };
+        ask(&mut app, "secret");
+        for c in "/Made0Up1".chars() {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE).await;
+        }
+        assert_eq!(app.input_shown(), "•••••••••");
+        match submit(&mut app).await.and_then(|r| r.request_type) {
+            Some(conversation_request::RequestType::UserMessage(m)) => assert_eq!((m.content.as_str(), m.secret_answer), ("/Made0Up1", true)),
+            other => panic!("expected the answer, got {other:?}"),
+        }
+
+        ask(&mut app, "secret");
+        app.input_buffer = "made-up-key".to_string();
+        app.cursor_pos = 11;
+        ask(&mut app, "secret");
+        assert_eq!(app.input_buffer, "made-up-key", "asked for once more: it stands");
+        handle_console_event(ConsoleEvent::SetupEnded, &mut app);
+        assert_eq!((app.input_buffer.as_str(), app.cursor_pos), ("", 0));
+        ask(&mut app, "secret");
+        apply_paste(&mut app, "made-up\nkey\n");
+        ask(&mut app, "text");
+        assert!(app.pasted_lines.is_none() && !app.secret_prompt, "another question ends it as well");
+        // Without a mask what stands in the box stays there.
+        app.input_buffer = "Embra".to_string();
+        handle_console_event(ConsoleEvent::SetupEnded, &mut app);
+        assert_eq!(app.input_buffer, "Embra");
+    }
+
+    /// The brain says that a question is over (`SetupEnded`: a command
+    /// ended the flow that asked). Its options, its default and its mask go
+    /// together, and what is typed next is an ordinary message. Until then
+    /// whatever is typed under a mask is sent as a secret's answer, also
+    /// when a command that ended the question went before it.
+    #[tokio::test]
+    async fn a_question_the_brain_ended_leaves_no_mask_no_options_and_no_default() {
+        let ask = |app: &mut AppState, kind: &str, options: Vec<String>, default_value: &str| {
+            handle_console_event(ConsoleEvent::SetupPrompt { field_type: kind.to_string(), prompt: "A question:".to_string(), options, default_value: default_value.to_string() }, app);
+        };
+        let message = |sent: Option<ConversationRequest>| match sent.and_then(|r| r.request_type) {
+            Some(conversation_request::RequestType::UserMessage(m)) => (m.content, m.secret_answer),
+            other => panic!("expected a message, got {other:?}"),
+        };
+        let mut app = AppState::new();
+        ask(&mut app, "secret", vec![], "");
+        for c in "/status".chars() {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE).await;
+        }
+        submit(&mut app).await.expect("the command went to the brain");
+        for c in "made-up".chars() {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE).await;
+        }
+        assert_eq!(app.input_shown(), "•••••••", "masked until the brain's word");
+        assert_eq!(message(submit(&mut app).await), ("made-up".to_string(), true));
+
+        ask(&mut app, "secret", vec![], "");
+        handle_console_event(ConsoleEvent::SetupEnded, &mut app);
+        for c in "hello".chars() {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE).await;
+        }
+        assert_eq!(app.input_shown(), "hello");
+        assert_eq!(message(submit(&mut app).await), ("hello".to_string(), false));
+        assert_eq!(app.messages.last().map(|m| m.content.as_str()), Some("hello"));
+
+        ask(&mut app, "selector", vec!["one".to_string(), "two".to_string()], "one");
+        handle_console_event(ConsoleEvent::SetupEnded, &mut app);
+        assert_eq!((app.selector.is_none(), app.setup_default.as_deref()), (true, None));
+    }
+
     /// #20: while a `secret` prompt is pending the input box draws one
     /// mask character per character typed, the brain still receives the
     /// value as typed, the transcript's row names its length alone, and a
@@ -2015,7 +2138,7 @@ mod key_tests {
         }
         assert_eq!(app.input_shown(), "/help", "a slash command is shown as typed");
         submit(&mut app).await;
-        assert!(app.secret_prompt, "a slash command leaves the prompt armed");
+        assert!(app.secret_prompt, "a slash command leaves the prompt armed until the brain says that the question is over");
 
         for c in "sk-ant-é1".chars() {
             press(&mut app, KeyCode::Char(c), KeyModifiers::NONE).await;
@@ -2025,7 +2148,7 @@ mod key_tests {
         assert_eq!(app.input_shown().chars().count(), app.input_buffer.chars().count());
         let sent = submit(&mut app).await.expect("the answer went to the brain");
         match sent.request_type {
-            Some(conversation_request::RequestType::UserMessage(m)) => assert_eq!(m.content, "sk-ant-é1"),
+            Some(conversation_request::RequestType::UserMessage(m)) => assert_eq!((m.content.as_str(), m.secret_answer), ("sk-ant-é1", true), "marked: no turn runs on it"),
             other => panic!("expected the key as a user message, got {other:?}"),
         }
         let row = app.messages.last().expect("an echoed row");

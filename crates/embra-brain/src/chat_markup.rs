@@ -7,7 +7,7 @@
 //! whoever wrote it first, and a server that reads tokens takes such text
 //! in a prompt for the token itself. So no text another instance wrote is
 //! shown to an intelligence with such markup in it (`swarm::texts`), no
-//! message of the intelligence's own leaves with it (`tools::swarm`), and
+//! message the intelligence sends itself leaves with it (`tools::swarm`), and
 //! a reply whose visible text begins with it is no reply
 //! (`provider::openai_compat::spill`).
 //!

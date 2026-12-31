@@ -356,7 +356,12 @@ where
                     }
                     if let Some(delta) = event.get("delta") {
                         if let Some(sr) = delta.get("stop_reason").and_then(|v| v.as_str()) {
-                            stop_reason = parse_stop_reason(sr);
+                            let known = parse_stop_reason(sr);
+                            if known == StopReason::Other {
+                                tracing::warn!(target: "streaming", reason = ?crate::provider::ir::reason_shown(sr), "the model stopped for a reason this build does not know");
+                                stop_details = Some(StopDetails { category: crate::provider::ir::reason_shown(sr), explanation: None });
+                            }
+                            stop_reason = Some(known);
                         }
                         if let Some(sd) = parse_stop_details(delta) {
                             stop_details = Some(sd);
@@ -424,8 +429,10 @@ async fn emit_complete(
         .await;
 }
 
-fn parse_stop_reason(s: &str) -> Option<StopReason> {
-    Some(match s {
+/// The model's reason to stop. One this build does not know is a reason all
+/// the same, and no stream that was cut: that is the lack of one.
+fn parse_stop_reason(s: &str) -> StopReason {
+    match s {
         "end_turn" => StopReason::EndTurn,
         "max_tokens" => StopReason::MaxTokens,
         "stop_sequence" => StopReason::StopSequence,
@@ -433,8 +440,8 @@ fn parse_stop_reason(s: &str) -> Option<StopReason> {
         "refusal" => StopReason::Refusal,
         "pause_turn" => StopReason::PauseTurn,
         "model_context_window_exceeded" => StopReason::ModelContextWindowExceeded,
-        _ => return None,
-    })
+        _ => StopReason::Other,
+    }
 }
 
 /// Extract `stop_details` from a `message_delta`'s `delta` object. The
@@ -814,9 +821,26 @@ mod tests {
         assert!(matches!(complete.content[2], MessageBlock::ToolUse { .. }));
     }
 
-    /// An unrecognized stop reason parses to `None`, which the stream end
-    /// turns into `EndTurn`. That is how `model_context_window_exceeded`
-    /// used to end a turn silently; it has its own variant now.
+    /// A reason this build does not know ends a whole reply: it is no cut
+    /// one, which `/continue` would send again, and the turn says the word.
+    #[tokio::test]
+    async fn a_stop_reason_of_a_later_api_ends_a_whole_reply_and_is_named() {
+        let events = [
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"All of it."}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"something_new"}}"#,
+            r#"{"type":"message_stop"}"#,
+        ];
+        let response = complete(&run_stream(&events).await).expect("Complete event");
+        assert_eq!((response.stop_reason, response.stop_details.and_then(|d| d.category).as_deref()), (StopReason::Other, Some("something_new")));
+        use crate::provider::ir::{EarlyStopReason, TurnOutcome};
+        assert_eq!(super::super::conv::stop_reason_to_outcome(StopReason::Other), TurnOutcome::EarlyStop(EarlyStopReason::Other));
+        assert!(serde_json::from_str::<StopReason>("\"other\"").is_err(), "no value of the wire names it");
+    }
+
+    /// The reply that met the end of the model's context window has a reason
+    /// of its own: it once ended a turn as if it were whole.
     #[tokio::test]
     async fn context_window_stop_reason_is_not_folded_into_end_turn() {
         let events = [
@@ -836,7 +860,6 @@ mod tests {
             .expect("Complete event");
         assert_eq!(complete.stop_reason, StopReason::ModelContextWindowExceeded);
         assert!(complete.stop_details.is_none());
-        assert_eq!(parse_stop_reason("something_new"), None);
     }
 
     #[tokio::test]

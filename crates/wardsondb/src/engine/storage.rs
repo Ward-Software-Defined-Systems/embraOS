@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
-use parking_lot::{Mutex, MutexGuard, RwLock};
+use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use tracing::{info, warn};
 
@@ -136,9 +136,30 @@ pub struct Storage {
     /// in index order, each once (`lock_documents`), so no two holders wait
     /// on each other in a cycle.
     pub(crate) write_shards: Vec<Mutex<()>>,
+    /// Held for reading by every write of documents, from before it looks
+    /// at its collection's indexes to the end of its accelerator hook, and
+    /// for writing for an instant (`between_writes`). In the locks' order it
+    /// is behind the documents' shards and before the collection's journal.
+    writes: RwLock<()>,
+    /// Held while an index is made, and by a drop of its collection: one at
+    /// a time.
+    pub(crate) making_indexes: Mutex<()>,
     /// The replicated collections (`replication`): empty unless one was
     /// enabled, and then what every write to such a collection goes through.
     pub replication: Replication,
+    /// The engine's sequence as the database was opened, before anything of
+    /// this run was written: what a snapshot of an earlier run is held to.
+    pub opened_at: u64,
+    /// Where the data lies, and how much room its filesystem has to have
+    /// for a write that adds to it (`check_can_add`), in bytes. 0: any.
+    data_dir: PathBuf,
+    min_free: AtomicU64,
+    /// Whether the last look found less room than that. The log says it
+    /// where it changes.
+    nearly_full: AtomicBool,
+    /// What a test says is free, in place of what the filesystem says.
+    #[cfg(test)]
+    free_in_a_test: Mutex<Option<u64>>,
     /// How often commits were put on the disk (`sync`): each write to a
     /// replicated collection does it once before it is answered.
     pub(crate) syncs: AtomicU64,
@@ -177,6 +198,7 @@ impl Storage {
 
         let engine = Engine::open(engine_type, data_dir, &engine_config)?;
         let engine_name = engine.engine_name();
+        let opened_at = engine.sequence();
 
         write_engine_marker(data_dir, engine_name)?;
 
@@ -197,7 +219,15 @@ impl Storage {
             collections: RwLock::new(HashSet::new()),
             partitions: RwLock::new(HashMap::new()),
             write_shards: (0..WRITE_SHARDS).map(|_| Mutex::new(())).collect(),
+            writes: RwLock::new(()),
+            making_indexes: Mutex::new(()),
             replication: Replication::new(),
+            opened_at,
+            data_dir: data_dir.to_path_buf(),
+            min_free: AtomicU64::new(0),
+            nearly_full: AtomicBool::new(false),
+            #[cfg(test)]
+            free_in_a_test: Mutex::new(None),
             syncs: AtomicU64::new(0),
         };
 
@@ -208,6 +238,11 @@ impl Storage {
         storage.load_replication()?;
 
         Ok(storage)
+    }
+
+    /// The sequence of the last write (`StorageBackend::sequence`).
+    pub fn sequence(&self) -> u64 {
+        self.engine.sequence()
     }
 
     /// Check if the storage engine is in a poisoned state.
@@ -240,6 +275,21 @@ impl Storage {
 
     pub fn write_batch(&self) -> WriteBatchWrapper {
         self.engine.write_batch()
+    }
+
+    /// A write of documents is under way for as long as this is held: see
+    /// the field.
+    pub(crate) fn write_under_way(&self) -> RwLockReadGuard<'_, ()> {
+        self.writes.read()
+    }
+
+    /// Wait until no write of documents is under way, and hold the next ones
+    /// up while this is held. Every commit has its count, its index entries
+    /// and its accelerator hook then, and what a scan of that instant finds
+    /// (`StorageBackend::scan_full_from`) is what the counts say. For an
+    /// instant alone, and never by whoever holds a shard or a journal.
+    pub(crate) fn between_writes(&self) -> RwLockWriteGuard<'_, ()> {
+        self.writes.write()
     }
 
     /// The shard of one document.
@@ -292,6 +342,84 @@ impl Storage {
             return Err(AppError::StoragePoisoned);
         }
         Ok(())
+    }
+
+    /// The room the data directory's filesystem has to have for a write
+    /// that adds to it (`--min-free-mb`), in bytes.
+    pub fn set_min_free(&self, bytes: u64) {
+        self.min_free.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Asked before every write that adds something: the storage is not
+    /// poisoned, and its filesystem has room (`set_min_free`). A delete and
+    /// a drop ask `check_not_poisoned` alone, since they are how room is
+    /// made.
+    ///
+    /// An engine is to be kept away from a full disk. fjall 2.11 drops the
+    /// error of its journal's write, and where the document was past its
+    /// buffer the flush behind it has nothing left to fail at: the write was
+    /// answered as made, and was gone at the next start.
+    pub fn check_can_add(&self) -> Result<(), AppError> {
+        self.check_room_for(0)
+    }
+
+    /// `check_can_add` for a write of `bytes`, where that can be much: it has
+    /// to fit above the floor.
+    pub fn check_room_for(&self, bytes: u64) -> Result<(), AppError> {
+        self.check_free(self.min_free.load(Ordering::Relaxed), bytes)
+    }
+
+    /// Asked before a write that changes a document that is there: half of
+    /// the floor is left to it, so that a client can still mark, settle and
+    /// put away what it has once nothing new is taken.
+    pub fn check_can_change(&self) -> Result<(), AppError> {
+        self.check_free(self.min_free.load(Ordering::Relaxed) / 2, 0)
+    }
+
+    fn check_free(&self, floor: u64, bytes: u64) -> Result<(), AppError> {
+        self.check_not_poisoned()?;
+        if floor == 0 {
+            return Ok(());
+        }
+        // A filesystem that does not say how much room it has is asked
+        // nothing more: the write itself meets whatever is wrong with it.
+        let Ok(free) = self.free() else {
+            return Ok(());
+        };
+        let (free_mb, min_free) = (free / MIB, self.min_free.load(Ordering::Relaxed));
+        let nearly_full = free < min_free;
+        if self.nearly_full.swap(nearly_full, Ordering::Relaxed) != nearly_full {
+            let floor_mb = min_free / MIB;
+            if nearly_full {
+                warn!(
+                    free_mb,
+                    floor_mb,
+                    "The data directory's filesystem is nearly full: nothing new is stored until it \
+                     has room (--min-free-mb)"
+                );
+            } else {
+                info!(
+                    free_mb,
+                    floor_mb, "The data directory's filesystem has room again"
+                );
+            }
+        }
+        let needed = floor.saturating_add(bytes);
+        if free < needed {
+            return Err(AppError::InsufficientStorage {
+                free_mb,
+                needed_mb: needed.div_ceil(MIB),
+            });
+        }
+        Ok(())
+    }
+
+    fn free(&self) -> std::io::Result<u64> {
+        #[cfg(test)]
+        if let Some(free) = *self.free_in_a_test.lock() {
+            return Ok(free);
+        }
+        free_bytes(&self.data_dir)
     }
 
     /// Get the oldest and newest document timestamps from first/last keys.
@@ -356,6 +484,34 @@ impl Storage {
     pub(crate) fn sync_count(&self) -> u64 {
         self.syncs.load(Ordering::Relaxed)
     }
+}
+
+const MIB: u64 = 1024 * 1024;
+
+/// The bytes an unprivileged process can still write on `dir`'s filesystem.
+#[cfg(unix)]
+fn free_bytes(dir: &Path) -> std::io::Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` ends in a NUL and outlives the call, and `stat` is read
+    // only where the call says that it was filled.
+    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let stat = unsafe { stat.assume_init() };
+    Ok(wide(stat.f_bavail) * wide(stat.f_frsize))
+}
+
+/// The fields of a `statvfs` are of other widths from one system to the next.
+#[cfg(unix)]
+fn wide(n: impl Into<u64>) -> u64 {
+    n.into()
+}
+
+#[cfg(not(unix))]
+fn free_bytes(_dir: &Path) -> std::io::Result<u64> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 /// Check that the engine marker matches what the caller asked for.
@@ -459,6 +615,425 @@ mod tests {
         check_engine_marker(tmp.path(), "rocksdb").unwrap();
         write_engine_marker(tmp.path(), "rocksdb").unwrap();
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), "rocksdb");
+    }
+
+    /// A start takes the accelerator's snapshot where nothing was written
+    /// after it. One more write, an update that changes no count among them,
+    /// and it is rebuilt from the documents.
+    #[test]
+    fn a_start_takes_the_accelerators_snapshot_of_the_last_write_alone() {
+        for engine in ["rocksdb", "fjall"] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let open = || {
+                let storage =
+                    Storage::open_with_config(tmp.path(), engine, MemoryConfig::default()).unwrap();
+                let fields = vec!["kind".to_string()];
+                storage.scan_accelerator.configure_fields(fields);
+                let taken =
+                    storage
+                        .scan_accelerator
+                        .load_from_disk(tmp.path(), "_all", storage.opened_at);
+                storage.scan_accelerator.set_ready(true);
+                (taken, storage)
+            };
+            let snapshot = |storage: &Storage| {
+                storage
+                    .scan_accelerator
+                    .persist_to_disk(
+                        tmp.path(),
+                        "_all",
+                        storage.sequence(),
+                        &|| storage.sequence(),
+                        &|_| true,
+                    )
+                    .unwrap()
+            };
+            let doc = |kind: &str| serde_json::json!({"_id": "d", "kind": kind});
+
+            let (taken, storage) = open();
+            assert!(!taken, "{engine}: there is none yet");
+            storage.create_collection("c").unwrap();
+            storage.insert_document("c", doc("a")).unwrap();
+            snapshot(&storage);
+            drop(storage);
+
+            let (taken, storage) = open();
+            assert!(taken, "{engine}: nothing was written after it");
+            assert_eq!(storage.scan_accelerator.positions.len(), 1);
+            storage.replace_document("c", "d", doc("b")).unwrap();
+            drop(storage);
+
+            let (taken, _storage) = open();
+            assert!(!taken, "{engine}: an update came after it");
+            assert!(!tmp.path().join("bitmap").join("_all").exists());
+        }
+    }
+
+    /// Below the floor a write that adds is refused, whatever it adds, below
+    /// half of it one that changes what is there too, and what is there is
+    /// read and deleted as ever: that is how room is made.
+    #[test]
+    fn below_the_floor_of_free_space_nothing_is_added_and_all_else_goes_on() {
+        const FLOOR: u64 = 256 * MIB;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let storage =
+            Storage::open_with_config(tmp.path(), "fjall", MemoryConfig::default()).unwrap();
+        let has_free = |bytes: u64| *storage.free_in_a_test.lock() = Some(bytes);
+        let doc = |n: u32| serde_json::json!({"_id": format!("d{n}"), "n": n});
+        storage.create_collection("c").unwrap();
+        for n in 1..=6 {
+            storage.insert_document("c", doc(n)).unwrap();
+        }
+        let by_id = || storage.create_index("c", "by_id", &["_id".to_string()]);
+        by_id().unwrap();
+        let ttl = storage.set_ttl("c", 0, "_created_at").unwrap();
+
+        storage.set_min_free(FLOOR);
+        let filter = |of: serde_json::Value| crate::query::filter::parse_filter(&of).unwrap();
+        let all = filter(serde_json::json!({}));
+        let changes = || {
+            let set = serde_json::json!({"$set": {"seen": 2}});
+            let seen = serde_json::json!({"seen": 1});
+            [
+                storage.replace_document("c", "d1", doc(1)).err(),
+                storage.partial_update_document("c", "d1", seen).err(),
+                storage.update_by_query("c", &all, &set).err(),
+            ]
+        };
+        let adds = || {
+            [
+                storage.create_collection("other").err(),
+                storage.insert_document("c", doc(7)).err(),
+                storage
+                    .insert_document("c", serde_json::json!({"n": 7}))
+                    .err(),
+                storage
+                    .bulk_insert_documents("c", vec![doc(8), doc(9)])
+                    .err(),
+                storage.create_index("c", "by_n", &["n".to_string()]).err(),
+            ]
+        };
+        let no_room = |why: &AppError| matches!(why, AppError::InsufficientStorage { .. });
+        let refused = |writes: Vec<Option<AppError>>| {
+            for (n, refused) in writes.into_iter().enumerate() {
+                let why = refused.expect("refused");
+                assert!(no_room(&why), "write {n}: {why}");
+            }
+        };
+
+        has_free(FLOOR - 1);
+        refused(adds().into());
+        assert!(changes().iter().all(Option::is_none));
+        has_free(FLOOR / 2);
+        assert!(changes().iter().all(Option::is_none));
+        has_free(FLOOR / 2 - 1);
+        refused(changes().into());
+        refused(adds().into());
+        assert_eq!(storage.get_document("c", "d1").unwrap()["seen"], 2);
+        // What is there is said to be there, as ever: a client that makes
+        // sure of its collections and its documents at every start goes on.
+        let there = storage.create_collection("c").unwrap_err();
+        assert!(matches!(there, AppError::CollectionExists(_)), "{there}");
+        let there = by_id().unwrap_err();
+        assert!(matches!(there, AppError::IndexExists(_)), "{there}");
+        let there = storage.insert_document("c", doc(1)).unwrap_err();
+        assert!(matches!(there, AppError::DocumentConflict(_)), "{there}");
+
+        storage.delete_document("c", "d1").unwrap();
+        let second = filter(serde_json::json!({"n": 2}));
+        assert_eq!(storage.delete_by_query("c", &second).unwrap(), 1);
+        storage.drop_index("c", "by_id").unwrap();
+        assert_eq!(storage.run_ttl_cleanup("c", &ttl).unwrap(), 4);
+        storage.drop_collection("c").unwrap();
+
+        // What is written in one piece has to fit above the floor.
+        has_free(FLOOR);
+        storage.create_collection("c").unwrap();
+        storage.insert_document("c", doc(3)).unwrap();
+        let bulk = || storage.bulk_insert_documents("c", vec![doc(4), doc(5)]);
+        assert!(no_room(&bulk().unwrap_err()));
+        has_free(FLOOR + MIB);
+        assert_eq!(bulk().unwrap().0, 2);
+    }
+
+    /// An index that is made while its collection is written to holds every
+    /// document. It was filled first and registered after: what was written
+    /// between the two was in it at no time, and no answer said so.
+    #[test]
+    fn an_index_made_beside_writes_holds_every_document() {
+        for engine in ["rocksdb", "fjall"] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let storage =
+                Storage::open_with_config(tmp.path(), engine, MemoryConfig::default()).unwrap();
+            storage.create_collection("c").unwrap();
+            let doc = |n: usize, of: usize| serde_json::json!({"_id": format!("d{n:05}"), "n": n, "of": of});
+            storage
+                .bulk_insert_documents("c", (0..6000).map(|n| doc(n, 0)).collect())
+                .unwrap();
+            let made = std::sync::atomic::AtomicBool::new(false);
+            let (before, after) = std::thread::scope(|scope| {
+                let writer = scope.spawn(|| {
+                    // Every document goes to another value, some go away and
+                    // new ones come, from before the making to after it.
+                    let mut n = 0;
+                    let mut last = 200;
+                    while n < last {
+                        storage
+                            .replace_document(
+                                "c",
+                                &format!("d{:05}", 29 * n % 6000),
+                                doc(29 * n % 6000, 1 + n % 5),
+                            )
+                            .ok();
+                        storage
+                            .delete_document("c", &format!("d{:05}", 31 * n % 6000))
+                            .ok();
+                        storage
+                            .insert_document("c", doc(6000 + n, 1 + n % 5))
+                            .unwrap();
+                        n += 1;
+                        if !made.load(Ordering::Acquire) {
+                            last = n + 200;
+                        }
+                    }
+                    n
+                });
+                while storage.collection_doc_count("c").unwrap() == 6000 {
+                    std::thread::yield_now();
+                }
+                let before = storage.collection_doc_count("c").unwrap();
+                storage
+                    .create_index("c", "by_of", &["of".to_string()])
+                    .unwrap();
+                made.store(true, Ordering::Release);
+                (before, writer.join().unwrap())
+            });
+            assert!(after > 200, "{engine}: {before}, {after}");
+            let partition = storage
+                .index_manager
+                .get_index_partition("c", "by_of")
+                .unwrap();
+            let mut entries = Vec::new();
+            storage
+                .engine
+                .scan_full(&partition, &mut |key, _| {
+                    entries.push(key.to_vec());
+                    std::ops::ControlFlow::Continue(())
+                })
+                .unwrap();
+            let mut wanted: Vec<_> = storage
+                .scan_all_documents("c")
+                .unwrap()
+                .iter()
+                .map(|doc| {
+                    crate::index::secondary::make_compound_index_key(
+                        &[&doc["of"]],
+                        doc["_id"].as_str().unwrap(),
+                    )
+                })
+                .collect();
+            wanted.sort();
+            assert_eq!(entries.len(), wanted.len(), "{engine}");
+            assert!(
+                entries == wanted,
+                "{engine}: the entries are the documents'"
+            );
+        }
+    }
+
+    /// An index whose making fails is one that was never made, and what a
+    /// making that was cut short left in its partition is in no later one.
+    #[test]
+    fn a_making_of_an_index_that_ended_early_leaves_nothing_of_it() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let storage =
+            Storage::open_with_config(tmp.path(), "fjall", MemoryConfig::default()).unwrap();
+        storage.create_collection("c").unwrap();
+        // More than one batch of the making takes.
+        let docs = (0..1500).map(|n| serde_json::json!({"n": n})).collect();
+        storage.bulk_insert_documents("c", docs).unwrap();
+        let partition = storage.create_partition("c#idx#by_n").unwrap();
+        let docs = storage.get_docs_partition("c").unwrap();
+        let write = |to: &PartitionId, key: &[u8]| {
+            let mut batch = storage.write_batch();
+            batch.insert(to, key, b"no document").unwrap();
+            storage.commit_batch(batch).unwrap();
+        };
+        write(&docs, b"zz");
+
+        let make = || storage.create_index("c", "by_n", &["n".to_string()]);
+        make().unwrap_err();
+        assert!(storage.list_indexes("c").unwrap().is_empty());
+        let entries = || storage.engine.count_prefix(&partition, b"").unwrap();
+        assert_eq!(entries(), 0);
+        // Nothing keeps it any more either.
+        storage
+            .insert_document("c", serde_json::json!({"n": 3}))
+            .unwrap();
+        assert_eq!(entries(), 0);
+
+        let mut batch = storage.write_batch();
+        batch.remove(&docs, b"zz").unwrap();
+        storage.commit_batch(batch).unwrap();
+        write(&partition, b"left behind\x00d");
+        make().unwrap();
+        assert_eq!(entries(), 1501);
+    }
+
+    /// A value that is too long for an index's key on fjall is an error: the
+    /// library panics on it. An index that is made over one is one that was
+    /// never made, and nothing of it stands in the way of the document.
+    #[test]
+    fn a_value_too_long_for_an_index_is_refused_and_leaves_no_index_behind() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let storage =
+            Storage::open_with_config(tmp.path(), "fjall", MemoryConfig::default()).unwrap();
+        storage.create_collection("c").unwrap();
+        let long = |id: &str| serde_json::json!({"_id": id, "text": "x".repeat(70_000)});
+        storage.insert_document("c", long("a")).unwrap();
+        let make = || storage.create_index("c", "by_text", &["text".to_string()]);
+        let too_long = |e: AppError| assert!(matches!(e, AppError::InvalidDocument(_)), "{e}");
+        too_long(make().unwrap_err());
+        assert!(storage.list_indexes("c").unwrap().is_empty());
+        storage.replace_document("c", "a", long("a")).unwrap();
+        storage.delete_document("c", "a").unwrap();
+
+        make().unwrap();
+        too_long(storage.insert_document("c", long("a")).unwrap_err());
+        assert_eq!(storage.collection_doc_count("c").unwrap(), 0);
+        storage
+            .insert_document("c", serde_json::json!({"text": "short"}))
+            .unwrap();
+    }
+
+    /// Whoever's write was under way as an index was made or dropped knows
+    /// the indexes as they were: a new one waits for it, and one that is made
+    /// again under a dropped one's name holds nothing of it.
+    #[test]
+    fn a_write_under_way_meets_the_making_and_the_dropping_of_an_index() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let storage =
+            Storage::open_with_config(tmp.path(), "fjall", MemoryConfig::default()).unwrap();
+        storage.create_collection("c").unwrap();
+        let make = |field: &str| {
+            storage
+                .create_index("c", "by_it", &[field.to_string()])
+                .unwrap()
+        };
+        let insert = |a: u32, b: u32| {
+            let doc = serde_json::json!({"a": a, "b": b});
+            drop(storage.insert_document("c", doc).unwrap());
+        };
+        let staged = &storage.index_manager.entries_staged;
+        staged.between(|| insert(1, 2), || drop(make("a")));
+        let found = |field: &str| {
+            let request = crate::query::aggregate::AggregateRequest {
+                pipeline: vec![serde_json::json!({"$group": {"_id": field, "n": {"$count": {}}}})],
+            };
+            let found = crate::query::aggregate::execute_aggregate(&storage, "c", &request);
+            let found = found.unwrap();
+            assert_eq!(found.index_used.as_deref(), Some("by_it"));
+            serde_json::json!(found.docs)
+        };
+        assert_eq!(found("a"), serde_json::json!([{"_id": 1, "n": 1}]));
+        let another = || {
+            storage.drop_index("c", "by_it").unwrap();
+            make("b");
+        };
+        staged.between(|| insert(3, 4), another);
+        assert_eq!(
+            found("b"),
+            serde_json::json!([{"_id": 2, "n": 1}, {"_id": 4, "n": 1}])
+        );
+    }
+
+    /// A query that was planned by an index, and by a compound one, is asked
+    /// again where the index is dropped before it is read. It found nothing,
+    /// or no partition.
+    #[test]
+    fn a_query_whose_index_is_dropped_under_it_is_planned_again() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let storage =
+            Storage::open_with_config(tmp.path(), "fjall", MemoryConfig::default()).unwrap();
+        storage.create_collection("c").unwrap();
+        let doc = serde_json::json!({"a": 1, "b": 2});
+        storage.insert_document("c", doc.clone()).unwrap();
+        for fields in [
+            vec!["a".to_string()],
+            vec!["a".to_string(), "b".to_string()],
+        ] {
+            storage.create_index("c", "by_it", &fields).unwrap();
+            let filter = crate::query::filter::parse_filter(&doc).unwrap();
+            let query = crate::query::parser::ParsedQuery {
+                filter: Some(filter),
+                sort: vec![],
+                limit: 10,
+                offset: 0,
+                fields: None,
+                count_only: false,
+                cursor: None,
+            };
+            let ask = || crate::query::executor::execute_query(&storage, "c", &query).unwrap();
+            assert_eq!(ask().index_used.as_deref(), Some("by_it"));
+            let found = Mutex::new(None);
+            storage.index_manager.query_planned.between(
+                || *found.lock() = Some(ask()),
+                || storage.drop_index("c", "by_it").unwrap(),
+            );
+            let found = found.into_inner().unwrap();
+            assert_eq!(
+                (found.docs.len(), found.index_used),
+                (1, None),
+                "{fields:?}"
+            );
+        }
+    }
+
+    /// The hooks of the writes before a drop come before the drop's: one that
+    /// came after it brought its document back, into the collection that was
+    /// made next under the name.
+    #[test]
+    fn a_dropped_collection_leaves_nothing_in_the_accelerator() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let storage =
+            Storage::open_with_config(tmp.path(), "fjall", MemoryConfig::default()).unwrap();
+        storage.create_collection("c").unwrap();
+        let accelerator = &storage.scan_accelerator;
+        accelerator.configure_fields(vec!["n".into()]);
+        accelerator.set_ready(true);
+        let insert = || drop(storage.insert_document("c", serde_json::json!({"n": 1})));
+        accelerator
+            .before_a_hook
+            .between(insert, || storage.drop_collection("c").unwrap());
+        storage.create_collection("c").unwrap();
+        let held = accelerator.count_by_field("c", "n", None).unwrap();
+        assert!(held.is_empty(), "{held:?}");
+    }
+
+    /// The hook of an insert comes before that of an update that finds the
+    /// document right behind the insert's commit. The other way round the
+    /// accelerator held the document under the value it had first.
+    #[test]
+    fn the_accelerator_is_told_of_a_documents_writes_in_their_order() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let storage =
+            Storage::open_with_config(tmp.path(), "fjall", MemoryConfig::default()).unwrap();
+        storage.create_collection("c").unwrap();
+        storage.scan_accelerator.configure_fields(vec!["n".into()]);
+        storage.scan_accelerator.set_ready(true);
+        let zero = crate::query::filter::parse_filter(&serde_json::json!({"n": 0})).unwrap();
+        let count_up = || {
+            let one = serde_json::json!({"$set": {"n": 1}});
+            assert_eq!(storage.update_by_query("c", &zero, &one).unwrap(), 1);
+        };
+        let doc = || serde_json::json!({"n": 0});
+        let by_itself = || drop(storage.insert_document("c", doc()).unwrap());
+        let in_bulk = || drop(storage.bulk_insert_documents("c", vec![doc()]).unwrap());
+        let before_a_hook = &storage.scan_accelerator.before_a_hook;
+        before_a_hook.between(by_itself, count_up);
+        before_a_hook.between(in_bulk, count_up);
+        let held = storage.scan_accelerator.count_by_field("c", "n", None);
+        assert_eq!(held, Some(vec![("n1".to_string(), 2)]));
     }
 
     #[test]

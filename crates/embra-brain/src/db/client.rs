@@ -79,8 +79,7 @@ pub(crate) fn first_doc_query_body() -> serde_json::Value {
 }
 
 /// Body for a most-recent-first windowed fetch. Sort keys are one-per-array-
-/// element (WardSONDB requirement — a multi-key object degrades to
-/// alphabetical priority); `_id` (UUIDv7) breaks sub-second `_created_at`
+/// element (WardSONDB refuses an object with two); `_id` (UUIDv7) breaks sub-second `_created_at`
 /// ties so the window edge is a total order.
 pub(crate) fn recent_query_body(limit: usize, fields: Option<&[&str]>) -> serde_json::Value {
     let mut body = serde_json::json!({
@@ -176,6 +175,13 @@ struct WardsonEnvelope<T> {
     meta: serde_json::Value,
 }
 
+/// The server's answer to [`WardsonDbClient::distinct`].
+#[derive(Deserialize)]
+struct Distinct {
+    values: Vec<serde_json::Value>,
+    truncated: bool,
+}
+
 #[derive(Debug, Deserialize)]
 struct CollectionInfo {
     name: String,
@@ -226,7 +232,7 @@ async fn ensure_ok(resp: reqwest::Response) -> Result<reqwest::Response> {
     }
     let status = resp.status().as_u16();
     let body = resp.text().await.unwrap_or_default();
-    Err(WardsonDbError::Api { status, body }.into())
+    Err(WardsonDbError::of(status, body).into())
 }
 
 /// `ensure_ok` for an idempotent call: a status in `accepted` (the 404 of
@@ -366,7 +372,7 @@ impl WardsonDbClient {
             return Ok(false);
         }
         let body = resp.text().await.unwrap_or_default();
-        Err(WardsonDbError::Api { status: status.as_u16(), body }.into())
+        Err(WardsonDbError::of(status.as_u16(), body).into())
     }
 
     /// Drop an entire collection (docs, indexes, and registry entry).
@@ -758,6 +764,24 @@ impl WardsonDbClient {
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
         Ok(inserted)
+    }
+
+    /// The values `field` has in the documents of `collection`, each once,
+    /// and whether the server ended at `limit` of them. Where an index on
+    /// that field alone stands, it answers from the index and reads no
+    /// document; without one it reads them all.
+    pub async fn distinct(&self, collection: &str, field: &str, limit: usize) -> Result<(Vec<serde_json::Value>, bool)> {
+        let started = std::time::Instant::now();
+        let resp = self
+            .http_client
+            .post(self.url(&[Segment::Collection(collection), Segment::Fixed("distinct")])?)
+            .json(&serde_json::json!({"field": field, "limit": limit}))
+            .send()
+            .await?;
+        crate::activity::db_op(collection, crate::activity::DbVerb::Query, started);
+        let resp = ensure_ok(resp).await?;
+        let envelope: WardsonEnvelope<Distinct> = resp.json().await?;
+        Ok((envelope.data.values, envelope.data.truncated))
     }
 
     /// Run an aggregation pipeline.

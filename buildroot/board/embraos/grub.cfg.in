@@ -1,4 +1,4 @@
-# embraOS GRUB configuration (EFI only). post_image.sh renders
+# embraOS GRUB configuration (EFI only). post_build.sh renders
 # @KERNEL_IMAGE@ (bzImage | Image) and @SERIAL_CONSOLE@ (ttyS0 | ttyAMA0).
 # Every command here is built into the loader (BR2_TARGET_GRUB2_BUILTIN_MODULES_EFI):
 # the ESP carries no module directory. No `serial`/`terminal_*` setup: under
@@ -140,7 +140,7 @@ if [ "$slot_active" = "a" ]; then set active_dev="$slot_a_dev"; else set active_
 function boot_slot {
     echo "embraOS: booting slot $1 from $2"
     set embra_video="video=efifb:1920x1080"
-    if regexp --set=2:embra_kmode '(.* |^)embra\.kioskmode=([0-9]+x[0-9]+|native)( |$)' "$3 $extra"; then
+    if regexp --set=2:embra_kmode '(.* |^)embra\.kioskmode=([1-9][0-9]?[0-9]?[0-9]?[0-9]?x[1-9][0-9]?[0-9]?[0-9]?[0-9]?|native)( |$)' "$3 $extra"; then
         if [ "$embra_kmode" = "native" ]; then set embra_video=; else set embra_video="video=efifb:$embra_kmode"; fi
     fi
     linux "$2/boot/@KERNEL_IMAGE@" console=tty0 console=@SERIAL_CONSOLE@ quiet $embra_video embra.slot=$1 embra.web=1 $esp_knob $3 $extra

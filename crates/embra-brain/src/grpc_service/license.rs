@@ -272,9 +272,7 @@ mod tests {
         ConversationRequest {
             request_type: Some(conversation_request::RequestType::UserMessage(UserMessage {
                 content: text.to_string(),
-                timestamp: None,
-                attachment_ids: Vec::new(),
-                file_paths: Vec::new(),
+                ..Default::default()
             })),
         }
     }

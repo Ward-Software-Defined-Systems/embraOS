@@ -190,7 +190,8 @@ Nothing was read, so the answer carries no `body`, no `truncated` and no
 picture to the intelligence and to the operator (a long capture comes
 back in tiles, four per call), and `file_offer` offers the file for
 download. A body over the cap answers `{"error": "the body is
-larger than the save cap of 12582912 bytes; nothing written"}`; an existing
+larger than the save cap of 12582912 bytes; nothing written"}` (or names
+`max_bytes`, where the call set a smaller one); an existing
 target, a path outside the workspace, `MEDIA/…`, `.guardian/…`, a `.git`
 directory, `.ssh/…`, `.config/git/…` and a path that names no file are refused in the sink's words before any request is
 sent; HEAD with `save_to` is refused. A non-2xx answer is not saved: it

@@ -32,13 +32,21 @@ pub fn schema_ahead_refusal(found: i32, mine: u32, version: &str) -> String {
     )
 }
 
+/// The migrations' ledger is there. A look that failed is no absence: the
+/// create then answers that the collection exists.
+async fn ensure_ledger(db: &WardsonDbClient) -> Result<()> {
+    if db.collection_exists("system.migrations").await.unwrap_or(false) {
+        return Ok(());
+    }
+    match db.create_collection("system.migrations").await {
+        Err(e) if !crate::db::error::is_conflict(&e) => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// Run all pending migrations. Each migration is idempotent.
 pub async fn run_migrations(db: &WardsonDbClient) -> Result<()> {
-    // Ensure system.migrations collection exists
-    if !db.collection_exists("system.migrations").await.unwrap_or(false) {
-        db.create_collection("system.migrations").await?;
-    }
-
+    ensure_ledger(db).await?;
     let current_version = get_schema_version(db).await?;
     info!("Current schema version: {}, target: {}", current_version, CURRENT_SCHEMA_VERSION);
 
@@ -197,7 +205,7 @@ pub async fn run_migrations(db: &WardsonDbClient) -> Result<()> {
 
     // Identity-projection reconcile — also every boot, unversioned (the
     // sealed doc is the source of truth forever; insert-missing-only, so a
-    // healthy boot costs two reads + a count). No-op on legacy flat souls.
+    // healthy boot only reads). No-op on legacy flat souls.
     crate::identity_graph::project::ensure_identity_projection(db).await;
 
     // Seed-knowledge reconcile — every boot, unversioned: a missing node
@@ -205,8 +213,8 @@ pub async fn run_migrations(db: &WardsonDbClient) -> Result<()> {
     // the operator never edited it (an edit sticks; `seed.rs::node_revision`),
     // a deleted pack-listed node comes back, an edge the pack no longer
     // lists goes. Writes memory.semantic/procedural + memory.edges only —
-    // NEVER identity.graph (its reconcile above counts that collection
-    // unfiltered). Warn-don't-fail, no `?`.
+    // NEVER identity.graph, the projection of the sealed identity.
+    // Warn-don't-fail, no `?`.
     crate::knowledge::seed::ensure_seed_knowledge(db).await;
 
     // Shadowed-duplicate healing runs BEFORE the reaped-session sweep so a
@@ -299,7 +307,8 @@ fn session_is_reaped(meta_doc_present: bool, history_doc_present: bool) -> bool 
 
 /// Drop the collection residue of TTL-reaped soft-deleted sessions, and go
 /// through the steps of every deletion whose session is still there once
-/// more, wherever it was cut (`SessionStore::schedule_reaping`). Runs
+/// more, wherever it was cut (`SessionStore::schedule_reaping`). Their tool
+/// calls go by the names on the calls' own record (`sessions::removed`). Runs
 /// on every boot beside `ensure_hot_path_indexes`; warn-don't-fail. Costs
 /// one single-doc query per session (only deleted ones pay more). Drop
 /// order is summary → history → meta LAST: the loop keys on `.meta`
@@ -428,7 +437,7 @@ fn hot_path_index_specs() -> Vec<(&'static str, serde_json::Value)> {
             "memory.edges",
             serde_json::json!({"name": "idx_edge_source_id", "field": "source_id"}),
         ),
-        // Boot path, not hot path: the identity reconcile counts its edges
+        // Boot path, not hot path: the identity reconcile reads its edges
         // by `metadata.origin`, and the seed reconcile counts and reads each
         // pack's edges by `metadata.origin` + `metadata.pack`, on every boot.
         // Without an index each was a full scan of memory.edges — 431k
@@ -500,17 +509,6 @@ fn hot_path_index_specs() -> Vec<(&'static str, serde_json::Value)> {
     ]
 }
 
-
-/// Assert hot-path indexes exist — warn-don't-fail, runs on every boot.
-///
-/// Deliberately NOT a versioned migration: pre-F2 WardSONDB builds
-/// misdetect a single-field create shadowed by a compound index as a
-/// duplicate (409, which `create_index` treats as idempotent success), so a
-/// one-shot migration would record itself applied with the index never
-/// created — and never re-run once a fixed server build arrives.
-/// Re-asserting per boot self-heals across server upgrades; on pre-F2
-/// builds the missing index is harmless (that planner still serves the
-/// lookup from a `source_id`-leading compound).
 /// The collections the plan, task and cron tools write: `plans`, `tasks`
 /// and `crons`.
 pub(crate) const TOOL_COLLECTIONS: [&str; 3] = ["plans", "tasks", "crons"];
@@ -531,6 +529,16 @@ async fn ensure_tool_collections(db: &WardsonDbClient) {
     }
 }
 
+/// Assert hot-path indexes exist — warn-don't-fail, runs on every boot.
+///
+/// Deliberately NOT a versioned migration: pre-F2 WardSONDB builds
+/// misdetect a single-field create shadowed by a compound index as a
+/// duplicate (409, which `create_index` treats as idempotent success), so a
+/// one-shot migration would record itself applied with the index never
+/// created — and never re-run once a fixed server build arrives.
+/// Re-asserting per boot self-heals across server upgrades; on pre-F2
+/// builds the missing index is harmless (that planner still serves the
+/// lookup from a `source_id`-leading compound).
 async fn ensure_hot_path_indexes(db: &WardsonDbClient) {
     for (collection, body) in hot_path_index_specs() {
         let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("?");
@@ -735,6 +743,21 @@ mod config_version_tests {
         for answer in [stored(env!("CARGO_PKG_VERSION"), DEPLOYMENT_MODE), ResponseTemplate::new(404)] {
             run_against(answer, None).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod ledger_look_tests {
+    /// The look for the ledger can fail where the ledger is. The create then
+    /// answers that it exists, and the brain starts.
+    #[tokio::test]
+    async fn a_look_for_the_ledger_that_fails_is_no_missing_one() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        super::ensure_ledger(&db).await.expect("a first boot makes it");
+        assert!(mem.has("system.migrations"));
+        mem.fail_calls("system.migrations", 0, 1);
+        super::ensure_ledger(&db).await.expect("it is there");
+        super::ensure_ledger(&db).await.expect("and is found by the next look");
     }
 }
 

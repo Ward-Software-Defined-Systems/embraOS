@@ -27,6 +27,39 @@ Behavior changes an existing client could observe, most significant first.
   alone and the reported count is the documents actually changed at
   commit. A storage error mid-way answers 5xx with the earlier chunks
   applied; nothing is ever half-applied within a chunk.
+- **A write that adds is refused while the disk is nearly full**
+  (`507 INSUFFICIENT_STORAGE`): an insert, a new collection or index, and
+  another database's changes, while the data directory's filesystem has less
+  than `--min-free-mb` free (default 256; `0`: no floor), and a replace or an
+  update of a document that is there below half of that. A bulk insert asks
+  for twice its documents' size above that. Reads, deletes, drops and TTL
+  cleanup go on. With no room left, the fjall engine could answer a
+  document of 8 KiB or more with `201` that was gone after a restart.
+- **A `$group` counts the documents without its field, whoever answers.** They
+  are the group `null` where the documents are read; an index
+  (`index_only_aggregate`) and a bitmap column (`bitmap_aggregate`,
+  `bitmap_filtered_aggregate`) left them out. Both count them now.
+- **A number without a fraction is an integer in a `$group`'s `_id` and in a
+  `distinct`'s values, whoever answers.** An index answered `443.0` for `443`,
+  and the documents and a bitmap column took `3` and `3.0`, which are one
+  value to a filter, for two. Integers from 2^53 on, which an index does not
+  tell apart, are answered without one.
+- **The bitmap accelerator answers whole or not at all.** It left documents
+  out of counts, groups and pages, and no answer said so: those inserted
+  after its memory budget was reached, those with a value past
+  `--bitmap-max-cardinality`, and, after a restart, every value of a field
+  that was new in `--bitmap-fields` and every update since the last
+  snapshot. Now a field past the cap is answered without its column
+  (`disabled` in `/_stats`) until the bitmaps are rebuilt; over the budget
+  the accelerator lets go of its memory and is off until the next start; and
+  a snapshot is taken at a start only where nothing was written after it and
+  it was made for the same fields under the same cap. It is written once
+  nothing was written for a minute, and a database that is written to all the
+  time rebuilds at each start. A write that met the beginning or the end of a
+  rebuild is no longer counted twice. **An instance over its budget has no
+  accelerator any more**: at the automatic 4 GiB that is one of about 37
+  million documents with generated ids, which needs a larger
+  `--bitmap-memory-mb`.
 - **A connection whose caller showed no key is closed after 30 seconds**,
   counted from its start and from each answer; one that sent nothing was
   kept for as long as its caller liked. A connection on which a request was
@@ -73,10 +106,9 @@ Behavior changes an existing client could observe, most significant first.
   instead of being re-guessed (a string `"123"` group returned the number
   `123`). Persisted bitmap snapshots carry a format version — the first
   start after upgrading rebuilds the accelerator from storage once.
-- **Bitmap accelerator restart and rebuild correctness.** A loaded snapshot
-  (up to one persist-interval stale) is now reconciled against the document
-  counters and rebuilt on any disagreement, instead of silently dropping
-  post-persist documents from results; live rebuilds queue concurrent
+- **Bitmap accelerator restart and rebuild correctness.** A snapshot
+  that writes came after was loaded all the same, and the documents they
+  wrote were silently missing from results; live rebuilds queue concurrent
   writes and drain them before serving instead of racing the position
   counter they were resetting.
 - **Mid-scan storage errors now fail the request instead of silently
@@ -233,6 +265,45 @@ Behavior changes an existing client could observe, most significant first.
 
 ### Fixed
 
+- **An index that is made while its collection is written to holds every
+  document.** What was written between its look at the documents and its
+  registration was not in it, and every query by that index left the document
+  out until its next write. The index is kept by every write from its
+  beginning, answers once it is whole, and is filled in batches that each ask
+  for room. One that an earlier version made beside writes can lack documents
+  still: dropped and made again, it holds them all.
+- **A query under way while its index is dropped is planned again.** It found
+  the index emptied, and answered with nothing, or without its partition, and
+  was a `500`.
+- **An indexed value that is too long for the fjall engine is
+  `400 INVALID_DOCUMENT`.** The library panics on a key past 65,535 bytes: the
+  request was a `500`.
+- **A collection that is dropped beside inserts leaves nothing in the bitmap
+  accelerator.** An insert whose hook ran after the drop's brought its document
+  back, into the collection that was made next under the name.
+- **A machine that stopped while a collection or an index was being made
+  starts again (fjall).** The library writes a partition's `manifest` before
+  its `levels`, and refused the whole data directory where the second was
+  missing: "No such file or directory" at every start. Nothing was ever
+  written to such a partition, and the start removes it. One that was written
+  to, by a segment of its own or by a journal, is refused as before.
+- **`_update_by_query` leaves a document's own fields alone and keeps to its
+  size limit.** `$set` could put another `_id` into a stored document: it
+  then named another id than the one it is found under, and in a replicated
+  collection no other database took the change. `_id` and the timestamps are
+  kept as a replace keeps them, and a result over 16 MB is
+  `413 DOCUMENT_TOO_LARGE`, as a replace's is.
+- **`--no-bitmap` holds nothing, and a server without `--bitmap-fields` no
+  document.** Every insert took a place in the accelerator's
+  position map all the same (about 116 bytes a document with a generated id,
+  16 of them for good), and with `--no-bitmap` the values of the first 10,000
+  inserts were sampled for a suggestion as well.
+- **Two collections that hold a document of the same id are two documents for
+  the bitmap accelerator.** It knew a document by its id alone: an update or a
+  delete in one collection changed the other's bits.
+- **A query that runs while the bitmap accelerator is rebuilt is planned
+  again**, where it could be answered from what the rebuild had got to; and a
+  collection made in that time does not switch the accelerator on early.
 - **A first start that was cut short no longer leaves a data directory that
   is refused.** The `.engine` marker is on the disk whole or not at all, and
   one that an earlier version left empty is written again.

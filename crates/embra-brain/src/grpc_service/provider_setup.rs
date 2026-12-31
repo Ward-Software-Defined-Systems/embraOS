@@ -361,7 +361,12 @@ pub(super) async fn handle_provider_command(
                 return;
             }
 
-            if in_turn.load(Ordering::SeqCst) {
+            // A turn that runs before the seal is Learning Mode's, at
+            // another console: it keeps the provider it began with, and
+            // nothing at its end applies a switch that waited. The switch is
+            // made at once.
+            let before_the_seal = matches!(crate::learning::is_soul_sealed(db).await, Ok(false));
+            if in_turn.load(Ordering::SeqCst) && !before_the_seal {
                 let mut guard = pending_provider.lock().await;
                 let prev = guard.replace(QueuedSwitch { target, asked_at: tx.clone() });
                 let body = match prev {
@@ -590,34 +595,7 @@ pub(super) async fn perform_provider_swap(
         .map(|c| c.timezone.clone())
         .unwrap_or_else(|| "Etc/UTC".to_string());
     let model = model_for_swap_msg.clone();
-    let is_sealed = learning::is_soul_sealed(db).await.unwrap_or(false);
-    let mode = if is_sealed {
-        OperatingMode::Operational
-    } else {
-        OperatingMode::Learning
-    };
-    let message = if is_sealed {
-        let session = active_session
-            .clone()
-            .unwrap_or_else(|| "<none>".to_string());
-        operational_status_line(&name, &session, &tz, &model)
-    } else {
-        format!(
-            "Learning Mode — Name: {} — TZ: {} — Brain: {}",
-            name, tz, model
-        )
-    };
-    let _ = tx
-        .send(Ok(ConversationResponse {
-            response_type: Some(conversation_response::ResponseType::ModeChange(
-                ModeTransition {
-                    from_mode: mode as i32,
-                    to_mode: mode as i32,
-                    message,
-                },
-            )),
-        }))
-        .await;
+    let _ = tx.send(Ok(status_after_a_change(db, &name, active_session.as_deref(), &tz, &model).await)).await;
 }
 
 /// What a switch away from a native model adds: the model stays loaded,
@@ -990,50 +968,7 @@ pub(super) async fn handle_pending_openai_compat_step(
                     }
                 }
             };
-            // An endpoint stored by an earlier release may carry a user and a
-            // password, which the client sends as the token would be sent:
-            // they are kept, removed or replaced here too.
-            let current = match (state.current_bearer.is_some(), carries_credentials(&endpoint_input)) {
-                (false, false) => None,
-                (true, false) => Some("set"),
-                (false, true) => Some("a user and a password in the endpoint's URL"),
-                (true, true) => Some("set, and a user and a password in the endpoint's URL"),
-            };
-            // Build bearer-choice prompt — 3-way if there is one, 2-way
-            // otherwise.
-            let (options, default_value) = if current.is_some() {
-                (
-                    vec![
-                        BEARER_KEEP.to_string(),
-                        BEARER_CHANGE.to_string(),
-                        BEARER_REMOVE.to_string(),
-                    ],
-                    BEARER_KEEP.to_string(),
-                )
-            } else {
-                (
-                    vec![BEARER_SET.to_string(), BEARER_SKIP.to_string()],
-                    BEARER_SKIP.to_string(),
-                )
-            };
-            let _ = tx
-                .send(Ok(ConversationResponse {
-                    response_type: Some(conversation_response::ResponseType::Setup(SetupPrompt {
-                        field_type: SetupFieldType::Selector as i32,
-                        prompt: format!(
-                            "Bearer token for {}? (current: {})",
-                            state.preset.label(),
-                            current.unwrap_or("none"),
-                        ),
-                        options,
-                        default_value,
-                    })),
-                }))
-                .await;
-            state.step = OpenAiCompatSetupStep::AwaitingBearerChoice {
-                endpoint: endpoint_input,
-            };
-            SetupStepOutcome::Advance
+            ask_for_the_bearer(state, endpoint_input, tx).await
         }
 
         OpenAiCompatSetupStep::AwaitingBearerChoice { endpoint } => {
@@ -1042,59 +977,25 @@ pub(super) async fn handle_pending_openai_compat_step(
                     let bearer = state.current_bearer.clone();
                     advance_to_probe(state, endpoint, bearer, tx, pending).await
                 }
-                BEARER_CHANGE | BEARER_SET => {
-                    let _ = tx
-                        .send(Ok(ConversationResponse {
-                            response_type: Some(conversation_response::ResponseType::Setup(
-                                SetupPrompt {
-                                    field_type: SetupFieldType::Secret as i32,
-                                    prompt: format!(
-                                        "Enter the {} bearer token:",
-                                        state.preset.label()
-                                    ),
-                                    options: vec![],
-                                    default_value: String::new(),
-                                },
-                            )),
-                        }))
-                        .await;
-                    state.step = OpenAiCompatSetupStep::AwaitingBearerToken { endpoint: without_credentials(&endpoint) };
-                    SetupStepOutcome::Advance
-                }
+                BEARER_CHANGE | BEARER_SET => ask_for_the_token(state, &endpoint, tx).await,
                 BEARER_REMOVE | BEARER_SKIP => {
                     advance_to_probe(state, without_credentials(&endpoint), None, tx, pending).await
                 }
-                other => {
-                    // Unrecognized choice — re-emit the Selector at the
-                    // same step. Conservatively treat as Keep when one
-                    // exists, Skip otherwise.
-                    let _ = tx
-                        .send(Ok(ConversationResponse {
-                            response_type: Some(conversation_response::ResponseType::System(
-                                SystemMessage {
-                                    content: format!(
-                                        "Unknown bearer choice '{other}'. Pick from the options."
-                                    ),
-                                    msg_type: SystemMessageType::Error as i32,
-                                },
-                            )),
-                        }))
-                        .await;
-                    state.step = OpenAiCompatSetupStep::AwaitingBearerChoice { endpoint };
-                    SetupStepOutcome::Advance
+                // Not said back: what was typed here may be the token itself.
+                _ => {
+                    send_system(tx, "That is none of the options. Pick one of them.".to_string(), SystemMessageType::Error).await;
+                    ask_for_the_bearer(state, endpoint, tx).await
                 }
             }
         }
 
-        OpenAiCompatSetupStep::AwaitingBearerToken { endpoint } => {
-            // Console enforces non-empty Text; defensive empty=None.
-            let bearer = if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            };
-            advance_to_probe(state, endpoint, bearer, tx, pending).await
-        }
+        OpenAiCompatSetupStep::AwaitingBearerToken { endpoint } => match crate::setup::wizard::token_answer(trimmed) {
+            Ok(bearer) => advance_to_probe(state, endpoint, bearer, tx, pending).await,
+            Err(why) => {
+                send_system(tx, why, SystemMessageType::Error).await;
+                ask_for_the_token(state, &endpoint, tx).await
+            }
+        },
 
         OpenAiCompatSetupStep::AwaitingModelSelection {
             endpoint,
@@ -1206,9 +1107,59 @@ fn native_terms_question(state: &OpenAiCompatSetupState, chosen: &str) -> Option
     crate::native_model::terms_question(model, &hands.env)
 }
 
+/// The bearer's step for `endpoint`: whether the preset's server is sent a
+/// token, and which.
+async fn ask_for_the_bearer(
+    state: &mut OpenAiCompatSetupState,
+    endpoint: String,
+    tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
+) -> SetupStepOutcome {
+    // An endpoint stored by an earlier release may carry a user and a
+    // password, which the client sends as the token would be sent: they are
+    // kept, removed or replaced here too.
+    let current = match (state.current_bearer.is_some(), carries_credentials(&endpoint)) {
+        (false, false) => None,
+        (true, false) => Some("set"),
+        (false, true) => Some("a user and a password in the endpoint's URL"),
+        (true, true) => Some("set, and a user and a password in the endpoint's URL"),
+    };
+    // 3-way if there is one, 2-way otherwise.
+    let (options, default_value) = if current.is_some() {
+        (vec![BEARER_KEEP, BEARER_CHANGE, BEARER_REMOVE], BEARER_KEEP)
+    } else {
+        (vec![BEARER_SET, BEARER_SKIP], BEARER_SKIP)
+    };
+    let _ = tx
+        .send(Ok(ConversationResponse {
+            response_type: Some(conversation_response::ResponseType::Setup(SetupPrompt {
+                field_type: SetupFieldType::Selector as i32,
+                prompt: format!("Bearer token for {}? (current: {})", state.preset.label(), current.unwrap_or("none")),
+                options: options.into_iter().map(str::to_string).collect(),
+                default_value: default_value.to_string(),
+            })),
+        }))
+        .await;
+    state.step = OpenAiCompatSetupStep::AwaitingBearerChoice { endpoint };
+    SetupStepOutcome::Advance
+}
+
+/// The question for the token itself.
+async fn ask_for_the_token(
+    state: &mut OpenAiCompatSetupState,
+    endpoint: &str,
+    tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
+) -> SetupStepOutcome {
+    let _ = tx
+        .send(Ok(ConversationResponse { response_type: Some(conversation_response::ResponseType::Setup(crate::setup::wizard::token_question(state.preset))) }))
+        .await;
+    state.step = OpenAiCompatSetupStep::AwaitingBearerToken { endpoint: without_credentials(endpoint) };
+    SetupStepOutcome::Advance
+}
+
 /// Run probe_models against the gathered endpoint+bearer; on success,
 /// emit the Model Selector and advance state. On failure or 0 models,
-/// emit an error message and reset to AwaitingEndpoint.
+/// emit an error message and reset to AwaitingEndpoint; where the server
+/// refused the token, go back to that step instead.
 pub(super) async fn advance_to_probe(
     state: &mut OpenAiCompatSetupState,
     endpoint: String,
@@ -1261,6 +1212,14 @@ pub(super) async fn advance_to_probe(
             return reset_to_endpoint_step(state, tx).await;
         }
         Ok(m) => m,
+        // The server is there and refuses the token. That is asked for again
+        // and not the endpoint: a second try typed there would stand in
+        // clear, and be taken for a host's name. Through the gateway a user
+        // and a password in the endpoint's URL are sent to nobody.
+        Err(e) if e.refuses_the_token() && (bearer.is_some() || (!routed && carries_credentials(&endpoint))) => {
+            send_system(tx, format!("{shown} does not take the token it was sent ({e})."), SystemMessageType::Error).await;
+            return ask_for_the_token(state, &endpoint, tx).await;
+        }
         Err(e) => {
             let _ = tx
                 .send(Ok(ConversationResponse {
@@ -1566,7 +1525,8 @@ pub(super) async fn handle_pending_key_setup(
     let cfg = match stored {
         Ok((cfg, ())) => cfg,
         Err(e) => {
-            send_msg(format!("Failed to persist key: {e}"), SystemMessageType::Error).await;
+            send_msg(format!("Failed to persist key: {e}. Try again on the next message, or use a non-/provider command to abort."), SystemMessageType::Error).await;
+            ask_again().await;
             return;
         }
     };
@@ -1781,7 +1741,7 @@ pub(super) async fn handle_setup_model_pick(
             SystemMessageType::Info,
         )
         .await;
-        send_brain_status(tx, &cfg, session_mgr, &alias).await;
+        send_brain_status(tx, db, &cfg, session_mgr, &alias).await;
     } else {
         send(
             format!(
@@ -2250,7 +2210,7 @@ pub(super) async fn handle_model_command(
         SystemMessageType::Info,
     )
     .await;
-    send_brain_status(tx, &cfg, session_mgr, display).await;
+    send_brain_status(tx, db, &cfg, session_mgr, display).await;
 }
 
 /// `/model` on Gemini: the current model and the options, or a switch to
@@ -2313,7 +2273,7 @@ pub(super) async fn handle_gemini_model_command(
         SystemMessageType::Info,
     )
     .await;
-    send_brain_status(tx, &cfg, session_mgr, alias).await;
+    send_brain_status(tx, db, &cfg, session_mgr, alias).await;
 }
 
 /// `/model` on OpenAI: the current model and the options, or a switch to
@@ -2376,7 +2336,7 @@ pub(super) async fn handle_openai_model_command(
         SystemMessageType::Info,
     )
     .await;
-    send_brain_status(tx, &cfg, session_mgr, id).await;
+    send_brain_status(tx, db, &cfg, session_mgr, id).await;
 }
 
 /// `/model` on the active Ollama or LM Studio preset. The server's list is
@@ -2486,7 +2446,7 @@ pub(super) async fn handle_local_model_command(
     };
     crate::provider::health::request_probe();
     send(local_model_set_message(&cfg, preset, &model), SystemMessageType::Info).await;
-    send_brain_status(tx, &cfg, session_mgr, &model).await;
+    send_brain_status(tx, db, &cfg, session_mgr, &model).await;
 }
 
 /// Where a preset's requests go now: the stored endpoint, or the provider

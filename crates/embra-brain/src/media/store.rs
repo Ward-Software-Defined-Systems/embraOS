@@ -23,7 +23,7 @@ use crate::brain::AttachmentRef;
 use crate::provider::ir::ImageData;
 
 use super::ingest::{self, ImageKind, IngestError, Normalized};
-use super::{MEDIA_NAME_MAX, MEDIA_UPLOAD_MAX};
+use super::{MEDIA_INLINE_MAX, MEDIA_LONG_EDGE_MAX, MEDIA_NAME_MAX, MEDIA_UPLOAD_MAX};
 
 /// Production store directory. Full path const per repo precedent
 /// (`KG_DUMPS_DIR`); do not widen engineering's `WORKSPACE_ROOT` for this.
@@ -370,6 +370,22 @@ impl MediaStore {
         }
     }
 
+    /// A stored image as a model gets it: in the box and under the size that
+    /// every way into the store brings an image to, but for a generated one,
+    /// which is kept at full resolution. A GIF stored before uploads became
+    /// PNG goes as the PNG of its first frame, which every provider takes
+    /// (Gemini takes no GIF). The record is the stored image's own.
+    pub async fn get_for_a_model(&self, id: &str) -> Result<(MediaMeta, Normalized), MediaError> {
+        let (meta, bytes) = self.get(id).await?;
+        let kind = meta.kind().ok_or_else(|| MediaError::Corrupt(id.to_string(), format!("media_type {}", meta.media_type)))?;
+        let as_it_is = kind != ImageKind::Gif && bytes.len() <= MEDIA_INLINE_MAX && meta.width.max(meta.height) <= MEDIA_LONG_EDGE_MAX;
+        let copy = match as_it_is {
+            true => Normalized { bytes, kind, width: meta.width, height: meta.height, transformed: false },
+            false => ingest::normalize_stored(bytes).await?,
+        };
+        Ok((meta, copy))
+    }
+
     /// `(files, bytes)` across the store's image files (sidecars excluded).
     pub async fn usage(&self) -> Result<(usize, u64), MediaError> {
         let mut rd = match tokio::fs::read_dir(&self.dir).await {
@@ -406,12 +422,14 @@ pub(crate) fn resolve_read_path(path: &str) -> PathBuf {
     }
 }
 
-pub fn to_image_data(meta: &MediaMeta, bytes: &[u8]) -> ImageData {
+/// The block a model gets of a stored image: the copy made for it
+/// ([`MediaStore::get_for_a_model`]), under the stored image's name.
+pub fn to_image_data(meta: &MediaMeta, copy: &Normalized) -> ImageData {
     ImageData {
-        media_type: meta.media_type.clone(),
-        data_b64: std::sync::Arc::from(STANDARD.encode(bytes)),
-        width: meta.width,
-        height: meta.height,
+        media_type: copy.kind.media_type().to_string(),
+        data_b64: std::sync::Arc::from(STANDARD.encode(&copy.bytes)),
+        width: copy.width,
+        height: copy.height,
         name: meta.name.clone(),
     }
 }

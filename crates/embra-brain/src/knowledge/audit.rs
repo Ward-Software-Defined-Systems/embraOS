@@ -897,9 +897,15 @@ pub(crate) async fn run_knowledge_audit(
     // Windowless totals so scan coverage is honestly comparable.
     let mut total_nodes: u64 = 0;
     for coll in &collections {
-        total_nodes += db.count(coll).await.unwrap_or(0);
+        match db.count(coll).await {
+            Ok(count) => total_nodes += count,
+            Err(e) => warnings.push(format!("the nodes of {coll} could not be counted, and the total is without them: {e}")),
+        }
     }
-    let total_edges = db.count("memory.edges").await.unwrap_or(0);
+    let total_edges = db.count("memory.edges").await.unwrap_or_else(|e| {
+        warnings.push(format!("the edges could not be counted, and the total is of those scanned: {e}"));
+        agg.edges_scanned as u64
+    });
     if (agg.edges_scanned as u64) < total_edges {
         warnings.push(format!(
             "edge scan covered {} of {} edges (collection grew mid-scan)",

@@ -556,6 +556,7 @@ mod native_loop_tests {
             provider_gateway: None,
             openai_compat: config::OpenAiCompatConfig::default(),
             swarm: None,
+            name_with_the_seal: None,
         }
     }
 
@@ -1533,6 +1534,54 @@ mod setup_reconfigure_tests {
         assert_eq!(prompt.field_type, SetupFieldType::Text as i32);
     }
 
+    /// A token the server refuses is asked for again, and not the endpoint:
+    /// typed a second time there it stood in clear and was taken for a
+    /// host's name. `none` is the way back, since the question is masked and
+    /// no console sends an empty line: without a token there is none to give
+    /// again. One with something behind it goes to no server.
+    #[tokio::test]
+    async fn a_token_the_server_refuses_is_asked_for_again_and_not_the_endpoint() {
+        for status in [401, 403] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET")).and(path("/v1/models")).respond_with(ResponseTemplate::new(status)).mount(&server).await;
+            let asks_for_the_token = |state: &OpenAiCompatSetupState, events: &[ConversationResponse], what: &str| {
+                assert!(matches!(&state.step, OpenAiCompatSetupStep::AwaitingBearerToken { endpoint } if *endpoint == server.uri()), "{status}: {what}");
+                assert_eq!(last_setup_prompt(events).unwrap().field_type, SetupFieldType::Secret as i32, "{status}: {what}");
+                assert!(events.iter().all(|e| !format!("{e:?}").contains("made-up")), "{status}: {what}: not said back");
+            };
+            let mut state = make_state(OpenAiCompatPreset::Ollama, Some(&server.uri()), Some("a-made-up-old-one"), None, OpenAiCompatSetupStep::AwaitingBearerChoice { endpoint: server.uri() });
+            let (events, _) = run_step(&mut state, BEARER_KEEP).await;
+            asks_for_the_token(&state, &events, "the stored one");
+            let (events, _) = run_step(&mut state, "a-made-up-token").await;
+            asks_for_the_token(&state, &events, "a new one");
+            let asked = server.received_requests().await.unwrap().len();
+            let (events, _) = run_step(&mut state, "a-made-up-token\nalice\nhttps://example.org").await;
+            asks_for_the_token(&state, &events, "with more behind it");
+            assert_eq!(server.received_requests().await.unwrap().len(), asked, "nothing was asked");
+            run_step(&mut state, "None").await;
+            assert!(matches!(state.step, OpenAiCompatSetupStep::AwaitingEndpoint), "{status}: no token was sent");
+        }
+        // A token typed where the choice stands is not said back.
+        let mut state = make_state(OpenAiCompatPreset::Ollama, Some("http://127.0.0.1:1"), None, None, OpenAiCompatSetupStep::AwaitingBearerChoice { endpoint: "http://127.0.0.1:1".into() });
+        let (events, _) = run_step(&mut state, "a-made-up-token").await;
+        assert!(events.iter().all(|e| !format!("{e:?}").contains("made-up")), "{events:?}");
+        assert_eq!(last_setup_prompt(&events).unwrap().options, [BEARER_SET, BEARER_SKIP], "and the choice is asked again");
+    }
+
+    /// Through the gateway nobody is sent the user and the password an old
+    /// endpoint holds: what its upstream refuses is not that token.
+    #[tokio::test]
+    async fn a_password_in_an_old_endpoint_is_no_token_the_gateway_was_sent() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/ollama/v1/models")).respond_with(ResponseTemplate::new(401)).mount(&server).await;
+        let old = format!("http://{}:{}@192.0.2.7:11434", "alice", "made-up");
+        let mut state = make_state(OpenAiCompatPreset::Ollama, Some(&old), None, None, OpenAiCompatSetupStep::AwaitingBearerChoice { endpoint: old.clone() });
+        state.gateway = Some(crate::config::ProviderGateway { url: server.uri(), enabled: true });
+        let (events, _) = run_step(&mut state, BEARER_KEEP).await;
+        assert!(matches!(state.step, OpenAiCompatSetupStep::AwaitingEndpoint));
+        assert!(events.iter().any(|e| format!("{e:?}").contains("/local-ai-gateway off")), "{events:?}");
+    }
+
     #[tokio::test]
     async fn zero_models_resets_to_endpoint() {
         let server = MockServer::start().await;
@@ -2156,6 +2205,7 @@ mod reasoning_delta_privacy_tests {
             provider_gateway: None,
             openai_compat: config::OpenAiCompatConfig::default(),
             swarm: None,
+            name_with_the_seal: None,
         };
         assert!(cfg.show_reasoning(), "None should default to on");
         cfg.show_reasoning = Some(true);
@@ -2224,6 +2274,7 @@ mod soul_sealed_mode_change_tests {
             provider_gateway: None,
             openai_compat: OpenAiCompatConfig::default(),
             swarm: None,
+            name_with_the_seal: None,
         }
     }
 
@@ -3010,6 +3061,7 @@ mod key_setup_model_step_tests {
                 turns: Turns::for_a_test(),
                 mirror: Outlet::for_a_test(),
                 swarm: crate::swarm::hub::Hub::new(),
+                learning_aside: false,
             };
             let (tx, mut rx) = mpsc::channel::<Result<ConversationResponse, Status>>(64);
             handle_provider_command(arg, &tx, &ctx).await;
@@ -3033,7 +3085,9 @@ mod key_setup_model_step_tests {
     /// console is told, whichever console's request ended then. A session
     /// attached since is of the provider it was made under: the queued
     /// switch is dropped, and said. A switch typed while nothing runs
-    /// overtakes one that still waited.
+    /// overtakes one that still waited. Before the seal none waits: what
+    /// runs then is Learning Mode's turn at another console, which has its
+    /// provider, and at whose end nobody applied the switch.
     #[tokio::test]
     async fn a_queued_switch_is_applied_where_what_ran_ends_and_never_under_a_session() {
         let db_server = MockServer::start().await;
@@ -3070,6 +3124,7 @@ mod key_setup_model_step_tests {
             turns: Turns::for_a_test(),
             mirror: Outlet::for_a_test(),
             swarm: crate::swarm::hub::Hub::new(),
+            learning_aside: false,
         };
         let said_of = |rx: &mut mpsc::Receiver<Result<ConversationResponse, Status>>| {
             let mut said = Vec::new();
@@ -3095,17 +3150,32 @@ mod key_setup_model_step_tests {
         // The console that asks, and nothing of it on any other console's stream.
         let (asker, mut asker_reads) = mpsc::channel::<Result<ConversationResponse, Status>>(64);
 
+        // Something runs, and no soul is sealed: it is made at once.
+        handle_provider_command("anthropic", &asker, &ctx).await;
+        assert!(said_of(&mut asker_reads).iter().any(|line| line.starts_with("Provider switched to anthropic.")));
+        assert_eq!((queued().await, providers_saved().await), (None, vec!["anthropic".to_string()]));
+
+        Mock::given(method("GET"))
+            .and(path("/soul.invariant"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "meta": {}, "data": {}})))
+            .mount(&db_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/soul.invariant/query"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "meta": {}, "data": [{"_id": "soul"}]})))
+            .mount(&db_server)
+            .await;
         // Something runs, no session is attached: the switch is queued.
         handle_provider_command("anthropic", &asker, &ctx).await;
         assert_eq!(said_of(&mut asker_reads), ["Switch queued. Will apply after current turn completes."]);
         assert_eq!(queued().await, Some(ProviderKind::Anthropic));
-        assert!(providers_saved().await.is_empty(), "nothing is switched while it runs");
+        assert_eq!(providers_saved().await.len(), 1, "nothing is switched while it runs");
 
         // It has ended: the switch is applied, once, and the console that asked is told.
         ctx.in_turn.store(false, std::sync::atomic::Ordering::SeqCst);
         apply_queued_switch(&ctx.pending_provider, &ctx.db, &ctx.session_mgr).await;
         assert!(said_of(&mut asker_reads).iter().any(|line| line.starts_with("Provider switched to anthropic.")));
-        assert_eq!(providers_saved().await, ["anthropic"]);
+        assert_eq!(providers_saved().await.len(), 2);
         assert_eq!(queued().await, None);
         apply_queued_switch(&ctx.pending_provider, &ctx.db, &ctx.session_mgr).await;
         assert!(said_of(&mut asker_reads).is_empty(), "nothing is queued: nothing is said or done");
@@ -3118,7 +3188,7 @@ mod key_setup_model_step_tests {
             said_of(&mut asker_reads),
             ["The queued switch to gemini was not applied: session 'main' was attached before it could be. Run /close to close it first, then /provider gemini."]
         );
-        assert_eq!(providers_saved().await, ["anthropic"], "no switch under a session");
+        assert_eq!(providers_saved().await.len(), 2, "no switch under a session");
         assert_eq!(queued().await, None, "and it does not wait for a later turn");
 
         // A switch typed while nothing runs overtakes one that still waited.
@@ -3133,7 +3203,7 @@ mod key_setup_model_step_tests {
         drop(reads);
         *ctx.pending_provider.lock().await = Some(QueuedSwitch { target: ProviderKind::Anthropic, asked_at: gone });
         apply_queued_switch(&ctx.pending_provider, &ctx.db, &ctx.session_mgr).await;
-        assert_eq!(providers_saved().await.len(), 3);
+        assert_eq!(providers_saved().await.len(), 4);
     }
 
     /// Whatever sets the busy mark applies a queued switch when it lets go,
@@ -3143,7 +3213,8 @@ mod key_setup_model_step_tests {
     /// itself (a Guardian check) end in `handle_turn`, the one caller of
     /// the request, which applies the queue on every way out once nothing
     /// runs; a charter's soul clearance is no request and applies it
-    /// itself; Learning Mode's two turns answer no `/provider`.
+    /// itself; Learning Mode's two turns hold up no switch: before the seal
+    /// one is made at once.
     #[test]
     fn every_holder_of_the_busy_mark_applies_a_queued_switch() {
         use std::path::Path;
@@ -3176,7 +3247,7 @@ mod key_setup_model_step_tests {
         assert_eq!(
             holders,
             [
-                // Learning Mode's two turns: no `/provider` is answered there.
+                // Learning Mode's two turns: before the seal no switch waits.
                 ("learning_loop.rs".to_string(), 2),
                 // A Guardian check: a command of a request, so `handle_turn` follows it.
                 ("slash.rs".to_string(), 1),
@@ -3232,6 +3303,7 @@ mod key_setup_model_step_tests {
             turns: Turns::for_a_test(),
             mirror: Outlet::for_a_test(),
             swarm: crate::swarm::hub::Hub::new(),
+            learning_aside: false,
         };
         // The switch: refused, with the way to a model.
         let (tx, mut rx) = mpsc::channel::<Result<ConversationResponse, Status>>(64);
@@ -3532,8 +3604,9 @@ mod terminal_outcome_tests {
     /// server stops an answer once the prompt and the answer have filled the
     /// context window: a turn that ends at its length there is told so, with
     /// the ways on of a request over the window, and never of an output-token
-    /// limit nothing set. Every other provider keeps the output-token limit's
-    /// words, and the provider changes no other notice.
+    /// limit nothing set. Ollama and LM Studio are sent none either, and
+    /// their notice says so. Every other provider keeps the output-token
+    /// limit's words, and the provider changes no other notice.
     #[test]
     fn on_a_native_model_a_turn_that_ends_at_its_length_is_told_the_context_window_and_the_ways_on() {
         let (kind, msg) = terminal_outcome_notice(TurnOutcome::MaxTokens, None, ProviderKind::Native).expect("frame");
@@ -3542,7 +3615,16 @@ mod terminal_outcome_tests {
             msg,
             "The answer stopped at the end of the context window the native model is loaded with — the reply above may be cut off. /native context <tokens> loads it with a larger one, which takes more memory; or continue in a new session (/new <name>)."
         );
-        for provider in [ProviderKind::Anthropic, ProviderKind::Gemini, ProviderKind::Ollama, ProviderKind::LmStudio] {
+        for provider in [ProviderKind::Ollama, ProviderKind::LmStudio] {
+            let (kind, msg) = terminal_outcome_notice(TurnOutcome::MaxTokens, None, provider).expect("frame");
+            assert_eq!(kind, SystemMessageType::Warning);
+            assert_eq!(
+                msg,
+                "The model's server ended the answer at a length limit of its own — the reply above may be cut off. embraOS sets none: it is the context window the model is loaded with there, or a limit set on that server.",
+                "{provider:?}"
+            );
+        }
+        for provider in [ProviderKind::Anthropic, ProviderKind::Gemini, ProviderKind::OpenAi] {
             let (kind, msg) = terminal_outcome_notice(TurnOutcome::MaxTokens, None, provider).expect("frame");
             assert_eq!(kind, SystemMessageType::Warning);
             assert_eq!(msg, "Response hit the output-token limit (max_tokens) — the reply above may be truncated mid-thought.", "{provider:?}");
@@ -4469,6 +4551,7 @@ mod trigger_turn_tests {
             kind: TriggerKind::Reminder,
             headline: "check the build".into(),
             body: "check the build".into(),
+            reminder: None,
         };
         assert_eq!(trigger_turn_text(&reminder), "[Reminder fired] check the build");
         let long = "日".repeat(1000);
@@ -4476,6 +4559,7 @@ mod trigger_turn_tests {
             kind: TriggerKind::Cron,
             headline: "system_status".into(),
             body: long.clone(),
+            reminder: None,
         };
         let text = trigger_turn_text(&cron);
         assert!(text.starts_with("[embraCRON acted] system_status: 日"), "{text}");
@@ -5040,7 +5124,7 @@ mod main_session_tests {
         Mock::given(method("GET")).respond_with(ResponseTemplate::new(404)).mount(&refusing).await;
         Mock::given(method("POST")).and(path("/_collections")).respond_with(ResponseTemplate::new(507)).mount(&refusing).await;
         let store = SessionManager::new(WardsonDbClient::from_url(&refusing.uri())).store();
-        assert!(matches!(ensure_main_session(&store).await, MainSession::NotCreated(e) if e.contains("507")));
+        assert!(matches!(ensure_main_session(&store).await, MainSession::NotCreated(e) if e.contains("DATA is nearly full")));
     }
 }
 

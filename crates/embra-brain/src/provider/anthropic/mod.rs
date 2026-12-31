@@ -167,7 +167,7 @@ impl AnthropicProvider {
     /// Override `output_config.effort` (builder-style, chained after
     /// [`Self::with_model`]). The caller validates the value against the
     /// API allowlist (`low|medium|high|xhigh|max`) — see
-    /// `parse_anthropic_effort_choice` in `grpc_service.rs`.
+    /// `parse_effort_choice` in `grpc_service`.
     pub fn with_effort(mut self, effort: String) -> Self {
         self.effort = effort;
         self
@@ -660,11 +660,12 @@ async fn send_with_retry(
                 }
             }
             Err(e) => {
+                let said = crate::net::error_chain(&e.without_url());
+                warn!(target: "anthropic::http", attempt = attempt + 1, "network error: {said}");
                 last_err = SendError::Network {
-                    msg: e.to_string(),
+                    msg: said,
                     attempts: attempt + 1,
                 };
-                warn!(target: "anthropic::http", attempt = attempt + 1, "network error: {e}");
             }
         }
     }
@@ -1007,10 +1008,10 @@ mod tests {
             SendError::Network { attempts, .. } => assert_eq!(*attempts, 2),
             other => panic!("expected Network, got {other:?}"),
         }
-        assert!(
-            err.into_wire_message()
-                .starts_with("network error after 2 attempts:")
-        );
+        // The cause, and neither reqwest's own line nor the address.
+        let said = err.into_wire_message();
+        assert!(said.starts_with("network error after 2 attempts: ") && said.contains("Connection refused"), "{said}");
+        assert!(!said.contains("error sending request") && !said.contains("http"), "{said}");
     }
 
     fn empty_manifest() -> ToolManifest {

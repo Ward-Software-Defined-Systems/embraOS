@@ -16,10 +16,10 @@ use tracing::{debug, info, warn};
 
 // What the OS mints, for which service and role, is one table
 // (`embra_common::tls::IDENTITIES`): a certificate between the services on
-// loopback names the service under `localhost` and holds at any clock, and
-// the two a browser or another machine verifies (the web console's, the
-// swarm service's links) name this machine (`embra_boot::names::leaf_names`):
-// the RPC fills them in, refuses a listed one the machine does not hold
+// loopback names the service under `localhost` and holds at any clock, the
+// swarm service's links' names `swarm-link.localhost` alone, and the web
+// console's, which a browser verifies, names this machine
+// (`embra_boot::names::leaf_names`): the RPC fills the names in, refuses a listed one the machine does not hold
 // (`main.rs::requested`), and the Root CA's name constraints ([`ca_params`])
 // keep its key from signing for a name or an address outside `localhost`,
 // the machine's name and the private ranges, whoever holds the key.
@@ -116,12 +116,21 @@ fn has_name_constraints(der: &[u8]) -> bool {
     der.windows(NAME_CONSTRAINTS_OID.len()).any(|w| w == NAME_CONSTRAINTS_OID)
 }
 
+/// The file a write of `path` is made in.
+fn beside(path: &Path) -> PathBuf {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    path.with_file_name(format!(".{name}.tmp-{}", std::process::id()))
+}
+
 /// Writes `bytes` to `path` whole: a temporary file beside it, created
-/// exclusively with `mode`, written, synced and renamed into place.
+/// exclusively with `mode`, written, synced and renamed into place. One
+/// that a power cut left there goes first: trustd often has the same
+/// process id at every boot, and a boot whose authority cannot be written
+/// halts.
 fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     use std::io::Write;
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let tmp = path.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
+    let tmp = beside(path);
+    let _ = std::fs::remove_file(&tmp);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -524,6 +533,23 @@ mod tests {
 
     fn ips(list: &[&str]) -> Vec<IpAddr> {
         list.iter().map(|a| a.parse().unwrap()).collect()
+    }
+
+    /// The power can go between a write and its rename, and trustd has the
+    /// same process id at the next boot as a rule. What was left there is no
+    /// reason to end, which halts the machine.
+    #[test]
+    fn a_file_a_power_cut_left_beside_its_place_stops_no_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_pki("left-behind");
+        std::fs::create_dir_all(&dir).unwrap();
+        let place = dir.join("ca.id");
+        std::fs::write(beside(&place), "half a fing").unwrap();
+        write_atomic(&place, b"the whole fingerprint", 0o600).unwrap();
+        assert_eq!(std::fs::read(&place).unwrap(), b"the whole fingerprint");
+        assert_eq!(place.metadata().unwrap().permissions().mode() & 0o777, 0o600, "by the mode asked for, not the leftover's");
+        assert!(!beside(&place).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn names(list: &[&str]) -> Vec<String> {

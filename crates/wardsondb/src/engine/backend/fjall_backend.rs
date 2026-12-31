@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use fjall::{Batch, Config, PartitionCreateOptions, PersistMode, TxKeyspace};
+use tracing::warn;
 
 use super::{
     BackendError, BackendResult, EngineConfig, PartitionId, ScanVisitor, StorageBackend,
@@ -19,6 +20,7 @@ pub struct FjallBackend {
 
 impl FjallBackend {
     pub fn open(path: &Path, config: &EngineConfig) -> BackendResult<Self> {
+        remove_half_made_partitions(path)?;
         let db = Config::new(path)
             .cache_size(config.cache_size_bytes)
             .max_write_buffer_size(config.write_buffer_bytes)
@@ -50,6 +52,98 @@ impl FjallBackend {
             }
         }
     }
+}
+
+/// Removes every partition whose making was cut short behind its `manifest`.
+///
+/// The library makes a partition's directory, writes its `manifest`, syncs
+/// both, and writes `levels` after that; at a start it takes a directory
+/// with a `manifest` for a whole partition. A machine that stopped between
+/// the two was left with a data directory that does not open, "No such file
+/// or directory" at every start. Nothing was ever written to such a
+/// partition: it is handed out once `levels` stands. One that was written to
+/// and lost its `levels` some other way is left, and the start refuses it:
+/// it has a segment, or a journal names it.
+///
+/// The `manifest` goes first. A directory without one is a partition that
+/// the library removes by itself, so a stop in the middle of this leaves
+/// nothing that keeps the next start from opening.
+fn remove_half_made_partitions(data_dir: &Path) -> BackendResult<()> {
+    let partitions = data_dir.join("partitions");
+    let failed = |at: &Path, e: std::io::Error| {
+        BackendError::Internal(format!(
+            "a partition whose making was cut short could not be removed ({}): {e}",
+            at.display()
+        ))
+    };
+    let entries = match std::fs::read_dir(&partitions) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(failed(&partitions, e)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| failed(&partitions, e))?;
+        // A stray file is none of the library's, which passes it over.
+        if !entry
+            .file_type()
+            .map_err(|e| failed(&partitions, e))?
+            .is_dir()
+        {
+            continue;
+        }
+        let dir = entry.path();
+        let there = |name: &str| dir.join(name).try_exists().map_err(|e| failed(&dir, e));
+        if !there("manifest")? || there("levels")? {
+            continue;
+        }
+        let holds_data = ["segments", "blobs"].iter().any(|within| {
+            std::fs::read_dir(dir.join(within)).is_ok_and(|mut files| files.next().is_some())
+        });
+        let journals = data_dir.join("journals");
+        let named = || {
+            a_journal_names(&journals, entry.file_name().as_encoded_bytes())
+                .map_err(|e| failed(&journals, e))
+        };
+        if holds_data || named()? {
+            continue;
+        }
+        std::fs::remove_file(dir.join("manifest")).map_err(|e| failed(&dir, e))?;
+        std::fs::remove_dir_all(&dir).map_err(|e| failed(&dir, e))?;
+        warn!(
+            partition = %dir.file_name().unwrap_or_default().to_string_lossy(),
+            "The machine stopped while this partition was being made; it is empty and is removed"
+        );
+    }
+    Ok(())
+}
+
+/// Whether an entry of fjall's journals is of the partition `name`: each has
+/// the length of its partition's name in a byte, and the name. The files are
+/// read through, which is a second for one of half a gigabyte, and only at a
+/// start that found such a partition. A document that holds those very bytes
+/// is taken for one, and the start refuses as it did.
+fn a_journal_names(journals: &Path, name: &[u8]) -> std::io::Result<bool> {
+    use std::io::Read;
+    let mut wanted = vec![name.len() as u8];
+    wanted.extend_from_slice(name);
+    for entry in std::fs::read_dir(journals)? {
+        let mut file = std::fs::File::open(entry?.path())?;
+        let mut held = Vec::new();
+        let mut piece = vec![0u8; 1024 * 1024];
+        loop {
+            let read = file.read(&mut piece)?;
+            if read == 0 {
+                break;
+            }
+            held.extend_from_slice(&piece[..read]);
+            if held.windows(wanted.len()).any(|at| at == wanted) {
+                return Ok(true);
+            }
+            let keep = held.len().min(wanted.len() - 1);
+            held.drain(..held.len() - keep);
+        }
+    }
+    Ok(false)
 }
 
 /// The fjall handle inside a partition id. The mismatch arm exists only
@@ -172,9 +266,15 @@ impl StorageBackend for FjallBackend {
         Ok(())
     }
 
-    fn scan_full(&self, partition: &PartitionId, visit: &mut ScanVisitor<'_>) -> BackendResult<()> {
+    fn scan_full_from(
+        &self,
+        partition: &PartitionId,
+        made: &mut dyn FnMut(),
+        visit: &mut ScanVisitor<'_>,
+    ) -> BackendResult<()> {
         let handle = fjall_handle(partition)?;
         let rtx = self.db.read_tx();
+        made();
         for item in rtx.iter(handle) {
             let (k, v) = item.map_err(|e| BackendError::Internal(e.to_string()))?;
             if visit(&k, &v).is_break() {
@@ -239,6 +339,10 @@ impl StorageBackend for FjallBackend {
 
     fn is_poisoned(&self) -> bool {
         self.poisoned.load(Ordering::Relaxed)
+    }
+
+    fn sequence(&self) -> u64 {
+        self.db.inner().instant()
     }
 
     fn flush(&self) -> BackendResult<()> {

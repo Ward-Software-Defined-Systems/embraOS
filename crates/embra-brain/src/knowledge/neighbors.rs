@@ -51,6 +51,8 @@ pub(crate) enum Candidates {
     /// The node has no vector: no model, embeddings off, or the embedding
     /// failed. Nothing can be said about what is near it.
     NoVector,
+    /// There are nodes near it, and none of them could be read.
+    Unread(String),
 }
 
 /// The nearest existing nodes of `collection:id`, read with their text.
@@ -78,6 +80,7 @@ pub(crate) async fn link_candidates(
 
     let own = db.read(collection, id).await.ok();
     let mut found = Vec::with_capacity(hits.len());
+    let mut unread = None;
     for (hit_collection, hit_id, cosine) in hits {
         let hit_collection = match hit_collection.as_str() {
             "memory.semantic" => "memory.semantic",
@@ -85,13 +88,21 @@ pub(crate) async fn link_candidates(
             _ => continue,
         };
         // A vector whose node is gone is no candidate.
-        let Ok(doc) = db.read(hit_collection, &hit_id).await else { continue };
+        let doc = match db.read(hit_collection, &hit_id).await {
+            Ok(doc) => doc,
+            Err(e) => {
+                if !crate::db::error::is_not_found(&e) {
+                    unread = Some(e.to_string());
+                }
+                continue;
+            }
+        };
         let near_duplicate = hit_collection == collection
             && own.as_ref().is_some_and(|own| super::audit::near_duplicate(own, &doc, collection));
         found.push(candidate(hit_collection, &hit_id, cosine, &doc, near_duplicate));
     }
     if found.is_empty() {
-        return Candidates::NoneClose;
+        return unread.map_or(Candidates::NoneClose, Candidates::Unread);
     }
     // A superseded candidate names its successor: the audit never pairs
     // history, so this list is where a new node that restates a superseded
@@ -138,6 +149,7 @@ pub(crate) fn candidates_block(candidates: &Candidates) -> String {
         Candidates::NoVector => {
             return "No link candidates: the node has no embedding (see /embeddings).".to_string()
         }
+        Candidates::Unread(why) => return format!("The nodes nearest to this one could not be read, so none is offered for a link: {why}"),
     };
     let mut out = String::from("Nearest nodes (similarity):\n");
     for c in found {

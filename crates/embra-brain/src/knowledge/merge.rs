@@ -366,13 +366,6 @@ fn classify_and_resolve(
     disp
 }
 
-/// Whether the merge changed the target's embeddable text: only
-/// `merge_content` does, by appending the loser's body. The tags the target
-/// absorbs are not part of that text (`embedding::write::embed_text`).
-fn merge_moves_the_embeddable_text(plan: &MergePlan) -> bool {
-    plan.new_content.is_some()
-}
-
 /// The edges on the source's arms at step 6. The plan redirected or dropped
 /// every edge it saw, so these were written after it was built.
 #[derive(Debug, Default, PartialEq)]
@@ -493,11 +486,18 @@ async fn build_merge_plan(
                     ));
                 }
             }
-            Err(_) => disp.warnings.push(format!(
+            Err(e) if crate::db::error::is_not_found(&e) => disp.warnings.push(format!(
                 "entry {} (derived_from target) not found — its edge still redirects; \
                  knowledge_sweep_orphans territory if it stays missing",
                 entry_id
             )),
+            // One that is there and could not be read would keep its pointer
+            // at the source, which this merge deletes; no sweep finds that.
+            Err(e) => {
+                return Err(format!(
+                    "knowledge_merge failed: entry {entry_id} could not be read ({e}), and whether it points at the source is not known. Nothing was changed; run it again."
+                ));
+            }
         }
     }
 
@@ -655,6 +655,13 @@ async fn execute_merge_plan(
     if let Some(content) = &plan.new_content {
         patch.insert("content".into(), json!(content));
     }
+    // The winner's embeddable text moves only when merge_content appended the
+    // loser's body; absorbed tags are not embedded. Its vector goes with the
+    // text in one write, and it is embedded anew at once: a merge that stops
+    // at a later step is run again, and that run finds the text there and
+    // appends none. It embeds a target that is without a vector still.
+    let text_changed = crate::embedding::write::vector_off(&mut patch, tgt.0);
+    let without_a_vector = strategy == MergeStrategy::MergeContent && !tgt_doc["embedding"].is_string();
     if !patch.is_empty() {
         patch.insert("updated_at".into(), json!(Utc::now().to_rfc3339()));
         if let Err(e) = db
@@ -668,6 +675,9 @@ async fn execute_merge_plan(
                 RERUN_ACTION,
             );
         }
+    }
+    if text_changed || without_a_vector {
+        crate::embedding::write::text_changed(db, Some(config), tgt.0, tgt.1).await;
     }
 
     // Step 2 — promotion-pointer repairs.
@@ -744,7 +754,7 @@ async fn execute_merge_plan(
 
     // Step 5 — auto-edge refresh over the unioned tags, anchored to the
     // target's own session/timestamp (fills tag_overlap for newly-unioned
-    // tags; edge_exists dedupes). The source is left out: it still exists,
+    // tags; `existing_edges` dedupes). The source is left out: it still exists,
     // it shares tags with the target, and step 4 has just dropped the edges
     // between the pair, so the refresh would write them again and step 7
     // would leave them without their node. derive_edges never hard-fails.
@@ -819,18 +829,6 @@ async fn execute_merge_plan(
     // node that no longer resolves.
     crate::embedding::write::forget_node(src.0, src.1).await;
 
-    // The winner's embeddable text — a semantic node's content; a procedural
-    // node's title, description, preconditions and step actions
-    // (`embed_text`) — moves only when merge_content appended the loser's
-    // body; absorbed tags are not embedded. Re-embed from what is on disk
-    // then, and only then. A target that never had a vector is backfill's
-    // job, as everywhere else.
-    if merge_moves_the_embeddable_text(plan)
-        && let Ok(merged) = db.read(tgt.0, tgt.1).await
-    {
-        crate::embedding::write::embed_node(db, config, tgt.0, tgt.1, &merged, false).await;
-    }
-
     render_success(plan, &counters, src, tgt, strategy)
 }
 
@@ -842,17 +840,23 @@ pub(crate) async fn run_knowledge_merge(
     let (coll, src_id, tgt_id) = validate_merge_args(&args)?;
     let strategy = args.strategy;
 
-    let src_doc = db.read(coll, &src_id).await.map_err(|_| {
+    let unread = |role: &str, id: &str, e: anyhow::Error| format!("knowledge_merge failed: the {role} node {coll}:{id} could not be read ({e}). Nothing was changed.");
+    let src_doc = db.read(coll, &src_id).await.map_err(|e| {
+        if !crate::db::error::is_not_found(&e) {
+            return unread("source", &src_id, e);
+        }
         format!(
             "knowledge_merge rejected: source node {}:{} not found — if a previous merge run \
              reported failure only at the final delete step, the merge already completed",
             coll, src_id
         )
     })?;
-    let tgt_doc = db
-        .read(coll, &tgt_id)
-        .await
-        .map_err(|_| format!("knowledge_merge rejected: target node {}:{} not found", coll, tgt_id))?;
+    let tgt_doc = db.read(coll, &tgt_id).await.map_err(|e| {
+        if !crate::db::error::is_not_found(&e) {
+            return unread("target", &tgt_id, e);
+        }
+        format!("knowledge_merge rejected: target node {}:{} not found", coll, tgt_id)
+    })?;
 
     let plan = build_merge_plan(db, coll, &src_id, &tgt_id, &src_doc, &tgt_doc, strategy).await?;
 
@@ -1240,33 +1244,6 @@ mod tests {
     }
 }
 
-#[cfg(test)]
-mod re_embed_tests {
-    use super::*;
-
-    /// A merge that only unions tags leaves the target's vector alone; one
-    /// that appended the loser's body re-embeds it.
-    #[test]
-    fn a_merge_re_embeds_the_target_only_when_its_content_moved() {
-        let mut plan = MergePlan {
-            redirects: Vec::new(),
-            delete_conflict_target: Vec::new(),
-            drop_ids: Vec::new(),
-            drop_auto: 0,
-            drop_self_pair: 0,
-            drop_conflict_source: 0,
-            repairs: Vec::new(),
-            tags_to_add: vec!["absorbed".to_string()],
-            unioned_tags: vec!["absorbed".to_string()],
-            new_content: None,
-            warnings: Vec::new(),
-        };
-        assert!(!merge_moves_the_embeddable_text(&plan), "absorbed tags are not embedded");
-        plan.new_content = Some("the loser's body, appended".to_string());
-        assert!(merge_moves_the_embeddable_text(&plan));
-    }
-}
-
 /// Embra#9: every merge left edges that named the deleted source.
 #[cfg(test)]
 mod late_edge_tests {
@@ -1289,6 +1266,63 @@ mod late_edge_tests {
             weight: 1.0,
             metadata: serde_json::Value::Null,
             created_at: "2026-10-02T21:43:00Z".to_string(),
+        }
+    }
+
+    /// A merge that stops behind its first step has changed the target's
+    /// text, and the run after it finds that text there: the vector of the
+    /// old one goes with the text and not at the end, which one of the two
+    /// never reached and the other passed over. One that only unions tags
+    /// leaves the vector alone, since they are not embedded.
+    #[tokio::test]
+    async fn a_merge_that_stops_after_the_text_leaves_no_vector_of_the_old_one() {
+        let _index = crate::embedding::cache::tests::INDEX_TEST_LOCK.lock().await;
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let config = crate::config::tests_support::minimal_cfg();
+        mem.put(SEM, serde_json::json!({"_id": "src", "content": "it turns at noon", "category": "fact", "tags": []}));
+        mem.put(SEM, serde_json::json!({"_id": "tgt", "content": "the tide", "category": "fact", "tags": [], "embedding": "AAAA", "embedding_model": "m"}));
+        mem.put("memory.edges", serde_json::to_value(edge("d1", SRC, (SEM, "other"), EdgeType::Refines)).unwrap());
+        let merge = |source: &str, strategy: &str| {
+            let args = serde_json::json!({"source_collection": SEM, "source_id": source, "target_collection": SEM, "target_id": "tgt", "strategy": strategy});
+            run_knowledge_merge(&db, &config, serde_json::from_value::<KnowledgeMergeArgs>(args).unwrap())
+        };
+        let target = || mem.docs(SEM).into_iter().find(|doc| doc["_id"] == "tgt").unwrap();
+        mem.put(SEM, serde_json::json!({"_id": "tagged", "content": "the tide", "category": "fact", "tags": ["moon"]}));
+        assert!(merge("tagged", "merge_tags").await.unwrap().contains("\"merged\": true"));
+        assert!(target()["tags"] == serde_json::json!(["moon"]) && target()["embedding"] == "AAAA", "{}", target());
+
+        mem.fail_writes("memory.edges", true);
+        let report = merge("src", "merge_content").await.unwrap();
+        assert!(report.contains("\"merged\": false") && report.contains("step_3"), "{report}");
+        assert!(target()["content"].as_str().unwrap().contains("it turns at noon") && target()["embedding"].is_null(), "{}", target());
+        mem.fail_writes("memory.edges", false);
+        let report = merge("src", "merge_content").await.unwrap();
+        assert!(report.contains("\"merged\": true") && report.contains("re-run guard"), "{report}");
+        assert!(target()["embedding"].is_null(), "the backfill embeds it");
+    }
+
+    /// The merge moves the pointer of every entry that was promoted to the
+    /// source. One it could not read was passed over with a warning, the
+    /// source was deleted, and the entry pointed at a node that is gone,
+    /// which no sweep finds. Nothing is changed then, nor where one of the
+    /// two nodes cannot be read.
+    #[tokio::test]
+    async fn a_merge_that_cannot_read_an_entry_of_the_source_changes_nothing() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let config = crate::config::tests_support::minimal_cfg();
+        for id in ["src", "tgt"] {
+            mem.put(SEM, serde_json::json!({"_id": id, "content": format!("the tide, {id}"), "category": "fact", "tags": [id]}));
+        }
+        mem.put("memory.entries", serde_json::json!({"_id": "e9", "content": "the tide", "promoted_to": {"collection": SEM, "id": "src"}}));
+        mem.put("memory.edges", serde_json::to_value(edge("d1", SRC, ("memory.entries", "e9"), EdgeType::DerivedFrom)).unwrap());
+        let held = || (mem.docs(SEM), mem.docs("memory.entries"), mem.docs("memory.edges"));
+        let before = held();
+        let args = || serde_json::from_value::<KnowledgeMergeArgs>(serde_json::json!({"source_collection": SEM, "source_id": "src", "target_collection": SEM, "target_id": "tgt"})).unwrap();
+        for (failing, skip, named) in [("memory.entries", 0, "entry e9"), (SEM, 0, "the source node"), (SEM, 1, "the target node")] {
+            mem.fail_calls(failing, skip, 1);
+            let why = run_knowledge_merge(&db, &config, args()).await.expect_err("not on a read that failed");
+            assert!(why.contains(named) && why.contains("could not be read") && why.contains("Nothing was changed"), "{why}");
+            assert_eq!(held(), before, "{failing}");
         }
     }
 

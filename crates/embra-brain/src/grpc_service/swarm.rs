@@ -734,7 +734,11 @@ impl Mover {
             Vec::new()
         });
         for name in sessions {
-            let Some(tag) = store.get_meta(&name).await.ok().flatten().and_then(|meta| meta.epoch).filter(|tag| tag.ended.is_none()) else { continue };
+            let meta = store.get_meta(&name).await.unwrap_or_else(|e| {
+                warn!("swarm: session '{name}' of the epoch that is put away could not be read, and is not closed: {e}");
+                None
+            });
+            let Some(tag) = meta.and_then(|meta| meta.epoch).filter(|tag| tag.ended.is_none()) else { continue };
             role = tag.role;
             came_from = tag.came_from.or(came_from);
             if let Err(why) = store.retag_epoch(&name, |tag| tag.ended = Some(how.as_str().to_string())).await {
@@ -1411,23 +1415,25 @@ impl Runner {
     }
 
     /// The term this instance's turn as leader was run for, by the session
-    /// it is seated in.
-    async fn led(&mut self, seat: &Seat) -> Option<u64> {
+    /// it is seated in. A read that failed is no answer: taken for "none
+    /// yet", it had the leader set the work going a second time.
+    async fn led(&mut self, seat: &Seat) -> anyhow::Result<Option<u64>> {
         if let Some((session, term)) = &self.led
             && *session == seat.session
         {
-            return *term;
+            return Ok(*term);
         }
         let store = self.mover.sessions.read().await.store();
-        let term = store.get_meta(&seat.session).await.ok().flatten().and_then(|meta| meta.epoch).and_then(|tag| tag.led);
+        let term = store.get_meta(&seat.session).await?.and_then(|meta| meta.epoch).and_then(|tag| tag.led);
         self.led = Some((seat.session.clone(), term));
-        term
+        Ok(term)
     }
 
-    /// What there is to run a turn for, where the epoch stands.
-    async fn pick(&mut self, place: &Place, seat: &Seat) -> Option<Work> {
+    /// What there is to run a turn for, where the epoch stands. An error
+    /// where that could not be read.
+    async fn pick(&mut self, place: &Place, seat: &Seat) -> anyhow::Result<Option<Work>> {
         let hub = self.mover.hub.clone();
-        let (frame, term) = hub.with_view(|view| (view.frame.clone(), view.epoch.as_ref().map(|epoch| epoch.term)))?;
+        let Some((frame, term)) = hub.with_view(|view| (view.frame.clone(), view.epoch.as_ref().map(|epoch| epoch.term))) else { return Ok(None) };
         // Work this instance's own log answers already is taken without a
         // turn, a member's and the leader's alike: a turn can answer another
         // message than its own with swarm_send, and the next turn ran for
@@ -1436,7 +1442,7 @@ impl Runner {
         let owed = without_what_is_answered_here(&hub, hub.owed());
         match place.role {
             Role::Member => {
-                let at = owed.iter().position(|arrival| kinds::wakes(&frame, &arrival.kind, Role::Member))?;
+                let Some(at) = owed.iter().position(|arrival| kinds::wakes(&frame, &arrival.kind, Role::Member)) else { return Ok(None) };
                 // What arrived beside the work is taken with the turn that
                 // shows it, as many as its block lists; the rest waits for
                 // the next. Taken whole, an answer to a message of this
@@ -1445,18 +1451,18 @@ impl Runner {
                 // newest messages, whoever they were for.
                 let others: Vec<&Arc<Arrival>> = owed.iter().filter(|arrival| !kinds::wakes(&frame, &arrival.kind, Role::Member)).collect();
                 let beside: Vec<Arrival> = others.iter().take(texts::BESIDE_MAX).map(|arrival| Arrival::clone(arrival)).collect();
-                Some(Work::Task { arrival: Arrival::clone(&owed[at]), later: others.len() - beside.len() + hub.behind()[0], beside })
+                Ok(Some(Work::Task { arrival: Arrival::clone(&owed[at]), later: others.len() - beside.len() + hub.behind()[0], beside }))
             }
             Role::Leader => {
-                let term = term?;
-                if self.led(seat).await != Some(term) {
-                    return Some(Work::Lead { term });
+                let Some(term) = term else { return Ok(None) };
+                if self.led(seat).await? != Some(term) {
+                    return Ok(Some(Work::Lead { term }));
                 }
                 if owed.is_empty() {
-                    return None;
+                    return Ok(None);
                 }
                 let waiting = owed.len().saturating_sub(texts::ARRIVALS_MAX) + hub.behind().iter().sum::<usize>();
-                Some(Work::Reports { batch: owed.iter().take(texts::ARRIVALS_MAX).map(|arrival| Arrival::clone(arrival)).collect(), waiting })
+                Ok(Some(Work::Reports { batch: owed.iter().take(texts::ARRIVALS_MAX).map(|arrival| Arrival::clone(arrival)).collect(), waiting }))
             }
         }
     }
@@ -1741,10 +1747,14 @@ impl Runner {
         // next turn, before the work that is owed.
         let work = match refused {
             Some((which, why)) => Work::CloseRefused { which, why },
-            None => {
-                let Some(work) = self.pick(&place, &seat).await else { return Next::Wait };
-                work
-            }
+            None => match self.pick(&place, &seat).await {
+                Ok(Some(work)) => work,
+                Ok(None) => return Next::Wait,
+                Err(e) => {
+                    warn!("swarm: what session '{}' has had of the epoch could not be read ({e}): looked at again", seat.session);
+                    return Next::At(tokio::time::Instant::now() + self.look_again);
+                }
+            },
         };
         // A console that was asked something is answered first: its next
         // message is that answer, and a provider's setup is not run across.
@@ -1942,8 +1952,11 @@ impl Runner {
         }
         hub.roll_answered();
         let store = self.mover.sessions.read().await.store();
-        let held = store.get_meta(&seat.session).await.ok().flatten().and_then(|meta| meta.turn_count).unwrap_or(0);
-        if held == 0 {
+        let held = store.get_meta(&seat.session).await.map(|meta| meta.and_then(|meta| meta.turn_count).unwrap_or(0));
+        if let Err(why) = &held {
+            warn!("swarm: how many turns session '{}' has could not be read ({why})", seat.session);
+            self.mover.bus.notice(SystemMessageType::Warning, format!("The epoch did not go on in a new session: its session could not be read ({why}). /swarm roll now asks again."));
+        } else if matches!(held, Ok(0)) {
             self.mover.bus.notice(SystemMessageType::Info, texts::nothing_to_roll(&place.epoch, &seat.session));
         } else if let Err(why) = self.roll_over(place, seat, Rolled::Asked).await {
             warn!("swarm: the epoch does not go on in a new session as asked ({why})");
@@ -2850,7 +2863,7 @@ mod tests {
     async fn answered(ctx: &ServiceCtx, request: conversation_request::RequestType) -> Vec<String> {
         let (tx, mut frames) = mpsc::channel(256);
         let stop = ctx.turns.stop.subscribe();
-        console_request(ConversationRequest { request_type: Some(request) }, &tx, ctx, "UTC", "", &stop).await;
+        let _ = console_request(ConversationRequest { request_type: Some(request) }, &tx, ctx, "UTC", "", &stop).await;
         drop(tx);
         let mut words = Vec::new();
         while let Some(frame) = frames.recv().await {
@@ -2860,18 +2873,20 @@ mod tests {
     }
 
     fn message(text: &str) -> conversation_request::RequestType {
-        conversation_request::RequestType::UserMessage(UserMessage { content: text.to_string(), timestamp: None, attachment_ids: Vec::new(), file_paths: Vec::new() })
+        conversation_request::RequestType::UserMessage(UserMessage { content: text.to_string(), ..Default::default() })
     }
 
     fn typed(command: &str, args: &str) -> conversation_request::RequestType {
         conversation_request::RequestType::SlashCommand(SlashCommand { command: command.to_string(), args: args.to_string() })
     }
 
-    /// The collections every boot's migrations make.
+    /// The collections every boot's migrations make, and the soul of an
+    /// instance that has been set up: no turn runs without one.
     fn made_by_every_boot(mem: &MemDb) {
         for collection in ["tools.turn_trace", "memory.entries", "memory.semantic", "memory.procedural", "memory.edges"] {
             mem.make(collection);
         }
+        mem.put("soul.invariant", json!({"_id": "soul", "soul": {"name": "Embra", "purpose": "I serve one operator."}}));
     }
 
     impl Brain {
@@ -2948,6 +2963,7 @@ mod tests {
                 turns: Turns { gate: self.mover.gate.clone(), stop: Arc::new(tokio::sync::watch::channel(0u64).0) },
                 mirror: Arc::new(self.mover.bus.outlet()),
                 swarm: self.hub.clone(),
+                learning_aside: false,
             }
         }
 
@@ -3105,7 +3121,6 @@ mod tests {
     #[tokio::test]
     async fn a_members_console_takes_no_message_while_its_epoch_runs_and_its_commands_still_run() {
         let brain = Brain::in_epoch(1).await;
-        brain.mem.put("soul.invariant", serde_json::json!({"_id": "soul"}));
         brain.settle().await;
         let ctx = brain.ctx();
         let gate = format!(
@@ -3316,7 +3331,6 @@ mod tests {
     #[tokio::test]
     async fn an_attach_lands_in_the_epochs_session_and_no_turn_of_the_brains_own_starts_there() {
         let brain = Brain::in_epoch(1).await;
-        brain.mem.put("soul.invariant", serde_json::json!({"_id": "soul"}));
         brain.settle().await;
         // The epoch's session holds a turn, and was idle for a day.
         let store = brain.sessions.read().await.store();
@@ -3354,7 +3368,6 @@ mod tests {
     #[tokio::test]
     async fn a_question_at_any_console_holds_a_trigger_turn() {
         let brain = Brain::in_epoch(1).await;
-        brain.mem.put("soul.invariant", serde_json::json!({"_id": "soul"}));
         brain.settle().await;
         brain.hub.set_paused_here(true);
         let (holder, other) = (brain.ctx(), brain.ctx());
@@ -4559,8 +4572,14 @@ mod tests {
         assert!(brain.sent().is_empty(), "the leader's answer stays on the instance");
         assert_eq!(brain.tag().await.unwrap().led, Some(1));
         assert_eq!(runner.step().await, Next::Wait);
+        // A brain that started again finds the turn on record, and asks again
+        // where it could not read whether it is.
         let mut again = brain.runner();
-        assert_eq!(again.step().await, Next::Wait, "a brain that started again finds the turn on record");
+        let record = format!("sessions.{SESSION}.meta");
+        brain.mem.fail(&record, true);
+        assert!(matches!(again.step().await, Next::At(_)));
+        brain.mem.fail(&record, false);
+        assert_eq!(again.step().await, Next::Wait);
         assert_eq!(model.asked().await.len(), 1);
 
         brain.hub.told(delivery(1, 2, "boreas", "report", &[0], Some((0, 3)), "K7 has two gaps."));
@@ -6180,7 +6199,6 @@ mod tests {
             })),
         });
         let brain = Brain::configured(hub, link, config).await;
-        brain.mem.put("soul.invariant", json!({"_id": "soul", "soul": {"name": "Embra", "purpose": "I serve one operator."}}));
         let before = crate::swarm::charter::before(&charter_bytes(), &machine).expect("the charter names this machine");
         (brain, Model { server, script }, before)
     }

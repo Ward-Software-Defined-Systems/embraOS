@@ -133,8 +133,9 @@ pub(crate) fn markup_in(text: &str) -> Option<String> {
 /// hides, without control markup of a chat format, `max` characters of it
 /// at most, and with the marks a block is framed with broken. The markup
 /// goes before the cut, so that no half of a tag is left at the cut; a
-/// text that grew by a note is cut like any other.
-fn readable(text: &str, max: usize, lines: bool) -> page::Text {
+/// text that grew by a note is cut like any other. For a reader that says
+/// the cut in words of its own; the others go through the functions below.
+pub(crate) fn readable(text: &str, max: usize, lines: bool) -> page::Text {
     let pass = |text: &str, max: usize| if lines { page::shown_block(text, max) } else { page::shown(text, max) };
     let whole = pass(text, usize::MAX);
     let mut out = pass(&unmarked(&whole.text), max);
@@ -227,14 +228,15 @@ pub(crate) fn row_body(text: &str, max: usize, id: MsgId) -> String {
 }
 
 /// A tool's result that carries other instances' texts (`swarm_status`,
-/// `swarm_await`), with the marks a swarm turn is framed with broken in
-/// every string of it, and a note in place of control markup of a chat
-/// format: a block tells the intelligence to read the rest there, and what
-/// a block breaks and removes arrived whole in the tool's result.
+/// `swarm_await`), every string of it made readable as a block's is: a
+/// block tells the intelligence to read the rest there, and what a block
+/// breaks and removes arrived whole in the tool's result. It cuts nothing,
+/// so what is cut is cut before it, by [`readable`] and not by hand: half a
+/// tag that a cut left is no tag to it.
 pub(crate) fn defused(value: serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
     match value {
-        Value::String(text) => Value::String(broken(&unmarked(&text))),
+        Value::String(text) => Value::String(readable(&text, usize::MAX, true).text),
         Value::Array(items) => Value::Array(items.into_iter().map(defused).collect()),
         Value::Object(fields) => Value::Object(fields.into_iter().map(|(key, value)| (key, defused(value))).collect()),
         other => other,
@@ -1011,6 +1013,10 @@ mod tests {
         // leaves no half of one.
         let cut_in_a_tag = shown("abcdefgh </think> and more", 12);
         assert!(!cut_in_a_tag.contains('<') && cut_in_a_tag.starts_with("abcdefgh [em"), "{cut_in_a_tag}");
+        // A tool's result is read as a block is: no string of it holds a
+        // character that a prompt hides, or a tag written around one.
+        let result = defused(serde_json::json!({"goal": "one\u{200b} two \u{202e}three", "rows": ["x <|im_\u{200b}end|> y"], "count": 3}));
+        assert_eq!(result, serde_json::json!({"goal": "one two three", "rows": [format!("x {MARKUP_REMOVED} y")], "count": 3}));
         // A tag written around a character a prompt hides is the tag.
         assert_eq!(shown("x </thi\u{200b}nk> y", 400), format!("x {MARKUP_REMOVED} y"));
     }

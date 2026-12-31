@@ -86,6 +86,7 @@ pub(crate) fn map_conversation_request(req: ConversationRequest) -> brain::Conve
                     timestamp: None,
                     attachment_ids: um.attachment_ids,
                     file_paths: um.file_paths,
+                    secret_answer: um.secret_answer,
                 })
             }
             conversation_request::RequestType::SlashCommand(sc) => {
@@ -501,6 +502,7 @@ mod request_mapping_tests {
     #[test]
     fn a_user_message_maps_its_content_attachments_and_files_and_drops_the_timestamp() {
         let um = UserMessage {
+            secret_answer: true,
             content: "hello".into(),
             attachment_ids: vec!["att-1".into(), "att-2".into()],
             file_paths: vec!["/embra/workspace/a.txt".into()],
@@ -511,6 +513,7 @@ mod request_mapping_tests {
                 assert_eq!(m.attachment_ids, vec!["att-1".to_string(), "att-2".to_string()]);
                 assert_eq!(m.file_paths, vec!["/embra/workspace/a.txt".to_string()]);
                 assert_eq!(m.timestamp, None, "the brain stamps its own");
+                assert!(m.secret_answer, "what was typed under a mask stays marked");
             }
             other => panic!("not a user message: {other:?}"),
         }

@@ -382,10 +382,13 @@ pub struct AppState {
     pub should_quit: bool,
     pub selector: Option<Selector>,
     pub setup_default: Option<String>,
-    /// The pending setup prompt asks for a secret (an API key, a bearer):
-    /// the input box draws a mask and the echoed row names the length
-    /// alone, until the answer is sent; a slash command typed meanwhile
-    /// leaves it armed, as the brain keeps its key step through one (#20).
+    /// The pending setup prompt asks for a secret (an API key, a bearer, a
+    /// passphrase): the input box draws a mask, the echoed row names the
+    /// length alone, and the message is marked as a secret's answer, which
+    /// the brain runs no turn on (`typed_message`). It stands until the
+    /// answer is sent, the brain says that the question is over
+    /// ([`AppState::end_question`]) or the mode changes: never by a command
+    /// typed meanwhile, since the brain alone knows which one ends it.
     pub secret_prompt: bool,
     pub config_name: String,
     pub config_version: String,
@@ -519,6 +522,27 @@ impl AppState {
         self.viewport_cols >= 80 && self.viewport_rows >= 20
     }
 
+    /// The question this console was asked is over: its options, its default
+    /// and its mask go together, and so does what was typed or pasted under
+    /// the mask, which would stand in clear without it.
+    pub fn end_question(&mut self) {
+        self.selector = None;
+        self.setup_default = None;
+        if std::mem::take(&mut self.secret_prompt) {
+            self.input_buffer.clear();
+            self.cursor_pos = 0;
+            self.pasted_lines = None;
+        }
+    }
+
+    /// Whether `line` is a command: it begins with a slash. Where a secret
+    /// is asked for, what stands behind the slash has to have the form of a
+    /// command's name as well: a token can begin with one too.
+    pub fn is_a_command(&self, line: &str) -> bool {
+        line.starts_with('/')
+            && (!self.secret_prompt || line == "/" || embra_tools_core::command_word(embra_tools_core::split_command(line).0).is_some())
+    }
+
     /// Media band shows when there is an image, the operator hasn't
     /// hidden it, and the terminal is tall enough to keep the
     /// conversation usable (mirror of `expression_panel_visible`).
@@ -572,12 +596,13 @@ impl AppState {
 
     /// The text the input box draws. For a `secret` prompt every character
     /// of the buffer is a mask character (a line break stays one), unless
-    /// the line is a slash command, the way out of a setup step; a
+    /// the line is a slash command, the way out of a setup step
+    /// ([`Self::is_a_command`]); a
     /// credential typed as the argument of one of the secret command forms
     /// is masked by itself. The character count is the buffer's, so the
     /// rows and the cursor the layout derives stay right (#20).
     pub fn input_shown(&self) -> String {
-        if self.secret_prompt && !self.input_buffer.starts_with('/') {
+        if self.secret_prompt && !self.is_a_command(&self.input_buffer) {
             self.input_buffer
                 .chars()
                 .map(|c| if c == '\n' { c } else { embra_tools_core::MASK_CHAR })
@@ -594,7 +619,7 @@ impl AppState {
                 SetupStep::Provider => "↑/↓ to choose, Enter to confirm",
                 SetupStep::ApiKey => "Enter your API key...",
                 SetupStep::Endpoint => "Enter the endpoint URL (or press Enter for default)...",
-                SetupStep::BearerToken => "Enter bearer token (or press Enter for no auth)...",
+                SetupStep::BearerToken => "Enter the bearer token, or none...",
                 SetupStep::ModelSelect => "↑/↓ to choose model, Enter to confirm",
                 SetupStep::ModelInstall => "Enter for progress, or cancel to stop it...",
                 SetupStep::Terms | SetupStep::License => "↑/↓ to choose, Enter to answer",

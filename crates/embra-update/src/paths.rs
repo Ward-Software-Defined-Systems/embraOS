@@ -41,7 +41,7 @@ pub const STATE_KEPT_BY_RESTORE: &[&str] =
 pub const DB_ADDR: &str = "127.0.0.1:8090";
 /// What stays free on DATA beside a snapshot: the database's compaction and
 /// a Guardian build need room while the archive exists.
-pub const RESERVE_BYTES: u64 = 256 * 1024 * 1024;
+pub const RESERVE_BYTES: u64 = embra_boot::layout::DATA_RESERVE_MIB * embra_boot::layout::MIB;
 /// What a restore leaves free on STATE: the names in its directories, and
 /// the 4096 blocks of 1 KiB that ext4 gives nobody, root included, though it
 /// counts them as free.

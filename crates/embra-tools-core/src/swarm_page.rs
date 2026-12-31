@@ -556,6 +556,16 @@ pub fn lost_word(epoch: &str) -> String {
     )
 }
 
+/// What is said of a swarm service that runs and cannot store what it is
+/// handed, by its own word `why`: on the page, on its pill, in `/swarm` and
+/// to the intelligence.
+pub fn store_fault_word(why: &str) -> String {
+    format!(
+        "The swarm service cannot store what it is handed now: {}. What this instance writes goes to the other members once it is on the disk, and waits here until then.",
+        why.trim_end_matches('.')
+    )
+}
+
 /// What the page says of an epoch this machine took back from `from`
 /// after its swarm directory was lost, and while it reads its own log back.
 pub fn taken_back_word(from: &str, reading: bool) -> String {

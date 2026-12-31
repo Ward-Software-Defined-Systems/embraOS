@@ -37,7 +37,7 @@ use crate::sessions::steps;
 
 use super::store::{to_image_data, MediaStore};
 use super::text::{self, FILE_ONLY_PLACEHOLDER, TEXT_HISTORY_MAX_BYTES, TEXT_INLINE_MAX, TextUpload};
-use super::MEDIA_HISTORY_MAX_IMAGES;
+use super::{MEDIA_HISTORY_MAX_IMAGES, MEDIA_INLINE_MAX};
 
 /// Text a user turn gets when the operator sent images with no words.
 /// Keeps every provider on the non-empty-text path (cache breakpoints,
@@ -76,6 +76,12 @@ pub fn not_inlined_file_placeholder(r: &AttachmentRef) -> String {
 /// The file a ref names, as its turn named it.
 fn upload_of(r: &AttachmentRef) -> TextUpload {
     TextUpload { name: r.name.clone(), path: std::path::PathBuf::from(&r.path), bytes: r.bytes, media_type: r.media_type.clone() }
+}
+
+/// What an image ref costs inline: its size, capped at what a model gets of
+/// one (`MediaStore::get_for_a_model`).
+fn inline_image_cost(r: &AttachmentRef) -> u64 {
+    r.bytes.min(MEDIA_INLINE_MAX as u64)
 }
 
 /// What a text ref costs inline: its size, capped at what a turn shows.
@@ -158,10 +164,10 @@ pub async fn history_to_api(
         }
         for (ri, r) in m.attachment_refs().iter().enumerate() {
             if r.is_image() {
-                if count < MEDIA_HISTORY_MAX_IMAGES && bytes + r.bytes <= image_bytes_max {
+                if count < MEDIA_HISTORY_MAX_IMAGES && bytes + inline_image_cost(r) <= image_bytes_max {
                     inline[ti][ri] = true;
                     count += 1;
-                    bytes += r.bytes;
+                    bytes += inline_image_cost(r);
                 }
             } else if super::documents::is_document_media_type(&r.media_type) {
                 inline[ti][ri] = true;
@@ -208,8 +214,8 @@ pub async fn history_to_api(
             }
             has_image_ref = true;
             if inline[ti][ri] {
-                match store.get(&r.id).await {
-                    Ok((meta, data)) => images.push(to_image_data(&meta, &data)),
+                match store.get_for_a_model(&r.id).await {
+                    Ok((meta, copy)) => images.push(to_image_data(&meta, &copy)),
                     Err(e) => {
                         tracing::warn!(target: "media", id = %r.id, error = %e, "history image not loadable; placeholder");
                         placeholders.push(not_inlined_placeholder(r));
@@ -251,7 +257,7 @@ mod tests {
     use super::*;
     use crate::media::ingest::{self, tests::png_fixture};
     use crate::media::store::{to_attachment_ref, MediaOrigin};
-    use crate::media::{history_image_bytes_for, MEDIA_HISTORY_MAX_BYTES, MEDIA_INLINE_MAX};
+    use crate::media::{history_image_bytes_for, MEDIA_HISTORY_MAX_BYTES};
     use crate::provider::ProviderKind;
 
     struct TempDir(std::path::PathBuf);
@@ -442,11 +448,14 @@ mod tests {
             assert_eq!(count_images(m), 1);
         }
         assert!(matches!(user_msgs[0].content().last(), Some(Block::Text(t)) if t.contains("not inlined")));
-        // Byte ceiling: a ref declaring a huge size is never inlined.
+        // Byte ceiling: an image counts as what a model gets of it, which is
+        // never more than the size of an inline one.
         let mut big = stored(&store, 3).await;
         big.bytes = MEDIA_HISTORY_MAX_BYTES + 1;
-        let out = history_to_api(&store, &[Message::user_with_attachments("x", vec![big])], MEDIA_HISTORY_MAX_BYTES).await;
-        assert_eq!(count_images(&out[0]), 0);
+        for (budget, inlined) in [(MEDIA_INLINE_MAX as u64, 1), (MEDIA_INLINE_MAX as u64 - 1, 0)] {
+            let out = history_to_api(&store, &[Message::user_with_attachments("x", vec![big.clone()])], budget).await;
+            assert_eq!(count_images(&out[0]), inlined);
+        }
     }
 
     /// Gemini's budget is lower (its 20 MB request cap): with every image

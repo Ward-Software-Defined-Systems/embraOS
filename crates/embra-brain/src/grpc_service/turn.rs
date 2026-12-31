@@ -63,7 +63,7 @@ pub(super) async fn swarm_turn(
     stop_rx: &watch::Receiver<u64>,
 ) -> anyhow::Result<()> {
     let request = ConversationRequest {
-        request_type: Some(conversation_request::RequestType::UserMessage(UserMessage { content: row, timestamp: None, attachment_ids: Vec::new(), file_paths: Vec::new() })),
+        request_type: Some(conversation_request::RequestType::UserMessage(UserMessage { content: row, ..Default::default() })),
     };
     handle_turn(request, Handed::Swarm(job), tx, ctx, config_tz, api_key, stop_rx).await
 }
@@ -100,7 +100,7 @@ pub(super) const BRIEFING_ROW: &str = "[Session resumed]";
 /// A message of the brain's own making, as a console's would arrive.
 fn synthetic_message(content: String) -> ConversationRequest {
     ConversationRequest {
-        request_type: Some(conversation_request::RequestType::UserMessage(UserMessage { content, timestamp: None, attachment_ids: Vec::new(), file_paths: Vec::new() })),
+        request_type: Some(conversation_request::RequestType::UserMessage(UserMessage { content, ..Default::default() })),
     }
 }
 
@@ -127,6 +127,13 @@ async fn handle_turn(
     // thread's 2 MiB and overflowed it now and then.
     let mut entered = Entered::default();
     let result = Box::pin(run_request(req, handed, tx, ctx, config_tz, api_key, stop_rx, &mut entered)).await;
+    // A turn that other consoles were shown went through a tee (`mirror`),
+    // which ended with the turn's arm: its last frame is in this stream's
+    // sink before the caller sends the next one, on every way out. Waited
+    // for while the gate is still held: the next turn may be another
+    // console's, and it opens a tee of its own once this one has ended on
+    // the bus (`MirrorBus::live` is one turn's).
+    ctx.mirror.drain().await;
     // A console whose turn waited for the gate was shown as busy. A turn
     // that goes ahead ends with a `Done`, which takes that away; one that is
     // refused after the wait has none. Said while the gate is still held:
@@ -146,10 +153,6 @@ async fn handle_turn(
     if !ctx.in_turn.load(Ordering::SeqCst) {
         apply_queued_switch(&ctx.pending_provider, &ctx.db, &ctx.session_mgr).await;
     }
-    // A turn that other consoles were shown went through a tee (`mirror`),
-    // which ended with the turn's arm: its last frame is in this stream's
-    // sink before the caller sends the next one, on every way out.
-    ctx.mirror.drain().await;
     result
 }
 
@@ -162,6 +165,36 @@ struct Entered {
     /// Its console was shown as busy while the turn waited, and the turn has
     /// not shown itself yet.
     shown_waiting: bool,
+}
+
+/// A document that the system prompt is built from beside the soul; `Null`
+/// where there is none. One that could not be read is asked for once more,
+/// and the operator is told when the turn goes without it: the prompt then
+/// lacks a part, and the model does not know that it does.
+async fn part_of_the_prompt(db: &WardsonDbClient, collection: &str, id: &str, what: &str, tx: &mpsc::Sender<Result<ConversationResponse, Status>>) -> serde_json::Value {
+    let mut read = db.read(collection, id).await;
+    if read.as_ref().is_err_and(|e| !crate::db::error::is_not_found(e)) {
+        read = db.read(collection, id).await;
+    }
+    match read {
+        Ok(doc) => doc,
+        Err(e) if crate::db::error::is_not_found(&e) => serde_json::Value::Null,
+        Err(e) => {
+            warn!("{collection}/{id} could not be read for the system prompt: {e}");
+            send_system(tx, format!("{what} could not be read ({e}): this turn goes without it."), SystemMessageType::Warning).await;
+            serde_json::Value::Null
+        }
+    }
+}
+
+/// An attachment that cannot be read is staged no more, and its console is
+/// told how to go on; empty for one that the message itself named.
+async fn staged_no_more(session_mgr: &RwLock<SessionManager>, session: &str, which: &str) -> &'static str {
+    if session_mgr.write().await.unstage_unread(session, which) {
+        " It is staged no more: send the message again to go on without it."
+    } else {
+        ""
+    }
 }
 
 /// Where an attach lands.
@@ -180,7 +213,10 @@ impl Landing {
     /// consoles are in, then the one used last, then `main`. While this
     /// instance works in an epoch every attach lands in the epoch's session,
     /// and one that was for another is told so under the replay.
-    async fn of(asked: &str, session_mgr: &RwLock<SessionManager>, swarm: &crate::swarm::hub::Hub) -> Landing {
+    ///
+    /// An error, in words for the console, where which one was used last
+    /// could not be read: `main` in its place would be another session.
+    async fn of(asked: &str, session_mgr: &RwLock<SessionManager>, swarm: &crate::swarm::hub::Hub) -> Result<Landing, String> {
         let (store, before) = {
             let mgr = session_mgr.read().await;
             (mgr.store(), mgr.active_session.clone())
@@ -188,14 +224,17 @@ impl Landing {
         let session = match &before {
             _ if !asked.is_empty() => asked.to_string(),
             Some(active) => active.clone(),
-            None => store.get_most_recent_active().await.ok().flatten().map_or_else(|| "main".to_string(), |recent| recent.name),
+            None => match store.get_most_recent_active().await {
+                Ok(recent) => recent.map_or_else(|| "main".to_string(), |recent| recent.name),
+                Err(e) => return Err(format!("Which session was used last could not be read ({e}), and none is attached. /sessions names them, and /switch <name> goes into one.")),
+            },
         };
         let seat = swarm.seat();
         let (session, turned_from) = match &seat {
             Some(seat) if seat.session != session => (seat.session.clone(), Some(session)),
             _ => (session, None),
         };
-        Landing { before, session, seat, turned_from }
+        Ok(Landing { before, session, seat, turned_from })
     }
 
     fn changes_the_session(&self) -> bool {
@@ -265,6 +304,7 @@ async fn run_request(
         turns,
         mirror,
         swarm,
+        learning_aside,
     } = ctx;
     let self_in_turn = in_turn.clone();
     match req.request_type {
@@ -272,6 +312,7 @@ async fn run_request(
             // A turn of `/continue`'s: its message is the brain's own row,
             // never an answer to a setup step, a restore's confirmation or
             // a delete flow's reason.
+            let typed = matches!(handed, Handed::Nothing);
             let (continuing, job, briefing, trigger) = match handed {
                 Handed::Nothing => (false, None, None, None),
                 Handed::Continue => (true, None, None, None),
@@ -311,7 +352,7 @@ async fn run_request(
                         && let Ok(cfg) = config::load_config(db).await
                     {
                         let brain = display_model_for(&cfg.api_provider, &cfg);
-                        send_brain_status(tx, &cfg, session_mgr, &brain).await;
+                        send_brain_status(tx, db, &cfg, session_mgr, &brain).await;
                     }
                     // Complete and Error already cleared the Mutex
                     // (or didn't reinstate it). Either way the flow ends
@@ -339,6 +380,14 @@ async fn run_request(
                     return Ok(());
                 }
                 None => {}
+            }
+
+            // What was typed under a mask is no message to the model, and
+            // every question that could have taken it is behind us: the one
+            // it was typed for ended (a command, a stream that was new).
+            if !own && msg.secret_answer {
+                super::questions::refuse_a_secret(tx).await;
+                return Ok(());
             }
 
             // One turn at a time (`turn_gate`): the gate is held from here
@@ -400,10 +449,20 @@ async fn run_request(
             // the cross-provider hole: this path never runs
             // check_session_provider, so a real "default" session pinned
             // to another provider would have been silently contaminated.
+            // The message of a console that had set Learning Mode aside is
+            // Learning Mode's: with a soul that was sealed elsewhere since it
+            // is no turn (`SealedMeanwhile`). A turn that a reminder asked
+            // for is one, whichever console's stream it runs on.
+            if typed && *learning_aside && matches!(learning::is_soul_sealed(db).await, Ok(true)) {
+                return Err(SealedMeanwhile.into());
+            }
             let session_name = {
                 let mgr = session_mgr.read().await;
                 match mgr.active_session.clone() {
                     Some(name) => name,
+                    // A machine without a soul has no session to name: its
+                    // console goes back into Learning Mode.
+                    None if matches!(learning::is_soul_sealed(db).await, Ok(false)) => return Err(NoSoul.into()),
                     None => {
                         let most_recent = mgr
                             .get_most_recent_active()
@@ -435,7 +494,7 @@ async fn run_request(
                 Some(_) => mirror.open_for_all(tx, &msg.content),
                 None => mirror.open(tx, &msg.content),
             };
-            let tx = tee.sender();
+            let (own_sink, tx) = (tx, tee.sender());
 
             // Load config — api_key is the boot key embrad handed the brain (EMBRA_API_KEY) or a development host's env, not WardSONDB.
             // A turn runs on the stored configuration or not at all: the
@@ -492,11 +551,10 @@ async fn run_request(
             }
 
             // Build system prompt: from a soul that was read, or the turn is
-            // refused (`learning::soul_for_turn`, Embra #11). A failed seal
-            // probe used to render the Learning Mode placeholder and a
-            // failed soul read "(no soul sealed)" under the SOUL header: a
-            // normal-looking turn with no constitution. The seal is read
-            // once; the load probes the collection no second time (#38).
+            // refused (`learning::soul_for_turn`, Embra #11). A machine that
+            // has none sealed yet runs no turn either: its console goes back
+            // into Learning Mode (`NoSoul`). The seal is read once; the load
+            // probes the collection no second time (#38).
             let soul = match learning::soul_for_turn(db).await {
                 learning::SoulForTurn::Refused(text) => {
                     let _ = tx.send(Ok(ConversationResponse {
@@ -509,10 +567,10 @@ async fn run_request(
                     })).await;
                     return Ok(());
                 }
-                learning::SoulForTurn::Learning => None,
-                learning::SoulForTurn::Sealed(soul) => Some(soul),
+                learning::SoulForTurn::Unsealed => return Err(NoSoul.into()),
+                learning::SoulForTurn::Sealed(soul) => soul,
             };
-            let system_prompt = if let Some(soul) = soul {
+            let system_prompt = {
                 // Operational mode — build full system prompt
                 // Pass the soul as a Value — operational_mode renders it
                 // into the embraOS constitution via brain::render_constitution.
@@ -522,11 +580,7 @@ async fn run_request(
                 // Pass the profile as a Value — operational_mode renders
                 // it via brain::render_user_profile. Read-only; the profile
                 // is not sealed, so no hash/trustd interaction.
-                let user_profile = db
-                    .read("memory.user", "user")
-                    .await
-                    .ok()
-                    .unwrap_or(serde_json::Value::Null);
+                let user_profile = part_of_the_prompt(db, "memory.user", "user", "The operator's profile", tx).await;
                 // Part of the system prompt, which is the same on every
                 // turn of a session: what goes in here is fixed for the
                 // session. A clock, a turn count or anything else that
@@ -548,18 +602,11 @@ async fn run_request(
                     // character portrait via brain::render_identity.
                     // Read-only; identity is not sealed, so there is no
                     // hash/trustd interaction.
-                    let identity = db
-                        .read("memory.identity", "identity")
-                        .await
-                        .ok()
-                        .unwrap_or(serde_json::Value::Null);
+                    let identity = part_of_the_prompt(db, "memory.identity", "identity", "The identity document", tx).await;
                     crate::brain::operational_mode(
                         &config_name, &soul, &identity, &user_profile, &session_context,
                     )
                 }
-            } else {
-                // Learning mode — use phase-specific prompt
-                "You are in Learning Mode. The system prompt will be set once the soul is defined.".to_string()
             };
 
             // Construct the right provider per-turn based on the
@@ -702,6 +749,7 @@ async fn run_request(
             // handed the same way: synthetic for the attachments, an
             // operator turn for the events block.
             let pending_trigger = trigger;
+            let of_reminder = pending_trigger.as_ref().and_then(|trigger| trigger.reminder.clone());
             // A briefing or a trigger's turn is decided on before the gate,
             // and the brain may have taken its seat in an epoch while this
             // one waited: the consoles are in the epoch's session now, and
@@ -716,6 +764,12 @@ async fn run_request(
                     "not run: the session is an epoch's, and its work goes on"
                 );
                 return Ok(());
+            }
+            // The turn a reminder or a job asked for runs. Its notice can
+            // stand far above by now (`notices`), and its reply needs the
+            // row on this console too; nothing went through the tee yet.
+            if pending_trigger.is_some() {
+                mirror.own_row(own_sink, &msg.content).await;
             }
             // A message of the operator's own goes on from where the session
             // is: a turn that was cut before it is no longer the one to
@@ -816,14 +870,8 @@ async fn run_request(
                     match outcome {
                         Ok(read) => turn_files.push(read),
                         Err(e) => {
-                            let _ = tx.send(Ok(ConversationResponse {
-                                response_type: Some(conversation_response::ResponseType::System(
-                                    SystemMessage {
-                                        content: format!("Attached file '{}' is not available: {}. Nothing was sent.", shown, e),
-                                        msg_type: SystemMessageType::Error as i32,
-                                    }
-                                )),
-                            })).await;
+                            let then = staged_no_more(session_mgr, &session_name, &shown).await;
+                            send_system(tx, format!("Attached file '{shown}' is not available: {e}. Nothing was sent.{then}"), SystemMessageType::Error).await;
                             return Ok(());
                         }
                     }
@@ -845,33 +893,26 @@ async fn run_request(
                     })).await;
                     return Ok(());
                 }
-                if !turn_media.is_empty() {
-                    let _ = session_mgr.write().await.take_staged_media(&session_name);
-                }
-                if !turn_files.is_empty() {
-                    let _ = session_mgr.write().await.take_staged_files(&session_name);
-                }
             }
             let mut turn_images: Vec<crate::provider::ir::ImageData> = Vec::with_capacity(turn_media.len());
             let mut turn_refs: Vec<crate::brain::AttachmentRef> = Vec::with_capacity(turn_media.len());
             for meta in &turn_media {
-                match media_store.get(&meta.id).await {
-                    Ok((m, data)) => {
-                        turn_images.push(media::store::to_image_data(&m, &data));
+                match media_store.get_for_a_model(&meta.id).await {
+                    Ok((m, copy)) => {
+                        turn_images.push(media::store::to_image_data(&m, &copy));
                         turn_refs.push(media::store::to_attachment_ref(&m, media_store.dir()));
                     }
                     Err(e) => {
-                        let _ = tx.send(Ok(ConversationResponse {
-                            response_type: Some(conversation_response::ResponseType::System(
-                                SystemMessage {
-                                    content: format!("Attachment '{}' could not be read: {}. Nothing was sent.", meta.id, e),
-                                    msg_type: SystemMessageType::Error as i32,
-                                }
-                            )),
-                        })).await;
+                        let then = staged_no_more(session_mgr, &session_name, &meta.id).await;
+                        send_system(tx, format!("Attachment '{}' could not be read: {e}. Nothing was sent.{then}", meta.id), SystemMessageType::Error).await;
                         return Ok(());
                     }
                 }
+            }
+            // Every attachment is read: from here on nothing refuses the
+            // message for one, and what it carries is staged no more.
+            if !turn_media.is_empty() || !turn_files.is_empty() {
+                session_mgr.write().await.unstage(&session_name, &turn_media, &turn_files);
             }
             if !turn_images.is_empty() {
                 let dims: Vec<String> = turn_images
@@ -937,10 +978,10 @@ async fn run_request(
                 // absence is known and anything happened in it.
                 let away = match briefing.away_since {
                     Some(since) => {
-                        let metas = session_mgr.read().await.list().await.unwrap_or_default();
+                        let metas = session_mgr.read().await.list().await;
                         let digest = crate::sessions::away::gather(
                             db.as_ref(),
-                            &metas,
+                            metas,
                             since,
                             chrono::Utc::now(),
                             &session_name,
@@ -1021,33 +1062,26 @@ async fn run_request(
             // The session's watermark: where the events block starts, and
             // the earliest a call of the cut turn can have started (the
             // turn's own start, once its first call had completed).
-            let cutoff = if carries_events || cut.is_some() {
-                session_mgr
-                    .read()
-                    .await
-                    .get_meta(&session_name)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|m| crate::sessions::events::cutoff(&m))
+            let (cutoff, unread) = if carries_events || cut.is_some() {
+                match session_mgr.read().await.get_meta(&session_name).await {
+                    Ok(meta) => (meta.map(|m| crate::sessions::events::cutoff(&m)), false),
+                    Err(e) => {
+                        warn!(target: "sessions", session = %session_name, "the session's record could not be read for the turn's events: {e}");
+                        (None, true)
+                    }
+                }
             } else {
-                None
+                (None, false)
             };
             let interrupted_block = match (cut, cutoff) {
                 (Some(cut), Some(since)) => {
                     let cut_turn_index = (history.len() / 2).saturating_sub(1);
-                    let (calls, may_be_more) = crate::sessions::interrupted::gather(
-                        db.as_ref(),
-                        &session_name,
-                        cut_turn_index,
-                        since,
-                    )
-                    .await;
-                    Some(crate::sessions::interrupted::render(cut, &calls, may_be_more))
+                    let found = crate::sessions::interrupted::gather(db.as_ref(), &session_name, cut_turn_index, since).await;
+                    Some(crate::sessions::interrupted::render(cut, found.as_ref().map(|(calls, more)| (calls.as_slice(), *more))))
                 }
                 // Without the session's meta there is no telling whose the
                 // calls on record are: the cut is said without them.
-                (Some(cut), None) => Some(crate::sessions::interrupted::render(cut, &[], false)),
+                (Some(cut), None) => Some(crate::sessions::interrupted::render(cut, None)),
                 (None, _) => None,
             };
             let events_block = match cutoff {
@@ -1055,6 +1089,8 @@ async fn run_request(
                     let digest = crate::sessions::events::gather(db.as_ref(), since).await;
                     crate::sessions::events::render(&digest, since, &loaded_config.timezone)
                 }
+                // The next turn's block starts after this turn.
+                None if carries_events && unread => Some(crate::sessions::events::not_known()),
                 _ => None,
             };
             // What stands before the files, the files, and what stands after
@@ -1117,7 +1153,10 @@ async fn run_request(
             if job.is_some() {
                 let read = crate::swarm::cited::RECORDS_READ;
                 for body in [tool_calls::list_query_body(read, "", &session_name), tool_calls::lately_query_body(read, chrono::Utc::now())] {
-                    let newest = db.query("tools.turn_trace", &body).await.unwrap_or_default();
+                    let newest = db.query("tools.turn_trace", &body).await.unwrap_or_else(|e| {
+                        warn!(session = %session_name, "the calls a swarm turn may cite could not be read, and its text is held against none of them: {e}");
+                        Vec::new()
+                    });
                     made_earlier = newest.iter().filter_map(|doc| doc.get("tool_use_id")?.as_str().map(str::to_string)).collect();
                     if !made_earlier.is_empty() {
                         break;
@@ -1143,6 +1182,12 @@ async fn run_request(
                 let message = Message::user_with_attachments(&msg.content, saved_refs.clone());
                 store.open_turn(&session_name, &message, history.len()).await
             };
+            // From here on a brain that ends in the middle of the turn a
+            // reminder asked for finds it on record as cut. Without the
+            // record it is settled when the turn is over (`notices`).
+            if let Some(id) = of_reminder.filter(|_| open_turn.is_some()) {
+                crate::tools::settle_reminder(db, id);
+            }
 
             // Send thinking indicator. The turn shows itself from here on,
             // and ends with a `Done`.
@@ -2168,9 +2213,11 @@ async fn run_request(
                                 let (record_sentence, record_warns) =
                                     crate::sessions::delete_record::record_sentence(&record);
                                 // The summary is stamped and reaped with the
-                                // history (`soft_delete`); the memories stay.
+                                // history (`soft_delete`), the tool calls are
+                                // removed after it (`sessions::removed`); the
+                                // memories stay.
                                 let mut note = format!(
-                                    "Session '{}' deleted ({}-day grace period — `/sessions restore {}` to undo). The extracted memories stay in the knowledge graph; the summary goes with the session. {}",
+                                    "Session '{}' deleted ({}-day grace period — `/sessions restore {}` to undo). The extracted memories stay in the knowledge graph; the summary and the record of the tool calls go with the session. {}",
                                     del.name,
                                     crate::sessions::SESSION_DELETE_RETENTION_DAYS,
                                     del.name,
@@ -2216,42 +2263,31 @@ async fn run_request(
 
         Some(conversation_request::RequestType::SlashCommand(cmd)) => {
             // Sprint 5 follow-up: cancel any in-flight OpenAI-compat
-            // reconfigure when a slash command arrives — except when
-            // the new command is itself /provider --setup (re-entry,
-            // handled by enter_openai_compat_setup which replaces the
-            // state). All other slash commands surface a SystemMessage
-            // before dispatching to the regular handler.
+            // reconfigure when a slash command arrives, one that begins
+            // another setup among them, and say so.
             {
                 let cancelled = pending_openai_compat_setup.lock().await.take();
                 if let Some(cancelled) = cancelled {
-                    let is_reentry = cmd.command == "/provider"
-                        && cmd.args.contains("--setup");
-                    if !is_reentry {
-                        let _ = tx
-                            .send(Ok(ConversationResponse {
-                                response_type: Some(conversation_response::ResponseType::System(
-                                    SystemMessage {
-                                        content: setup_cancelled_words(&cancelled.step),
-                                        msg_type: SystemMessageType::Info as i32,
-                                    },
-                                )),
-                            }))
-                            .await;
-                    }
+                    super::questions::say_ended(tx).await;
+                    // Said before another setup begins as well: that one may
+                    // be refused (a name mistyped), and the question that is
+                    // over would be the last on the screen.
+                    send_system(tx, setup_cancelled_words(&cancelled.step), SystemMessageType::Info).await;
                 }
             }
             // A slash command ends the key setup: its model step at any
             // command, its key step at any command but `/provider`
-            // (`key_setup_after_slash`). A `/provider --setup` re-entry
-            // starts a new flow and needs no word.
+            // (`key_setup_after_slash`). It is said, as above.
             {
                 let mut guard = pending_key_setup.lock().await;
                 let (kept, ended) = key_setup_after_slash(*guard, &cmd.command);
                 *guard = kept;
                 drop(guard);
-                let is_reentry = cmd.command == "/provider" && cmd.args.contains("--setup");
+                if ended.is_some() {
+                    super::questions::say_ended(tx).await;
+                }
                 let said = match ended {
-                    Some(KeySetupStep::Model(target)) if !is_reentry => Some(format!("Model choice cancelled; the {} model is unchanged.", cloud_provider_name(target))),
+                    Some(KeySetupStep::Model(target)) => Some(format!("Model choice cancelled; the {} model is unchanged.", cloud_provider_name(target))),
                     Some(KeySetupStep::Key(target)) => Some(format!("The {} key setup is cancelled: no key was stored.", cloud_provider_name(target))),
                     _ => None,
                 };
@@ -2265,8 +2301,7 @@ async fn run_request(
             }
             // Any slash command also cancels an in-flight guided session
             // deletion (always announced — even a /sessions delete re-entry
-            // replaces the old flow, and saying so is honest). Deliberately
-            // unlike pending_key_setup, which a slash leaves armed.
+            // replaces the old flow, and saying so is honest).
             {
                 let cancelled = pending_session_delete.lock().await.take();
                 if let Some(state) = cancelled {
@@ -2319,7 +2354,13 @@ async fn run_request(
             // all while it looked.
             let mut pass = None;
             let (landing, new_session, mut whole, made) = loop {
-                let landing = Landing::of(&attach.session_name, session_mgr, swarm).await;
+                let landing = match Landing::of(&attach.session_name, session_mgr, swarm).await {
+                    Ok(landing) => landing,
+                    Err(why) => {
+                        send_system(tx, why, SystemMessageType::Error).await;
+                        return Ok(());
+                    }
+                };
                 let new_session = match landing.is_new(&store, db).await {
                     Ok(new_session) => new_session,
                     Err(why) => {
@@ -2339,9 +2380,18 @@ async fn run_request(
             let changes = landing.changes_the_session();
             let Landing { before: _, session: session_name, seat, turned_from } = landing;
 
-            if new_session && let Err(e) = store.create(&session_name).await {
-                send_system(tx, not_created(&session_name, &e), SystemMessageType::Error).await;
-                return Ok(());
+            if new_session {
+                // No session is made before the seal. A console that attaches
+                // on a machine without a soul is one whose Learning Mode could
+                // not go on (`learning_failed_notice`): it has the commands,
+                // and a session would keep `/provider` from another provider.
+                if matches!(learning::is_soul_sealed(db).await, Ok(false)) {
+                    return Ok(());
+                }
+                if let Err(e) = store.create(&session_name).await {
+                    send_system(tx, not_created(&session_name, &e), SystemMessageType::Error).await;
+                    return Ok(());
+                }
             }
 
             // The attach stands: its console is sent this session, and none
@@ -2426,6 +2476,7 @@ async fn run_request(
                 )),
             })).await;
             drop(whole);
+            mirror.set_attached();
 
             if let (Some(asked), Some(seat)) = (&turned_from, &seat) {
                 send_system(
@@ -2518,10 +2569,13 @@ async fn run_request(
             // turns are the swarm's.
             let works_in_it = seat.as_ref().is_some_and(|seat| seat.session == session_name);
             if !new_session && is_sealed && history_len > 0 && running.is_none() && !the_license.open() && !works_in_it {
-                let meta = store.get_meta(&session_name).await.ok().flatten();
+                let meta = store.get_meta(&session_name).await;
                 let (idle_ok, idle_secs) = match &meta {
-                    Some(m) => resume_briefing_idle_ok(m.last_active, chrono::Utc::now()),
-                    None => (true, i64::MAX),
+                    Ok(Some(m)) => resume_briefing_idle_ok(m.last_active, chrono::Utc::now()),
+                    Ok(None) => (true, i64::MAX),
+                    // How long it was idle is not known: no briefing in the
+                    // middle of a conversation.
+                    Err(_) => (false, 0),
                 };
                 let fire = idle_ok && {
                     let mut mgr = session_mgr.write().await;
@@ -2539,7 +2593,7 @@ async fn run_request(
                     // Attach does not touch `last_active`, so the meta read
                     // for the idle gate still holds the start of the
                     // absence.
-                    let briefing = crate::sessions::ResumeBriefing { away_since: meta.as_ref().map(|m| m.last_active) };
+                    let briefing = crate::sessions::ResumeBriefing { away_since: meta.ok().flatten().map(|m| m.last_active) };
                     Box::pin(briefing_turn(briefing, tx, ctx, config_tz, api_key, stop_rx)).await?;
                 } else {
                     info!(
@@ -2609,18 +2663,24 @@ pub(super) fn raise_stop(in_turn: &AtomicBool, stop: &watch::Sender<u64>) -> boo
     was_in_turn
 }
 
-/// The two halves of the operator stop, handed to a loop that starts turns
-/// of its own: the mark that a turn is running and the stop counter.
+/// What a loop that starts turns of its own is handed: the gate every turn
+/// goes through, and the two halves of the operator stop, the mark that a
+/// turn is running and the stop counter.
 #[derive(Clone, Copy)]
 pub(super) struct TurnStop<'a> {
+    pub(super) gate: &'a Arc<super::turn_gate::TurnGate>,
     pub(super) in_turn: &'a Arc<AtomicBool>,
     pub(super) stop_rx: &'a watch::Receiver<u64>,
 }
 
 impl TurnStop<'_> {
-    /// [`begin_turn`] with both halves, for a turn of `session`.
-    pub(super) fn begin(self, session: &str) -> (InTurnGuard, StopCheck) {
-        begin_turn(self.in_turn, self.stop_rx, session)
+    /// [`begin_turn`] with both halves, for a turn of `session`, once no
+    /// other turn runs: a console that is past Learning Mode can have one
+    /// while this one is still in it.
+    pub(super) async fn begin(self, session: &str) -> (super::turn_gate::TurnPass, InTurnGuard, StopCheck) {
+        let pass = self.gate.enter(super::turn_gate::Holder::Turn).await;
+        let (guard, check) = begin_turn(self.in_turn, self.stop_rx, session);
+        (pass, guard, check)
     }
 }
 
@@ -2676,9 +2736,6 @@ pub(super) fn preview_str(s: &str, max: usize) -> String {
     format!("{}…", &s[..end])
 }
 
-/// Extract the plain-text portion of an assistant turn for session
-/// persistence. Concatenates all `Text` blocks; thinking signatures and
-/// tool calls are dropped.
 /// The tool results of one loop iteration with their sizes, for the
 /// continuation failure that carries them: `file_read 1048576 B, git_log
 /// 2048 B (2 results, 1050624 B total)`. A result whose call is not in
@@ -2727,6 +2784,9 @@ pub(super) fn ran_to_its_end(last: &AssistantTurn) -> bool {
     !matches!(last.outcome, TurnOutcome::EarlyStop(_) | TurnOutcome::Pause)
 }
 
+/// Extract the plain-text portion of an assistant turn for session
+/// persistence. Concatenates all `Text` blocks; thinking signatures and
+/// tool calls are dropped.
 pub(super) fn turn_text(turn: &AssistantTurn) -> String {
     turn.content
         .iter()
@@ -2836,8 +2896,9 @@ pub(super) const CONTINUE_HINT: &str =
 /// a native model's server no `max_tokens`, and llama.cpp's server stops an
 /// answer once the prompt and the answer have filled the context window (its
 /// context shift is off): there the length is the window, and the ways on
-/// are those of a request over the window. Every other provider's is the
-/// output-token limit.
+/// are those of a request over the window. Ollama and LM Studio are sent
+/// none either, and which limit of theirs it was they do not say. Every
+/// other provider's is the output-token limit.
 fn at_the_length(provider: ProviderKind) -> &'static str {
     use crate::provider::Wire;
     use crate::provider::openai_compat::OpenAiCompatPreset;
@@ -2847,10 +2908,11 @@ fn at_the_length(provider: ProviderKind) -> &'static str {
              may be cut off. /native context <tokens> loads it with a larger one, which takes more memory; or \
              continue in a new session (/new <name>)."
         }
-        Wire::Anthropic
-        | Wire::Gemini
-        | Wire::OpenAi
-        | Wire::OpenAiCompat(OpenAiCompatPreset::Ollama | OpenAiCompatPreset::LmStudio) => {
+        Wire::OpenAiCompat(OpenAiCompatPreset::Ollama | OpenAiCompatPreset::LmStudio) => {
+            "The model's server ended the answer at a length limit of its own — the reply above may be cut off. \
+             embraOS sets none: it is the context window the model is loaded with there, or a limit set on that server."
+        }
+        Wire::Anthropic | Wire::Gemini | Wire::OpenAi => {
             "Response hit the output-token limit (max_tokens) — the reply above may be truncated mid-thought."
         }
     }
@@ -3151,12 +3213,6 @@ fn goes_on(turn: &AssistantTurn) -> bool {
     matches!(turn.outcome, TurnOutcome::ToolUse | TurnOutcome::Pause)
 }
 
-/// Whether the turn is a model call that did not finish: one that failed
-/// (the turn loop's own `CallFailed`), one whose stream the server closed
-/// before it said why the model stopped (a parser's `StreamEnded`), or one
-/// whose visible text was the rest of the model's reasoning, in a reply
-/// that called no tool (a parser's `ReasoningSpilled`). Either way the
-/// reply is not known to be whole, and the call can be sent again.
 /// How a turn ended, for the runner of a swarm turn. At the tool iteration
 /// cap the turn's last call is the summary the model was asked for
 /// (`summary`, how that call ended), while the turn the loop holds is the
@@ -3173,6 +3229,12 @@ pub(super) fn ended_as(current: TurnOutcome, summary: Option<TurnOutcome>) -> Tu
     }
 }
 
+/// Whether the turn is a model call that did not finish: one that failed
+/// (the turn loop's own `CallFailed`), one whose stream the server closed
+/// before it said why the model stopped (a parser's `StreamEnded`), or one
+/// whose visible text was the rest of the model's reasoning, in a reply
+/// that called no tool (a parser's `ReasoningSpilled`). Either way the
+/// reply is not known to be whole, and the call can be sent again.
 pub(super) fn is_cut(turn: &AssistantTurn) -> bool {
     matches!(
         turn.outcome,

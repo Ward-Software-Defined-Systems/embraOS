@@ -22,8 +22,9 @@
 //!    (`embra.ntp=<host>[:<port>]`, for that boot; `embra.ntp=off` asks
 //!    nobody), else the operator's (`/network time`, which can be `off`
 //!    too), else two of the time servers the DHCP leases name and then
-//!    [`DEFAULT_TIME_SERVER`]. The boot waits [`FETCH_WAIT`] at most. An
-//!    answer sets the clock, and the hardware clock when that was a second
+//!    [`DEFAULT_TIME_SERVER`]. The boot waits [`FETCH_WAIT`] at most, and
+//!    as long before it for the link of a card whose address the operator
+//!    set (`net::a_link_within`). An answer sets the clock, and the hardware clock when that was a second
 //!    or more off, so the next boot starts right without a network.
 //! 3. The checks while the services run ([`keep_checked`], a thread of its
 //!    own): the same servers are asked again every hour, a quarter of an
@@ -581,10 +582,16 @@ pub(crate) fn ask_within(host: &str, port: u16, wait: Duration) -> Result<Sample
 
 /// Why the network cannot carry the request, before it is tried: the
 /// machine has no network card, none of its cards has a link, or none has an
-/// address yet (`net::Summary`). `None` when the request is worth its wait.
-pub fn network_missing(cards: usize, addresses: usize, any_link: bool) -> Option<&'static str> {
+/// address yet (`net::Summary`). An address the operator set stands on a
+/// card without its cable too, so the links are asked first: `no_link` is
+/// that every card is known to have none. `None` when the request is worth
+/// its wait.
+pub fn network_missing(cards: usize, addresses: usize, any_link: bool, no_link: bool) -> Option<&'static str> {
     if cards == 0 {
         return Some("no network card was found");
+    }
+    if no_link {
+        return Some("no network card has a link");
     }
     if addresses == 0 {
         return Some(if any_link { "no network card has an address yet" } else { "no network card has a link" });
@@ -1058,7 +1065,7 @@ mod tests {
         // back; so do the keeper's checks.
         let main = include_str!("main.rs");
         let at = |text: &str| main.find(text).unwrap_or_else(|| panic!("{text}"));
-        let order = ["match clock::whom_to_ask(&kernel, ", "let missing = missing.or(unread.as_deref());", "clock::sync_at_boot_from(&clock::ThisMachine, targets.as_deref(), floored, built, missing)"].map(at);
+        let order = ["match clock::whom_to_ask(&kernel, ", "no_link).or(unread.as_deref());", "clock::sync_at_boot_from(&clock::ThisMachine, targets.as_deref(), floored, built, missing)"].map(at);
         assert!(order[0] < order[1] && order[1] < order[2], "{order:?}");
         let keeper = include_str!("clock.rs").split("pub fn keep_checked(").nth(1).and_then(|rest| rest.split("\n}\n").next()).unwrap();
         assert_eq!((keeper.matches("whom_to_ask(").count(), keeper.matches("targets(&").count()), (1, 0));
@@ -1634,11 +1641,13 @@ mod tests {
         assert_eq!(status.sync, Sync::Failed { server: "10.0.2.2:12300".into(), reason: "the network interface has no link".into() }, "a port of its own is named with the host");
         assert!(started.elapsed() < Duration::from_secs(1), "nothing was asked: {:?}", started.elapsed());
 
-        assert_eq!(network_missing(0, 0, false), Some("no network card was found"));
-        assert_eq!(network_missing(2, 0, false), Some("no network card has a link"));
-        assert_eq!(network_missing(2, 0, true), Some("no network card has an address yet"));
-        assert_eq!(network_missing(2, 1, true), None);
-        assert_eq!(network_missing(1, 1, false), None, "an address on a card whose link cannot be read is tried");
+        assert_eq!(network_missing(0, 0, false, true), Some("no network card was found"));
+        assert_eq!(network_missing(2, 0, false, true), Some("no network card has a link"));
+        assert_eq!(network_missing(2, 0, false, false), Some("no network card has a link"));
+        assert_eq!(network_missing(2, 0, true, false), Some("no network card has an address yet"));
+        assert_eq!(network_missing(2, 1, true, false), None);
+        assert_eq!(network_missing(1, 1, false, false), None, "an address on a card whose link cannot be read is tried");
+        assert_eq!(network_missing(1, 1, false, true), Some("no network card has a link"), "a static address without its cable");
         assert_eq!(target(TimeServer::Default), Some(("time.cloudflare.com".into(), "time.cloudflare.com".into(), 123)));
         assert_eq!(target(TimeServer::Named { host: "ntp.example.org", port: 123 }), Some(("ntp.example.org".into(), "ntp.example.org".into(), 123)));
         assert_eq!(target(TimeServer::Off), None);

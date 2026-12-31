@@ -19,6 +19,17 @@ pub const IMAGE_MIB: u64 = 1 + ESP_MIB + 2 * SLOT_MIB + STATE_MIB + DATA_MIB + 1
 /// The smallest disk the installer writes: the image's size.
 pub const MIN_DISK_MIB: u64 = IMAGE_MIB;
 
+/// What an install of a native model, an uploaded backup and a snapshot
+/// leave free on DATA, and what the swarm's service needs there to go on
+/// storing.
+pub const DATA_RESERVE_MIB: u64 = 256;
+/// What DATA has to have free for a database to take something new
+/// (`--min-free-mb`): room for what it has taken already, in its buffers and
+/// its compactions, so that it never meets a full disk. Under the reserve, or
+/// what fills DATA up to that would stop the database with it.
+pub const DATABASE_FLOOR_MIB: u64 = 128;
+const _: () = assert!(2 * DATABASE_FLOOR_MIB <= DATA_RESERVE_MIB);
+
 pub const MIB: u64 = 1024 * 1024;
 
 /// Where each partition starts, in MiB from the disk's start: 1 MiB in

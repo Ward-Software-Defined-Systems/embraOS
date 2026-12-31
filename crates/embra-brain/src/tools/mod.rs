@@ -34,8 +34,8 @@ pub mod status;
 pub mod swarm;
 
 pub(crate) use memory::{remember_record, untag, Recorded};
-pub use reminders::{check_reminders, FiredReminder};
-pub(crate) use reminders::{REMINDER_RETENTION_DAYS, REMINDER_TTL_FIELD};
+pub use reminders::FiredReminder;
+pub(crate) use reminders::{check_reminders, HandedOver, REMINDER_RETENTION_DAYS, REMINDER_TTL_FIELD, settle as settle_reminder};
 pub use status::{init_start_time, system_status};
 
 /// Every subprocess a tool starts begins here: the child is killed when the
@@ -204,6 +204,23 @@ fn filter_soul_keys(soul: &serde_json::Value, focus: &str) -> serde_json::Map<St
         .collect()
 }
 
+/// The one document of `collection`: by its id, else the first one there
+/// (from before the ids were given out). None where there is none; a read
+/// that failed is an error.
+async fn one_doc(db: &WardsonDbClient, collection: &str, id: &str) -> anyhow::Result<Option<serde_json::Value>> {
+    use crate::db::error::is_not_found;
+    match db.read(collection, id).await {
+        Ok(doc) => return Ok(Some(doc)),
+        Err(e) if is_not_found(&e) => {}
+        Err(e) => return Err(e),
+    }
+    match db.query(collection, &crate::db::client::first_doc_query_body()).await {
+        Ok(docs) => Ok(docs.into_iter().next()),
+        Err(e) if is_not_found(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 async fn introspect(db: &WardsonDbClient, focus: &str) -> String {
     let focus_lower = focus.to_lowercase();
 
@@ -214,12 +231,10 @@ async fn introspect(db: &WardsonDbClient, focus: &str) -> String {
 
     let mut output = String::new();
 
-    // Load soul (direct GET, fallback to query)
-    let soul_doc = db.read("soul.invariant", "soul").await.ok();
-    let soul_doc = match soul_doc {
-        Some(doc) => Some(doc),
-        None => db.query("soul.invariant", &crate::db::client::first_doc_query_body()).await.ok().and_then(|v| v.into_iter().next()),
-    };
+    let soul_doc = one_doc(db, "soul.invariant", "soul").await.unwrap_or_else(|e| {
+        output.push_str(&format!("=== SOUL (IMMUTABLE) ===\n(it could not be read: {e})\n"));
+        None
+    });
     if let Some(doc) = soul_doc {
         let mut soul = doc.get("soul").unwrap_or(&doc);
 
@@ -267,31 +282,28 @@ async fn introspect(db: &WardsonDbClient, focus: &str) -> String {
         }
     }
 
-    // Load identity (direct GET, fallback to query)
     if focus.is_empty() || focus_lower.contains("identity") || focus_lower.contains("personality") || focus_lower.contains("traits") {
-        let id_doc = db.read("memory.identity", "identity").await.ok();
-        let id_doc = match id_doc {
-            Some(doc) => Some(doc),
-            None => db.query("memory.identity", &crate::db::client::first_doc_query_body()).await.ok().and_then(|v| v.into_iter().next()),
-        };
-        if let Some(doc) = id_doc {
-            output.push_str("\n=== IDENTITY ===\n");
-            output.push_str(&serde_json::to_string_pretty(&doc).unwrap_or_default());
-            output.push('\n');
-        } else if !output.is_empty() && output.contains("IDENTITY GRAPH") {
+        match one_doc(db, "memory.identity", "identity").await {
+            Ok(Some(doc)) => {
+                output.push_str("\n=== IDENTITY ===\n");
+                output.push_str(&serde_json::to_string_pretty(&doc).unwrap_or_default());
+                output.push('\n');
+            }
             // Graph mode without a memory.identity doc (imported
             // instances): identity lives in the sealed graph above.
-            output.push_str("\n=== IDENTITY ===\n(part of the sealed identity graph above)\n");
+            Ok(None) if output.contains("IDENTITY GRAPH") => {
+                output.push_str("\n=== IDENTITY ===\n(part of the sealed identity graph above)\n");
+            }
+            Ok(None) => {}
+            Err(e) => output.push_str(&format!("\n=== IDENTITY ===\n(it could not be read: {e})\n")),
         }
     }
 
-    // Load user profile (direct GET, fallback to query)
     if focus.is_empty() || focus_lower.contains("user") || focus_lower.contains("operator") {
-        let user_doc = db.read("memory.user", "user").await.ok();
-        let user_doc = match user_doc {
-            Some(doc) => Some(doc),
-            None => db.query("memory.user", &crate::db::client::first_doc_query_body()).await.ok().and_then(|v| v.into_iter().next()),
-        };
+        let user_doc = one_doc(db, "memory.user", "user").await.unwrap_or_else(|e| {
+            output.push_str(&format!("\n=== USER PROFILE ===\n(it could not be read: {e})\n"));
+            None
+        });
         if let Some(doc) = user_doc {
             output.push_str("\n=== USER PROFILE ===\n");
             if crate::identity_graph::is_graph_soul(&doc) {
@@ -361,12 +373,13 @@ fn summary_preview(content: &str) -> String {
     }
 }
 
-async fn session_summary(db: &WardsonDbClient, session_name: &str) -> String {
+pub(crate) async fn session_summary(db: &WardsonDbClient, session_name: &str) -> String {
     let collection = format!("sessions.{}.history", session_name);
-    let results = db
-        .query(&collection, &crate::sessions::history_query_body())
-        .await
-        .unwrap_or_default();
+    let results = match db.query(&collection, &crate::sessions::history_query_body()).await {
+        Ok(results) => results,
+        Err(e) if crate::db::error::is_not_found(&e) => Vec::new(),
+        Err(e) => return format!("The history of session '{session_name}' could not be read: {e}"),
+    };
 
     if let Some(doc) = results.into_iter().next()
         && let Some(turns) = doc.get("turns").and_then(|v| v.as_array())
@@ -524,6 +537,12 @@ enum DefineAsk<'a> {
     Delete(&'a str),
 }
 
+/// Every definition there is, or what `define` answers where they could not
+/// be read: taken for none, a save wrote a second one of the term.
+async fn definitions(db: &WardsonDbClient) -> Result<Vec<serde_json::Value>, String> {
+    db.fetch_collection("knowledge.definitions").await.map_err(|e| format!("define failed (the definitions could not be read: {e})"))
+}
+
 async fn define(db: &WardsonDbClient, ask: DefineAsk<'_>) -> String {
     let term = match &ask {
         DefineAsk::Get(term) | DefineAsk::Save { term, .. } | DefineAsk::Delete(term) => term.trim(),
@@ -535,10 +554,10 @@ async fn define(db: &WardsonDbClient, ask: DefineAsk<'_>) -> String {
     ensure_collection(db, "knowledge.definitions").await;
 
     if let DefineAsk::Delete(_) = ask {
-        let results = db
-            .fetch_collection("knowledge.definitions")
-            .await
-            .unwrap_or_default();
+        let results = match definitions(db).await {
+            Ok(results) => results,
+            Err(why) => return why,
+        };
         let match_id = results.iter().find_map(|doc| {
             let doc_term = doc.get("term").and_then(|v| v.as_str()).unwrap_or("");
             if doc_term.eq_ignore_ascii_case(term) {
@@ -563,10 +582,10 @@ async fn define(db: &WardsonDbClient, ask: DefineAsk<'_>) -> String {
             return "define rejected (save requires a definition)".into();
         }
 
-        let results = db
-            .fetch_collection("knowledge.definitions")
-            .await
-            .unwrap_or_default();
+        let results = match definitions(db).await {
+            Ok(results) => results,
+            Err(why) => return why,
+        };
 
         // Check for existing definition to upsert
         let existing_id = results.iter().find_map(|doc| {
@@ -599,10 +618,10 @@ async fn define(db: &WardsonDbClient, ask: DefineAsk<'_>) -> String {
 
     // Lookup mode
     let term_lower = term.to_lowercase();
-    let results = db
-        .fetch_collection("knowledge.definitions")
-        .await
-        .unwrap_or_default();
+    let results = match definitions(db).await {
+        Ok(results) => results,
+        Err(why) => return why,
+    };
 
     for doc in &results {
         let doc_term = doc
@@ -725,6 +744,9 @@ async fn get(db: &WardsonDbClient, param: &str) -> String {
 
     match db.read(collection, id).await {
         Ok(doc) => {
+            if let Some(answer) = sessions::of_no_session(db, collection, &doc).await {
+                return answer;
+            }
             // The configuration holds the operator's credentials; the model
             // gets the document with those fields redacted.
             let doc = if collection == "config.system" && id == "config" {
@@ -839,7 +861,7 @@ impl SetNameArgs {
         let new_name = crate::config::validate_intelligence_name(&self.new_name)
             .map_err(|e| DispatchError::Handler(format!("set_name rejected: {e}")))?;
 
-        let (_, old_name) = crate::config::update(ctx.db, |cfg| std::mem::replace(&mut cfg.name, new_name.clone()))
+        let (_, old_name) = crate::config::update(ctx.db, |cfg| cfg.is_called(new_name.clone()))
             .await
             .map_err(|e| DispatchError::Handler(format!("set_name: {e}")))?;
         if old_name == new_name {
@@ -861,7 +883,8 @@ impl SetNameArgs {
                     Err(_) => "config updated; identity document update failed (non-fatal)",
                 }
             }
-            Err(_) => "config updated; no identity document found to sync",
+            Err(e) if crate::db::error::is_not_found(&e) => "config updated; no identity document found to sync",
+            Err(_) => "config updated; the identity document could not be read and keeps the old name",
         };
 
         info!(
@@ -1236,5 +1259,41 @@ mod fields_as_given_tests {
         assert_eq!(written.len(), 1, "{requests:?}");
         assert_eq!((written[0]["title"].as_str(), written[0]["content"].as_str()), (Some("delete Notes"), Some("x | y")));
         assert_eq!(draft(&db, DraftAsk::Save { title: "Notes", content: " " }, "s1").await, "draft rejected (save requires content)");
+    }
+
+    /// A save is an upsert by the term. Definitions that could not be read
+    /// were taken for none, and a second one of the term was written; the
+    /// look-up and the deletion said there was none.
+    #[tokio::test]
+    async fn definitions_that_cannot_be_read_are_not_taken_for_none() {
+        const OF: &str = "knowledge.definitions";
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        mem.put(OF, serde_json::json!({"term": "tide", "definition": "the sea's rise and fall"}));
+        for ask in [DefineAsk::Get("tide"), DefineAsk::Save { term: "tide", definition: "another" }, DefineAsk::Delete("tide")] {
+            // The collection is looked for first, and then read.
+            mem.fail_calls(OF, 1, 1);
+            let out = define(&db, ask).await;
+            assert!(out.starts_with("define failed (the definitions could not be read"), "{out}");
+            let held = mem.docs(OF);
+            assert!(held.len() == 1 && held[0]["definition"] == "the sea's rise and fall", "{held:?}");
+        }
+        assert_eq!(define(&db, DefineAsk::Get("tide")).await, "tide: the sea's rise and fall");
+    }
+
+    /// What `introspect` could not read is named in its place.
+    #[tokio::test]
+    async fn introspect_names_the_document_it_could_not_read() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        mem.put("soul.invariant", serde_json::json!({"_id": "soul", "soul": {"purpose": "To count."}}));
+        mem.put("memory.identity", serde_json::json!({"_id": "identity", "voice": "plain"}));
+        mem.put("memory.user", serde_json::json!({"_id": "user", "role": "keeper"}));
+        let whole = super::introspect(&db, "").await;
+        assert!(["To count.", "plain", "keeper"].iter().all(|part| whole.contains(part)) && !whole.contains("could not be read"), "{whole}");
+        for (collection, heading, part) in [("soul.invariant", "SOUL", "To count."), ("memory.identity", "IDENTITY", "plain"), ("memory.user", "USER PROFILE", "keeper")] {
+            mem.fail(collection, true);
+            let out = super::introspect(&db, "").await;
+            assert!(out.contains(&format!("=== {heading}")) && out.contains("(it could not be read:") && !out.contains(part), "{out}");
+            mem.fail(collection, false);
+        }
     }
 }

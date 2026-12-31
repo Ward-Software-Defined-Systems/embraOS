@@ -21,6 +21,15 @@ use embra_boot::{Cmdline, KioskMode, KioskPaint};
 /// started with, and where its engine marker lives (`boot::remove_empty_engine_marker`).
 pub(crate) const DATABASE_DIR: &str = "/embra/data/wardsondb";
 
+/// What the OS's two databases are both told beside their places. No scan
+/// accelerator: no query here is made for one, and it is off until it is
+/// given fields. And how much of DATA has to be free for a write that adds
+/// to it: the one with the fjall engine answers yes to a document that it
+/// loses where its disk is full.
+pub(crate) fn database_options() -> [String; 3] {
+    ["--no-bitmap".to_string(), "--min-free-mb".to_string(), embra_boot::layout::DATABASE_FLOOR_MIB.to_string()]
+}
+
 /// Service definition. There is no dependency list: `register_services`
 /// registers each service after everything it needs, and registration
 /// order is the start order (and, reversed, the stop order).
@@ -371,6 +380,7 @@ impl Supervisor {
             "--tls-key".to_string(), embra_common::tls::DATABASE_CERT_KEY.to_string(),
             "--api-key-file".to_string(), embra_common::tls::DATABASE_API_KEY.to_string(),
         ];
+        wardsondb_args.extend(database_options());
         // `embra.dbverbose=1`: WardSONDB's per-request log lines are opt-in
         // (`--verbose`); the default boot keeps the tmpfs log at
         // lifecycle/warn/error. An older WardSONDB rejects the flag and
@@ -2773,6 +2783,50 @@ pub(crate) mod test_support {
     /// guard's sweep. Seen as CI job 1794 under the runner's load.
     pub(crate) static CHILDREN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+    /// `code` without what stands between quotation marks: a test that reads
+    /// a source names what it looks for there, and starts nothing.
+    fn without_strings(code: &str) -> String {
+        let (mut out, mut quoted) = (String::new(), false);
+        let mut chars = code.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' if quoted => drop(chars.next()),
+                '"' => quoted = !quoted,
+                _ if !quoted => out.push(c),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Every test of this crate that starts a program, or runs the reaper or
+    /// the loop, holds [`CHILDREN`]. One that did not lost its child to
+    /// another's sweep now and then, and only under load.
+    #[test]
+    fn every_test_that_starts_a_program_or_sweeps_holds_the_children() {
+        let starts = |code: &str| {
+            let made = code.contains("Command::new(") && [".spawn()", ".status()", ".output()"].iter().any(|run| code.contains(run));
+            made || ["Rig::new(", "run_until(", "reap_orphans(", "reap(Vec", ".start_service(", ".restart_service(", ".start_all(", "passes_on("].iter().any(|call| code.contains(call))
+        };
+        let (mut held, mut bare) = (0, Vec::new());
+        for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap().flatten() {
+            let text = std::fs::read_to_string(file.path()).expect("a source of this crate");
+            // Each test, from its attribute to the brace that ends it.
+            for test in text.split("\n    #[test]\n").flat_map(|part| part.split("\n    #[tokio::test")).skip(1) {
+                let body = test.split("\n    }\n").next().unwrap_or_default();
+                let code: String = body.lines().filter(|line| !line.trim_start().starts_with("//")).map(|line| format!("{line}\n")).collect();
+                let code = without_strings(&code);
+                match (starts(&code), code.contains("CHILDREN")) {
+                    (true, true) => held += 1,
+                    (true, false) => bare.push(format!("{}: {}", file.file_name().to_string_lossy(), code.lines().find(|line| line.contains("fn ")).unwrap_or_default().trim())),
+                    _ => {}
+                }
+            }
+        }
+        assert!(held > 40, "the tests that start a program were read: {held}");
+        assert!(bare.is_empty(), "each takes `CHILDREN` first:\n{}", bare.join("\n"));
+    }
+
     /// Whether a descriptor is closed at an exec.
     pub(crate) fn closed_at_exec(fd: i32) -> bool {
         // SAFETY: a flag of this process's own descriptor is read.
@@ -3417,7 +3471,7 @@ mod first_run_tests {
         for failed in [
             "Hash mismatch",
             "Soul hash mismatch: computed=aa, stored=bb",
-            "No stored soul hash at /embra/state/soul.sha256 while a soul document exists — restore STATE, or remove the soul with seed-state.sh --wipe data to start over",
+            "No stored soul hash at /embra/state/soul.sha256 while a soul document exists — restore STATE, or start over: with a clean install from the installer's medium, or on an unencrypted disk image with seed-state.sh --wipe data on its host",
             "Stored soul hash is empty",
             // A database whose own message says "not found", and the
             // sentence with anything around it: neither is a first boot.
@@ -3494,6 +3548,7 @@ mod restart_budget_tests {
     /// no binary (#52).
     #[tokio::test]
     async fn a_service_past_its_restart_budget_is_halted_and_not_started() {
+        let _children = test_support::CHILDREN.lock().await;
         let mut sup = Supervisor::new();
         sup.services.push(ServiceState {
             def: ServiceDef {
@@ -3665,6 +3720,7 @@ mod shutdown_during_restart_tests {
     /// and the loop returns well within that when the signal fires.
     #[tokio::test]
     async fn a_shutdown_signal_is_answered_during_a_restart_backoff() {
+        let _children = test_support::CHILDREN.lock().await;
         let mut sup = Supervisor::new();
         sup.services.push(ServiceState {
             def: ServiceDef {
@@ -3703,6 +3759,7 @@ mod shutdown_during_restart_tests {
     /// other, and nothing else tells the two apart.
     #[tokio::test]
     async fn the_loop_hands_back_how_the_signal_asked_for_the_machine_to_be_stopped() {
+        let _children = test_support::CHILDREN.lock().await;
         for asked in [Stop::Restart, Stop::PowerOff] {
             let mut sup = Supervisor::new();
             let stop = crate::reconcile::run_until(&mut sup, async move { ("the test", asked) }, None).await;
@@ -3813,6 +3870,25 @@ mod launch_argument_tests {
         assert_eq!(pair[1], "127.0.0.1");
         let port = args.windows(2).find(|w| w[0] == "--port").expect("--port is passed");
         assert_eq!(port[1], "8090");
+    }
+
+    /// Both databases keep a floor of free space on DATA and hold nothing
+    /// for a scan accelerator: the graph's and the swarm's ledger. The
+    /// program knows both flags by these names.
+    #[test]
+    fn both_databases_stop_short_of_a_full_disk_and_hold_no_accelerator() {
+        let mut supervisor = Supervisor::new();
+        supervisor.register_services();
+        let graph = supervisor.service_args("wardsondb").expect("the database is registered");
+        let ledger = crate::swarm::ledger_args(&crate::swarm::Paths::os().ledger, "::");
+        for args in [graph, &ledger[..]] {
+            assert!(args.iter().any(|arg| arg == "--no-bitmap"), "{args:?}");
+            assert!(args.windows(2).any(|pair| pair == ["--min-free-mb", "128"]), "{args:?}");
+        }
+        let flags = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../wardsondb/src/config.rs")).unwrap();
+        for field in ["pub no_bitmap: bool", "pub min_free_mb: u64"] {
+            assert!(flags.contains(field), "{field}");
+        }
     }
 
     /// The database's log has one writer, the stream embrad hands it. The
@@ -4802,6 +4878,7 @@ mod display_console_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_failure_action_is_one_the_patched_launcher_knows_and_the_image_build_looks_for_it() {
+        let _children = test_support::CHILDREN.blocking_lock();
         use std::process::Command;
         let tree = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
         let action = kiosk_args(1, Profile::Software(Software::NoDriver)).into_iter().find_map(|a| a.strip_prefix("--webprocess-failure=").map(str::to_string)).expect("a failure action");

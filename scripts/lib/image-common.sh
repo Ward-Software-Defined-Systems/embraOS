@@ -43,8 +43,8 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/build-paths.sh"
 # Kept at the host compiler's version (rust-toolchain.toml) as a convention,
 # but a separate setting: the brain loads a Guardian tool only when it was
 # built by the version in /opt/rust/RUST_VERSION, so moving this pin leaves
-# every existing tool unloaded on the next boot until the operator runs
-# `/guardian rebuild --all`. When it moves, the test fixture
+# every tool of the operator's unloaded on the next boot until they run
+# `/guardian rebuild --all`; the shipped ones the boot builds again. When it moves, the test fixture
 # crates/embra-guardian/tests/fixtures/probe.wasm is built again as well
 # (tests/fixture_roundtrip.rs says how).
 RUST_TOOLCHAIN_VERSION="${RUST_TOOLCHAIN_VERSION:-1.98.1}"
@@ -778,8 +778,8 @@ assert_target_is_clean() {
 # for both, linux-<arch>.fragment beside it where one exists) stands as
 # written in the built configuration, `=y` and `=m` and a number alike, and
 # every `# CONFIG_X is not set` line is unset. The
-# merge drops a symbol whose dependency the base config lacks with one notice
-# in a long log; this reads the result back. A dropped symbol is a missing
+# merge drops a symbol whose dependency the base config lacks without a word
+# (Buildroot runs it with -m); this reads the result back. A dropped symbol is a missing
 # subsystem line in the fragment (a driver is never built in above its
 # subsystem), never a reason to relax the check.
 assert_kernel_fragments_applied() {

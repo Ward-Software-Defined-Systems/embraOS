@@ -368,6 +368,9 @@ pub struct Node {
     /// not this machine's. The node is in no epoch and says so until that
     /// epoch is put away or another is begun here.
     not_taken_up: Option<String>,
+    /// Why the service cannot store what it is handed now
+    /// ([`Self::store_says`]).
+    store_fault: Option<String>,
 }
 
 impl Drop for Node {
@@ -487,6 +490,7 @@ impl Node {
             handed_back_after_ms: HANDED_BACK_AFTER_MS,
             said: None,
             not_taken_up: None,
+            store_fault: None,
         };
         let mut out = Vec::new();
         if let Some(sealed) = stored.sealed {
@@ -820,6 +824,15 @@ impl Node {
         self.watch(wall_ms, Change::PeerGone(fp.0.to_vec()), out);
     }
 
+    /// The epoch was put away. A member of it that is not paired and that
+    /// no beacon names any more has nothing to be called for: where it was
+    /// reached goes, as it does with the beacon of any other machine.
+    fn forget_who_is_no_longer_ours(&mut self) {
+        let (lobby, beacons) = (&self.lobby, &self.beacons);
+        self.reach.retain(|fp, _| lobby.knows(fp) || beacons.get(fp).is_some());
+        self.shown_at.retain(|fp, _| lobby.knows(fp));
+    }
+
     /// A link under a machine's own key came up with `ip`.
     fn showed_its_key(&mut self, fp: &KeyFp, ip: &[u8]) {
         if !self.is_ours(fp) {
@@ -1143,7 +1156,13 @@ impl Node {
                 // list holds a machine that was removed since.
                 let still = |member: usize| run.member.state().current().is_member(member);
                 let accepted = !hello.leads && sealed.view.index_of(&fp).is_some_and(|member| sealed.is_member(member) && still(member) && absent(member));
-                if accepted {
+                if accepted && run.member.is_recovering() {
+                    // A start that reads its own log back knows no more than
+                    // the charter: whether this member was removed since it
+                    // cannot say. No goodbye, which would end the wait of
+                    // one that was not: it calls again.
+                    out.push(Do::LinkClose { link, reason: "this machine reads its own log back, and hands the charter over once that is whole".to_string() });
+                } else if accepted {
                     out.push(Do::LinkSend { link, frame: frame_of(link_frame::Frame::SealedCharter(run.sealed.clone())) });
                     out.push(Do::LinkClose { link, reason: "the sealed charter was handed over".to_string() });
                 } else {
@@ -1537,6 +1556,7 @@ impl Node {
                     self.lobby.held_before(run.member.epoch().0.to_vec());
                     self.run = None;
                     self.reach_kept.clear();
+                    self.forget_who_is_no_longer_ours();
                     out.push(Do::Closed);
                     out.push(Do::Trust);
                     Ok(("The epoch is put away.".to_string(), None))
@@ -1640,7 +1660,16 @@ impl Node {
             forming_since_ms: self.brain.map_or(0, |report| report.forming_since_ms),
             build: self.machine.build.clone(),
             not_taken_up: if self.run.is_none() { self.not_taken_up.clone().unwrap_or_default() } else { String::new() },
+            store_fault: self.store_fault.clone().unwrap_or_default(),
         }
+    }
+
+    /// Why the service cannot store what it is handed now, or none once it
+    /// can again. Its watchers are told, since an entry of this machine is
+    /// sent once it is on the disk and waits until then.
+    pub fn store_says(&mut self, fault: Option<String>, now: Time, wall_ms: u64, out: &mut Vec<Do>) {
+        self.store_fault = fault;
+        self.tell(now, wall_ms, out);
     }
 
     /// Whether a machine heard says another build than this machine's:
@@ -3871,6 +3900,73 @@ mod tests {
         town.run(HANDED_BACK_AFTER_MS + 60_000);
         assert!(town.node(2).member().is_none(), "it is handed nothing, and begins no epoch");
         assert_eq!(town.charters_sent.len(), sent, "no member sent it the charter: {:?}", town.charters_sent.iter().skip(sent).map(|(from, to, _)| (*from, *to)).collect::<Vec<_>>());
+    }
+
+    /// Two members of an epoch that were never paired with each other know
+    /// where the other is reached for as long as the epoch lasts, heard or
+    /// not. With the epoch put away nothing is left to call that member for.
+    #[test]
+    fn where_a_member_was_reached_goes_with_the_epoch_when_it_is_neither_paired_nor_heard() {
+        let mut town = Town::formed(3);
+        town.run(5_000);
+        let (leader, third) = (town.node(0).me(), town.node(2).me());
+        town.stop(2);
+        town.run(crate::lobby::FOUND_FOR_MS + 10_000);
+        assert!(town.node(1).beacons.get(&third).is_none() && town.node(1).reach.contains_key(&third), "unheard, and a member still");
+        town.control(0, Control::Void("done".into())).unwrap();
+        town.run(5_000);
+        town.control(1, Control::Dismiss(true)).unwrap();
+        assert!(!town.node(1).reach.contains_key(&third) && town.node(1).reach.contains_key(&leader), "the one it is paired with stays");
+        assert!(town.node(1).shown_at.keys().all(|fp| *fp == leader));
+    }
+
+    /// A machine that reads its own log back knows no more of its epoch
+    /// than the charter says, which still names a member that was removed
+    /// since. It hands that member nothing, and says no goodbye either: that
+    /// would end the wait of a member that was not removed.
+    #[test]
+    fn a_machine_that_reads_its_log_back_neither_hands_a_charter_nor_says_goodbye() {
+        let mut town = Town::formed(3);
+        town.run(5_000);
+        town.stop(2);
+        town.run(10_000);
+        let ask = |town: &mut Town| -> Vec<&'static str> {
+            let (now, wall) = (Time(town.now), town.wall());
+            let link = town.next_link;
+            town.next_link += 1;
+            let shown = Shown { leaf: fake::leaf(NAMES[2], 99), ca_certificate: fake::ca(NAMES[2]), exporter: vec![7; 32], from: reach_of(3) };
+            let hello = PairHello { invite_id: Vec::new(), instance: NAMES[2].into(), soul_sha256: vec![9; 32], epoch_name: "atlas".into(), leads: false, link_port: 3347 };
+            let mut outs = Vec::new();
+            let node = town.nodes[1].as_mut().unwrap();
+            node.candidate_link_up(now, wall, link, shown, None, &mut outs);
+            node.link_frame(now, wall, link, frame_of(link_frame::Frame::PairHello(hello)), &mut outs);
+            outs.iter()
+                .filter_map(|out| match out {
+                    Do::LinkSend { frame: LinkFrame { frame: Some(link_frame::Frame::SealedCharter(_)) }, .. } => Some("the charter"),
+                    Do::LinkSend { frame: LinkFrame { frame: Some(link_frame::Frame::Bye(_)) }, .. } => Some("goodbye"),
+                    Do::LinkClose { .. } => Some("closed"),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(ask(&mut town), ["the charter", "closed"], "a member that is away is handed it by any member");
+
+        // The second machine loses its directory, takes the epoch back, and
+        // reads its own log back while it hears nobody.
+        let open = town.epoch_open(1);
+        town.lose(1);
+        town.name_epoch(1, &open);
+        let mut waited = 0;
+        while town.node(1).member().is_none() {
+            assert!(waited < 2 * HANDED_BACK_AFTER_MS, "the first machine hands it the charter");
+            town.run(100);
+            waited += 100;
+        }
+        assert!(town.node(1).member().is_some_and(Member::is_recovering));
+        assert_eq!(ask(&mut town), ["closed"]);
+        town.run(60_000);
+        assert!(town.node(1).member().is_some_and(|member| !member.is_recovering()));
+        assert_eq!(ask(&mut town), ["the charter", "closed"], "and hands it over once its log is whole");
     }
 
     /// A member hands a charter back again at intervals that double, up

@@ -212,7 +212,7 @@ impl Storage {
         source: Source<'_>,
         offered: Vec<Offered>,
     ) -> Result<Applied, AppError> {
-        self.check_not_poisoned()?;
+        self.check_can_add()?;
         let replicated = self.replicated(collection)?;
         if offered.len() > PAGE_CHANGES {
             return Err(AppError::InvalidReplication(format!(
@@ -250,6 +250,7 @@ impl Storage {
         let docs_partition = self.get_docs_partition(collection)?;
         let shards =
             self.lock_documents(collection, offered.iter().map(|one| one.change.id.as_str()));
+        let write = self.write_under_way();
         let mut journal = replicated.write();
         if journal.state.sealed.is_some() {
             return Err(AppError::CollectionSealed(collection.to_string()));
@@ -473,7 +474,6 @@ impl Storage {
         } else {
             drop(journal);
         }
-        drop(shards);
 
         let mut delta = 0i64;
         for effect in &effects {
@@ -494,6 +494,10 @@ impl Storage {
         if delta != 0 {
             self.doc_counts.increment(collection, delta);
         }
+        // The hooks of a later write of one of these documents come after
+        // these.
+        drop(write);
+        drop(shards);
 
         // The apply that brought the last change a waiting seal names
         // seals the collection.

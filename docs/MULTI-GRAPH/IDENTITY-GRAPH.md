@@ -68,12 +68,10 @@ under `metadata.origin` (`identity_import` for the sealed graph,
   `knowledge_link` (brain-created types only).
 - **The reconcile heals, and restores.** Every boot,
   `ensure_identity_projection` compares the projection against the sealed
-  doc and the graph-shaped `memory.user`, inserting what is missing (an
-  edge whenever its origin's count is short; the nodes when a graph's
-  first node is missing or the collection holds fewer documents than the
-  graph has nodes) — never patching existing docs (access counts survive). A deleted
-  identity edge comes back at the next boot: the sealed doc outranks
-  runtime mutation.
+  doc and the graph-shaped `memory.user`, node by node and edge by edge,
+  and inserts what is missing — never patching existing docs (access
+  counts survive). A deleted identity edge comes back at the next boot:
+  the sealed doc outranks runtime mutation.
 - **Deliberately absent from bulk retrieval.** Identity nodes are not in
   enrichment's prefetch — the full sealed graph already rides the system
   prompt. Retrieval does no graph expansion, so they do not surface
@@ -134,11 +132,17 @@ time via the deterministic transformer.
 A disconnect mid-dialogue writes nothing and re-offers on the next
 learning loop.
 
-A console that leaves Learning Mode (a tab closed, a phone that locks) seals
-nothing. The phases that had completed are stored, and the next console takes
-up after them; the phase that was in progress starts again, since its
-conversation is kept in memory alone. A model call that fails ends no phase:
-the phase stays open and the operator's next message is one more turn of it.
+A console that leaves Learning Mode (a tab closed, a phone that locks) ends
+nothing that is under way: a reply that is being written is read to its end, and
+what it completes is stored, and sealed if it is the soul. The phases that had
+completed are stored, and the next console takes up after them; the phase that
+was in progress starts again, since its conversation is kept in memory alone. A
+model call that fails ends no phase: the phase stays open and the operator's
+next message is one more turn of it. Nor does a phase end that the model calls
+complete without having written the phase's own document in it (the operator's
+profile, the identity, the soul): a document from an earlier phase does not
+stand in for it. The console says what is missing, nothing is stored, and the
+model is told in front of the operator's next message.
 
 Two consoles can be in Learning Mode at once: the web console keeps a
 console of its own attached beside a chat client's, and each runs its own
@@ -148,7 +152,42 @@ nothing over it. A console still in a phase before the seal when another
 one seals writes nothing, announces the sealed soul and follows it. A
 phase whose completion fails (the database refused the write) says so and
 stays open: the operator's next message is the next turn, and no turn is
-run without one (`grpc_service/learning_loop.rs::complete_phase`).
+run without one (`grpc_service/learning_loop.rs::complete_phase`). A soul the
+database refuses can be sealed again.
+
+A boot halts on a soul without its hash and on a hash without its soul, so a
+seal is made in an order that a boot can take wherever it is cut. The hash goes
+to STATE first, as a line of the mark of the seals that are being made
+(`soul.sealing`), then the soul into the database; once DATA is written out the
+hash is stored as `soul.sha256`, and the mark goes. embra-trustd takes a soul
+whose hash is not stored yet by its line of the mark, and the brain stores the
+hash at its next look. A mark without a soul is no seal, and Learning Mode goes
+on (`embra-boot/src/seal.rs`, `learning/soul.rs`).
+
+Where the database does not say whether it took the soul, the console is told
+so, and the same seal is tried again until that is known. Commands are answered
+between two tries, `/reboot` among them, and a message goes to no model. A
+machine that starts again in that time is sealed if the soul had reached the
+disk, and goes on with Learning Mode if it had not. What a console does behind
+its seal and did not get to, the next start does: the graph's projection, the
+operator's profile as a graph, and an imported graph's name, which is noted in
+the configuration ahead of the seal
+(`identity_graph/project.rs::ensure_identity_projection`).
+
+No turn runs on a machine without a soul, and a console that attaches there
+makes no session. Where Learning Mode cannot begin, since no provider can be
+built from the stored configuration (no model, no address), the console says why
+and answers commands alone: `/provider --setup` names a provider that works, and
+the next message goes on with Learning Mode. A provider that is there and
+refuses a request (a revoked key, a model that is gone, a server that is off)
+fails that message alone: the phase stays open, and goes on once the provider
+answers. `/provider` changes the provider meanwhile: it sets Learning Mode aside
+at that console, where every command is answered and no message goes to a model,
+and the next message takes Learning Mode up again at the beginning of the phase
+it was in. Where another console seals the soul meanwhile, that message goes to
+no model: the console says so and goes into the session. Behind the seal, in the
+confirmation phase, `/provider` ends Learning Mode and is answered in the
+session. While a seal is being finished it waits like any other command.
 
 ## Migration ceremony — re-sealing a pre-existing instance
 
@@ -195,7 +234,7 @@ encrypted: a LUKS2 partition is not mounted from the host.
    headers needed on the curl calls below.
 5. Delete the two learning anchors — note the asymmetry:
    - `curl -X DELETE http://127.0.0.1:8099/soul.invariant` — the whole
-     **collection** (sealed-state gates check collection existence);
+     **collection** (the soul of an early release stands in it under another id);
    - `curl -X DELETE http://127.0.0.1:8099/memory.identity/docs/identity`
      — the **doc** only (the resume-seed reads it by id).
    - `memory.user` — **deliberately untouched.**

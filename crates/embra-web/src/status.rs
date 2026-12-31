@@ -83,8 +83,9 @@ fn svc(name: &str, up: bool, detail: &str) -> Value {
     svc_state(name, if up { "up" } else { "down" }, detail)
 }
 
-/// A pill with a named state: `up`, `down`, or `off` for a service the
-/// operator switched off on purpose (grey, never red).
+/// A pill with a named state: `up`, `down`, `off` for a service the
+/// operator switched off on purpose (grey, never red), or `fault` for one
+/// that answers and cannot do its work.
 fn svc_state(name: &str, state: &str, detail: &str) -> Value {
     json!({ "name": name, "state": state, "detail": detail })
 }
@@ -136,12 +137,20 @@ fn gateway_pill(services: &HashMap<String, String>) -> Option<Value> {
 /// The swarm service's pill (embraOS-Epoch-Swarm, experimental), from
 /// embrad's record of it: `up` while it answers, `off` while its operator
 /// has it switched off or the kernel line does, `down` while it is
-/// started and does not answer yet, or cannot be kept. `None` on a machine
-/// without embrad's record. It is no probe: the service is not kept while
-/// the swarm is off, and a refused connection would read as a failure.
-fn swarm_pill(status: Option<&embra_boot::swarm::Status>) -> Option<Value> {
+/// started and does not answer yet, or cannot be kept; and `fault` while it
+/// answers and cannot store what it is handed, by its own word
+/// (`store_fault`). `None` on a machine without embrad's record. It is no
+/// probe: the service is not kept while the swarm is off, and a refused
+/// connection would read as a failure.
+fn swarm_pill(status: Option<&embra_boot::swarm::Status>, store_fault: Option<&str>) -> Option<Value> {
     use embra_boot::swarm::ServiceState;
     let status = status?;
+    if status.state == ServiceState::Running
+        && let Some(why) = store_fault
+    {
+        let detail = format!("the swarm service (experimental). {}", embra_tools_core::swarm_page::store_fault_word(why));
+        return Some(svc_state(embra_boot::swarm::SERVICE_NAME, "fault", &detail));
+    }
     let state = match status.state {
         ServiceState::Running => "up",
         ServiceState::Off | ServiceState::Disabled => "off",
@@ -263,7 +272,7 @@ pub async fn api_status(State(state): State<AppState>) -> Json<Value> {
     if let Some(gateway) = brain_services.as_ref().and_then(gateway_pill) {
         services.push(gateway);
     }
-    if let Some(swarm) = swarm_pill(embra_boot::swarm::read_status(&state.swarm_status).ok().flatten().as_ref()) {
+    if let Some(swarm) = swarm_pill(embra_boot::swarm::read_status(&state.swarm_status).ok().flatten().as_ref(), state.swarm.store_fault().as_deref()) {
         services.push(swarm);
     }
     if let Some(ledger) = ledger_pill(embra_boot::swarm::read_status(&state.ledger_status).ok().flatten().as_ref()) {
@@ -488,8 +497,8 @@ pub(crate) mod tests {
     #[test]
     fn the_swarm_services_pill_is_embrads_word_and_off_is_not_down() {
         use embra_boot::swarm::{ServiceState, Status};
-        let pill = |status: Status| swarm_pill(Some(&status)).unwrap();
-        assert_eq!(swarm_pill(None), None);
+        let pill = |status: Status| swarm_pill(Some(&status), None).unwrap();
+        assert_eq!(swarm_pill(None, None), None);
         assert_eq!(
             pill(Status::of(ServiceState::Running)),
             json!({"name": "embra-swarmd", "state": "up", "detail": "the swarm service (experimental): gRPC :50003 on loopback, links :3347, bus :3346/udp"})
@@ -502,6 +511,34 @@ pub(crate) mod tests {
             json!({"name": "embra-swarmd", "state": "down", "detail": "the swarm service (experimental): halted: it ended three times before it answered"})
         );
         assert_eq!(pill(Status::because(ServiceState::Unavailable, "no program"))["state"], "down");
+    }
+
+    /// A swarm service that answers and cannot store what it is handed is
+    /// on no pill as up: the status route takes its own word from the feed
+    /// and gives it with the pill, and only while the service answers.
+    #[tokio::test]
+    async fn a_swarm_service_that_stores_nothing_says_so_on_its_pill() {
+        use embra_boot::swarm::{ServiceState, Status};
+        use embra_tools_core::swarm::{Snapshot, SwarmMsg, This, shown};
+        let (st, _input) = AppState::stub();
+        let pill = async || {
+            let Json(status) = api_status(State(st.clone())).await;
+            status["services"].as_array().unwrap().iter().find(|pill| pill["name"] == "embra-swarmd").cloned().unwrap()
+        };
+        embra_boot::swarm::write_status(&st.swarm_status, &Status::of(ServiceState::Running)).unwrap();
+        let says = |seq: u64, why: &str| SwarmMsg::Snapshot(Box::new(Snapshot { seq, this: This { store_fault: shown(why, 400), ..Default::default() }, ..Default::default() }));
+        st.swarm.publish(says(1, ""));
+        assert_eq!(pill().await["state"], "up");
+        st.swarm.publish(says(2, "the disk is full"));
+        assert_eq!(
+            pill().await,
+            json!({"name": "embra-swarmd", "state": "fault", "detail": "the swarm service (experimental). The swarm service cannot store what it is handed now: the disk is full. What this instance writes goes to the other members once it is on the disk, and waits here until then."})
+        );
+        embra_boot::swarm::write_status(&st.swarm_status, &Status::of(ServiceState::Starting)).unwrap();
+        assert_eq!(pill().await["state"], "down", "one that does not answer is down");
+        embra_boot::swarm::write_status(&st.swarm_status, &Status::of(ServiceState::Running)).unwrap();
+        st.swarm.publish(says(3, ""));
+        assert_eq!(pill().await["state"], "up");
     }
 
     /// The ledger database's pill is embrad's word for it: absent while the

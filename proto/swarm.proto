@@ -464,8 +464,8 @@ message DeclinedInvitation {
 
 // ---------------------------------------------------------------------------
 // The loopback service: what the brain, the web console and embrad ask of
-// the swarm service on 127.0.0.1. Like the OS's other loopback ports it
-// has no authentication of its own. Three groups keep a later rule per
+// the swarm service on 127.0.0.1. It takes its callers by their
+// certificates. Three groups keep a later rule per
 // caller simple: the brain's (`Attach`, `Send`, `Read`), the operator's
 // commands, which the brain passes on (`Control`), and the watchers'
 // (`Status`, `Watch`, `HealthCheck`). Of `Control` the intelligence reaches
@@ -622,6 +622,8 @@ message ThisMachine {
   string build = 13;            // the build it runs; empty when its release stamp did not read (it then forms and joins no epoch)
   string not_taken_up = 14;     // why the epoch this machine holds is not taken up at this start (another build, a CA key not
                                 // this machine's): it is in no epoch and takes no part in that one; empty for none
+  string store_fault = 15;      // why this service cannot store what it is handed now (DATA under its reserve, a write that
+                                // fails): an entry of this machine is sent once it is on the disk; empty while it stores
 }
 
 // A machine heard on the bus. What it says of itself is a claim.
@@ -885,6 +887,7 @@ message SendRequest {
 message SendReply {
   EntryRef at = 1;
   string refused = 2;           // why nothing was sent, when nothing was
+  string waits = 3;             // why the entry is not on this machine's disk yet, when it is not: it goes out once it is
 }
 
 message InviteWhom {
@@ -916,7 +919,7 @@ message ConfirmCode {
 // sign (AcceptanceBody). The one before this instance can have been taken
 // back, and another come in its place, since the brain read of it: none but
 // the one that was named is answered or noted on. An operator's decline is a
-// `void`: it names none, and declines the invitation that is there when it
+// `withdraw`: it names none, and declines the invitation that is there when it
 // arrives.
 message AnswerCharter {
   bool accept = 1;
@@ -964,6 +967,7 @@ message ControlReply {
   bool ok = 1;
   string message = 2;           // the sentence the operator is shown
   EntryRef at = 3;              // the entry that was written, when one was
+  string waits = 4;             // as a SendReply's
 }
 
 message ReadRequest {

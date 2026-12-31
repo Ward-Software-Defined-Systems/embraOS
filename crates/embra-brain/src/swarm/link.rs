@@ -347,11 +347,11 @@ mod tests {
 
         async fn send(&self, request: tonic::Request<wire::SendRequest>) -> Result<tonic::Response<wire::SendReply>, tonic::Status> {
             let request = request.into_inner();
-            Ok(tonic::Response::new(wire::SendReply { at: Some(wire::EntryRef { author: 1, seq: request.payload.len() as u64 }), refused: String::new() }))
+            Ok(tonic::Response::new(wire::SendReply { at: Some(wire::EntryRef { author: 1, seq: request.payload.len() as u64 }), refused: String::new(), waits: String::new() }))
         }
 
         async fn control(&self, _request: tonic::Request<wire::ControlRequest>) -> Result<tonic::Response<wire::ControlReply>, tonic::Status> {
-            Ok(tonic::Response::new(wire::ControlReply { ok: true, message: "This instance takes an invitation for the next five minutes.".into(), at: None }))
+            Ok(tonic::Response::new(wire::ControlReply { ok: true, message: "This instance takes an invitation for the next five minutes.".into(), at: None, waits: String::new() }))
         }
 
         async fn ledger(&self, _request: tonic::Request<wire::LedgerAsk>) -> Result<tonic::Response<wire::LedgerAnswer>, tonic::Status> {

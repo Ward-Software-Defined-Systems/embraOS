@@ -83,7 +83,7 @@ async fn gitlab_host_token(
     db: &WardsonDbClient,
     host: Option<&str>,
 ) -> Result<(String, String), String> {
-    let mut tokens = resolve_git_tokens(db).await;
+    let mut tokens = resolve_git_tokens(db).await?;
     let host = choose_gitlab_host(host, &tokens)?;
     match tokens.remove(&host) {
         Some(token) => Ok((host, token)),
@@ -184,8 +184,14 @@ async fn gl_send(
 
 /// Render GitLab discussion notes (`/notes`), skipping system notes — the
 /// "changed the description" churn GitLab records alongside real comments.
-fn render_gl_notes(notes: &serde_json::Value) -> String {
-    let Some(arr) = notes.as_array() else { return String::new() };
+/// The comments of an issue or a merge request. Those that could not be
+/// read are no "(no comments)", which a merge would be decided by.
+fn render_gl_notes(notes: &Result<serde_json::Value, String>) -> String {
+    let arr = match notes {
+        Ok(serde_json::Value::Array(arr)) => arr,
+        Ok(_) => return "\n(the comments could not be read: the server's answer is no list)\n".to_string(),
+        Err(why) => return format!("\n(the comments could not be read: {why})\n"),
+    };
     let human: Vec<&serde_json::Value> = arr
         .iter()
         .filter(|n| !n.get("system").and_then(|v| v.as_bool()).unwrap_or(false))
@@ -431,9 +437,7 @@ pub async fn gl_issue_view(
         Ok(v) => v,
         Err(e) => return e,
     };
-    let notes = gl_get(&host, &token, &format!("projects/{}/issues/{}/notes?per_page=100", proj, iid))
-        .await
-        .unwrap_or_else(|_| serde_json::Value::Array(vec![]));
+    let notes = gl_get(&host, &token, &format!("projects/{}/issues/{}/notes?per_page=100", proj, iid)).await;
     let labels: Vec<&str> = issue
         .get("labels")
         .and_then(|v| v.as_array())
@@ -479,8 +483,7 @@ pub async fn gl_mr_view(
         &token,
         &format!("projects/{}/merge_requests/{}/notes?per_page=100", proj, iid),
     )
-    .await
-    .unwrap_or_else(|_| serde_json::Value::Array(vec![]));
+    .await;
     let s = |k: &str| mr.get(k).and_then(|v| v.as_str()).unwrap_or("?").to_string();
     format!(
         "=== MR !{}: {} ===\nState: {} (merge_status: {}, draft: {})\nAuthor: {}\nBranches: {} \u{2192} {}\nHead: {}\nCreated: {}\nURL: {}\n\n{}\n{}",
@@ -1216,7 +1219,7 @@ mod git_token_tests {
             {"system": false, "body": "looks good to me",
              "author": {"username": "will"}, "created_at": "2026-01-02T00:00:00Z"},
         ]);
-        let out = render_gl_notes(&notes);
+        let out = render_gl_notes(&Ok(notes));
         assert!(out.contains("Comments (1)"), "{out}");
         assert!(out.contains("looks good to me"), "{out}");
         assert!(!out.contains("changed the description"), "{out}");
@@ -1225,11 +1228,14 @@ mod git_token_tests {
 
     #[test]
     fn render_gl_notes_handles_empty_and_all_system() {
-        assert!(render_gl_notes(&serde_json::json!([])).contains("(no comments)"));
+        assert!(render_gl_notes(&Ok(serde_json::json!([]))).contains("(no comments)"));
         let all_system = serde_json::json!([{"system": true, "body": "x"}]);
-        assert!(render_gl_notes(&all_system).contains("(no comments)"));
-        // A non-array (a failed fetch decoded to null) renders nothing, never panics.
-        assert_eq!(render_gl_notes(&serde_json::Value::Null), "");
+        assert!(render_gl_notes(&Ok(all_system)).contains("(no comments)"));
+        // Comments that could not be read are said to be there or not by nobody.
+        for unread in [Ok(serde_json::Value::Null), Err("GitLab API error 503".to_string())] {
+            let out = render_gl_notes(&unread);
+            assert!(out.contains("could not be read") && !out.contains("(no comments)"), "{out}");
+        }
     }
 
     #[test]

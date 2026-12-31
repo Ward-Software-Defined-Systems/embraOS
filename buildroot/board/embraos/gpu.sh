@@ -90,7 +90,7 @@ embraos_gpu_alias() {
 # on that last list: its GPU would be found, its module loaded, and nothing
 # would come up. A name is served as wireless.sh serves one
 # (embraos_firmware_name_present). NVIDIA's names are held whole by
-# assert_nvidia_runtime: the recipe installs the files of its version.
+# assert_gpu_modules: the recipe installs the files of its version.
 embraos_gpu_firmware_table() {
     local fw="${1%/}" moddir="${2%/}" ko names name served declared none="" root
     while read -r ko; do

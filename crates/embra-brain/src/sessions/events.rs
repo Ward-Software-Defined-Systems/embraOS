@@ -2,9 +2,9 @@
 //! reminders that fired and the cron runs recorded after the session's
 //! watermark (`SessionMeta.events_seen_at`, or `last_active` before the
 //! first stamp). The next operator turn carries them as a block in its
-//! model-facing text, ahead of the operator's words; nothing is
-//! persisted, and the watermark moves to the turn's start once the turn
-//! is saved, so every event is shown once. A resume briefing carries
+//! model-facing text, ahead of the operator's words, and is kept in the
+//! turn as it was sent (`Message::sent`); the watermark moves to the turn's
+//! start once the turn is saved, so every event is shown once. A resume briefing carries
 //! `<while_away>` instead and skips this block.
 
 use chrono::{DateTime, Utc};
@@ -12,7 +12,7 @@ use chrono::{DateTime, Utc};
 use crate::db::WardsonDbClient;
 
 use super::SessionMeta;
-use super::away::{preview, str_field, time_field};
+use super::away::{not_read, preview, read, str_field, time_field};
 
 /// Most events of each kind one turn reads. A full window makes the
 /// count a lower bound, and the rest wait for the next turn's watermark.
@@ -20,6 +20,10 @@ pub(crate) const EVENTS_WINDOW: usize = 50;
 
 /// Items listed per section; the rest are counted.
 const SHOWN_PER_SECTION: usize = 5;
+
+/// What a block says was not read, each with the tool that tells it.
+const REMINDERS: &str = "the reminders that fired (reminder_list)";
+const CRON_RUNS: &str = "the cron runs (cron_list with runs)";
 
 /// The events, before they are rendered.
 #[derive(Debug, Default, PartialEq)]
@@ -33,11 +37,14 @@ pub(crate) struct EventsDigest {
     /// A newer embraOS release first seen after the watermark, as the
     /// brain's update check words it (`update_check::seen_since`).
     pub os_update: Option<String>,
+    /// What could not be read. The next turn's block starts after this
+    /// turn, so nothing says it later.
+    pub unread: Vec<&'static str>,
 }
 
 impl EventsDigest {
     fn is_empty(&self) -> bool {
-        self.reminders.is_empty() && self.cron_runs.is_empty() && self.os_update.is_none()
+        self.reminders.is_empty() && self.cron_runs.is_empty() && self.os_update.is_none() && self.unread.is_empty()
     }
 }
 
@@ -106,23 +113,25 @@ pub(crate) fn runs_since(
     runs
 }
 
-/// Read what happened after `since`. A read that fails leaves its section
-/// empty: the turn goes ahead without it.
+/// Read what happened after `since`. A read that fails is named in its
+/// section's place, and the turn goes ahead.
 pub(crate) async fn gather(db: &WardsonDbClient, since: DateTime<Utc>) -> EventsDigest {
     let stamp = since.to_rfc3339();
-    let reminders = db
-        .query("reminders", &reminders_since_body(&stamp))
-        .await
-        .unwrap_or_default();
-    let runs = db
-        .query(crate::tools::cron::CRON_RUNS, &cron_runs_since_body(&stamp))
-        .await
-        .unwrap_or_default();
+    let mut unread = Vec::new();
+    let reminders = read(db.query("reminders", &reminders_since_body(&stamp)).await, REMINDERS, &mut unread);
+    let runs = read(db.query(crate::tools::cron::CRON_RUNS, &cron_runs_since_body(&stamp)).await, CRON_RUNS, &mut unread);
     EventsDigest {
+        unread,
         reminders: reminders_fired(&reminders, since),
         cron_runs: runs_since(&runs, since),
         os_update: crate::update_check::seen_since(since),
     }
+}
+
+/// The block of a turn whose session's own record could not be read: where
+/// its events start is not known, and the next turn's start after this one.
+pub(crate) fn not_known() -> String {
+    format!("<events_since_last_turn>\nWhat happened in embraOS since your last turn in this session was not read, since the database did not answer: {REMINDERS}, {CRON_RUNS}.\n</events_since_last_turn>")
 }
 
 /// The block as the turn carries it, times in the operator's timezone;
@@ -174,6 +183,7 @@ pub(crate) fn render(digest: &EventsDigest, since: DateTime<Utc>, tz: &str) -> O
     if let Some(line) = &digest.os_update {
         section("A newer embraOS release:", vec![line.clone()], 1);
     }
+    out.push_str(&not_read(&digest.unread));
     out.push_str("</events_since_last_turn>");
     Some(out)
 }
@@ -188,6 +198,21 @@ mod tests {
     }
 
     const SINCE: &str = "2026-10-08T12:00:00Z";
+
+    /// The next block starts after this turn, so what could not be read is
+    /// said in this one: a reminder that fired would be told by nothing else.
+    #[tokio::test]
+    async fn events_that_could_not_be_read_are_named_in_the_block() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        assert!(gather(&db, t(SINCE)).await.is_empty(), "no collection yet is no failure");
+        mem.put(crate::tools::cron::CRON_RUNS, json!({"command": "time", "started_at": "2026-10-08T12:30:00+00:00", "is_error": false, "result": "noon"}));
+        mem.fail("reminders", true);
+        let block = render(&gather(&db, t(SINCE)).await, t(SINCE), "UTC").expect("something to say");
+        assert!(block.contains("- time at") && block.contains("Not read, since the database did not answer: the reminders that fired (reminder_list).\n"), "{block}");
+        // Nor is anything known where the session's own record is not read.
+        let block = not_known();
+        assert!(block.contains("was not read") && block.contains("(reminder_list)") && block.contains("(cron_list with runs)") && block.ends_with("</events_since_last_turn>"), "{block}");
+    }
 
     #[test]
     fn the_reminder_query_asks_for_fires_after_the_watermark_under_a_limit() {
@@ -253,7 +278,7 @@ mod tests {
             cron_runs: (1..=7)
                 .map(|i| (format!("job{i}"), t("2026-10-08T12:10:00Z"), i == 3, format!("result {i}")))
                 .collect(),
-            os_update: None,
+            ..Default::default()
         };
         let block = render(&digest, t(SINCE), "America/Los_Angeles").unwrap();
         assert!(block.starts_with("<events_since_last_turn since=\"2026-10-08 05:00 PDT\">\n"), "{block}");

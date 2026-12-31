@@ -42,6 +42,10 @@ pub enum BackendError {
     Internal(String),
     /// Engine has entered a fatal state — no more writes should be accepted.
     Poisoned(String),
+    /// A key of that many bytes, past what the engine takes: only an index's
+    /// is made of a client's value.
+    #[cfg(feature = "fjall")]
+    KeyTooLong(usize),
 }
 
 impl std::fmt::Display for BackendError {
@@ -49,6 +53,8 @@ impl std::fmt::Display for BackendError {
         match self {
             BackendError::Internal(m) => write!(f, "backend internal: {m}"),
             BackendError::Poisoned(m) => write!(f, "backend poisoned: {m}"),
+            #[cfg(feature = "fjall")]
+            BackendError::KeyTooLong(bytes) => write!(f, "a key of {bytes} bytes"),
         }
     }
 }
@@ -70,6 +76,11 @@ impl From<BackendError> for AppError {
                 tracing::error!(error = %msg, "Storage engine error");
                 AppError::Internal(format!("Storage error: {msg}"))
             }
+            #[cfg(feature = "fjall")]
+            BackendError::KeyTooLong(bytes) => AppError::InvalidDocument(format!(
+                "an indexed value is too long: its entry has {bytes} bytes, and the storage \
+                 engine takes 65535 at most"
+            )),
         }
     }
 }
@@ -118,6 +129,10 @@ pub enum WriteBatchWrapper {
     },
 }
 
+/// The longest key fjall takes.
+#[cfg(feature = "fjall")]
+const FJALL_KEY_MAX: usize = u16::MAX as usize;
+
 impl WriteBatchWrapper {
     // Both failure arms are unreachable today (nothing drops a CF, one engine
     // per process) — surfaced as BackendError rather than a mid-batch abort so
@@ -131,6 +146,10 @@ impl WriteBatchWrapper {
         match (self, partition) {
             #[cfg(feature = "fjall")]
             (WriteBatchWrapper::Fjall(batch), PartitionId::Fjall(handle)) => {
+                // The library asserts it, and the request would end in a panic.
+                if key.len() > FJALL_KEY_MAX {
+                    return Err(BackendError::KeyTooLong(key.len()));
+                }
                 batch.insert(handle.inner(), key, value);
                 Ok(())
             }
@@ -155,7 +174,10 @@ impl WriteBatchWrapper {
         match (self, partition) {
             #[cfg(feature = "fjall")]
             (WriteBatchWrapper::Fjall(batch), PartitionId::Fjall(handle)) => {
-                batch.remove(handle.inner(), key);
+                // One that is too long was never put in.
+                if key.len() <= FJALL_KEY_MAX {
+                    batch.remove(handle.inner(), key);
+                }
                 Ok(())
             }
             #[cfg(feature = "rocksdb")]
@@ -245,7 +267,17 @@ pub trait StorageBackend: Send + Sync {
         visit: &mut ScanVisitor<'_>,
     ) -> BackendResult<()>;
     /// Visit the whole partition in ascending key order.
-    fn scan_full(&self, partition: &PartitionId, visit: &mut ScanVisitor<'_>) -> BackendResult<()>;
+    fn scan_full(&self, partition: &PartitionId, visit: &mut ScanVisitor<'_>) -> BackendResult<()> {
+        self.scan_full_from(partition, &mut || (), visit)
+    }
+    /// `scan_full` over the partition as it stands when `made` is called:
+    /// what is committed after that call is not visited.
+    fn scan_full_from(
+        &self,
+        partition: &PartitionId,
+        made: &mut dyn FnMut(),
+        visit: &mut ScanVisitor<'_>,
+    ) -> BackendResult<()>;
     /// Count keys with the given prefix without materializing keys or
     /// values. Exact, under `scan_prefix`'s snapshot semantics; an empty
     /// prefix counts the whole partition. Iteration errors surface as `Err`.
@@ -258,6 +290,10 @@ pub trait StorageBackend: Send + Sync {
     fn write_batch(&self) -> WriteBatchWrapper;
     fn commit_batch(&self, batch: WriteBatchWrapper) -> BackendResult<()>;
     fn is_poisoned(&self) -> bool;
+    /// A number that grows with every commit and with nothing else, and is
+    /// after a restart what it was before it, unless commits were lost or
+    /// made since: two equal numbers are one state of the data.
+    fn sequence(&self) -> u64;
     fn flush(&self) -> BackendResult<()>;
     /// Put every commit made so far on the disk: when this returns, a power
     /// cut loses none of them. `flush` hands them to the operating system
@@ -373,12 +409,17 @@ impl StorageBackend for Engine {
             Engine::RocksDb(b) => b.scan_range_rev(partition, start, end, visit),
         }
     }
-    fn scan_full(&self, partition: &PartitionId, visit: &mut ScanVisitor<'_>) -> BackendResult<()> {
+    fn scan_full_from(
+        &self,
+        partition: &PartitionId,
+        made: &mut dyn FnMut(),
+        visit: &mut ScanVisitor<'_>,
+    ) -> BackendResult<()> {
         match self {
             #[cfg(feature = "fjall")]
-            Engine::Fjall(b) => b.scan_full(partition, visit),
+            Engine::Fjall(b) => b.scan_full_from(partition, made, visit),
             #[cfg(feature = "rocksdb")]
-            Engine::RocksDb(b) => b.scan_full(partition, visit),
+            Engine::RocksDb(b) => b.scan_full_from(partition, made, visit),
         }
     }
     fn count_prefix(&self, partition: &PartitionId, prefix: &[u8]) -> BackendResult<u64> {
@@ -437,6 +478,14 @@ impl StorageBackend for Engine {
             Engine::RocksDb(b) => b.is_poisoned(),
         }
     }
+    fn sequence(&self) -> u64 {
+        match self {
+            #[cfg(feature = "fjall")]
+            Engine::Fjall(b) => b.sequence(),
+            #[cfg(feature = "rocksdb")]
+            Engine::RocksDb(b) => b.sequence(),
+        }
+    }
     fn flush(&self) -> BackendResult<()> {
         match self {
             #[cfg(feature = "fjall")]
@@ -485,6 +534,142 @@ mod tests {
             let tmp = tempfile::TempDir::new().unwrap();
             let engine = Engine::open(name, tmp.path(), &test_engine_config()).unwrap();
             f(&engine);
+        }
+    }
+
+    /// The sequence grows with a commit, stands still over reads, and is the
+    /// same after a restart: what a snapshot of the data is held to.
+    #[test]
+    fn an_engines_sequence_is_one_state_of_its_data_across_a_restart() {
+        for name in ["rocksdb", "fjall"] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let engine = Engine::open(name, tmp.path(), &test_engine_config()).unwrap();
+            let empty = engine.sequence();
+            let written = seed(&engine);
+            let full = engine.sequence();
+            assert!(full > empty, "{name}: {full} after {empty}");
+            assert_eq!(engine.count_prefix(&written, b"").unwrap(), 20);
+            engine.create_or_open_partition("another").unwrap();
+            assert_eq!(engine.sequence(), full, "{name}");
+            drop((written, engine));
+
+            let engine = Engine::open(name, tmp.path(), &test_engine_config()).unwrap();
+            assert_eq!(engine.sequence(), full, "{name}: after a restart");
+            let mut batch = engine.write_batch();
+            let written = engine.create_or_open_partition("scan_test").unwrap();
+            batch.remove(&written, b"a:00").unwrap();
+            engine.commit_batch(batch).unwrap();
+            assert!(engine.sequence() > full, "{name}: a delete is a write");
+        }
+    }
+
+    /// A machine that stopped while fjall was making a partition left one
+    /// with a `manifest` and no `levels`, and no start opened the directory
+    /// from then on. It is removed, and everything that was written is
+    /// there. One that holds data is not taken for it.
+    #[cfg(feature = "fjall")]
+    #[test]
+    fn a_partition_whose_making_was_cut_short_keeps_no_start_from_opening() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let open = || Engine::open("fjall", tmp.path(), &test_engine_config());
+        let of = |partition: &str| tmp.path().join("partitions").join(partition);
+        let engine = open().unwrap();
+        let written = seed(&engine);
+        for name in ["half#docs", "half#idx#by_time"] {
+            engine.create_or_open_partition(name).unwrap();
+        }
+        drop((written, engine));
+        for name in ["half#docs", "half#idx#by_time"] {
+            std::fs::remove_file(of(name).join("levels")).unwrap();
+        }
+
+        let engine = open().expect("the start goes on without the two");
+        assert!(!of("half#docs").exists() && !of("half#idx#by_time").exists());
+        let written = engine.create_or_open_partition("scan_test").unwrap();
+        assert_eq!(engine.count_prefix(&written, b"").unwrap(), 20);
+        let again = engine.create_or_open_partition("half#docs").unwrap();
+        let mut batch = engine.write_batch();
+        batch.insert(&again, b"k", b"v").unwrap();
+        engine.commit_batch(batch).unwrap();
+        assert_eq!(engine.get(&again, b"k").unwrap(), Some(b"v".to_vec()));
+        drop((written, again, engine));
+
+        // One that was written to is not taken for it, whether what it holds
+        // is in a segment or in a journal alone.
+        assert_eq!(
+            std::fs::read_dir(of("scan_test").join("segments"))
+                .unwrap()
+                .count(),
+            0
+        );
+        std::fs::remove_file(of("scan_test").join("levels")).unwrap();
+        assert!(open().is_err(), "a journal names it");
+        assert!(of("scan_test").join("manifest").exists());
+        std::fs::remove_dir_all(of("scan_test")).unwrap();
+        drop(open().unwrap());
+        std::fs::create_dir_all(of("unknown#docs").join("segments")).unwrap();
+        std::fs::write(of("unknown#docs").join("manifest"), b"").unwrap();
+        std::fs::write(of("unknown#docs").join("segments").join("0"), b"data").unwrap();
+        assert!(open().is_err(), "it has a segment");
+        assert!(of("unknown#docs").join("manifest").exists());
+    }
+
+    /// A file that lies beside the partitions is none of the library's,
+    /// which passes it over.
+    #[cfg(feature = "fjall")]
+    #[test]
+    fn a_stray_file_beside_the_partitions_keeps_no_start_from_opening() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let open = || Engine::open("fjall", tmp.path(), &test_engine_config());
+        drop(open().unwrap());
+        std::fs::write(tmp.path().join("partitions").join(".DS_Store"), b"").unwrap();
+        open().unwrap();
+    }
+
+    /// A key past what fjall takes is an error to put, where the library
+    /// panics, and is nothing to remove.
+    #[cfg(feature = "fjall")]
+    #[test]
+    fn a_key_past_what_the_engine_takes_is_an_error() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = Engine::open("fjall", tmp.path(), &test_engine_config()).unwrap();
+        let p = seed(&engine);
+        let mut batch = engine.write_batch();
+        let put = batch.insert(&p, &vec![b'k'; FJALL_KEY_MAX + 1], b"");
+        assert!(matches!(put, Err(BackendError::KeyTooLong(_))), "{put:?}");
+        batch.remove(&p, &vec![b'k'; FJALL_KEY_MAX + 1]).unwrap();
+        batch.insert(&p, &vec![b'k'; FJALL_KEY_MAX], b"").unwrap();
+        engine.commit_batch(batch).unwrap();
+        assert_eq!(engine.count_prefix(&p, b"k").unwrap(), 1);
+    }
+
+    /// A scan from an instant visits what was committed by then, and nothing
+    /// that came after it.
+    #[test]
+    fn a_scan_from_an_instant_is_of_that_instant() {
+        for name in ["rocksdb", "fjall"] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let engine = Engine::open(name, tmp.path(), &test_engine_config()).unwrap();
+            let p = seed(&engine);
+            let mut found = 0;
+            engine
+                .scan_full_from(
+                    &p,
+                    &mut || {
+                        let mut batch = engine.write_batch();
+                        batch.insert(&p, b"a:000", b"later").unwrap();
+                        batch.remove(&p, b"b:09").unwrap();
+                        engine.commit_batch(batch).unwrap();
+                    },
+                    &mut |key, _| {
+                        assert_ne!(key, b"a:000", "{name}");
+                        found += 1;
+                        ControlFlow::Continue(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(found, 20, "{name}");
+            assert_eq!(engine.count_prefix(&p, b"").unwrap(), 20, "{name}");
         }
     }
 

@@ -167,10 +167,11 @@ fn offered_tools(names: Option<&[String]>) -> Result<Vec<&'static ToolDescriptor
 /// always be sent", and of this wording: "Let's use this default text and
 /// see how it does"). Who it is and where it runs, and nothing about how to
 /// behave: every sentence of such a text changes what a small model does. A
-/// draft with two rules of behaviour took the 4B's answers to "return only
-/// this JSON" from exact to none of five. This one was tried ten times a
-/// case on both models: with it the 4B names its maker in ten of ten, in
-/// three without it, and the plain tasks are as they were.
+/// draft with two rules of behaviour took a 4B model's answers to "return
+/// only this JSON" from exact to none of five. This one was tried ten times
+/// a case on the two small models the catalogue had then: with it the 4B
+/// names its maker in ten of ten, in three without it, and the plain tasks
+/// are as they were.
 fn default_system(model: &NativeModel) -> String {
     format!(
         "You are {}, a model of {}. You run on this machine as the native model of embraOS, an operating system for one AI intelligence. The intelligence that leads this system is another model, or yourself in another context: it asks you one question through a tool, and this request is all you see of it. You have no session and no memory.",

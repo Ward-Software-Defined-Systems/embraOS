@@ -14,14 +14,15 @@ pub(crate) mod interrupted;
 
 pub(crate) mod model_view;
 pub(crate) mod open_turn;
+pub(crate) mod removed;
 pub(crate) mod steps;
 /// Session document format version.
 ///
 /// Set to `CURRENT_SESSION_FORMAT` on every session created post-v7
 /// migration. Sessions written pre-v7 (pre-NATIVE-TOOLS-01) have an
-/// absent or `1` marker — those are frozen read-only. Future bumps
-/// for typed-block persistence or other schema changes increment this
-/// without requiring a new format_version ladder.
+/// absent or `1` marker — those are frozen read-only. It is not raised: a
+/// history below it is read-only, so every session there is would freeze.
+/// A new part of a message or a record is an optional field.
 pub const CURRENT_SESSION_FORMAT: u32 = 2;
 
 #[derive(Debug, thiserror::Error)]
@@ -117,6 +118,12 @@ pub struct SessionMeta {
     /// until a turn leaves one, no schema bump.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_request: Option<crate::provider::context::LastRequest>,
+    /// The tool calls on record under this name are this session's alone:
+    /// the record was cleared of an earlier one's when this was made, or a
+    /// look has cleared it since (`removed`). Serde-additive, absent where
+    /// that is not settled, no schema bump.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_calls: bool,
 }
 
 /// The session of an epoch: which epoch, what this instance is in it, and
@@ -391,6 +398,8 @@ pub struct TriggerTurn {
     pub kind: crate::proactive::TriggerKind,
     pub headline: String,
     pub body: String,
+    /// The reminder it is of, settled once the turn is on record.
+    pub reminder: Option<String>,
 }
 
 /// A resume briefing, handed to its own turn (`Handed::Briefing`) by the
@@ -507,6 +516,32 @@ impl SessionManager {
     /// Drain the staged files for `session`.
     pub fn take_staged_files(&mut self, session: &str) -> Vec<crate::media::text::TextUpload> {
         self.pending_files.remove(session).unwrap_or_default()
+    }
+
+    /// What a message of `session` carries is staged no more. What another
+    /// `/attach` staged while its files were read waits for the next one.
+    pub fn unstage(&mut self, session: &str, media: &[crate::media::MediaMeta], files: &[(crate::media::text::TextUpload, String)]) {
+        if let Some(staged) = self.pending_media.get_mut(session) {
+            staged.retain(|m| !media.iter().any(|sent| sent.id == m.id));
+        }
+        if let Some(staged) = self.pending_files.get_mut(session) {
+            staged.retain(|u| !files.iter().any(|(sent, _)| sent.path == u.path));
+        }
+    }
+
+    /// What was staged and cannot be read is staged no more: kept, it would
+    /// refuse every later message as well. By its id (a picture) or its path
+    /// (a file); whether it was staged at all.
+    pub fn unstage_unread(&mut self, session: &str, which: &str) -> bool {
+        let staged = |sessions: &Self| (sessions.staged_media(session).len(), sessions.staged_files(session).len());
+        let before = staged(self);
+        if let Some(media) = self.pending_media.get_mut(session) {
+            media.retain(|m| m.id != which);
+        }
+        if let Some(files) = self.pending_files.get_mut(session) {
+            files.retain(|u| u.path.display().to_string() != which);
+        }
+        staged(self) != before
     }
 
     /// True when a resume briefing was started for `name` less than
@@ -672,6 +707,16 @@ impl SessionStore {
     async fn create_tagged(&self, name: &str, epoch: Option<EpochTag>) -> Result<SessionMeta> {
         let meta_collection = format!("sessions.{}.meta", name);
         let left = self.left_of(name).await?;
+        // What is on record under the name is an earlier session's: the new
+        // one does not begin with it. A record that does not answer keeps no
+        // session from being made: the next look clears it (`removed`).
+        let own_calls = match removed::remove_calls(&self.db, &[name], serde_json::json!({})).await {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::warn!(target: "sessions", session = %name, error = %e, "whether an earlier session of this name left tool calls could not be settled: the next look asks again");
+                false
+            }
+        };
         if !left.record {
             self.db.create_collection(&meta_collection).await?;
         }
@@ -681,12 +726,15 @@ impl SessionStore {
         // against (Sprint 4: previously left as None, which read_session_provider
         // defaulted to "anthropic" — incorrect for sessions created under
         // a Gemini-configured brain).
-        let (provider, model) = match crate::config::load_config(&self.db).await {
-            Ok(cfg) => {
+        // A record without one counts as Anthropic's for good, so a
+        // configuration that could not be read makes no session.
+        let (provider, model) = match crate::config::config_if_set_up(&self.db).await {
+            Ok(Some(cfg)) => {
                 let (provider, model) = recorded_of(&cfg);
                 (Some(provider), Some(model))
             }
-            Err(_) => (None, None),
+            Ok(None) => (None, None),
+            Err(e) => anyhow::bail!("the configuration could not be read ({e}), and a session is made for the provider it names: try again in a moment"),
         };
 
         let now = Utc::now();
@@ -710,6 +758,7 @@ impl SessionStore {
             open_turns: Vec::new(),
             epoch,
             last_request: None,
+            own_calls,
         };
 
         let history = SessionHistory::begun(name);
@@ -858,7 +907,9 @@ impl SessionStore {
             })
             .await;
         match written {
-            Ok(_) => crate::durable::sync_data().await,
+            Ok(_) => {
+                crate::durable::sync_data().await;
+            }
             Err(e) => {
                 tracing::warn!(target: "sessions", session = %name, "the open turn's record was not brought up to date: {e}");
             }
@@ -1745,6 +1796,9 @@ mod append_turn_tests {
     async fn a_session_named_like_an_epochs_is_refused_to_the_operator() {
         let server = MockServer::start().await;
         Mock::given(method("GET")).respond_with(ResponseTemplate::new(404)).mount(&server).await;
+        for collection in ["tools.turn_trace", "config.system"] {
+            Mock::given(method("POST")).and(path(format!("/{collection}/query"))).respond_with(data(json!([]))).mount(&server).await;
+        }
         Mock::given(method("POST")).respond_with(data(json!({"_id": "new"}))).mount(&server).await;
         let store = SessionManager::new(WardsonDbClient::from_url(&server.uri())).store();
 
@@ -1826,6 +1880,9 @@ mod append_turn_tests {
             .respond_with(ResponseTemplate::new(404))
             .mount(&server)
             .await;
+        for collection in ["tools.turn_trace", "config.system"] {
+            Mock::given(method("POST")).and(path(format!("/{collection}/query"))).respond_with(data(json!([]))).mount(&server).await;
+        }
         Mock::given(method("POST")).respond_with(data(json!({"_id": "new"}))).mount(&server).await;
         Mock::given(method("GET"))
             .and(path("/config.system/docs/config"))

@@ -30,7 +30,7 @@ A lightweight, high-performance JSON document database built in Rust. Designed f
 
 Measured 2026-07-15 on the pre-merge live-test rig against **real production SIEM
 data**: 37.2 million documents in the database, queries targeting a completed
-**13.16-million-event** daily collection \u2014 HTTPS end-to-end, server-reported
+**13.16-million-event** daily collection — HTTPS end-to-end, server-reported
 `meta.duration_ms`, **medians of 7 runs, with live ingest (~150 docs/s) running in
 the background** throughout. Hardware: AMD Ryzen 7 5800X (8C/16T), 128 GB DDR4,
 Samsung 980 PRO NVMe, Ubuntu 24.04.
@@ -39,21 +39,21 @@ Samsung 980 PRO NVMe, Ubuntu 24.04.
 |-----------|------|---------|----------|
 | Bitmap aggregate: count by event_type | **0.34ms** | 8 groups / 13.16M docs | bitmap_aggregate |
 | Bitmap count: unindexed field (severity=6) | **3.9ms** | 1.16M | bitmap |
-| Bitmap NOT: event_type \u2260 firewall | **8.9ms** | 2.35M | bitmap |
+| Bitmap NOT: event_type ≠ firewall | **8.9ms** | 2.35M | bitmap |
 | Bitmap AND count: type + action | **8.6ms** | 10.58M | bitmap |
-| Compound range: type + time \u2265 6h (2.65M matches) | **385ms** | 2.65M | compound_range |
-| Compound range: action + time \u2265 6h (64K matches) | **11.2ms** | 64K | compound_range |
+| Compound range: type + time ≥ 6h (2.65M matches) | **385ms** | 2.65M | compound_range |
+| Compound range: action + time ≥ 6h (64K matches) | **11.2ms** | 64K | compound_range |
 | Compound range: 0 matches | **1.2ms** | 0 | compound_range |
 | Indexed equality + sort + limit 50 | **0.92ms** | top-50 of 10.58M | index_sorted |
 | Compound EQ windowed page: limit 50 of 10.58M | **1.51s** | 10.58M | compound_eq (exact `total_count` = keys-only walk of all 10.58M index entries) |
 | Indexed count, non-bitmap field (6.1M matches) | **875ms** | 6.10M | index_eq (keys-only) |
 | Distinct values (indexed field, 13.16M keys) | **1.89s** | 2 values | index-only, `docs_scanned: 0` |
-| Get by ID (HTTPS round-trip) | **1.4ms** | \u2014 | primary |
-| Single insert (HTTPS, serial, one connection) | **~780/sec** (1.3ms/op) | \u2014 | \u2014 |
-| Bulk insert (HTTPS, 500/batch \u00d7 8 connections) | **~42,000 docs/sec** | \u2014 | \u2014 |
+| Get by ID (HTTPS round-trip) | **1.4ms** | — | primary |
+| Single insert (HTTPS, serial, one connection) | **~780/sec** (1.3ms/op) | — | — |
+| Bulk insert (HTTPS, 500/batch × 8 connections) | **~42,000 docs/sec** | — | — |
 
 Methodology note: earlier published numbers (3.45M events, Mac Studio M4 Max) were
-storage-layer microbenchmarks; this table is stricter \u2014 full HTTPS round trips on a
+storage-layer microbenchmarks; this table is stricter — full HTTPS round trips on a
 larger dataset while the database ingests. Insert throughput here is end-to-end HTTP
 including TLS and JSON envelopes, not raw storage throughput. Run `cargo bench` for
 reproducible synthetic storage-layer benchmarks.
@@ -270,8 +270,12 @@ curl -X PUT http://localhost:8080/events/ttl \
 | `--metrics-public` | `false` | Allow unauthenticated access to `/_metrics` |
 | `--log-level` | `info` | Log level (trace/debug/info/warn/error) |
 | `--log-file` | `wardsondb.log` | Log file path (non-blocking writer; unwritable path = warn and continue without file logging) |
+| `--min-free-mb` | `256` | Free space in MiB the data directory's filesystem must have for a write that adds to it; below it such a write is `507` (below half of it a change of a document as well), and reads and deletes go on (0 = no floor) |
 | `--bitmap-fields` | | Comma-separated fields for bitmap scan acceleration |
 | `--bitmap-memory-mb` | `0` | Bitmap memory budget in MiB (0 = auto: min(4096, 10% system RAM)) |
+| `--bitmap-max-cardinality` | `1000` | Max distinct values per bitmap column, over all collections |
+| `--bitmap-sample-size` | `10000` | Number of inserts to sample for the fields the log suggests |
+| `--no-bitmap` | `false` | Disable the bitmap scan accelerator entirely |
 | `--verbose` | `false` | Enable per-request logging (terminal **and** file; off by default — request logs grow without bound over long uptimes) |
 | `--query-timeout` | `30` | Read timeout in seconds for query/aggregate/distinct/get-by-id, a collection's storage info, and its replication status, conflicts and discarded changes (0 = no timeout) |
 | `--max-query-limit` | `100000` | Maximum query `limit`; larger requests are clamped silently |
@@ -300,6 +304,8 @@ Full API documentation: [API.md](API.md)
 | GET | `/_metrics` | Prometheus metrics |
 | GET | `/_collections` | List collections |
 | POST | `/_collections` | Create collection |
+| GET | `/{collection}` | Collection info |
+| DELETE | `/{collection}` | Drop collection |
 
 ### Documents
 | Method | Path | Description |
@@ -373,14 +379,15 @@ The bitmap scan accelerator eliminates full-collection scans for queries on low-
 - New inserts/updates automatically maintain the bitmaps after commit
 - The query planner uses bitmaps when all filter fields are bitmap-covered and the query is count-only or aggregation
 - Bitmap AND/OR/NOT operations run entirely in memory with zero document reads
-- Bitmaps are rebuilt from storage on restart — the storage engine (RocksDB or fjall) is always the source of truth
-- Dropping and recreating a collection re-arms the accelerator automatically — no restart needed
-- A **memory budget** (default: auto-sized to min(4GB, 10% system RAM)) prevents OOM — when exceeded, new inserts skip bitmap tracking and queries fall back to full scan for uncovered documents
+- A restart rebuilds the bitmaps from storage, which is always the source of truth. A snapshot of them (`<data-dir>/bitmap`), written once nothing was written for a minute and where there is room for it above `--min-free-mb`, saves that where it is of the last write there is and was made for the same `--bitmap-fields` and `--bitmap-max-cardinality`
+- Dropping a collection takes its documents alone out of the bitmaps, and one made again under its name is accelerated at once
+- A **memory budget** (default: auto-sized to min(4GB, 10% system RAM)) prevents OOM — when exceeded, the accelerator lets go of its memory and is off until the next start, and queries use an index or a full scan
+- A field with more distinct values than `--bitmap-max-cardinality`, over all collections, is answered without its bitmaps, never from part of them
 - **Automatic compaction**: when TTL deletes create >25% holes in the position map, a background rebuild reclaims memory
 
 ### Memory Usage & Governance
 
-At 3.45M documents with 5 bitmap fields: **~6.4 MB total** (position map + bitmaps). Memory scales linearly with document count and number of distinct values per field.
+At 3.45M documents with 5 bitmap fields the bitmaps take **~6.4 MB**, and the position map about 116 bytes a document (generated ids; about 400 MB here). Memory scales linearly with document count and number of distinct values per field.
 
 The bitmap accelerator enforces a configurable memory ceiling to prevent unbounded growth at scale:
 
@@ -388,13 +395,13 @@ The bitmap accelerator enforces a configurable memory ceiling to prevent unbound
 |------|---------|-------------|
 | `--bitmap-memory-mb` | `0` (auto) | Memory budget in MiB. `0` = auto: min(4096, 10% of system RAM) |
 
-When the budget is exceeded, the accelerator stops tracking new documents in bitmap columns but continues to serve queries for already-indexed documents. Queries on untracked documents fall back to the normal index or full scan path. The `/_system` endpoint reports `scan_accelerator.over_budget` and `scan_accelerator.memory_bytes` for monitoring.
+When the budget is exceeded, the accelerator is off until the next start and queries take the normal index or full scan path: an answer from the documents there was room for would leave the others out. The automatic budget is a tenth of the machine's memory and 4 GiB at most, which about 37 million documents with generated ids reach: the databases of the benchmarks above are past it. `--bitmap-memory-mb` gives a larger one. It is looked at after each batch of a rebuild and once a minute. `GET /_stats` reports `scan_accelerator.over_budget` and `scan_accelerator.memory_bytes` for monitoring.
 
 ### Changing Bitmap Fields
 
-To add, remove, or change bitmap fields, update the `--bitmap-fields` flag and restart WardSONDB. All bitmaps are rebuilt from storage on startup — there is no incremental migration. Rebuild time scales with document count (expect ~30-60 seconds per million documents depending on hardware).
+To add, remove, or change bitmap fields, update the `--bitmap-fields` flag and restart WardSONDB. All bitmaps are then rebuilt from storage — there is no incremental migration. Rebuild time scales with document count (expect ~30-60 seconds per million documents depending on hardware).
 
-**There is no warning when bitmap fields change between restarts.** Verify bitmaps loaded correctly by checking `GET /_stats` — the `scan_accelerator.bitmap_columns` array should list all expected fields with their cardinality and memory usage.
+Verify the result with `GET /_stats` — the `scan_accelerator.bitmap_columns` array lists every field with its cardinality, its memory usage and whether it is `disabled` (more distinct values than the cap).
 
 ### Limitations
 
@@ -412,7 +419,8 @@ The planner selects the best strategy in this order:
 3. **CompoundRange** — compound index: equality prefix + range suffix *(Alpha)*
 4. **IndexEq / IndexRange / IndexIn** — single-field index scans
 5. **BitmapScan** — bitmap accelerator for categorical field filters (document-returning queries)
-6. **FullScan** — last resort, scans all documents
+6. **OrUnion** — a `$or` whose arms are each served by an index
+7. **FullScan** — last resort, scans all documents
 
 ## Memory Tuning
 

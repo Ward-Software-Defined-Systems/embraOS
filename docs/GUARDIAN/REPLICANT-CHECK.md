@@ -72,14 +72,14 @@ The verdict shape:
 Three rules hold on both paths:
 
 - **Fail closed.** If the verdict call errors or returns an unparseable verdict, **nothing compiles** — the system never defaults to allow. The same holds for a check the operator stops: `/guardian-define`, `/guardian approve` and `/guardian rebuild <name>` wait for the verdict as a turn waits for a reply (the console shows `replicant check`), Esc or `/stop` ends the wait, and nothing is compiled, approved or rebuilt.
-- **Before the soul is sealed there is nothing to judge against.** No `/guardian` command is answered until the setup is complete, and a proposal of the intelligence fails closed (the intelligence never authors ungated). Where Learning Mode ended in an error before the seal, an operator define and a rebuild proceed without a verdict. A soul document that is missing beside a stored seal hash is not that state: it is the one embrad halts a boot on, by trustd's report, and every path refuses it.
+- **Before the soul is sealed there is nothing to judge against.** A proposal of the intelligence fails closed (the intelligence never authors ungated). A `/guardian` command is answered there only at a console whose Learning Mode ended in an error or was set aside (`/provider`), and an operator define and a rebuild proceed without a verdict. A soul document that is missing beside a stored seal hash is not that state: it is the one embrad halts a boot on, by trustd's report, and every path refuses it.
 - **A database error is an error, not an unsealed soul.** When the soul cannot be read, every path refuses — `guardian_propose`, `/guardian-define`, `/guardian approve` and `/guardian rebuild` alike — instead of reading the failure as "nothing to check against".
 
 The judge is the active provider's model, a native one (experimental, [NATIVE-MODELS.md](../OPERATIONS/NATIVE-MODELS.md)) as any other. A judgment is as good as the model that gives it, and a small local model judges no better than it works: for the check of a tool that matters, make a stronger provider active with `/provider` first, and read the verdict before approving.
 
 The verdict is persisted with the tool (`ReplicantRecord`: `verdict`, `touched_lines`, `rationale`, `model`, `judged_at`) and shown at `/guardian show <name>` and `/guardian status <name>`, so the operator sees *why* something passed when deciding whether to approve it.
 
-`/guardian approve <name>` runs the check again, against the soul as it is sealed at that moment, and stores the new verdict; it refuses a record whose stored source no longer matches its recorded hash. The name of a tool that is built or building cannot be proposed, nor one with a pending proposal until the operator approves or rejects it. The name of a tool whose build failed can: the proposal takes that record's place, its stored module included.
+`/guardian approve <name>` runs the check again, against the soul as it is sealed at that moment, and stores the new verdict; it refuses a record whose stored source no longer matches its recorded hash. The name of a tool that is built or building cannot be proposed, nor one with a pending proposal until the operator approves or rejects it. The name of a tool whose build failed can, where the intelligence had proposed that tool: the proposal takes that record's place, its stored module included. A module that the operator defined, and a shipped one, keep their name and their record; so does one whose record, written by an earlier release, does not say whose the module is.
 
 ### Rebuilds are checked again
 
@@ -131,7 +131,7 @@ The rebuild gate, the database-error rule and the stored-hash rule above are uni
 
 - **The guard is itself a model output.** It is defense-in-depth, an audit trail, and an evaluation signal — **not a mathematical proof**. Its teeth come from three things the model cannot talk its way past: the verdict is a constrained, separate call; the OS acts on the verdict (a `refuse` blocks the compile regardless of what any model "wanted"); and an intelligence proposal still needs an operator's explicit approval. The "who guards the guardian" limit is real and stated plainly.
 - **The soul is prose**, so the check reasons in natural language rather than evaluating typed rules.
-- **Without a sealed soul there is no check.** The commands of the operator path are answered once the setup is complete; where it ended in an error before the seal, a define and a rebuild go unchecked.
+- **Without a sealed soul there is no check.** Before the seal the commands of the operator path are answered only at a console whose Learning Mode ended in an error or was set aside (`/provider`), and a define and a rebuild go unchecked there.
 
 ---
 

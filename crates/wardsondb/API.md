@@ -60,10 +60,11 @@ wardsondb [OPTIONS]
 | `--memtable-mb <N>` | | `8` | Max memtable size per partition in MiB before flush |
 | `--flush-workers <N>` | | `2` | Background threads for flushing memtables to disk |
 | `--compaction-workers <N>` | | `2` | Background threads for LSM-tree compaction |
-| `--bitmap-fields <CSV>` | | `""` | Comma-separated fields for bitmap scan accelerator (skip auto-detection) |
-| `--bitmap-max-cardinality <N>` | | `1000` | Max distinct values per bitmap column before disabling |
-| `--bitmap-sample-size <N>` | | `10000` | Number of inserts to sample for auto-detection |
-| `--bitmap-memory-mb <N>` | | `0` | Bitmap memory budget in MiB (`0` = auto: min(4096, 10% system RAM)) |
+| `--min-free-mb <N>` | | `256` | Free space in MiB that the data directory's filesystem must have for a write that adds to it. Below it such a write is `507 INSUFFICIENT_STORAGE`, and a replace or an update of a document that is there is refused below half of it; reads, deletes, drops and TTL cleanup go on (`0` = no floor) |
+| `--bitmap-fields <CSV>` | | `""` | Comma-separated fields for the bitmap scan accelerator. Without it the accelerator holds no document: the values of the first inserts are sampled, and the log suggests fields |
+| `--bitmap-max-cardinality <N>` | | `1000` | Max distinct values per bitmap column, those of all collections counted together. A field that has more is answered without its column until the bitmaps are rebuilt from storage |
+| `--bitmap-sample-size <N>` | | `10000` | Number of inserts to sample for the suggested fields |
+| `--bitmap-memory-mb <N>` | | `0` | Bitmap memory budget in MiB (`0` = auto: min(4096, 10% system RAM)). Over it the accelerator is off until the next start |
 | `--no-bitmap` | | `false` | Disable the bitmap scan accelerator entirely |
 | `--replication` | | `false` | Enable replication: a collection can be replicated, and the replication routes answer (see [Replication](#replication)). Without it they answer 404, and a collection that was replicated takes no write (it can still be dropped, its journal and its stream's key with it) |
 | `--replication-cert <PATH>` | | | PEM certificate this database shows to its peers (see [Peers](#peers)). Needs `--replication` and `--replication-key` |
@@ -75,7 +76,7 @@ wardsondb [OPTIONS]
 | `--help` | `-h` | | Print help |
 | `--version` | `-V` | | Print version |
 
-The `--help` output also displays a **FILE DESCRIPTORS** section at the bottom, showing the current `ulimit -n` value and whether it meets the minimum requirement of 4096.
+The `--help` output ends with a **FILE DESCRIPTORS** section that says how to raise the limit. The server raises its own to 4096 at the start where it is lower, and logs a warning where it may not.
 
 ### Examples
 
@@ -117,8 +118,8 @@ wardsondb --storage-engine rocksdb --no-bitmap
 ### Logging Behavior
 
 - **Terminal** shows startup messages, stats banners (every 10s), and warnings/errors.
-- **Log file** (`wardsondb.log` by default) records everything including per-request logs.
-- Use `--verbose` to also show per-request logs in the terminal.
+- **Log file** (`wardsondb.log` by default) carries the same lines as the terminal.
+- `--verbose` adds a line a request to both.
 
 ### TLS / HTTPS
 
@@ -154,7 +155,6 @@ All endpoints return a JSON envelope:
   "ok": true,
   "data": { ... },
   "meta": {
-    "request_id": "019...",
     "duration_ms": 2.4
   }
 }
@@ -169,7 +169,9 @@ All endpoints return a JSON envelope:
     "duration_ms": 12.1,
     "total_count": 1542,
     "returned_count": 50,
-    "docs_scanned": 1542
+    "docs_scanned": 1542,
+    "has_more": true,
+    "next_cursor": "eyJ2IjoxLCJmIjo..."
   }
 }
 ```
@@ -186,7 +188,7 @@ All endpoints return a JSON envelope:
 }
 ```
 
-Every response includes an `X-Request-Id` header (UUIDv7).
+Every response but a `401` includes an `X-Request-Id` header (UUIDv7).
 
 ---
 
@@ -261,7 +263,7 @@ curl http://localhost:8080/_health
     "status": "degraded",
     "write_pressure": "normal",
     "scan_accelerator_ready": true,
-    "warning": "Storage engine is poisoned: flush/compaction failure. Writes rejected, reads may continue. Restart required."
+    "warning": "Storage engine poisoned: a fatal flush/compaction error occurred. Reads may work, writes will fail. Restart required."
   },
   "meta": {}
 }
@@ -296,15 +298,22 @@ curl http://localhost:8080/_stats
       "queries": 29500,
       "deletes": 500
     },
+    "ttl": {
+      "active_policies": 1,
+      "last_cleanup_run": 1773066600
+    },
     "scan_accelerator": {
       "ready": true,
       "total_positions": 15240,
+      "positions_by_collection": [
+        {"collection": "events", "positions": 15240}
+      ],
       "memory_bytes": 98304,
       "memory_budget_bytes": 4294967296,
       "over_budget": false,
       "bitmap_columns": [
-        {"field": "event_type", "cardinality": 5, "memory_bytes": 65536},
-        {"field": "severity", "cardinality": 4, "memory_bytes": 32768}
+        {"field": "event_type", "cardinality": 5, "memory_bytes": 65536, "disabled": false},
+        {"field": "severity", "cardinality": 4, "memory_bytes": 32768, "disabled": false}
       ]
     }
   },
@@ -402,9 +411,9 @@ curl -X DELETE http://localhost:8080/events
 
 ### POST /{collection}/docs — Insert Document
 
-Insert a JSON document. If the request body includes an `_id` field with a non-empty string value, it is used as the document ID. Otherwise, a UUIDv7 is auto-generated. Other system fields are added automatically: `_rev`, `_created_at`, `_updated_at`, and `_received_at` (server-side ingest timestamp, immutable on updates).
+Insert a JSON document. A body without `_id` is given a UUIDv7; an `_id` in it is used as the document ID. Other system fields are added automatically: `_rev`, `_created_at`, `_updated_at`, and `_received_at` (server-side ingest timestamp, immutable on updates).
 
-**Custom `_id` rules:** must be a non-empty string, max 512 bytes, must not start with `_`, must not be `.` or `..`, and must not contain a null byte, a path separator (`/` or `\`) or any control character — such an id could not be addressed by path, and the index keys use `0x00`/`0x01` as separators. The same rule applies to every collection name, document id and index name taken from a URL path: a violation is `400 INVALID_DOCUMENT` before any engine call (path parameters are percent-decoded first, so `a%2Fb` is refused as `a/b`).
+**Custom `_id` rules** (`400 INVALID_DOCUMENT` otherwise): must be a non-empty string, max 512 bytes, must not start with `_`, must not be `.` or `..`, and must not contain a null byte, a path separator (`/` or `\`) or any control character — such an id could not be addressed by path, and the index keys use `0x00`/`0x01` as separators. The same rule, but for the length and the leading `_`, applies to every collection name, document id and index name taken from a URL path: a violation is `400 INVALID_DOCUMENT` before any engine call (path parameters are percent-decoded first, so `a%2Fb` is refused as `a/b`).
 
 ```bash
 curl -X POST http://localhost:8080/events/docs \
@@ -524,7 +533,7 @@ curl -X POST http://localhost:8080/events/docs/_bulk \
 
 **Errors:**
 - `404 COLLECTION_NOT_FOUND`
-- `400 INVALID_DOCUMENT` — malformed JSON body (the outer request, not individual docs)
+- `400 INVALID_DOCUMENT` — malformed JSON body (the outer request, not individual docs), or a document whose index entry is too long (Create Index): nothing is written then
 
 ### GET /{collection}/docs/{id} — Get Document by ID
 
@@ -629,6 +638,7 @@ curl -X PATCH http://localhost:8080/events/docs/0195e3a1-... \
 **Errors:**
 - `404 COLLECTION_NOT_FOUND`
 - `404 DOCUMENT_NOT_FOUND`
+- `409 DOCUMENT_CONFLICT` — a `_rev` in the patch that is not the stored revision
 - `400 INVALID_DOCUMENT` — malformed JSON
 
 ### DELETE /{collection}/docs/{id} — Delete Document
@@ -684,7 +694,9 @@ curl -X POST http://localhost:8080/events/query \
     "duration_ms": 5.23,
     "total_count": 142,
     "returned_count": 50,
-    "docs_scanned": 10000
+    "docs_scanned": 10000,
+    "has_more": true,
+    "next_cursor": "eyJ2IjoxLCJmIjo..."
   }
 }
 ```
@@ -840,7 +852,7 @@ Rules and semantics:
 - `next_cursor` is emitted for sorted queries, cursor-resumed queries, and no-sort full scans (which stream in `_id` order, so cursor walks of a whole collection work with no sort at all). Index- or bitmap-served queries **without** a sort don't emit one — pass an explicit sort (e.g. `[{"_id": "asc"}]`) to paginate those.
 - One exception on emission: an `index_sorted` plan whose index has extra fields *after* the sort fields returns exact `has_more` but no `next_cursor` (its within-tie order can't be resumed safely). Extend the sort to cover the index tail, or create an index that ends at the sort fields.
 - A second exception: a page whose boundary document's sort values encode to a token larger than 4 KiB (very long strings, large arrays/objects) also returns exact `has_more` with no `next_cursor` — the server never emits a token it would itself reject on replay. Use `offset` pagination for such data, or sort on a smaller field.
-- Cursor-resumed pages served by an index seek or `_id` seek omit `meta.total_count` (they never see the full match set), as does any **early-exited filtered page** (see **Streaming scans** below) — in every case `total_count` is omitted only when `has_more` is `true`; a response with `has_more` absent/false always carries the exact count.
+- Cursor-resumed pages served by an index seek or `_id` seek omit `meta.total_count` (they never see the full match set), as does any **early-exited filtered page** (see **Streaming scans** below). An `index_sorted` page and a walk resumed by an `_id` seek carry none on their last page either; every other page without `has_more` carries the exact count.
 - `limit` is clamped to `--max-query-limit` per page, as usual.
 
 ### Count Only
@@ -884,10 +896,11 @@ When a query uses a compound index that covers both the filter and sort fields, 
   "meta": {
     "duration_ms": 2.1,
     "returned_count": 50,
-    "docs_scanned": 50,
+    "docs_scanned": 51,
     "index_used": "idx_type_time",
     "scan_strategy": "index_sorted",
-    "has_more": true
+    "has_more": true,
+    "next_cursor": "eyJ2IjoxLCJmIjo..."
   }
 }
 ```
@@ -911,9 +924,10 @@ When a query combines equality on one field with a range on another, and a compo
     "duration_ms": 3.5,
     "returned_count": 50,
     "total_count": 1200,
-    "docs_scanned": 1200,
+    "docs_scanned": 50,
     "index_used": "idx_type_time",
-    "scan_strategy": "compound_range"
+    "scan_strategy": "compound_range",
+    "has_more": true
   }
 }
 ```
@@ -937,7 +951,8 @@ For queries on low-cardinality fields (e.g., `event_type`, `severity`, `network.
     "returned_count": 50,
     "total_count": 420000,
     "docs_scanned": 50,
-    "scan_strategy": "bitmap"
+    "scan_strategy": "bitmap",
+    "has_more": true
   }
 }
 ```
@@ -957,12 +972,12 @@ For queries on low-cardinality fields (e.g., `event_type`, `severity`, `network.
 }
 ```
 
-**Bitmap-accelerated aggregation** — `$group` by a bitmap field with only `$count` accumulators returns results with zero doc reads (`scan_strategy: "bitmap_aggregate"`). A `$match` + `$group` pipeline where both fields have bitmaps uses `scan_strategy: "bitmap_filtered_aggregate"`.
+**Bitmap-accelerated aggregation** — `$group` by a bitmap field with only `$count` accumulators returns results with zero doc reads (`scan_strategy: "bitmap_aggregate"`). A `$match` + `$group` pipeline where both fields have bitmaps uses `scan_strategy: "bitmap_filtered_aggregate"`. A document without the field is counted in the group `null`, as it is where the documents are read.
 
 **When it activates:**
-- The bitmap scan accelerator must be enabled and ready (not `--no-bitmap`)
-- The filtered field(s) must have bitmap columns (configured via `--bitmap-fields` or auto-detected)
-- The field's cardinality must be below `--bitmap-max-cardinality` (default: 1000)
+- The bitmap scan accelerator must be enabled and ready (not `--no-bitmap`), and within its memory budget: over it (`over_budget` in `GET /_stats`) it is off until the next start
+- The filtered field(s) must be named in `--bitmap-fields` (the sampling only suggests the flag in the log)
+- The field must have at most `--bitmap-max-cardinality` distinct values (default: 1000) over all collections: with one more its column is `disabled` until the bitmaps are rebuilt from storage. A start that takes the bitmaps' snapshot keeps it disabled
 - For `count_only` queries: bitmap is preferred over indexes when all filter fields have bitmap columns (~2500x faster than index counting at scale)
 - For document-returning queries: indexes take priority over bitmaps
 
@@ -1091,6 +1106,8 @@ Stages execute sequentially — the output of one stage feeds the input of the n
 // Group all documents into one result
 "_id": null
 ```
+
+A document that lacks the field of a single-field key is in the group `null`, with those that hold `null` there. An index holds no entry for such a document: where it answers a `$group` alone (`index_only_aggregate`), these are the documents the collection has more than the index. A number without a fraction is an integer in `_id` below 2^53: `3` and `3.0` are one group, as they are one value to a filter. From 2^53 on an index cannot tell two integers apart, and does not answer for them.
 
 **Accumulators:**
 
@@ -1247,11 +1264,11 @@ curl -X POST http://localhost:8080/events/distinct \
     "count": 3,
     "truncated": false
   },
-  "meta": {"duration_ms": 12.3, "docs_scanned": 50000, "index_used": "idx_event_type"}
+  "meta": {"duration_ms": 12.3, "docs_scanned": 50000}
 }
 ```
 
-When the field is indexed and no filter is specified, the query uses an **index-only scan** (`docs_scanned: 0`).
+When the field is indexed and no filter is specified, the query uses an **index-only scan** (`docs_scanned: 0`, with `index_used`). With a filter, or where the index holds a number from 2^53 on, the documents are read. A number without a fraction is an integer among the values below 2^53: `3` and `3.0` are one.
 
 **Errors:**
 - `404 COLLECTION_NOT_FOUND`
@@ -1263,7 +1280,9 @@ When the field is indexed and no filter is specified, the query uses an **index-
 
 ### POST /{collection}/indexes — Create Index
 
-Create a secondary index on one or more field paths. Backfills existing documents.
+Create a secondary index on one or more field paths. Backfills existing documents, while the collection is read and written as ever; it answers once it is whole. One whose making fails or is cut short is one that was never made. One index is made at a time, and a drop of a collection or an index waits until it is.
+
+With the fjall engine an index entry (the encoded value, or values, and the `_id`) has 65,535 bytes at most. A document whose entry would be longer is refused (`400 INVALID_DOCUMENT`; a bulk insert that holds one, as a whole), and no index is made over a field that holds one.
 
 **Single-field index** — use `field` (string):
 
@@ -1281,7 +1300,7 @@ curl -X POST http://localhost:8080/events/indexes \
   -d '{"name": "idx_type_time", "fields": ["event_type", "received_at"]}'
 ```
 
-Provide either `field` (single field) or `fields` (compound index), not both. If `field` is provided, it is treated as a single-element `fields` array internally.
+Provide either `field` (single field) or `fields` (compound index). `field` is treated as a single-element `fields` array internally; given both, `fields` is taken.
 
 **Response (201 Created):**
 ```json
@@ -1324,7 +1343,7 @@ The response always includes `fields` as an array, regardless of whether the ind
   field does NOT conflict with a new single-field index: compound indexes
   only contain documents carrying **all** their component fields, so they
   never serve single-field lookups — the single-field index is the real one
-- `400 INVALID_INDEX` — empty name, empty field/fields, or both `field` and `fields` provided
+- `400 INVALID_INDEX` — an empty name or one with another character, an empty field or list, or neither `field` nor `fields`
 
 ### GET /{collection}/indexes — List Indexes
 
@@ -1482,11 +1501,13 @@ curl -X POST http://localhost:8080/events/docs/_update_by_query \
 }
 ```
 
-Each updated document gets `_rev` incremented and `_updated_at` refreshed. The update commits in chunks of 256 documents like `_delete_by_query` — each chunk one atomic batch of documents and index entries under the chunk's write shards, every document re-read and re-matched under its shard with the `$set` applied to the stored revision — and `updated` counts the documents changed at commit.
+Each updated document gets `_rev` incremented and `_updated_at` refreshed. The update commits in chunks of 256 documents like `_delete_by_query` — each chunk one atomic batch of documents and index entries under the chunk's write shards, every document re-read and re-matched under its shard with the `$set` applied to the stored revision — and `updated` counts the documents changed at commit. `_id`, `_rev` and the timestamps are the server's: a `$set` of one of them changes nothing.
 
 **Errors:**
 - `404 COLLECTION_NOT_FOUND`
 - `400 INVALID_QUERY` — malformed filter or missing `$set`
+- `413 DOCUMENT_TOO_LARGE` — a document would exceed 16 MB; the chunks before it stay applied
+- `507 INSUFFICIENT_STORAGE` — too little free space, asked before each chunk; the chunks before it stay applied
 
 ---
 
@@ -1863,8 +1884,8 @@ curl http://localhost:8080/events/storage
     "scan_accelerator": {
       "total_positions": 2118648,
       "bitmap_columns": [
-        {"field": "event_type", "cardinality": 9, "memory_bytes": 1835008},
-        {"field": "severity", "cardinality": 4, "memory_bytes": 524288}
+        {"field": "event_type", "cardinality": 9, "memory_bytes": 1835008, "disabled": false},
+        {"field": "severity", "cardinality": 4, "memory_bytes": 524288, "disabled": false}
       ]
     }
   },
@@ -1872,7 +1893,7 @@ curl http://localhost:8080/events/storage
 }
 ```
 
-`oldest_doc` and `newest_doc` are derived from UUIDv7 key timestamps (O(1) lookup, no full scan). The `scan_accelerator` section is only present when the accelerator is ready.
+`oldest_doc` and `newest_doc` are the times of the first and the last id (O(1) lookup, no full scan): the oldest and the newest document where the ids are generated. For a custom id it is that document's `_received_at`. The `scan_accelerator` section is only present when the accelerator is ready.
 
 ---
 
@@ -1929,7 +1950,6 @@ By default follows auth policy. Use `--metrics-public` to allow unauthenticated 
 | 400 | `INVALID_PIPELINE` | Malformed aggregation pipeline |
 | 400 | `INVALID_INDEX` | Bad index definition |
 | 401 | `UNAUTHORIZED` | Missing or invalid API key (when auth is configured) |
-| 400 | `SCHEMA_VIOLATION` | Document fails JSON Schema validation |
 | 404 | `COLLECTION_NOT_FOUND` | Collection does not exist |
 | 404 | `DOCUMENT_NOT_FOUND` | Document ID not found in collection |
 | 404 | `INDEX_NOT_FOUND` | Index does not exist |
@@ -1942,6 +1962,7 @@ By default follows auth policy. Use `--metrics-public` to allow unauthenticated 
 | 400 | `INVALID_REPLICATION` | See [Replication](#errors) |
 | 409 | `COLLECTION_FROZEN`, `COLLECTION_SEALED`, `APPEND_ONLY`, `CHECKPOINT_MOVED` | See [Replication](#errors) |
 | 500 | `INTERNAL_ERROR` | Unexpected server error |
+| 507 | `INSUFFICIENT_STORAGE` | The data directory's filesystem has less free space than `--min-free-mb`. An insert, a new collection or index and another database's changes are refused, a replace and an update below half of it; reads, deletes, drops and TTL cleanup go on. `GET /_health` stays healthy: the server serves what it has |
 | 503 | `STORAGE_POISONED` | Storage engine suffered a fatal flush/compaction failure. Writes rejected, reads may continue. Restart required. |
 
 ---

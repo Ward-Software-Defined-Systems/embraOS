@@ -234,8 +234,8 @@ pub fn list_query_body(limit: u32, before: &str, session: &str) -> serde_json::V
 
 /// A page of the record: the newest records, or those before an older one.
 /// One that ends in the last days is asked for among them first, and
-/// without that bound only when they do not fill it: nothing removes a
-/// record, and the database loads every one that a filter lets through
+/// without that bound only when they do not fill it: a record goes with its
+/// session alone, so there are ever more, and the database loads every one that a filter lets through
 /// before it sorts them and applies the limit. Of two bounds on the time it
 /// loads by the first alone, so an older page is asked for by its end. A
 /// session's records are asked for by their index.

@@ -69,6 +69,17 @@ impl SwarmStatusArgs {
     }
 }
 
+/// What a tool answers when nothing stands where it looked. The service can
+/// have gone away since the tool asked where this instance stands: that is
+/// no "in no epoch", which is the service's own word.
+fn not_here(hub: &Hub) -> String {
+    match hub.standing() {
+        Standing::Off(off) => texts::off_said(&off),
+        Standing::Idle | Standing::Forming | Standing::Invited => NO_EPOCH.to_string(),
+        Standing::Running(_) | Standing::Paused(..) | Standing::Ended(_) => "the swarm service was away for a moment, and nothing was done. Call the tool once more.".to_string(),
+    }
+}
+
 /// `swarm_status` on `hub`.
 pub(crate) async fn status(hub: Option<&Hub>, args: SwarmStatusArgs) -> Result<String, DispatchError> {
     let Some(hub) = hub else { return Ok(NO_EPOCH.to_string()) };
@@ -78,14 +89,14 @@ pub(crate) async fn status(hub: Option<&Hub>, args: SwarmStatusArgs) -> Result<S
     if let Some(id) = args.id.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
         let id = id_of(id, "id")?;
         if hub.with_view(|view| view.epoch.is_some()) != Some(true) {
-            return Ok(NO_EPOCH.to_string());
+            return Ok(not_here(hub));
         }
-        let Some(link) = hub.link() else { return Ok(NO_EPOCH.to_string()) };
+        let Some(link) = hub.link() else { return Ok(not_here(hub)) };
         let read = link
             .read(wire::ReadRequest { author: id.author, from_seq: id.seq, to_seq: id.seq, max_bytes: hub::WHOLE_SHOWN as u32 })
             .await
             .map_err(|why| refused(format!("the message was not read: {why}")))?;
-        let whole = read.entries.first().and_then(|entry| hub.with_view(|view| hub::whole(view, entry)).flatten());
+        let Some(whole) = hub.with_view(|view| read.entries.first().and_then(|entry| hub::whole(view, entry))) else { return Ok(not_here(hub)) };
         return match whole {
             Some(message) => Ok(texts::defused(message).to_string()),
             None => Err(refused(format!("no message {id} is held here: swarm_status lists the messages there are"))),
@@ -95,7 +106,7 @@ pub(crate) async fn status(hub: Option<&Hub>, args: SwarmStatusArgs) -> Result<S
     let section = args.section.as_deref().map(str::trim).filter(|section| !section.is_empty());
     match hub.status(section, limit, std::time::Instant::now()).map_err(refused)? {
         Some(status) => Ok(texts::defused(status).to_string()),
-        None => Ok(NO_EPOCH.to_string()),
+        None => Ok(not_here(hub)),
     }
 }
 
@@ -137,14 +148,21 @@ fn addressed(view: &crate::swarm::view::View, kind: &str, to: Option<&str>, re: 
             Some(member) => Ok((vec![member], view.name_of(member))),
             None => Err(format!("refused: no member of the epoch is called \"{}\". Its members are {}.", texts::shown(name, 64), view.names().join(", "))),
         },
+        // Work names the member it is for, whatever message it came from.
+        None if kind == rules::TASK || kind == rules::ASK => Err(format!("refused: a {kind} names the member it is for in `to` (a member's name, or all). The members are {}.", view.names().join(", "))),
         None => match re {
-            // An answer goes to whoever sent what it answers.
-            Some(re) if re.author != me && view.members.iter().any(|row| row.member == re.author && row.link() != wire::MemberLink::Out) => Ok((vec![re.author], view.name_of(re.author))),
-            Some(_) => Ok((Vec::new(), "all".to_string())),
-            None if kind == rules::TASK || kind == rules::ASK => Err(format!("refused: a {kind} names the member it is for in `to` (a member's name, or all). The members are {}.", view.names().join(", "))),
-            None => Ok((Vec::new(), "all".to_string())),
+            // What replies goes to whoever sent what it replies to, a kind of
+            // the frame's own among them. What is everybody's goes to all,
+            // also where it names the message it came from.
+            Some(re) if !is_everybodys(kind) && re.author != me && view.members.iter().any(|row| row.member == re.author && row.link() != wire::MemberLink::Out) => Ok((vec![re.author], view.name_of(re.author))),
+            _ => Ok((Vec::new(), "all".to_string())),
         },
     }
+}
+
+/// The kinds that are every member's to read.
+fn is_everybodys(kind: &str) -> bool {
+    [rules::FINDING, rules::POLL, rules::PROPOSE].contains(&kind)
 }
 
 /// How a `declare`'s body ends the epoch, and why.
@@ -199,9 +217,9 @@ pub(crate) async fn send(hub: Option<&Hub>, from_cron: bool, args: SwarmSendArgs
         Standing::Off(off) => return Err(refused(texts::off_said(&off))),
         Standing::Idle | Standing::Forming | Standing::Invited => return Err(refused(NO_EPOCH)),
     };
-    let Some(link) = hub.link() else { return Err(refused(NO_EPOCH)) };
+    let Some(link) = hub.link() else { return Err(refused(not_here(hub))) };
     let re = args.in_reply_to.as_deref().map(str::trim).filter(|id| !id.is_empty()).map(|id| id_of(id, "in_reply_to")).transpose()?;
-    let current = hub.with_view(|view| view.frame.clone()).unwrap_or_default();
+    let current = hub.with_view(|view| view.frame.clone()).ok_or_else(|| refused(not_here(hub)))?;
     let route = kinds::route(&current, kind, place.role).map_err(refused)?;
     // No message leaves with control markup of a chat format in it: the
     // leftover of a call that went wrong reads as the message's text, and
@@ -241,7 +259,7 @@ pub(crate) async fn send(hub: Option<&Hub>, from_cron: bool, args: SwarmSendArgs
                 Some(work) => format!(", as the answer to {work}: `in_reply_to` was left out, and this turn was started for {work}"),
                 None => String::new(),
             };
-            let (to, to_words) = hub.with_view(|view| addressed(view, kind, args.to.as_deref(), re)).ok_or_else(|| refused(NO_EPOCH))?.map_err(refused)?;
+            let (to, to_words) = hub.with_view(|view| addressed(view, kind, args.to.as_deref(), re)).ok_or_else(|| refused(not_here(hub)))?.map_err(refused)?;
             // A message of a swarm turn that cites call ids no tool call
             // has leaves with a first line that says so, in the brain's
             // own words (`cited`): it is sent, and read for what it rests
@@ -270,10 +288,12 @@ pub(crate) async fn send(hub: Option<&Hub>, from_cron: bool, args: SwarmSendArgs
             };
             let id = MsgId::of(&at);
             hub.note_sent(id, re, kind);
-            Ok(match line {
-                Some(_) => format!("sent: {kind} {id} to {to_words}{answering}, with a line of embraOS's in front of it: it cites call ids that no tool call of this session has ({}). Send a correction if a value in it came from no read.", unknown.0.join(", ")),
-                None => format!("sent: {kind} {id} to {to_words}{answering}"),
-            })
+            let sent = if reply.waits.is_empty() { "sent" } else { "not sent yet" };
+            let said = match line {
+                Some(_) => format!("{sent}: {kind} {id} to {to_words}{answering}, with a line of embraOS's in front of it: it cites call ids that no tool call of this session has ({}). Send a correction if a value in it came from no read.", unknown.0.join(", ")),
+                None => format!("{sent}: {kind} {id} to {to_words}{answering}"),
+            };
+            Ok(and_what_waits(said, &reply.waits))
         }
         Route::Ratify => {
             // A change of the frame takes a proposal, or none; what is new
@@ -298,7 +318,7 @@ pub(crate) async fn send(hub: Option<&Hub>, from_cron: bool, args: SwarmSendArgs
             // The entry's id is the log's; the version, the service's sentence.
             let entry = reply.at.as_ref().map(|at| format!(" as entry {}", MsgId::of(at))).unwrap_or_default();
             let taking = re.map(|re| format!(", taking proposal {re}")).unwrap_or_default();
-            Ok(format!("the frame's change is written{entry} (kind ratify{taking}). {changed} {}", reply.message))
+            Ok(and_what_waits(format!("the frame's change is written{entry} (kind ratify{taking}). {changed} {}", reply.message), &reply.waits))
         }
         Route::Declare => {
             let (outcome, note) = declared(&args.body).map_err(refused)?;
@@ -307,8 +327,18 @@ pub(crate) async fn send(hub: Option<&Hub>, from_cron: bool, args: SwarmSendArgs
             if !reply.ok {
                 return Err(refused(format!("refused: {}", reply.message)));
             }
-            Ok(format!("declared {}. {}", if outcome == wire::Outcome::Satisfied { "satisfied" } else { "broken" }, reply.message))
+            let outcome = if outcome == wire::Outcome::Satisfied { "satisfied" } else { "broken" };
+            Ok(and_what_waits(format!("declared {outcome}. {}", reply.message), &reply.waits))
         }
+    }
+}
+
+/// `said` of an entry, and why the entry goes to nobody yet, by the
+/// service's word (`waits`): it is sent once it is on this machine's disk.
+fn and_what_waits(said: String, waits: &str) -> String {
+    match waits {
+        "" => said,
+        why => format!("{}. {} It is not to be sent again.", said.trim_end_matches('.'), embra_tools_core::swarm_page::store_fault_word(why)),
     }
 }
 
@@ -354,7 +384,7 @@ pub(crate) async fn append(hub: Option<&Hub>, from_cron: bool, args: LedgerAppen
         Standing::Off(off) => return Err(refused(texts::off_said(&off))),
         Standing::Idle | Standing::Forming | Standing::Invited => return Err(refused(NO_EPOCH)),
     }
-    let Some(link) = hub.link() else { return Err(refused(NO_EPOCH)) };
+    let Some(link) = hub.link() else { return Err(refused(not_here(hub))) };
     // A record stays, and is every member's: none is written with control
     // markup of a chat format in it (`swarm_send` refuses the same).
     let body = args.body.as_deref().unwrap_or_default();
@@ -370,9 +400,9 @@ pub(crate) async fn append(hub: Option<&Hub>, from_cron: bool, args: LedgerAppen
     };
     let answer = ledger::ask(link.as_ref(), wire::ledger_ask::Ask::Append(record)).await.map_err(|why| refused(format!("refused: {why}")))?;
     let Some(written) = answer.record else { return Err(refused("the swarm service took the record and did not say its id")) };
-    let members = hub.with_view(|view| view.names().len()).unwrap_or(0);
+    let of = hub.with_view(|view| format!(" of {} members", view.names().len())).unwrap_or_default();
     Ok(format!(
-        "written: {} {} (held by {} of {members} members so far; it is settled once a majority holds it, and ledger_query says when)",
+        "written: {} {} (held by {}{of} so far; it is settled once a majority holds it, and ledger_query says when)",
         written.kind, written.id, written.held_by
     ))
 }
@@ -420,7 +450,7 @@ pub(crate) async fn query(hub: Option<&Hub>, args: LedgerQueryArgs) -> Result<St
     if let Standing::Off(off) = hub.standing() {
         return Ok(texts::off_said(&off));
     }
-    let Some(link) = hub.link() else { return Ok(NO_EPOCH.to_string()) };
+    let Some(link) = hub.link() else { return Ok(not_here(hub)) };
     let not_read = |why: String| refused(format!("the ledger was not read: {why}"));
     let in_an_epoch = matches!(hub.standing(), Standing::Running(_) | Standing::Paused(..) | Standing::Ended(_));
     // The names and the count of the members are this epoch's: a ledger
@@ -564,7 +594,12 @@ pub(crate) async fn wait(hub: Option<&Hub>, args: SwarmAwaitArgs) -> Result<Stri
     let limit = hub::AWAIT_LIMIT.as_secs() as u32;
     let seconds = args.seconds.unwrap_or(hub::AWAIT_DEFAULT.as_secs() as u32).min(limit);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(u64::from(seconds));
-    let Some(waited) = hub.wait(&ids, deadline).await else { return Err(refused(NOT_HERE)) };
+    let Some(waited) = hub.wait(&ids, deadline).await else {
+        return Err(refused(match hub.standing() {
+            Standing::Off(off) => texts::off_said(&off),
+            _ => NOT_HERE.to_string(),
+        }));
+    };
     Ok(texts::defused(json!({
         "arrived": waited.arrived.iter().map(arrived).collect::<Vec<_>>(),
         "waiting_for": waited.waiting_for.iter().map(owing).collect::<Vec<_>>(),
@@ -659,6 +694,50 @@ mod tests {
         let noted: Vec<(String, Option<String>, String)> = hub.sent_in_turn().into_iter().map(|sent| (sent.id.to_string(), sent.re.map(|re| re.to_string()), sent.kind)).collect();
         let noted: Vec<(&str, Option<&str>, &str)> = noted.iter().map(|(id, re, kind)| (id.as_str(), re.as_deref(), kind.as_str())).collect();
         assert_eq!(noted, [("0.101", None, "task"), ("0.102", None, "task"), ("0.103", Some("2.4"), "answer"), ("0.104", None, "finding"), ("0.105", None, "poll")]);
+
+        // What is every member's goes to every member also where it names the
+        // message it came from, which the service is told; and work that
+        // comes from a message names the member it is for all the same.
+        for kind in ["finding", "poll", "propose"] {
+            let answer = said(send(Some(&hub), false, message(kind, None, Some("2.4"), "It came of this.")).await);
+            assert!(answer.starts_with(&format!("sent: {kind} ")) && answer.ends_with(" to all"), "{answer}");
+            let sent = link.sent.lock().unwrap().last().cloned().unwrap();
+            assert_eq!((sent.to.len(), sent.re), (0, Some(wire::EntryRef { author: 2, seq: 4 })));
+        }
+        for kind in ["task", "ask"] {
+            let refused = said(send(Some(&hub), false, message(kind, None, Some("2.4"), "Look again.")).await);
+            assert!(refused.starts_with(&format!("ERR refused: a {kind} names the member it is for in `to`")), "{refused}");
+        }
+    }
+
+    /// The service can go away in the middle of a call. A tool then says
+    /// that it does not answer, and never that this instance is in no
+    /// epoch, which is the service's own word, nor that no such message is
+    /// held.
+    #[tokio::test(start_paused = true)]
+    async fn a_service_that_goes_away_in_the_middle_of_a_call_is_no_epoch_that_is_over() {
+        let off = texts::off_said(&crate::swarm::Off::Away("the swarm service does not answer".to_string()));
+        for whole in [true, false] {
+            let (hub, link) = hub_in_epoch(1);
+            *link.read_after.lock().unwrap() = Some(Duration::from_secs(5));
+            let args = SwarmStatusArgs { section: None, limit: None, id: whole.then(|| "0.1".to_string()) };
+            let goes = async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                hub.down();
+            };
+            let answer = if whole {
+                tokio::join!(status(Some(&hub), args), goes).0
+            } else {
+                tokio::join!(wait(Some(&hub), SwarmAwaitArgs { ids: None, seconds: Some(30) }), goes).0
+            };
+            let answer = said(answer);
+            assert_eq!(answer.strip_prefix("ERR ").unwrap_or(&answer), off, "{whole}");
+        }
+        // The same words wherever a second look finds nothing.
+        let (hub, _link) = hub_in_epoch(1);
+        assert_eq!(not_here(&hub), "the swarm service was away for a moment, and nothing was done. Call the tool once more.");
+        hub.down();
+        assert_eq!(not_here(&hub), off);
     }
 
     /// What `swarm_send` refuses before the service is asked, each in a
@@ -841,6 +920,39 @@ mod tests {
         assert!(said(send(Some(&hub), false, message("finding", None, None, marked)).await).starts_with("sent: finding"));
         let sent = link.sent.lock().unwrap().clone();
         assert_eq!(String::from_utf8_lossy(&sent[0].payload), format!("[ {}", &marked[1..]));
+    }
+
+    /// While the service cannot store what it is handed, what is written
+    /// waits on this machine: `swarm_send` says so by the service's answer
+    /// instead of calling it sent, of a frame and an end too, and so does
+    /// `swarm_status`, by what the service tells its watchers.
+    #[tokio::test]
+    async fn a_message_that_waits_for_the_disk_is_not_called_sent() {
+        let (hub, link) = hub_in_epoch(1);
+        let status = async || -> serde_json::Value { serde_json::from_str(&said(status(Some(&hub), SwarmStatusArgs { section: None, limit: None, id: None }).await)).unwrap() };
+        assert_eq!(status().await["epoch"].get("store_fault"), None);
+        let mut full = hub.with_view(|view| wire::EpochChange { phase: view.phase as i32, this: Some(view.this.clone()), epoch: view.epoch.clone(), charter: view.charter.clone(), note: String::new() }).unwrap();
+        let why = "DATA has less than 256 MiB free, and no entry is stored until it has more".to_string();
+        full.this.as_mut().unwrap().store_fault = why.clone();
+        hub.told(event(40, Change::Epoch(full)));
+        *link.waits.lock().unwrap() = why;
+        let word = "The swarm service cannot store what it is handed now: DATA has less than 256 MiB free, and no entry is stored until it has more. What this instance writes goes to the other members once it is on the disk, and waits here until then.";
+        let kept = said(send(Some(&hub), false, message("finding", None, None, "The cold shelf has no index.")).await);
+        assert!(kept.starts_with("not sent yet: finding ") && kept.ends_with(&format!(" to all. {word} It is not to be sent again.")), "{kept}");
+        assert_eq!(link.sent.lock().unwrap().len(), 1, "the service was handed it");
+        assert_eq!(status().await["epoch"]["store_fault"], word);
+        *link.waits.lock().unwrap() = String::new();
+        assert!(said(send(Some(&hub), false, message("finding", None, None, "Shelf two is whole.")).await).starts_with("sent: finding "));
+
+        let (leader, link) = hub_in_epoch(0);
+        *link.waits.lock().unwrap() = "the disk is gone".into();
+        for (kind, body, begins) in [
+            ("frame", r#"{"terms":[{"term":"K7","meaning":"The seventh archive."}]}"#, "the frame's change is written as entry "),
+            ("declare", "satisfied: the map is whole", "declared satisfied. "),
+        ] {
+            let kept = said(send(Some(&leader), false, message(kind, None, None, body)).await);
+            assert!(kept.starts_with(begins) && kept.contains("cannot store what it is handed now: the disk is gone.") && kept.ends_with(" It is not to be sent again."), "{kept}");
+        }
     }
 
     /// `swarm_send` in a swarm turn holds a message against the calls the

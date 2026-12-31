@@ -56,23 +56,53 @@ pub fn execute_query(
         });
     }
 
-    let plan = plan_query(
-        query,
-        &storage.index_manager,
-        collection,
-        &storage.scan_accelerator,
-    );
+    loop {
+        let generation = storage.scan_accelerator.generation();
+        let withdrawn = storage.index_manager.withdrawals();
+        let plan = plan_query(
+            query,
+            &storage.index_manager,
+            collection,
+            &storage.scan_accelerator,
+        );
+        #[cfg(test)]
+        storage.index_manager.query_planned.here();
+        let result = execute_plan(storage, collection, query, &plan);
+        // An index was dropped under this query, which may have gone by it
+        // and found it emptied, or gone.
+        let by_no_index = matches!(plan.scan, ScanPlan::FullScan | ScanPlan::BitmapScan { .. });
+        if !by_no_index && storage.index_manager.withdrawals() != withdrawn {
+            continue;
+        }
+        let result = result?;
+        // The accelerator's positions were emptied under this query (a
+        // rebuild, its budget): the bitmap named documents by numbers that
+        // are gone. Planned again, by what there is now.
+        if matches!(plan.scan, ScanPlan::BitmapScan { .. })
+            && storage.scan_accelerator.generation() != generation
+        {
+            continue;
+        }
+        return Ok(result);
+    }
+}
 
+fn execute_plan(
+    storage: &Storage,
+    collection: &str,
+    query: &ParsedQuery,
+    plan: &QueryPlan,
+) -> Result<QueryResult, AppError> {
     match &plan.scan {
-        ScanPlan::FullScan => execute_full_scan(storage, collection, query, &plan),
+        ScanPlan::FullScan => execute_full_scan(storage, collection, query, plan),
         ScanPlan::IndexEq { .. }
         | ScanPlan::IndexIn { .. }
         | ScanPlan::IndexRange { .. }
-        | ScanPlan::CompoundEq { .. } => execute_index_scan(storage, collection, query, &plan),
-        ScanPlan::IndexSorted { .. } => execute_index_sorted(storage, collection, query, &plan),
-        ScanPlan::CompoundRange { .. } => execute_compound_range(storage, collection, query, &plan),
-        ScanPlan::BitmapScan { .. } => execute_bitmap_scan(storage, collection, query, &plan),
-        ScanPlan::OrUnion { .. } => execute_or_union(storage, collection, query, &plan),
+        | ScanPlan::CompoundEq { .. } => execute_index_scan(storage, collection, query, plan),
+        ScanPlan::IndexSorted { .. } => execute_index_sorted(storage, collection, query, plan),
+        ScanPlan::CompoundRange { .. } => execute_compound_range(storage, collection, query, plan),
+        ScanPlan::BitmapScan { .. } => execute_bitmap_scan(storage, collection, query, plan),
+        ScanPlan::OrUnion { .. } => execute_or_union(storage, collection, query, plan),
     }
 }
 

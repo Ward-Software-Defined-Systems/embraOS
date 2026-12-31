@@ -270,9 +270,9 @@ const SPECS: &[Spec] = &[
         note: "Blank = generate the ed25519 pair (its comment is the instance's name at embraos), or show the public key when one exists. 'remove' deletes the pair after showing its public key and fingerprint; 'rotate' removes it and generates a new one.",
         join: " ", guided: false,
         fields: &[t("(blank) / remove / rotate", "blank = generate or show", false)] },
-    Spec { cmd: "/ssh-copy-id", title: "Copy SSH key to host",
-        note: "Runs ssh-copy-id to the given target.", join: " ", guided: false,
-        fields: &[t("user@host", "root@10.0.0.5", true)] },
+    Spec { cmd: "/ssh-copy-id", title: "Let the SSH key in on a host",
+        note: "Shows the one line to run on the host, as the user the ssh tools are to log in as.", join: " ", guided: false,
+        fields: &[t("user@host", "root@<its address> (blank = any host)", false)] },
     Spec { cmd: "/git-setup", title: "Git identity",
         note: "Both blank = show current config.", join: " | ", guided: false,
         fields: &[t("Name", "Ada Lovelace", false), t("Email", "ada@example.com", false)] },
@@ -291,7 +291,7 @@ const SPECS: &[Spec] = &[
         join: " ", guided: false,
         fields: &[t("URL / on / off / reset", "http(s)://host:4000 (blank = show)", false)] },
     Spec { cmd: "/attach", title: "Attach an image, a document or a text file",
-        note: "Stage an image, a document or a text file for your next message: an uploaded media id or uploads/ path (📎 / drop / paste does this for you), or any path file_read reaches. Blank = list staged; 'clear' = drop them.",
+        note: "Stage an image, a document or a text file for your next message: an uploaded media id or uploads/ path (the Attach button, a drop or a paste does this for you), or any path file_read reaches. Blank = list staged; 'clear' = drop them.",
         join: " ", guided: false,
         fields: &[t("Id or path", "att-… | uploads/notes.md | /embra/workspace/repos/x/shot.png | list | clear", false)] },
     Spec { cmd: "/download", title: "Download a workspace file",
@@ -381,7 +381,7 @@ const SPECS: &[Spec] = &[
     Spec { cmd: "/guardian key brave", title: "Brave Search API key",
         note: "Enables web_search-capable tools. Blank = show status. Stored to STATE (0600).",
         join: " ", guided: false,
-        fields: &[Field { label: "API key", ph: "brave key (blank = status)",
+        fields: &[Field { label: "API key", ph: "brave key (blank = status, 'remove' = delete)",
             req: false, secret: true, choices: &[] }] },
 ];
 
@@ -494,6 +494,7 @@ fn pill_state_word(state: &str) -> &'static str {
     match state {
         "up" => "",
         "off" => "off",
+        "fault" => "fault",
         _ => "down",
     }
 }
@@ -1087,7 +1088,7 @@ pub fn App() -> impl IntoView {
                 {move || guide.get().then(|| view! {
                     <div class="banner">
                         <span>
-                            "⮕ Setup started — answer the prompts in the console below \
+                            "→ Setup started — answer the prompts in the console below \
                              (arrow keys + Enter for selectors)."
                         </span>
                         <button class="btn ghost" on:click=move |_| guide.set(false)>

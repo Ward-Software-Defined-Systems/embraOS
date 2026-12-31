@@ -171,8 +171,8 @@ abspath_file() { echo "$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")"; }
 # --- Host-side VM guard -------------------------------------------------
 # seed-state.sh's own check (scripts/lib/vm-guard.sh), run here as well: a
 # container cannot see host processes, so the in-script check is a no-op on
-# this path. A VM running a different image does not block this seed; a
-# QEMU whose image can't be determined does.
+# this path. A VM running a different image does not block this seed; an
+# embraOS VM whose image can't be determined does.
 source "$SCRIPT_DIR/lib/vm-guard.sh"
 
 check_no_vm_using_image

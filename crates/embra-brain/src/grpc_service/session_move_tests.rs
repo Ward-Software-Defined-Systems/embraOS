@@ -14,33 +14,33 @@ use std::time::Duration;
 
 /// A wait of a test's, which ends on code that never comes to it too. No
 /// loaded machine needs that long when it does.
-async fn within<F: Future>(wait: F) -> F::Output {
+pub(super) async fn within<F: Future>(wait: F) -> F::Output {
     tokio::time::timeout(Duration::from_secs(120), wait).await.expect("it comes to an end")
 }
 
 /// A brain on a database of its own and in no epoch, its soul not sealed
 /// (so `/switch` starts no briefing): session `main` holds an exchange and
 /// is the active one, and `research` holds another.
-struct Brain {
+pub(super) struct Brain {
     _server: wiremock::MockServer,
-    mem: MemDb,
-    db: Arc<WardsonDbClient>,
+    pub(super) mem: MemDb,
+    pub(super) db: Arc<WardsonDbClient>,
     sessions: Arc<RwLock<SessionManager>>,
-    bus: Arc<MirrorBus>,
-    turns: Turns,
+    pub(super) bus: Arc<MirrorBus>,
+    pub(super) turns: Turns,
     /// Every console's questions, as the service keeps them.
     asked: questions::Asked,
 }
 
 /// One console: its stream of the service, and what the bus sends it.
-struct Console {
-    ctx: Arc<ServiceCtx>,
+pub(super) struct Console {
+    pub(super) ctx: Arc<ServiceCtx>,
     shown: mpsc::Receiver<Result<ConversationResponse, Status>>,
     _reads: mirror::Shown,
 }
 
 impl Brain {
-    async fn new() -> Brain {
+    pub(super) async fn new() -> Brain {
         let (server, mem, db) = MemDb::start().await;
         mem.put(
             "config.system",
@@ -62,7 +62,7 @@ impl Brain {
 
     /// A console attached to this brain: its stream reads the bus from its
     /// start, as `converse` has it do.
-    fn console(&self) -> Console {
+    pub(super) fn console(&self) -> Console {
         let outlet = Arc::new(self.bus.outlet());
         let (tx, shown) = mpsc::channel(256);
         let reads = mirror::Shown::start(outlet.clone(), self.bus.subscribe(), tx);
@@ -82,6 +82,7 @@ impl Brain {
             turns: self.turns.clone(),
             mirror: outlet,
             swarm: crate::swarm::hub::Hub::new(),
+            learning_aside: false,
         };
         Console { ctx: Arc::new(ctx), shown, _reads: reads }
     }
@@ -111,7 +112,7 @@ impl Brain {
     }
 }
 
-fn word(frame: ConversationResponse) -> String {
+pub(super) fn word(frame: ConversationResponse) -> String {
     match frame.response_type {
         Some(conversation_response::ResponseType::System(system)) => {
             let kind = match SystemMessageType::try_from(system.msg_type) {
@@ -121,6 +122,7 @@ fn word(frame: ConversationResponse) -> String {
                 Ok(SystemMessageType::Info) => "info",
                 Ok(SystemMessageType::Warning) => "warning",
                 Ok(SystemMessageType::Error) => "error",
+                Ok(SystemMessageType::Notification) => "notification",
                 _ => "system",
             };
             format!("{kind}:{}", system.content)
@@ -136,7 +138,7 @@ async fn answered(ctx: &ServiceCtx, request: conversation_request::RequestType) 
     let (tx, mut frames) = mpsc::channel(256);
     let stop = ctx.turns.stop.subscribe();
     within(async {
-        console_request(ConversationRequest { request_type: Some(request) }, &tx, ctx, "UTC", "", &stop).await;
+        let _ = console_request(ConversationRequest { request_type: Some(request) }, &tx, ctx, "UTC", "", &stop).await;
         drop(tx);
         let mut words = Vec::new();
         while let Some(frame) = frames.recv().await {
@@ -147,11 +149,11 @@ async fn answered(ctx: &ServiceCtx, request: conversation_request::RequestType) 
     .await
 }
 
-fn typed(command: &str, args: &str) -> conversation_request::RequestType {
+pub(super) fn typed(command: &str, args: &str) -> conversation_request::RequestType {
     conversation_request::RequestType::SlashCommand(SlashCommand { command: command.to_string(), args: args.to_string() })
 }
 
-fn attach(session: &str) -> conversation_request::RequestType {
+pub(super) fn attach(session: &str) -> conversation_request::RequestType {
     conversation_request::RequestType::SessionAttach(SessionAttach { session_name: session.to_string(), mirror: true })
 }
 
@@ -388,6 +390,133 @@ fn api(brain: &Brain) -> BrainGrpcService {
     service
 }
 
+/// A console's whole conversation, over the service itself, on a machine
+/// that is set up and has no soul, and whose provider cannot be built. It is
+/// told why and what helps, its attach makes no session, its commands are
+/// answered, and its message ends the conversation: the one that follows by
+/// itself is told the same, since Learning Mode begins there.
+#[tokio::test]
+async fn a_console_whose_learning_mode_cannot_begin_is_told_why_and_comes_back_to_it() {
+    use embra_common::proto::brain::{UserMessage, brain_service_client::BrainServiceClient, brain_service_server::BrainServiceServer};
+    let brain = Brain::new().await;
+    for name in ["main", "research"] {
+        for of in ["meta", "history"] {
+            brain.mem.drop_collection(&format!("sessions.{name}.{of}"));
+        }
+    }
+    let mut config = brain.mem.docs("config.system").remove(0);
+    config["api_provider"] = serde_json::json!("lm_studio");
+    brain.mem.put("config.system", config);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let service = BrainGrpcService::new((*brain.db).clone(), "UTC".to_string(), String::new(), mpsc::channel(1).1);
+    let serving = tokio::spawn(tonic::transport::Server::builder().add_service(BrainServiceServer::new(service)).serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener)));
+    let mut client = BrainServiceClient::connect(format!("http://127.0.0.1:{port}")).await.unwrap();
+    for time in ["the first", "the next"] {
+        let (sends, requests) = mpsc::channel(8);
+        let mut shown = client.converse(tokio_stream::wrappers::ReceiverStream::new(requests)).await.unwrap().into_inner();
+        let ask = async |request| sends.send(ConversationRequest { request_type: Some(request) }).await.unwrap();
+        ask(attach("")).await;
+        let told = word(within(shown.message()).await.unwrap().expect("the console is told"));
+        assert!(told.starts_with("error:Learning Mode could not go on") && told.contains("LM Studio") && told.contains("/provider --setup"), "{time}: {told}");
+        ask(typed("/help", "")).await;
+        let answered = word(within(shown.message()).await.unwrap().expect("a command is answered"));
+        assert!(answered.starts_with("info:"), "{time}: nothing for the attach before it: {answered}");
+        ask(conversation_request::RequestType::UserMessage(UserMessage { content: "hello?".into(), ..Default::default() })).await;
+        let ended = word(within(shown.message()).await.unwrap().expect("its message is answered"));
+        assert!(ended.starts_with("warning:No soul is sealed"), "{time}: {ended}");
+        assert!(within(shown.message()).await.unwrap().is_none(), "{time}: and its conversation ends");
+    }
+    assert!(brain.mem.docs("sessions.main.meta").is_empty(), "no session was made");
+    serving.abort();
+}
+
+/// The way out for a machine whose provider refuses every call before its
+/// soul is sealed, over the service itself: `/provider` is answered, with a
+/// status line that still says Learning Mode, the provider it is changed to
+/// is the one Learning Mode goes on with, and no session is made on the way.
+/// Where another console seals the soul while it is set aside here, the
+/// message that was to go on with it is a turn of no session.
+#[tokio::test]
+async fn learning_mode_is_set_aside_for_provider_and_goes_on_with_the_one_that_works() {
+    use embra_common::proto::brain::{UserMessage, brain_service_client::BrainServiceClient, brain_service_server::BrainServiceServer};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::{any, method}};
+    let (refuses, works) = (MockServer::start().await, MockServer::start().await);
+    Mock::given(any()).respond_with(ResponseTemplate::new(401).set_body_string("revoked")).mount(&refuses).await;
+    let frame = serde_json::json!({"id": "x", "object": "chat.completion.chunk", "created": 1, "model": "m", "choices": [{"index": 0, "delta": {"content": "Who are you?"}, "finish_reason": "stop"}]});
+    let models = serde_json::json!({"object": "list", "data": [{"id": "scripted", "object": "model"}, {"id": "another", "object": "model"}]});
+    Mock::given(method("GET")).respond_with(ResponseTemplate::new(200).set_body_json(models)).mount(&works).await;
+    Mock::given(any()).respond_with(ResponseTemplate::new(200).set_body_raw(format!("data: {frame}\n\ndata: [DONE]\n\n"), "text/event-stream")).mount(&works).await;
+    let brain = Brain::new().await;
+    for name in ["main", "research"] {
+        for of in ["meta", "history"] {
+            brain.mem.drop_collection(&format!("sessions.{name}.{of}"));
+        }
+    }
+    let speak_to = |server: &MockServer| {
+        let mut config = brain.mem.docs("config.system").remove(0);
+        config["api_provider"] = serde_json::json!("lm_studio");
+        config["openai_compat"] = serde_json::json!({"lm_studio_endpoint": server.uri(), "lm_studio_model": "scripted"});
+        brain.mem.put("config.system", config);
+    };
+    speak_to(&refuses);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let service = BrainGrpcService::new((*brain.db).clone(), "UTC".to_string(), String::new(), mpsc::channel(1).1);
+    let serving = tokio::spawn(tonic::transport::Server::builder().add_service(BrainServiceServer::new(service)).serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener)));
+    let mut client = BrainServiceClient::connect(format!("http://127.0.0.1:{port}")).await.unwrap();
+
+    let (sends, requests) = mpsc::channel(8);
+    let mut shown = client.converse(tokio_stream::wrappers::ReceiverStream::new(requests)).await.unwrap().into_inner();
+    let ask = async |request| sends.send(ConversationRequest { request_type: Some(request) }).await.unwrap();
+    let mut until = async |part: &str| {
+        let mut seen = Vec::new();
+        loop {
+            let one = word(within(shown.message()).await.unwrap().unwrap_or_else(|| panic!("the conversation ended before {part:?}: {seen:?}")));
+            if one.contains(part) {
+                return;
+            }
+            seen.push(one);
+        }
+    };
+    until("Brain error").await;
+    ask(typed("/provider", "")).await;
+    until("Learning Mode is set aside").await;
+    until("Active provider").await;
+    speak_to(&works);
+    ask(conversation_request::RequestType::UserMessage(UserMessage { content: "go on".into(), ..Default::default() })).await;
+    until("Learning Mode goes on").await;
+    assert!(within(shown.message()).await.unwrap().is_none(), "the conversation ends with it");
+
+    let (sends, requests) = mpsc::channel(8);
+    let mut shown = client.converse(tokio_stream::wrappers::ReceiverStream::new(requests)).await.unwrap().into_inner();
+    let ask = async |request| sends.send(ConversationRequest { request_type: Some(request) }).await.unwrap();
+    let mut until = async |part: &str| {
+        let mut seen = Vec::new();
+        while !seen.last().is_some_and(|one: &String| one.contains(part)) {
+            seen.push(word(within(shown.message()).await.unwrap().unwrap_or_else(|| panic!("the next one ended before {part:?}: {seen:?}"))));
+        }
+        seen
+    };
+    until("Who are you?").await;
+    assert!(brain.mem.docs("sessions.main.meta").is_empty(), "no session was made");
+
+    let asked = works.received_requests().await.unwrap().len();
+    ask(typed("/provider", "")).await;
+    until("Learning Mode is set aside").await;
+    ask(typed("/model", "another")).await;
+    let told = until("status:").await;
+    assert!(told.last().unwrap().starts_with("status:Learning Mode") && told.last().unwrap().contains("Brain: another"), "{told:?}");
+    brain.mem.put("soul.invariant", serde_json::json!({"_id": "soul", "purpose": "to be there"}));
+    ask(conversation_request::RequestType::UserMessage(UserMessage { content: "My name is Wren".into(), ..Default::default() })).await;
+    let told = until("The soul was sealed at another console meanwhile").await;
+    assert!(told.last().unwrap().starts_with("warning:"), "{told:?}");
+    assert!(within(shown.message()).await.unwrap().is_none(), "the conversation ends with it");
+    let chats = works.received_requests().await.unwrap()[asked..].iter().filter(|call| call.method.as_str() == "POST").count();
+    assert_eq!(chats, 0, "no model was asked");
+    serving.abort();
+}
+
 fn to(session: &str) -> tonic::Request<SwitchSessionRequest> {
     tonic::Request::new(SwitchSessionRequest { name: session.into() })
 }
@@ -464,7 +593,7 @@ fn slow_console(brain: &Brain) -> (Console, mpsc::Sender<Result<ConversationResp
 
 /// A request of a console's whose answers go into the sink it is shown the
 /// others' moves in.
-fn asks(console: &Console, tx: &mpsc::Sender<Result<ConversationResponse, Status>>, request: conversation_request::RequestType) -> tokio::task::JoinHandle<()> {
+fn asks(console: &Console, tx: &mpsc::Sender<Result<ConversationResponse, Status>>, request: conversation_request::RequestType) -> tokio::task::JoinHandle<std::ops::ControlFlow<()>> {
     let (ctx, tx, stop) = (console.ctx.clone(), tx.clone(), console.ctx.turns.stop.subscribe());
     tokio::spawn(async move { console_request(ConversationRequest { request_type: Some(request) }, &tx, &ctx, "UTC", "", &stop).await })
 }
@@ -493,7 +622,7 @@ async fn a_console_is_sent_one_session_at_a_time() {
     answered(&other.ctx, typed("/switch", "research")).await;
     words.extend(slow.through("info:").await);
     assert!(begin_with(&words, &[OF_MAIN, OF_RESEARCH].concat()), "{words:?}");
-    within(attached).await.unwrap();
+    let _ = within(attached).await.unwrap();
 
     // A command of its own waits for the session it is being sent, and
     // passes over the move after that, which was made before it.
@@ -516,7 +645,7 @@ async fn a_console_is_sent_one_session_at_a_time() {
         assert_eq!((words[0].as_str(), words[5].as_str()), (format!("reset:{}", moves[0]).as_str(), format!("info:Another console switched to session '{}'.", moves[0]).as_str()), "{words:?}");
         let status = status_of(now.unwrap_or("<none>"));
         assert!(begin_with(&words[6..], &[answer, &[status.as_str()]].concat()), "{command}: {words:?}");
-        within(own).await.unwrap();
+        let _ = within(own).await.unwrap();
     }
 
     // So does an attach of its own: what it attached to is the last session
@@ -531,7 +660,7 @@ async fn a_console_is_sent_one_session_at_a_time() {
     assert_eq!(words[0], "reset:main", "{words:?}");
     assert_eq!(slow.through("status:").await.len(), 1);
     assert_eq!(slow.sent_before_a_mark(&brain.bus, "mark").await, [] as [&str; 0]);
-    within(own).await.unwrap();
+    let _ = within(own).await.unwrap();
 }
 
 /// An attach passes over the moves made before it once it sends its console
@@ -566,6 +695,8 @@ async fn a_move_is_shown_to_a_console_whose_attach_is_refused_on_its_way() {
     for session in ["main", "research"] {
         answered(&other.ctx, typed("/switch", session)).await;
     }
+    // A machine without a soul makes no session.
+    brain.mem.put("soul.invariant", serde_json::json!({"_id": "soul", "soul": {}}));
     let before = brain.calls().await;
     let asked = asks(&slow, &tx, attach("notes"));
     brain.looked(before).await;
@@ -574,7 +705,7 @@ async fn a_move_is_shown_to_a_console_whose_attach_is_refused_on_its_way() {
     if !words.iter().any(refused) {
         words.extend(slow.through("error:").await);
     }
-    within(asked).await.unwrap();
+    let _ = within(asked).await.unwrap();
     words.remove(words.iter().position(refused).expect("the attach is refused"));
     assert_eq!((words.len(), words[0].as_str(), words[6].as_str()), (12, "reset:main", "reset:research"), "{words:?}");
 }

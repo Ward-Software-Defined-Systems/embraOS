@@ -163,23 +163,6 @@ pub(crate) async fn pdf_page_view(
     Ok(ToolOutput::text(header).with_image(image))
 }
 
-/// A GIF stored before uploads became PNG goes to the model as the PNG of
-/// its first frame, which every provider takes (Gemini takes no GIF). Any
-/// other stored image is returned as stored.
-async fn readable_by_every_provider(
-    mut meta: store::MediaMeta,
-    data: Vec<u8>,
-) -> Result<(store::MediaMeta, Vec<u8>), String> {
-    if meta.media_type != "image/gif" {
-        return Ok((meta, data));
-    }
-    let n = ingest::normalize(data).await.map_err(|e| e.to_string())?;
-    meta.media_type = n.kind.media_type().to_string();
-    meta.width = n.width;
-    meta.height = n.height;
-    Ok((meta, n.bytes))
-}
-
 /// Store-parameterized core (unit-tested against a temp store). User-facing
 /// problems come back as `Ok(text)` per house style; only store corruption
 /// is a hard `DispatchError::Handler`.
@@ -217,22 +200,22 @@ pub async fn image_view(
         )));
     }
 
-    // A file that IS a store entry keeps its id (no copy); anything else
-    // is normalized into a content-addressed `view-` copy.
+    // A file that IS a store entry keeps its id (no copy in the store);
+    // anything else is normalized into a content-addressed `view-` copy.
     let in_store = resolved.parent() == Some(store.dir())
         && resolved
             .file_stem()
             .and_then(|s| s.to_str())
             .is_some_and(|stem| store::parse_media_id(stem).is_ok());
-    let (meta, data, source) = if in_store {
+    let (meta, copy, source) = if in_store {
         let id = resolved.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
-        let (meta, data) = match store.get(&id).await {
-            Ok(pair) => pair,
+        match store.get_for_a_model(&id).await {
+            Ok((meta, copy)) => {
+                let stored = (meta.width, meta.height);
+                (meta, copy, Some(stored))
+            }
+            Err(store::MediaError::Ingest(e)) => return Ok(ToolOutput::text(format!("image_view: {} — {}", resolved.display(), e))),
             Err(e) => return Err(DispatchError::Handler(format!("image_view: {e}"))),
-        };
-        match readable_by_every_provider(meta, data).await {
-            Ok((meta, data)) => (meta, data, None),
-            Err(e) => return Ok(ToolOutput::text(format!("image_view: {} — {}", resolved.display(), e))),
         }
     } else {
         let bytes = match crate::tools::jail::read_whole(&resolved, MEDIA_UPLOAD_MAX).await {
@@ -249,35 +232,34 @@ pub async fn image_view(
             Ok(tiles::View::Tiled(tiled)) => return tiled_output(store, &resolved, &name, session, tiled).await,
             Err(e) => return Ok(ToolOutput::text(format!("image_view: {} — {}", resolved.display(), e))),
         };
-        let data = normalized.bytes.clone();
+        let copy = normalized.clone();
         let meta = store
             .put(MediaOrigin::Viewed, &name, session, normalized)
             .await
             .map_err(|e| DispatchError::Handler(format!("image_view: store copy failed: {e}")))?;
-        (meta, data, source)
+        (meta, copy, source)
     };
 
     // A source brought down to the box is named with its size and the
     // scale, so a reader can tell a shrunk page from one shown as it is.
-    let shrunk = source.filter(|&(sw, sh)| (sw, sh) != (meta.width, meta.height));
+    let shrunk = source.filter(|&(sw, sh)| (sw, sh) != (copy.width, copy.height));
+    let media_type = copy.kind.media_type().to_string();
     let mut header = match shrunk {
         Some((sw, sh)) => format!(
-            "=== image {} ({sw}×{sh} px, shown at {}×{}, {}%; {} bytes, {}; media id {}) ===\nThe image follows as an image block.",
+            "=== image {} ({sw}×{sh} px, shown at {}×{}, {}%; {} bytes, {media_type}; media id {}) ===\nThe image follows as an image block.",
             resolved.display(),
-            meta.width,
-            meta.height,
-            percent(meta.width.max(meta.height), sw.max(sh)),
-            data.len(),
-            meta.media_type,
+            copy.width,
+            copy.height,
+            percent(copy.width.max(copy.height), sw.max(sh)),
+            copy.bytes.len(),
             meta.id
         ),
         None => format!(
-            "=== image {} ({}×{}, {} bytes, {}; media id {}) ===\nThe image follows as an image block.",
+            "=== image {} ({}×{}, {} bytes, {media_type}; media id {}) ===\nThe image follows as an image block.",
             resolved.display(),
-            meta.width,
-            meta.height,
-            data.len(),
-            meta.media_type,
+            copy.width,
+            copy.height,
+            copy.bytes.len(),
             meta.id
         ),
     };
@@ -285,12 +267,12 @@ pub async fn image_view(
         header.push_str("\n(part applies to a long image shown in tiles; this image is shown whole.)");
     }
     let image = ToolImage {
-        media_type: meta.media_type.clone(),
-        width: meta.width,
-        height: meta.height,
+        media_type,
+        width: copy.width,
+        height: copy.height,
         name: meta.name.clone(),
         media_ref: Some(store::to_ref_meta(&meta, store.dir(), "")),
-        data,
+        data: copy.bytes,
     };
     Ok(ToolOutput::text(header).with_image(image))
 }
@@ -724,6 +706,50 @@ mod tests {
         std::fs::write(&src, gif_fixture(3, 3)).unwrap();
         let out = image_view(&store, src.to_str().unwrap(), 1, "s").await.unwrap();
         assert_eq!(out.images[0].media_type, "image/png");
+    }
+
+    /// A generated picture is kept at full resolution, and a model gets it as
+    /// it gets any other: in the box and under the size, by its id and from
+    /// its file, in the turn it is attached in and in every later one. The
+    /// file and its record stay what they are.
+    #[tokio::test]
+    async fn a_model_gets_a_generated_picture_brought_down_and_the_store_keeps_it() {
+        use crate::media::{MEDIA_INLINE_MAX, MEDIA_LONG_EDGE_MAX, replay};
+        let dir = TempDir::new();
+        let store = MediaStore::at(dir.0.join("MEDIA"));
+        let heavy = heavy_png_fixture(900, 900, MEDIA_INLINE_MAX);
+        for (bytes, width, height) in [(png_fixture(4000, 40), 4000, 40), (heavy, 900, 900)] {
+            let made = ingest::Normalized { bytes: bytes.clone(), kind: ingest::ImageKind::Png, width, height, transformed: false };
+            let meta = store.put(MediaOrigin::Generated, "a lighthouse", "s", made).await.unwrap();
+            let in_the_box = |media_type: &str, w: u32, h: u32, data: &[u8]| {
+                assert!(w.max(h) <= MEDIA_LONG_EDGE_MAX && data.len() <= MEDIA_INLINE_MAX, "{w}×{h}, {} bytes", data.len());
+                assert_eq!(ingest::sniff(data).map(|kind| kind.media_type()), Some(media_type));
+            };
+
+            let stored = store::to_attachment_ref(&meta, store.dir());
+            assert_eq!((stored.width, stored.height, stored.bytes), (width, height, bytes.len() as u64), "the record is the file's");
+            let out = image_view(&store, &stored.path, 1, "s").await.unwrap();
+            let seen = &out.images[0];
+            in_the_box(&seen.media_type, seen.width, seen.height, &seen.data);
+            let shown = seen.media_ref.as_ref().expect("the operator's picture");
+            assert_eq!((shown.id.as_str(), shown.width, shown.byte_size), (meta.id.as_str(), width, bytes.len() as u64));
+            if width > MEDIA_LONG_EDGE_MAX {
+                assert!(out.text.contains("(4000×40 px, shown at 2576×26, 64%; "), "{}", out.text);
+            }
+
+            let turn = crate::brain::Message { attachments: Some(vec![stored]), ..crate::brain::Message::user("what is on it?") };
+            let sent = async || match replay::history_to_api(&store, std::slice::from_ref(&turn), MEDIA_INLINE_MAX as u64).await.remove(0) {
+                crate::provider::ir::ApiMessage::User { content } => match content.into_iter().next() {
+                    Some(crate::provider::ir::Block::Image(image)) => image,
+                    other => panic!("no picture is sent: {other:?}"),
+                },
+                other => panic!("{other:?}"),
+            };
+            let (first, again) = (sent().await, sent().await);
+            assert_eq!(first.data_b64, again.data_b64, "every later turn repeats it, byte for byte");
+            in_the_box(&first.media_type, first.width, first.height, &base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &*first.data_b64).unwrap());
+            assert_eq!(store.get(&meta.id).await.unwrap().1, bytes, "the store keeps the original");
+        }
     }
 
     /// A long image comes back in tiles at full scale, four per part, each

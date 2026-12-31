@@ -113,6 +113,12 @@ impl std::fmt::Display for Fault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Fault::Unreached(why) => write!(f, "the ledger's database does not answer ({why})"),
+            // Its own words name a flag of its program.
+            Fault::Refused { code, .. } if code == "INSUFFICIENT_STORAGE" => write!(
+                f,
+                "DATA is nearly full on this machine: the ledger's database takes nothing new while less than {} MiB are free there",
+                embra_boot::layout::DATABASE_FLOOR_MIB
+            ),
             Fault::Refused { status, code, message } => write!(f, "the ledger's database refused ({status} {code}: {message})"),
             Fault::Unread(why) => write!(f, "the ledger's database's answer does not read ({why})"),
         }
@@ -1233,6 +1239,17 @@ impl<D: Db> Worker<D> {
         if !wanted.is_empty() {
             peers = self.db.peers().await?;
         }
+        // What took effect before a freeze is a record of the ledger, and a
+        // frozen one takes none: these go first. One that is refused keeps
+        // no ledger from its freeze.
+        if matches!(self.make, Some(Stand::Frozen(_)))
+            && let Err(fault) = self.write_own(epoch, collection, &replica).await
+        {
+            if matches!(fault, Fault::Unreached(_)) {
+                return Err(fault);
+            }
+            tracing::warn!(%fault, "a record of this machine's own could not be written before the ledger is frozen");
+        }
         // What the protocol says the database is to be.
         if let Some(stand) = self.make.take() {
             let made = match &stand {
@@ -1253,14 +1270,42 @@ impl<D: Db> Worker<D> {
                 }
             }
         }
+        self.write_own(epoch, collection, &replica).await?;
+        // The epoch's seal, in this machine's own database and in each
+        // member's: the protocol is shown what they say of the end, each
+        // statement once, so that one it refuses hides no other. A machine
+        // whose logs say the end needs no such word; one that was away
+        // while the epoch ended and was put away has no other.
+        let own = replica.sealed.as_ref().or(replica.sealing.as_ref());
+        let members = epoch.machines.iter().enumerate().filter(|(machine, _)| *machine != epoch.me && is_member(epoch, *machine));
+        let theirs = members.filter_map(|(_, machine)| link_of(machine, collection, &peers)?.sealed.as_ref());
+        let mut shown: Vec<LedgerStatement> = Vec::new();
+        for statement in own.into_iter().chain(theirs).filter_map(|seal| statement_of(&seal.statement)) {
+            if !shown.contains(&statement) {
+                shown.push(statement);
+            }
+        }
+        for statement in shown {
+            let _ = self.out.send(Said::Sealed(statement)).await;
+        }
+        self.replica = Some(replica);
+        self.peers = peers;
+        Ok(())
+    }
+
+    /// Writes what is this machine's own to write into an open ledger: whose
+    /// its stream is, the charter by the machine that formed the epoch, and
+    /// the entries of its own log that are settled.
+    async fn write_own(&mut self, epoch: &Epoch, collection: &str, replica: &Replica) -> Result<(), Fault> {
         let open = replica.frozen.is_none() && replica.sealing.is_none() && replica.sealed.is_none();
         // How much of this machine's stream there was before this look: a
         // stream that holds records was written by this service's life
         // before (a start again in an open epoch), and the binding and the
         // charter's record it holds are not written twice. A second write
         // is refused, and the database counts the refusal among its
-        // clients' errors. A node started again hands over no entry that
-        // took effect before, so the entries' records need no such look.
+        // clients' errors. A node started again hands its entries over
+        // before it names its epoch, which empties the queue (`Cmd::Epoch`),
+        // so the entries' records need no such look.
         let held_before = replica.streams.iter().find(|head| head.origin == replica.origin).map_or(0, |head| head.oseq);
         // This machine's stream is said to be its member's.
         if open && !self.bound.contains(&replica.origin) {
@@ -1326,25 +1371,6 @@ impl<D: Db> Worker<D> {
             }
             self.mirror.pop_front();
         }
-        // The epoch's seal, in this machine's own database and in each
-        // member's: the protocol is shown what they say of the end, each
-        // statement once, so that one it refuses hides no other. A machine
-        // whose logs say the end needs no such word; one that was away
-        // while the epoch ended and was put away has no other.
-        let own = replica.sealed.as_ref().or(replica.sealing.as_ref());
-        let members = epoch.machines.iter().enumerate().filter(|(machine, _)| *machine != epoch.me && is_member(epoch, *machine));
-        let theirs = members.filter_map(|(_, machine)| link_of(machine, collection, &peers)?.sealed.as_ref());
-        let mut shown: Vec<LedgerStatement> = Vec::new();
-        for statement in own.into_iter().chain(theirs).filter_map(|seal| statement_of(&seal.statement)) {
-            if !shown.contains(&statement) {
-                shown.push(statement);
-            }
-        }
-        for statement in shown {
-            let _ = self.out.send(Said::Sealed(statement)).await;
-        }
-        self.replica = Some(replica);
-        self.peers = peers;
         Ok(())
     }
 
@@ -2225,6 +2251,14 @@ mod tests {
         }
     }
 
+    /// A database that takes nothing new says so in this machine's words,
+    /// and not by a flag of its own program.
+    #[test]
+    fn a_full_disk_is_said_in_words_an_operator_has_a_use_for() {
+        let full = Fault::Refused { status: 507, code: "INSUFFICIENT_STORAGE".into(), message: "less than --min-free-mb".into() }.to_string();
+        assert_eq!(full, "DATA is nearly full on this machine: the ledger's database takes nothing new while less than 128 MiB are free there");
+    }
+
     /// A record has a kind named as a frame's kind is, a title of one line
     /// and a body within its bound, and names records by their ids.
     #[test]
@@ -2354,7 +2388,7 @@ mod tests {
         // The peers are answered under their own name, the collections as a bare list.
         assert!(source("server/routes/replication.rs").contains("serde_json::json!({ \"peers\": peers })") && code.contains("data.get_mut(\"peers\")"));
         let errors = source("error.rs");
-        for refusal in ["DOCUMENT_NOT_FOUND", "COLLECTION_NOT_FOUND", "NOT_REPLICATED", "COLLECTION_EXISTS", "COLLECTION_FROZEN", "COLLECTION_SEALED", "DOCUMENT_CONFLICT"] {
+        for refusal in ["DOCUMENT_NOT_FOUND", "COLLECTION_NOT_FOUND", "NOT_REPLICATED", "COLLECTION_EXISTS", "COLLECTION_FROZEN", "COLLECTION_SEALED", "DOCUMENT_CONFLICT", "INSUFFICIENT_STORAGE"] {
             assert!(errors.contains(&format!("\"{refusal}\"")), "the database has no refusal {refusal}");
             assert!(code.contains(&format!("\"{refusal}\"")), "this service reads no refusal {refusal}");
         }

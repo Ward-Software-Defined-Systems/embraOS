@@ -226,6 +226,12 @@ pub struct SystemConfig {
     /// schema bump; one more field on every `SystemConfig` literal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swarm: Option<crate::swarm::SwarmSettings>,
+    /// The name of an identity graph that is being imported, from ahead of
+    /// its seal until it is `name` (`identity_graph::project::note_the_name`):
+    /// a start takes it where the console did not get to that behind its
+    /// seal. Serde-additive `Option`, as the ones above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_with_the_seal: Option<String>,
 }
 
 impl SystemConfig {
@@ -272,7 +278,16 @@ impl SystemConfig {
             provider_gateway: None,
             openai_compat: OpenAiCompatConfig::default(),
             swarm: None,
+            name_with_the_seal: None,
         }
+    }
+
+    /// The one way to name the instance, and the name it had: a name that
+    /// waited for its seal (`name_with_the_seal`) is settled by it, or the
+    /// next start would put it over this one.
+    pub fn is_called(&mut self, name: String) -> String {
+        self.name_with_the_seal = None;
+        std::mem::replace(&mut self.name, name)
     }
 
     /// Effective `show_reasoning` decision: default-on when unset,
@@ -967,6 +982,18 @@ pub async fn load_config(db: &WardsonDbClient) -> Result<SystemConfig> {
     }
 }
 
+/// The stored configuration, or none on a machine that was never set up. A
+/// read that fails is an error, and so is a document this build does not
+/// read: what goes on without it knows none of the operator's stored
+/// secrets, and would let them through, and none of the private hosts.
+pub async fn config_if_set_up(db: &WardsonDbClient) -> Result<Option<SystemConfig>> {
+    match stored_config(db).await? {
+        Stored::Config(config) => Ok(Some(*config)),
+        Stored::Absent => Ok(None),
+        Stored::Unread(why) => Err(anyhow::anyhow!(why)),
+    }
+}
+
 /// What a loaded configuration says of the build it runs under.
 fn refresh_build_facts(config: &mut SystemConfig) {
     // Always resolve timezone abbreviations (PDT → America/Los_Angeles) so chrono-tz can parse
@@ -1555,6 +1582,7 @@ pub(crate) async fn run_config_wizard_with(
         provider_gateway: gateway.map(|(g, _)| g),
         openai_compat,
         swarm: None,
+        name_with_the_seal: None,
     };
     save_config(db, &config).await?;
     info!("Config wizard complete, saved to WardSONDB");
@@ -1564,6 +1592,8 @@ pub(crate) async fn run_config_wizard_with(
     if let Err(why) = crate::native_model::follow(native_env, &config.openai_compat) {
         tracing::warn!("Config wizard: {why}");
     }
+    // The probe found nothing to look at until now.
+    crate::provider::health::request_probe();
 
     // Write timezone to STATE partition so embrad can set TZ on subsequent boots
     let tz_path = "/embra/state/timezone";
@@ -1864,6 +1894,7 @@ pub(crate) mod tests_support {
             provider_gateway: None,
             openai_compat: crate::config::OpenAiCompatConfig::default(),
             swarm: None,
+            name_with_the_seal: None,
         }
     }
 }
@@ -2922,6 +2953,18 @@ mod wizard_channel_tests {
     /// one.
     fn no_license() -> crate::license::License {
         crate::license::License::at("/nonexistent/embra-license-text", "/nonexistent/embra-license-acceptance")
+    }
+
+    /// The setup ends with a provider. Nobody else asks for a look at it: the
+    /// pill and `/status` would say "not configured" of it until the next
+    /// check, five minutes later. Read in the source: a permit of the
+    /// probe's belongs to the one test that takes it.
+    #[test]
+    fn the_end_of_the_setup_asks_for_a_probe() {
+        let source = include_str!("mod.rs");
+        let saved = source.find("info!(\"Config wizard complete, saved to WardSONDB\");").expect("where the setup is saved");
+        let rest = &source[saved..];
+        assert!(rest[..rest.find("\n}\n").expect("the function's end")].contains("crate::provider::health::request_probe();"));
     }
 
     /// The first boot asks for the console login after the licence and

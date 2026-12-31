@@ -17,9 +17,10 @@
 //! or `EMBRA_CA_DIR` alone when set), so a host behind the operator's own
 //! certificate authority — a self-hosted GitLab, the provider gateway over
 //! HTTPS — verifies. The directories are read at the first client built and
-//! again at a reload ([`RootStore::reload`]); the two long-lived clients are
+//! again at a reload ([`RootStore::reload`]); the long-lived clients are
 //! built anew when the reading moved ([`SharedClient`]). The database client
-//! is built apart: loopback, plain HTTP, no roots.
+//! is built apart: loopback, over the services' own TLS
+//! (`embra_common::tls`), with none of these roots.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -205,7 +206,7 @@ static PROCESS_ROOTS: RootStore = RootStore::new();
 
 /// The process's store. The `/ca` command reloads it after it wrote or
 /// removed a certificate: every client built from then on trusts what the
-/// directories hold, the two long-lived ones included, and a request in
+/// directories hold, the long-lived ones included, and a request in
 /// flight keeps the client it was sent with.
 pub(crate) fn process_roots() -> &'static RootStore {
     &PROCESS_ROOTS
@@ -416,6 +417,23 @@ pub(crate) fn error_chain(e: &reqwest::Error) -> String {
     } else {
         parts.join(": ")
     }
+}
+
+/// Why no connection came about: a refused one by its name, every other by
+/// its cause (a name nobody knows, a certificate that is not trusted, no way
+/// to the network). A socket that is not there is one nobody listens on.
+pub(crate) fn connect_fault(e: &reqwest::Error) -> String {
+    use std::error::Error as _;
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+    let mut cause = e.source();
+    while let Some(c) = cause {
+        if c.downcast_ref::<std::io::Error>().is_some_and(|io| matches!(io.kind(), ConnectionRefused | NotFound)) {
+            return "connection refused".to_string();
+        }
+        cause = c.source();
+    }
+    let chain = error_chain(e);
+    chain.strip_prefix("client error (Connect): ").unwrap_or(&chain).to_string()
 }
 
 /// A certificate refused on its dates, as rustls reports it: "certificate
@@ -745,6 +763,11 @@ mod tests {
         };
         let refused = ask(before).await.unwrap_err();
         assert!(error_chain(&refused).contains("UnknownIssuer"), "{}", error_chain(&refused));
+        // No connection came about, and none was refused.
+        assert!(refused.is_connect());
+        assert_eq!(connect_fault(&refused), "invalid peer certificate: UnknownIssuer");
+        let nobody = reqwest::Client::new().get("http://127.0.0.1:1/").send().await.unwrap_err();
+        assert_eq!(connect_fault(&nobody), "connection refused");
         assert_eq!(ask(after).await.unwrap().status(), 200);
 
         std::fs::remove_file(dir.join("gateway-ca.pem")).unwrap();

@@ -30,13 +30,17 @@ pub enum ClientMsg {
     /// `attachment_ids` are media ids from `PUT /api/media`;
     /// `file_paths` are the workspace-relative paths of text uploads
     /// (the same route's file answer). Both default empty, so older
-    /// clients keep parsing.
+    /// clients keep parsing. `secret` marks what was typed into a prompt
+    /// that masks it (`UserMessage.secret_answer`): the brain runs no turn
+    /// on it.
     Msg {
         text: String,
         #[serde(default)]
         attachment_ids: Vec<String>,
         #[serde(default)]
         file_paths: Vec<String>,
+        #[serde(default)]
+        secret: bool,
     },
     /// Slash command — becomes a `SlashCommand`. The brain parses the
     /// command name + args server-side; `args` may be empty.
@@ -66,13 +70,14 @@ pub enum ClientMsg {
 impl ClientMsg {
     /// The kind of a message for the receipt line, never its content: a
     /// slash command is named by its command alone, since its arguments may
-    /// carry a secret (`/github-token <token>`).
+    /// carry a secret (`/github-token <token>`), and not at all when what a
+    /// client sent for the command has not the form of one's name.
     pub fn kind(&self) -> String {
         match self {
             ClientMsg::Msg { attachment_ids, file_paths, .. } => {
                 format!("message (attachments {}, files {})", attachment_ids.len(), file_paths.len())
             }
-            ClientMsg::Slash { command, .. } => format!("slash {command}"),
+            ClientMsg::Slash { command, .. } => format!("slash {}", embra_tools_core::command_word(command).unwrap_or("(no command's name)")),
             ClientMsg::Attach { .. } => "attach".to_string(),
             ClientMsg::Takeover => "takeover".to_string(),
         }
@@ -206,6 +211,10 @@ pub enum ServerMsg {
         options: Vec<String>,
         default_value: String,
     },
+    /// The last prompt's question is over, unanswered: a command ended the
+    /// flow that asked. The page takes its form away.
+    #[serde(rename = "setup_ended")]
+    SetupEnded,
     /// Live reasoning shard — **display-only, never persist** per
     /// REASONING-STREAM-01.
     Reasoning { text: String },
@@ -256,11 +265,12 @@ impl ClientMsg {
     pub fn into_proto(self) -> Option<apid::ConversationRequest> {
         use conversation_request::RequestType;
         let request_type = match self {
-            ClientMsg::Msg { text, attachment_ids, file_paths } => {
+            ClientMsg::Msg { text, attachment_ids, file_paths, secret } => {
                 RequestType::UserMessage(apid::UserMessage {
                     content: text,
                     attachment_ids,
                     file_paths,
+                    secret_answer: secret,
                 })
             }
             ClientMsg::Slash { command, args } => {
@@ -362,6 +372,7 @@ pub fn brain_to_server_msg(resp: brain::ConversationResponse) -> Option<ServerMs
             options: s.options,
             default_value: s.default_value,
         },
+        ResponseType::SetupEnded(_) => ServerMsg::SetupEnded,
         ResponseType::ReasoningDelta(r) => ServerMsg::Reasoning { text: r.text },
         ResponseType::Media(m) => media_server_msg(m),
         ResponseType::File(f) => file_server_msg(f),
@@ -412,7 +423,7 @@ mod media_bridge_tests {
         // Pre-media clients send `{"t":"msg","text":...}` — must keep parsing.
         let m: ClientMsg = serde_json::from_str(r#"{"t":"msg","text":"hi"}"#).unwrap();
         match m {
-            ClientMsg::Msg { text, attachment_ids, file_paths } => {
+            ClientMsg::Msg { text, attachment_ids, file_paths, .. } => {
                 assert_eq!(text, "hi");
                 assert!(attachment_ids.is_empty());
                 assert!(file_paths.is_empty());
@@ -571,7 +582,7 @@ mod frame_tests {
     /// the writer alone; an attach and a takeover from anyone (#B12).
     #[test]
     fn only_the_writer_sends_a_chat_message_or_a_command_and_anyone_may_attach_or_take_over() {
-        let msg = || ClientMsg::Msg { text: "hello".into(), attachment_ids: vec![], file_paths: vec![] };
+        let msg = || ClientMsg::Msg { text: "hello".into(), attachment_ids: vec![], file_paths: vec![], secret: false };
         let slash = || ClientMsg::Slash { command: "status".into(), args: String::new() };
         let attach = || ClientMsg::Attach { session: String::new(), mirror: false };
         for (writer, expected) in [(true, ChatAction::Forward), (false, ChatAction::Refuse(OBSERVER_REFUSAL))] {
@@ -588,6 +599,28 @@ mod frame_tests {
         assert!(m.into_proto().is_none());
     }
 
+    /// What was typed into a form that masks it goes on marked, so that the
+    /// brain runs no turn on it, and a frame that says nothing of it (a page
+    /// of before) is a plain message. The log's line for a frame names a
+    /// command that has the form of one, and never what stands behind it:
+    /// a client that sends the token in the command's place has neither in
+    /// the log, which the intelligence's tools read.
+    #[test]
+    fn a_secret_goes_on_marked_and_no_receipt_line_holds_one() {
+        let sent = |frame: &str| match serde_json::from_str::<ClientMsg>(frame).unwrap().into_proto().unwrap().request_type {
+            Some(conversation_request::RequestType::UserMessage(m)) => (m.content, m.secret_answer),
+            other => panic!("a message, got {other:?}"),
+        };
+        assert_eq!(sent(r#"{"t":"msg","text":"made-up","attachment_ids":[],"file_paths":[],"secret":true}"#), ("made-up".to_string(), true));
+        assert_eq!(sent(r#"{"t":"msg","text":"hello"}"#), ("hello".to_string(), false));
+        let kind = |command: &str| ClientMsg::Slash { command: command.into(), args: "made-up-value".into() }.kind();
+        assert_eq!(kind("/github-token"), "slash /github-token");
+        for command in ["/github-token\nmade-up-value", "/made_up_value_0123", "made-up-value"] {
+            assert_eq!(kind(command), "slash (no command's name)", "{command:?}");
+        }
+        assert_eq!(ClientMsg::Msg { text: "made-up-value".into(), attachment_ids: vec![], file_paths: vec![], secret: true }.kind(), "message (attachments 0, files 0)");
+    }
+
     /// The reading seat (`/ws/chat?read=1`), which the swarm page's pane
     /// takes on an instance whose turns are the swarm's: it attaches, and
     /// its attach asks for every turn of the conversation whatever the
@@ -597,7 +630,7 @@ mod frame_tests {
     /// the console that comes after.
     #[test]
     fn a_reading_pane_attaches_and_sends_nothing_and_never_becomes_the_writer() {
-        let msg = ClientMsg::Msg { text: "hello".into(), attachment_ids: vec![], file_paths: vec![] };
+        let msg = ClientMsg::Msg { text: "hello".into(), attachment_ids: vec![], file_paths: vec![], secret: false };
         let slash = ClientMsg::Slash { command: "swarm".into(), args: "leave".into() };
         let attach = || ClientMsg::Attach { session: "epoch-3f9a1c2e77b0".into(), mirror: false };
         assert_eq!(chat_action(&attach(), Seat::Reading), ChatAction::Forward);
@@ -732,6 +765,7 @@ mod frame_tests {
                 "default_value": "anthropic"
             })
         );
+        assert_eq!(frame(ResponseType::SetupEnded(brain::SetupEnded {})), json!({"t": "setup_ended"}));
         assert_eq!(
             frame(ResponseType::ReasoningDelta(brain::ReasoningDelta { text: "hm".into() })),
             json!({"t": "reasoning", "text": "hm"})

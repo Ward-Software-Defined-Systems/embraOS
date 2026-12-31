@@ -50,9 +50,9 @@ policy lives on the host:
    subprotocol is offered with `protocols`; no extension is offered. The
    handshake carries `User-Agent: embraOS/<version>`; a `User-Agent` in
    `headers` is sent instead.
-3. **A stored secret never leaves in an input** — a URL, a header, a
-   subprotocol or a frame that carries one of the operator's stored
-   secrets is refused before anything is sent.
+3. **A stored secret never leaves in an input** — a URL, a header's name
+   or value, a subprotocol, a frame or a close reason that carries one of
+   the operator's stored secrets is refused before anything is sent.
 4. **TLS** — the public roots and the operator's certificate authorities,
    read at every call: a certificate authority imported with `/ca import`
    is in force at the next `open`, with no restart. The certificate is

@@ -60,8 +60,9 @@ enum ClientMsg {
     /// `attachment_ids` = media ids from `PUT /api/media`; `file_paths` =
     /// the workspace-relative paths of text uploads (the same route's file
     /// answer). Both empty for a plain text turn; the bridge defaults
-    /// them, so older bridges parse.
-    Msg { text: String, attachment_ids: Vec<String>, file_paths: Vec<String> },
+    /// them, so older bridges parse. `secret` marks what was typed into a
+    /// form that masks it: the brain runs no turn on such a message.
+    Msg { text: String, attachment_ids: Vec<String>, file_paths: Vec<String>, secret: bool },
     /// The operator took control: this page writes, every other console
     /// observes. Sent before the message that asked for it.
     Takeover,
@@ -141,6 +142,9 @@ enum ServerMsg {
         #[serde(default)]
         default_value: String,
     },
+    /// The last prompt's question is over, unanswered: a command ended it.
+    #[serde(rename = "setup_ended")]
+    SetupEnded,
     Reasoning {
         #[serde(default)]
         text: String,
@@ -477,17 +481,11 @@ fn queue_files(
         let Some(file) = files.get(i) else { continue };
         let local_id = next_local_id.get_untracked();
         next_local_id.set(local_id + 1);
-        if !accepts_file(&file) {
-            pending.update(|p| {
-                p.push(PendingAttachment {
-                    local_id,
-                    name: file.name(),
-                    preview: String::new(),
-                    media: None,
-                    file: None,
-                    error: Some("not an image, a document or a text file".into()),
-                })
-            });
+        // Asked before anything is sent: a video would go up whole to be
+        // refused.
+        let refused = if accepts_file(&file) { embra_tools_core::upload_too_large(file.size() as u64) } else { Some("not an image, a document or a text file".into()) };
+        if refused.is_some() {
+            pending.update(|p| p.push(PendingAttachment { local_id, name: file.name(), preview: String::new(), media: None, file: None, error: refused }));
             continue;
         }
         let preview = if file.type_().starts_with("image/") {
@@ -623,10 +621,8 @@ fn ws_url(seat: Seat) -> String {
 /// Split a slash line into `(command, args)`. Caller must have verified
 /// the line starts with `/`.
 fn parse_slash(line: &str) -> (String, String) {
-    match line.find(' ') {
-        Some(i) => (line[..i].to_string(), line[i + 1..].trim().to_string()),
-        None => (line.to_string(), String::new()),
-    }
+    let (command, args) = embra_tools_core::split_command(line);
+    (command.to_string(), args.trim().to_string())
 }
 
 /// DOM-find + focus the chat input textarea. Used after closing a
@@ -697,7 +693,7 @@ const SLASH_GROUPS: &[(&str, &[(&str, &str)])] = &[
         ("/github-token", "set / show GitHub token"),
         ("/git-token", "set token for a self-hosted git server"),
         ("/ssh-keygen", "SSH key: generate or show / remove / rotate"),
-        ("/ssh-copy-id", "copy SSH key to host (needs target)"),
+        ("/ssh-copy-id", "the line that lets the SSH key in on a host"),
     ]),
     ("Guardian", &[
         ("/guardian list", "list dynamic tools"),
@@ -850,7 +846,7 @@ fn services_health(s: &StatusData) -> &'static str {
     }
     // `off` is a service the operator switched off on purpose (the provider
     // gateway); it counts against nothing.
-    let down = s.services.iter().filter(|svc| svc.state == "down").count();
+    let down = s.services.iter().filter(|svc| matches!(svc.state.as_str(), "down" | "fault")).count();
     match down {
         0 => "up",
         n if n < s.services.len() => "warn",
@@ -955,11 +951,10 @@ impl Stop {
 }
 
 impl Chat {
-    /// A conversation's state, and its socket in `seat`: opened once the
-    /// view that calls this is on the page, kept open across reconnects,
-    /// and closed when that view is gone.
-    fn start(seat: Seat) -> Chat {
-        let chat = Chat {
+    /// A conversation of which nothing is known yet, on a page that writes
+    /// or only reads.
+    fn new(writes: bool) -> Chat {
+        Chat {
             messages: RwSignal::new(Vec::new()),
             streaming: RwSignal::new(String::new()),
             connected: RwSignal::new(false),
@@ -969,8 +964,7 @@ impl Chat {
             input: RwSignal::new(String::new()),
             reasoning: RwSignal::new(String::new()),
             current_setup: RwSignal::new(None::<SetupData>),
-            // A reading seat never writes, and is told of no role.
-            writes: RwSignal::new(!seat.reading),
+            writes: RwSignal::new(writes),
             held: RwSignal::new(None::<Held>),
             takeover_open: RwSignal::new(false),
             pending: RwSignal::new(Vec::<PendingAttachment>::new()),
@@ -978,7 +972,15 @@ impl Chat {
             outbound: RwSignal::new(None::<mpsc::UnboundedSender<ClientMsg>>),
             catchup: StoredValue::new(Catchup::default()),
             mode: StoredValue::new(String::new()),
-        };
+        }
+    }
+
+    /// A conversation's state, and its socket in `seat`: opened once the
+    /// view that calls this is on the page, kept open across reconnects,
+    /// and closed when that view is gone.
+    fn start(seat: Seat) -> Chat {
+        // A reading seat never writes, and is told of no role.
+        let chat = Chat::new(!seat.reading);
         let stopped = Arc::new(AtomicBool::new(false));
         let (wake, woken) = mpsc::unbounded::<()>();
         let mut stop = Some(Stop { stopped: stopped.clone(), woken });
@@ -1029,6 +1031,7 @@ impl Chat {
                 text: trimmed.to_string(),
                 attachment_ids: sent_images.iter().map(|c| c.id.clone()).collect(),
                 file_paths: sent_files.iter().map(|f| f.path.clone()).collect(),
+                secret: false,
             }
         };
         if !is_slash {
@@ -1086,7 +1089,7 @@ impl Chat {
 
     /// A wizard's answer: a plain message on the wire, as if it had been
     /// typed into the composer. Echoed beside the wizard's prompt, a secret
-    /// as its mask.
+    /// as its mask, and marked as one on the wire.
     fn send_text(self, text: String, secret: bool) {
         let Chat { messages, reasoning, writes, held, takeover_open, outbound, .. } = self;
         if text.is_empty() {
@@ -1101,7 +1104,7 @@ impl Chat {
         let shown = if secret { SECRET_ECHO.to_string() } else { text.clone() };
         messages.update(|m| m.push(Arc::new(Bubble::User { text: shown, images: Vec::new(), files: Vec::new() })));
         if let Some(tx) = outbound.get_untracked() {
-            let _ = tx.unbounded_send(ClientMsg::Msg { text, attachment_ids: Vec::new(), file_paths: Vec::new() });
+            let _ = tx.unbounded_send(ClientMsg::Msg { text, attachment_ids: Vec::new(), file_paths: Vec::new(), secret });
         }
         reasoning.set(String::new());
     }
@@ -1276,8 +1279,8 @@ pub fn ChatApp() -> impl IntoView {
                                                         provider,
                                                     );
                                                     // Highlight the row that matches the current
-                                                    // session_name (set when the brain emits a
-                                                    // SystemMessage containing "session=X"). Empty
+                                                    // session_name (set by the frame that heads a
+                                                    // replay of the session's history). Empty
                                                     // session_name → no highlight on any row.
                                                     let current = session_name.get_untracked();
                                                     let row_class = if !current.is_empty() && current == s.name {
@@ -1803,23 +1806,18 @@ fn handle_server_msg(srv: ServerMsg, chat: Chat) {
         }
         ServerMsg::System { content, kind } => {
             // Reconnection briefings can be long — keep them but render
-            // visually muted.
+            // visually muted. No text of a system row names the session:
+            // the reset frame does, and a job's report or a command's
+            // answer can hold a line of a log that names another one.
             //
-            // Mode-change messages sometimes embed the session name
-            // ("session=foo"); pick it out for the topbar if we can.
-            for tok in content.split_whitespace() {
-                if let Some(rest) = tok.strip_prefix("session=") {
-                    session_name.set(rest.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_').to_string());
-                }
-            }
             // Errors terminate the turn just like Done; clear reasoning
             // so a stale shard doesn't outlive its turn.
             if kind == "error" {
                 reasoning.set(String::new());
             }
             // Defensive: skip a System frame with no visible text so it
-            // can't render as a stray empty bubble. Session extraction and
-            // the reasoning clear above still ran.
+            // can't render as a stray empty bubble. The reasoning clear
+            // above still ran.
             if content.trim().is_empty() {
                 return;
             }
@@ -1907,6 +1905,7 @@ fn handle_server_msg(srv: ServerMsg, chat: Chat) {
             }));
             messages.update(|m| m.push(Arc::new(Bubble::Setup { prompt })));
         }
+        ServerMsg::SetupEnded => current_setup.set(None),
         // Into its own signal, for the side sheet. Never a `Bubble` in
         // `messages`, and never sent back over the socket.
         ServerMsg::Reasoning { text } => {
@@ -2635,6 +2634,33 @@ mod seat_tests {
 }
 
 #[cfg(test)]
+mod secret_tests {
+    use super::*;
+
+    /// A form that masks its answer sends it marked, as embra-web's
+    /// `chat_bridge::ClientMsg` reads it; the composer's message is not. The
+    /// brain's word that a question is over is a frame of its own.
+    #[test]
+    fn a_masked_answer_is_marked_on_the_wire_and_an_ended_question_is_read() {
+        let msg = |secret| serde_json::to_string(&ClientMsg::Msg { text: "x".into(), attachment_ids: vec![], file_paths: vec![], secret }).unwrap();
+        assert_eq!(msg(true), r#"{"t":"msg","text":"x","attachment_ids":[],"file_paths":[],"secret":true}"#);
+        assert_eq!(msg(false), r#"{"t":"msg","text":"x","attachment_ids":[],"file_paths":[],"secret":false}"#);
+        assert!(matches!(serde_json::from_str::<ServerMsg>(r#"{"t":"setup_ended"}"#).unwrap(), ServerMsg::SetupEnded));
+    }
+
+    /// Enter is a line break in the composer: a command ends there as it
+    /// does at a blank, and its token is its argument.
+    #[test]
+    fn a_command_and_its_token_on_two_lines_are_a_command_and_its_argument() {
+        let cut = |line: &str| parse_slash(line);
+        assert_eq!(cut("/github-token\nmade-up-value"), ("/github-token".to_string(), "made-up-value".to_string()));
+        assert_eq!(cut("/git-token git.example.org\nmade-up-value"), ("/git-token".to_string(), "git.example.org\nmade-up-value".to_string()));
+        assert_eq!(cut("/switch  notes "), ("/switch".to_string(), "notes".to_string()));
+        assert_eq!(cut("/status"), ("/status".to_string(), String::new()));
+    }
+}
+
+#[cfg(test)]
 mod one_writer_tests {
     use super::*;
 
@@ -2696,6 +2722,28 @@ mod state_word_tests {
         for kind in ["info", "reconnection", "reset", ""] {
             assert_eq!(system_kind_word(kind, "anything"), "", "{kind}");
         }
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::*;
+
+    /// The page's title is the session that the frame before a replay
+    /// names. A notice is a row and no more, whatever it says: a job can
+    /// report lines of the brain's log, which name a session of their own.
+    #[test]
+    fn the_title_is_the_session_a_replay_names_and_nothing_a_row_says() {
+        let owner = Owner::new();
+        owner.set();
+        let chat = Chat::new(true);
+        let system = |kind: &str, content: &str| handle_server_msg(ServerMsg::System { content: content.into(), kind: kind.into() }, chat);
+        system("reset", "main");
+        let report = "[NOTICE] embraCRON: dispatch:end session=research tool=recall";
+        system("notification", report);
+        assert_eq!(chat.session_name.get_untracked(), "main");
+        let drawn = chat.messages.get_untracked();
+        assert!(matches!(drawn.last().map(|row| &**row), Some(Bubble::System { content, kind }) if content == report && kind == "notification"));
     }
 }
 

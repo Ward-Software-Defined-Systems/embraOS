@@ -27,9 +27,8 @@
 //!
 //! Seed nodes are ORDINARY `memory.semantic`/`memory.procedural` citizens:
 //! retrieval, enrichment, traversal, audit, merge, and update all treat
-//! them like promoted knowledge. They NEVER touch `identity.graph` (its
-//! reconcile counts that collection unfiltered — a foreign writer would
-//! break its sufficiency heuristic).
+//! them like promoted knowledge. They NEVER touch `identity.graph`, the
+//! projection of the sealed identity.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -697,13 +696,6 @@ fn node_revision(stored: &serde_json::Value, seeded: &serde_json::Value) -> Node
     }
 }
 
-/// Whether a patch moves the text a vector is computed from.
-fn text_moved(patch: &serde_json::Map<String, serde_json::Value>) -> bool {
-    patch
-        .keys()
-        .any(|k| matches!(k.as_str(), "content" | "title" | "description" | "steps"))
-}
-
 /// Whether a patch changes the tags the automatic edges are derived from.
 fn tags_moved(patch: &serde_json::Map<String, serde_json::Value>) -> bool {
     patch.contains_key("tags")
@@ -778,8 +770,8 @@ async fn revise_nodes<'a>(
                     pack.name, node.id
                 ),
                 NodeRevision::Changed(mut patch) => {
-                    let reembed = text_moved(&patch);
                     let rederive = tags_moved(&patch);
+                    let reembed = crate::embedding::write::vector_off(&mut patch, collection);
                     patch.insert("seed_revised_at".to_string(), json!(now));
                     match db
                         .patch_document(collection, &node.id, &serde_json::Value::Object(patch))
@@ -787,21 +779,19 @@ async fn revise_nodes<'a>(
                     {
                         Ok(()) => {
                             revised += 1;
-                            // The vector describes the old text until it is
-                            // computed again; the pack's document is the text.
-                            if reembed && let Some(cfg) = config {
-                                crate::embedding::write::embed_node(
-                                    db, cfg, collection, &node.id, &seeded, false,
-                                )
-                                .await;
+                            if reembed {
+                                crate::embedding::write::text_changed(db, config, collection, &node.id).await;
                             }
                             // New tags, new tag_overlap edges: the pass a fresh
                             // node gets, as a merge gives its target. Edges of
                             // tags the pack dropped stay; automatic edges are
-                            // never deleted.
+                            // never deleted. As of the node's own time: with
+                            // this boot's it would be linked to whatever was
+                            // saved around the boot.
                             if rederive && let Some(cfg) = config {
+                                let made_at = doc.get("created_at").and_then(|v| v.as_str()).unwrap_or_default();
                                 let _ = derive_edges(
-                                    db, &node.id, collection, "", &node.tags, now, cfg,
+                                    db, &node.id, collection, "", &node.tags, made_at, cfg,
                                 )
                                 .await;
                             }
@@ -918,7 +908,7 @@ pub async fn ensure_seed_knowledge(db: &WardsonDbClient) {
     // Migrations run BEFORE main.rs loads the config, so the loader loads
     // its own — best-effort: on a true first boot (no config doc yet) the
     // derive_edges enrichment of fresh nodes is silently skipped;
-    // `edge_exists` dedupes make a later re-derive harmless anyway.
+    // `existing_edges` dedupes and makes a later re-derive harmless anyway.
     let config = crate::config::load_config(db).await.ok();
     // The nodes of every pack, then the edges: an edge may end at a node of
     // another pack, and an edge is written after both of its nodes.
@@ -1746,6 +1736,45 @@ mod tests {
         server
     }
 
+    /// A node whose tags the pack changed takes its automatic edges as of
+    /// its own time. With the boot's it got `temporal` edges to whatever was
+    /// saved in the minutes around that boot.
+    #[tokio::test]
+    async fn a_revised_node_is_linked_by_its_own_time_and_not_by_the_boots() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        const T0: &str = "2026-09-01T00:00:00+00:00";
+        const T1: &str = "2026-09-15T00:00:00+00:00";
+        let held = json!({"_id": "seed_t_a", "content": "same", "category": "fact", "tags": ["old-tag"], "created_at": T0, "updated_at": T0});
+        let pack = parse_pack(&json!({
+            "format": "knowledge.v1", "name": "t",
+            "nodes": [{"id": "seed_t_a", "kind": "semantic", "category": "fact", "content": "same", "tags": ["new-tag"]}],
+            "edges": [],
+        }).to_string()).expect("valid pack");
+        let server = node_store(vec![held], &[]).await;
+        Mock::given(method("PATCH"))
+            .and(path("/memory.semantic/docs/seed_t_a"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "data": {"_id": "seed_t_a"}, "meta": {}})))
+            .mount(&server)
+            .await;
+        let db = WardsonDbClient::from_url(&server.uri());
+        let (revised, absent) = revise_nodes(&db, &pack, Some(&crate::config::tests_support::minimal_cfg()), T1).await;
+        assert_eq!((revised, absent.len()), (1, 0));
+        let at = |text: &str| chrono::DateTime::parse_from_rfc3339(text).unwrap();
+        let windows: Vec<(String, String)> = server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|r| serde_json::from_slice::<serde_json::Value>(&r.body).ok())
+            .filter_map(|body| Some((body["filter"]["created_at"]["$gte"].as_str()?.to_string(), body["filter"]["created_at"]["$lte"].as_str()?.to_string())))
+            .collect();
+        assert!(!windows.is_empty(), "the edges of the time are derived");
+        for (from, to) in windows {
+            assert!(at(&from) < at(T0) && at(T0) < at(&to) && at(&to) < at(T1), "{from} to {to}");
+        }
+    }
+
     /// The ids a store was asked to write.
     async fn written_ids(server: &wiremock::MockServer) -> Vec<String> {
         server
@@ -1968,7 +1997,7 @@ mod revision_tests {
             NodeRevision::Changed(patch) => {
                 assert_eq!(patch.len(), 1, "{patch:?}");
                 assert_eq!(patch["content"], json!("new text"));
-                assert!(text_moved(&patch));
+                assert!(crate::embedding::write::vector_off(&mut patch.clone(), "memory.semantic"));
             }
             other => panic!("expected Changed, got {other:?}"),
         }
@@ -2002,7 +2031,7 @@ mod revision_tests {
         match node_revision(&a, &seeded("same")) {
             NodeRevision::Changed(patch) => {
                 assert_eq!(patch.keys().collect::<Vec<_>>(), ["tags"]);
-                assert!(!text_moved(&patch), "a tag change costs no inference pass");
+                assert!(!crate::embedding::write::vector_off(&mut patch.clone(), "memory.semantic"), "a tag change costs no inference pass");
                 assert!(tags_moved(&patch), "a tag change derives the automatic edges again");
             }
             other => panic!("expected Changed, got {other:?}"),

@@ -138,7 +138,7 @@ impl UploadsDir {
     /// the format's media type.
     pub async fn store_document(&self, name: &str, bytes: &[u8], format: super::documents::Format) -> Result<TextUpload, TextError> {
         let mut base = sanitize_name(name, "");
-        if base.is_empty() || base == "." || base == ".." {
+        if base.is_empty() || names_a_place(&base) {
             base = format!("document.{}", format.extension());
         }
         self.store(base, bytes, |_| format.media_type()).await
@@ -171,15 +171,17 @@ impl UploadsDir {
     }
 }
 
-/// `sanitize_name` plus the two names a basename can carry that would
-/// leave the directory.
+/// The names that are no file's of an upload: the two that would leave the
+/// directory, and the one git takes for a repository's, where a file can
+/// point it anywhere.
+fn names_a_place(base: &str) -> bool {
+    base == "." || base == ".." || base.eq_ignore_ascii_case(".git")
+}
+
+/// `sanitize_name`, and no name of a place ([`names_a_place`]).
 fn safe_basename(name: &str) -> String {
     let base = sanitize_name(name, FALLBACK_NAME);
-    if base == "." || base == ".." {
-        FALLBACK_NAME.to_string()
-    } else {
-        base
-    }
+    if names_a_place(&base) { FALLBACK_NAME.to_string() } else { base }
 }
 
 /// `notes.md` → (`notes`, `.md`); `README` → (`README`, ``); a leading dot
@@ -558,12 +560,13 @@ mod tests {
     async fn a_name_that_is_a_dot_or_a_path_lands_on_a_safe_name_inside_the_directory() {
         let tmp = TempDir::new();
         let dir = UploadsDir::at(&tmp.0);
-        for name in ["..", ".", "", "   ", "../../etc/passwd", "/etc/passwd", "C:\\x\\..", "a\u{7}b.md"] {
+        for name in ["..", ".", "", "   ", "../../etc/passwd", "/etc/passwd", "C:\\x\\..", "a\u{7}b.md", ".git", "x/.GIT"] {
             let stored = dir.store_text(name, b"x").await.unwrap();
             assert_eq!(stored.path.parent().unwrap(), tmp.0.as_path(), "{name:?}");
             assert!(!stored.name.contains('/') && !stored.name.contains('\\'), "{name:?}");
             assert_ne!(stored.name, "..");
             assert_ne!(stored.name, ".");
+            assert!(!stored.name.eq_ignore_ascii_case(".git"), "git takes a file of that name for a repository's");
         }
         let names: Vec<String> = std::fs::read_dir(&tmp.0)
             .unwrap()
@@ -571,7 +574,7 @@ mod tests {
             .collect();
         assert!(names.iter().any(|n| n == "passwd"));
         assert!(names.iter().any(|n| n == "ab.md"));
-        assert!(names.iter().filter(|n| n.starts_with("upload")).count() >= 4);
+        assert!(names.iter().filter(|n| n.starts_with("upload")).count() >= 6);
     }
 
     #[tokio::test]

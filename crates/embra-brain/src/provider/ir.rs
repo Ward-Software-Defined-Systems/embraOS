@@ -202,12 +202,24 @@ pub enum EarlyStopReason {
     Other,
 }
 
+/// The most characters of a provider's reason that are shown.
+const REASON_MAX: usize = 80;
+
+/// A provider's reason as it is shown and logged: its printable characters,
+/// [`REASON_MAX`] of them at most; none when nothing is left.
+pub(crate) fn reason_shown(reason: &str) -> Option<String> {
+    let shown: String = reason.chars().filter(|c| !c.is_control()).take(REASON_MAX).collect();
+    let shown = shown.trim().to_string();
+    (!shown.is_empty()).then_some(shown)
+}
+
 /// Structured detail accompanying a terminal early stop. Anthropic
 /// populates it only on `stop_reason: "refusal"` (category values seen:
 /// `cyber`, `bio`, `reasoning_extraction`, `frontier_llm`; both fields
 /// are optional even then — guard every read). Gemini fills the category
-/// with the block reason of a prompt it blocked (`PromptBlocked`). Every
-/// other turn leaves it `None`.
+/// with the block reason of a prompt it blocked (`PromptBlocked`), and the
+/// wires of Anthropic and OpenAI with the provider's own word for a reason
+/// this build does not know (`Other`). Every other turn leaves it `None`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StopDetails {
     pub category: Option<String>,
@@ -220,8 +232,8 @@ pub struct StopDetails {
 pub struct AssistantTurn {
     pub content: Vec<Block>,
     pub outcome: TurnOutcome,
-    /// Populated only alongside `TurnOutcome::EarlyStop(Refusal)` — the
-    /// loop driver folds it into the operator-facing refusal notice.
+    /// What the provider said beside an early stop ([`StopDetails`]): the
+    /// loop driver folds it into the operator's notice.
     pub stop_details: Option<StopDetails>,
 }
 

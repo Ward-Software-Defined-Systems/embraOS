@@ -32,8 +32,8 @@ pub(super) fn resume_briefing_idle_ok(
     (idle >= RESUME_BRIEFING_MIN_IDLE_SECS, idle)
 }
 
-/// Most trigger turns (`proactive::ActTrigger`) one stream runs in an
-/// hour; past it a trigger is shown and logged, not run.
+/// Most trigger turns (`proactive::ActTrigger`) the brain runs in an hour;
+/// past it a trigger is shown and logged, not run.
 pub(crate) const ACT_TURNS_PER_HOUR_MAX: usize = 12;
 
 pub(super) const ACT_BUDGET_WINDOW: std::time::Duration = std::time::Duration::from_secs(3600);
@@ -42,8 +42,8 @@ pub(super) const ACT_BUDGET_WINDOW: std::time::Duration = std::time::Duration::f
 /// model-facing wrapper carries the whole capped result.
 pub(super) const TRIGGER_PERSIST_MAX: usize = 1024;
 
-/// The sliding count behind `ACT_TURNS_PER_HOUR_MAX`, one per Converse
-/// task (only the stream holding the notification receiver runs triggers).
+/// The sliding count behind `ACT_TURNS_PER_HOUR_MAX`. There is one, with the
+/// triggers that ask for the turns (`notices::Triggers`).
 pub(crate) struct ActBudget {
     pub(super) stamps: std::collections::VecDeque<std::time::Instant>,
 }
@@ -87,15 +87,16 @@ pub(crate) fn trigger_turn_text(act: &crate::proactive::ActTrigger) -> String {
     }
 }
 
-/// Why a trigger turn cannot run now, or `None` when it can: the soul is
-/// sealed, a session is active, no turn is running on any stream, no
+/// Why a trigger turn cannot run, or `None` when it can: the soul is
+/// sealed, a session is active, no
 /// setup, restore or delete flow is waiting for an answer at any console
-/// (the trigger runs on the stream that holds the notifications, and the
-/// question may be another console's), the work of no epoch goes on here
+/// (the trigger runs on one console's stream, and the question may be
+/// another's), the work of no epoch goes on here
 /// (the turn would be saved into the epoch's session, among the swarm's),
-/// and the hourly cap has room.
+/// and the hourly cap has room. A turn that runs is no reason: the trigger
+/// waits for it (`notices::Place::next`).
 pub(super) async fn trigger_refusal(ctx: &ServiceCtx, budget: &mut ActBudget) -> Option<String> {
-    let ServiceCtx { db, session_mgr, in_turn, asked, swarm, .. } = ctx;
+    let ServiceCtx { db, session_mgr, asked, swarm, .. } = ctx;
     if !matches!(learning::is_soul_sealed(db).await, Ok(true)) {
         return Some("the soul is not sealed yet".to_string());
     }
@@ -104,9 +105,6 @@ pub(super) async fn trigger_refusal(ctx: &ServiceCtx, budget: &mut ActBudget) ->
     }
     if session_mgr.read().await.active_session.is_none() {
         return Some("no session is active".to_string());
-    }
-    if in_turn.load(Ordering::SeqCst) {
-        return Some("a turn is running".to_string());
     }
     if let Some(why) = asked.waiting().await {
         return Some(why.to_string());
@@ -122,9 +120,8 @@ pub(super) async fn trigger_refusal(ctx: &ServiceCtx, budget: &mut ActBudget) ->
 /// Guided `/sessions delete <name>` flow state (the pending_key_setup
 /// family). Armed by the `/sessions` slash arm right before it returns the
 /// kickoff synthetic prompt; the UserMessage intercept advances/consumes
-/// it; ANY slash command mid-flow cancels it (deliberately unlike
-/// `pending_key_setup`, which a slash leaves armed — that asymmetry is a
-/// documented wart, not a pattern to copy).
+/// it; ANY slash command mid-flow cancels it, where a key setup's step
+/// stands through a `/provider` command (`key_setup_after_slash`).
 #[derive(Debug, Clone)]
 pub struct PendingSessionDelete {
     pub name: String,

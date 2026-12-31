@@ -157,10 +157,10 @@ fn plan_bundle(base: Option<&str>, extras: &[(String, String)]) -> Option<String
 
 /// Build the merged CA bundle and export `GIT_SSL_CAINFO` + `SSL_CERT_FILE`.
 ///
-/// Called once from `register_services()` before any service spawns (the TZ
-/// precedent) — children inherit the env, and the reconciliation loop's
-/// respawns inherit it too. No operator certs → no bundle, no env, behavior
-/// byte-identical to before this feature existed.
+/// Called once from `supervisor::prepare_environment`, while one thread runs
+/// and before any service starts (the TZ precedent) — children inherit the
+/// env, and the reconciliation loop's respawns inherit it too. No operator
+/// certs → no bundle and no env.
 pub fn setup_operator_ca_trust() {
     let sources = ca_sources(std::env::var(CA_DIR_ENV).ok());
     let extras = collect_from(&sources);

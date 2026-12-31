@@ -6,7 +6,7 @@
 //! steps were in memory, and are gone. So the first turn after a cut one
 //! carries a block at the head of its model-facing text: that the turn was
 //! cut, and which of its tool calls had finished, read from
-//! `tools.turn_trace`. Nothing is persisted, and the block is said once:
+//! `tools.turn_trace`. The turn keeps it as it was sent, and it is said once:
 //! it follows from the last entry of the stored history, which the turn
 //! that carries it replaces as the last.
 //!
@@ -76,18 +76,27 @@ pub(crate) fn cut_of(history: &[Message]) -> Option<Cut> {
 /// The tool calls of turn `turn_index` of `session` that are on record, in
 /// the order they started, and whether there may be more than were read. A
 /// call that started before `since` is another turn's: one session's name
-/// can have been another session's before, and an index is a count. A read
-/// that fails gives none: the turn goes ahead without them.
+/// can have been another session's before, and an index is a count. `None`
+/// for a read that failed: the turn goes ahead, and is told that nobody
+/// knows here what the cut one did.
 pub(crate) async fn gather(
     db: &WardsonDbClient,
     session: &str,
     turn_index: usize,
     since: DateTime<Utc>,
-) -> (Vec<CutCall>, bool) {
+) -> Option<(Vec<CutCall>, bool)> {
     let body = crate::tool_calls::turn_query_body(session, turn_index, CALLS_WINDOW);
-    let docs = db.query("tools.turn_trace", &body).await.unwrap_or_default();
+    let docs = match db.query("tools.turn_trace", &body).await {
+        Ok(docs) => docs,
+        // No tool has run on this instance.
+        Err(e) if crate::db::error::is_not_found(&e) => Vec::new(),
+        Err(e) => {
+            tracing::warn!(target: "sessions", session, "the tool calls of the cut turn could not be read: {e}");
+            return None;
+        }
+    };
     let window_full = docs.len() >= CALLS_WINDOW;
-    (calls_since(&docs, since), window_full)
+    Some((calls_since(&docs, since), window_full))
 }
 
 /// The calls among `docs` that started at or after `since`.
@@ -119,8 +128,8 @@ fn shown(input: &str) -> String {
     }
 }
 
-/// The block as the turn carries it.
-pub(crate) fn render(cut: Cut, calls: &[CutCall], may_be_more: bool) -> String {
+/// The block as the turn carries it, with what [`gather`] found.
+pub(crate) fn render(cut: Cut, found: Option<(&[CutCall], bool)>) -> String {
     let how = match cut {
         Cut::FailedCall => "a model call failed",
         Cut::Restart => "embraOS restarted while it was running",
@@ -128,7 +137,10 @@ pub(crate) fn render(cut: Cut, calls: &[CutCall], may_be_more: bool) -> String {
     let mut out = format!(
         "<interrupted_turn>\nYour last turn in this session was cut before it finished: {how}. The message it was answering is above, with what you had written of the reply. The tool results of that turn are no longer in your context.\n"
     );
-    if calls.is_empty() {
+    let (calls, may_be_more) = found.unwrap_or_default();
+    if found.is_none() {
+        out.push_str("Whether that turn ran tools could not be read. turn_trace with turn_index_back=1 may show its calls: look there before you do anything a second time.\n");
+    } else if calls.is_empty() {
         out.push_str("No tool call of that turn is on record.\n");
     } else {
         out.push_str("Tool calls of that turn, in order:\n");
@@ -185,13 +197,13 @@ mod tests {
     fn a_reply_written_at_boot_for_a_turn_the_process_did_not_finish_is_a_restart() {
         assert_eq!(cut_of(&history(RESTART_MARKER)), Some(Cut::Restart));
         assert_eq!(cut_of(&history(&format!("Two are read.\n\n{RESTART_SUFFIX}"))), Some(Cut::Restart));
-        let block = render(Cut::Restart, &[call("file_read", "{}", "ok")], false);
+        let block = render(Cut::Restart, Some((&[call("file_read", "{}", "ok")], false)));
         assert!(block.contains("was cut before it finished: embraOS restarted while it was running."), "{block}");
         assert!(
             block.contains("A tool call that was running when embraOS restarted is not on record"),
             "{block}"
         );
-        assert!(!render(Cut::FailedCall, &[], false).contains("restarted"));
+        assert!(!render(Cut::FailedCall, Some((&[], false))).contains("restarted"));
     }
 
     #[test]
@@ -253,8 +265,7 @@ mod tests {
     fn the_block_says_the_cut_and_lists_the_calls() {
         let block = render(
             Cut::FailedCall,
-            &[call("file_read", "{\"path\": \"a.md\"}", "ok"), call("time", "", "ERR")],
-            false,
+            Some((&[call("file_read", "{\"path\": \"a.md\"}", "ok"), call("time", "", "ERR")], false)),
         );
         assert_eq!(
             block,
@@ -272,16 +283,19 @@ mod tests {
     #[test]
     fn the_block_lists_twenty_calls_and_counts_the_rest() {
         let calls: Vec<CutCall> = (0..23).map(|i| call(&format!("tool_{i}"), "", "ok")).collect();
-        let block = render(Cut::FailedCall, &calls, false);
+        let block = render(Cut::FailedCall, Some((&calls, false)));
         assert!(block.contains("- tool_19: ok\n- and 3 more\n"), "{block}");
         assert!(!block.contains("tool_20"), "{block}");
         // A full window: there may be more than were read.
-        assert!(render(Cut::FailedCall, &calls, true).contains("- and at least 3 more\n"));
+        assert!(render(Cut::FailedCall, Some((&calls, true))).contains("- and at least 3 more\n"));
     }
 
     #[test]
     fn a_turn_cut_before_any_tool_call_says_so() {
-        let block = render(Cut::FailedCall, &[], false);
+        // Calls that could not be read are not said to be none.
+        let unread = render(Cut::FailedCall, None);
+        assert!(unread.contains("could not be read") && unread.contains("before you do anything a second time") && !unread.contains("on record"), "{unread}");
+        let block = render(Cut::FailedCall, Some((&[], false)));
         assert!(block.contains("No tool call of that turn is on record.\n"), "{block}");
         assert!(!block.contains("turn_trace"), "{block}");
     }

@@ -72,7 +72,7 @@ if [ "$COMMAND" = "help" ] || [ "$COMMAND" = "--help" ] || [ "$COMMAND" = "-h" ]
     echo "  EMBRAOS_IMAGE       Same as --image"
     echo "  EMBRAOS_BACKUP_DIR  Backup storage directory (default: ~/embraOS_BACKUPS)"
     echo ""
-    echo "The VM must be stopped before backup or restore."
+    echo "The VM must be stopped before backup, restore or verify."
     echo "Docker (OrbStack or Docker Desktop) must be running."
     exit 0
 fi
@@ -86,7 +86,7 @@ mkdir -p "$BACKUP_DIR"
 # both words goes into a file, not onto a command line.
 if pgrep -f "qemu.*embraos" > /dev/null 2>&1; then
     die "QEMU appears to be running with this image
-  Stop the VM before backup/restore to avoid data corruption"
+  Stop the VM before backup, restore or verify to avoid data corruption"
 fi
 
 # Verify Docker is available

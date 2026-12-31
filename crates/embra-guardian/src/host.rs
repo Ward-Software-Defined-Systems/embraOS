@@ -7,15 +7,15 @@
 //! * **Zero ambient authority** — the guest is `wasm32-unknown-unknown`
 //!   `#![no_std]`; the only host functions it can reach are the
 //!   Guardian-mediated capabilities registered on the [`wasmtime::Linker`]
-//!   (`guardian::http_get`, `guardian::web_search`), and only with a
-//!   per-call grant.
+//!   (`guardian::http_get`, `web_search`, `http_request`, `websocket`),
+//!   and only with a per-call grant.
 //! * **Memory cap** — `StoreLimits` bounds linear-memory growth.
 //! * **Wall-clock cap** — epoch interruption traps a runaway guest.
 //! * **Output cap** — oversize output is rejected before allocation.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wasmtime::{
     Caller, Config, Engine, Extern, Linker, Module, Store, StoreLimits, StoreLimitsBuilder,
@@ -172,6 +172,11 @@ impl WasmHost {
         deadline: Duration,
         memory_cap: usize,
     ) -> Result<String, GuardianError> {
+        // The guest keeps its own time behind its requests: what it has by
+        // then is its answer.
+        let for_requests = deadline.saturating_sub(DEFAULT_DEADLINE);
+        let waits_until = (!for_requests.is_zero()).then(|| Instant::now() + for_requests);
+        let caps = Capabilities { waits_until, ..caps };
         let data = StoreData {
             limits: StoreLimitsBuilder::new()
                 .memory_size(memory_cap)

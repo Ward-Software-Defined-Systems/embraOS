@@ -40,7 +40,7 @@ pub const PARTIAL_SUFFIX: &str = ".partial";
 pub const UPDATER: &str = "/usr/bin/embra-update";
 /// What an upload leaves free on DATA beside the archive: the updater's
 /// `RESERVE_BYTES`, which its `import` holds the writing to as well.
-pub const RESERVE_BYTES: u64 = 256 * 1024 * 1024;
+pub const RESERVE_BYTES: u64 = embra_boot::layout::DATA_RESERVE_MIB * embra_boot::layout::MIB;
 /// How long the updater has to finish once the upload's last byte was handed
 /// to it: the archive's fsync, the record, the rename.
 const FINISH_TIMEOUT: Duration = Duration::from_secs(600);
@@ -204,6 +204,12 @@ const BUSY: &str = "another backup is being uploaded; wait for it to end or canc
 /// broken connection in place of the reason. A browser never waits for the
 /// go-ahead, which is why its page asks `upload-check` first.
 pub(crate) async fn refuse(headers: &HeaderMap, body: Body, status: StatusCode, error: String) -> Response {
+    take_what_is_sent(headers, body).await;
+    json_error(status, error)
+}
+
+/// Reads and drops a body, unless its client waits for the go-ahead.
+pub(crate) async fn take_what_is_sent(headers: &HeaderMap, body: Body) {
     let waits = headers.get(header::EXPECT).and_then(|v| v.to_str().ok()).is_some_and(|v| v.trim().eq_ignore_ascii_case("100-continue"));
     if !waits {
         let mut frames = body.into_data_stream();
@@ -213,7 +219,6 @@ pub(crate) async fn refuse(headers: &HeaderMap, body: Body, status: StatusCode, 
             }
         }
     }
-    json_error(status, error)
 }
 
 #[derive(serde::Deserialize)]
@@ -658,7 +663,7 @@ mod tests {
         let read = |rel: &str| std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
         let paths = read("embra-update/src/paths.rs");
         for line in [
-            "pub const RESERVE_BYTES: u64 = 256 * 1024 * 1024;",
+            "pub const RESERVE_BYTES: u64 = embra_boot::layout::DATA_RESERVE_MIB * embra_boot::layout::MIB;",
             &format!("pub const ARCHIVE: &str = \"{ARCHIVE}\";"),
             &format!("pub const RECORD: &str = \"{RECORD}\";"),
             &format!("pub const PARTIAL_SUFFIX: &str = \"{PARTIAL_SUFFIX}\";"),

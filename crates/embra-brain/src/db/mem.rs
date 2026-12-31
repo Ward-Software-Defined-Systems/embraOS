@@ -2,14 +2,16 @@
 //! in memory behind the calls the brain's client makes of the real one.
 //!
 //! It answers what a test of sessions and settings needs: whether a
-//! collection is there, making one, writing (a document whose `_id` is
-//! taken is a conflict, as it is to the database), reading, replacing and
-//! patching a document by its id, a collection's retention, which it keeps
-//! and never acts on, and a query, whose filter is on
-//! top-level fields (equal, or `$gt`, `$gte`, `$lt`, `$lte`, `$ne`, with
-//! two timestamps compared as the times they are) and whose answer is in
-//! the order of writing. It sorts nothing and pages nothing: a test that
-//! needs either is a test of the query, and has a server of its own.
+//! collection is there, making and dropping one, writing (a document whose
+//! `_id` is taken is a conflict, as it is to the database), reading, replacing,
+//! patching and deleting a document by its id, a collection's retention, which it keeps
+//! and never acts on, the values a field has, and a query or a delete by
+//! one, whose filter is on fields by name or path (equal, or `$gt`, `$gte`,
+//! `$lt`, `$lte`, `$ne`, `$in`, with two timestamps compared as the times
+//! they are, and an `$or` of such) and whose answer is in the order of
+//! writing, or their number. It sorts nothing
+//! and pages nothing: a test that needs either is a test of the query, and
+//! has a server of its own.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -59,12 +61,27 @@ fn wanted(held: Option<&Value>, want: &Value) -> bool {
     };
     operators.iter().all(|(operator, other)| match (operator.as_str(), order(other)) {
         ("$ne", _) => held != other,
+        ("$in", _) => other.as_array().is_some_and(|list| list.contains(held)),
         ("$gt", Some(order)) => order.is_gt(),
         ("$gte", Some(order)) => order.is_ge(),
         ("$lt", Some(order)) => order.is_lt(),
         ("$lte", Some(order)) => order.is_le(),
         _ => false,
     })
+}
+
+/// Whether `doc` is what a filter wants: every field of it, and one of the
+/// filters under an `$or`.
+fn matches(doc: &Value, filter: &serde_json::Map<String, Value>) -> bool {
+    filter.iter().all(|(key, want)| match key.as_str() {
+        "$or" => want.as_array().is_some_and(|any| any.iter().filter_map(Value::as_object).any(|one| matches(doc, one))),
+        _ => wanted(field(doc, key), want),
+    })
+}
+
+/// A document's field by its name, or by a path (`metadata.origin`).
+fn field<'a>(doc: &'a Value, name: &str) -> Option<&'a Value> {
+    name.split('.').try_fold(doc, |within, part| within.get(part))
 }
 
 fn absent() -> ResponseTemplate {
@@ -224,8 +241,24 @@ impl Respond for MemDb {
                 docs.push(doc);
                 data(json!({"_id": id}))
             }
+            // One whose id is there is passed over, and the rest is written.
+            ("POST", [collection, "docs", "_bulk"]) => {
+                let Some(docs) = collections.get_mut(*collection) else { return absent() };
+                let held = docs.len();
+                for doc in body["documents"].as_array().cloned().unwrap_or_default() {
+                    let doc = self.with_id(doc);
+                    if !docs.iter().any(|held| held["_id"] == doc["_id"]) {
+                        docs.push(doc);
+                    }
+                }
+                data(json!({"inserted": docs.len() - held, "errors": []}))
+            }
             ("GET", [collection, "docs", id]) => match collections.get(*collection).and_then(|docs| docs.iter().find(|doc| doc["_id"] == *id)) {
                 Some(doc) => data(doc.clone()),
+                None => absent(),
+            },
+            ("DELETE", [collection, "docs", id]) => match collections.get_mut(*collection).and_then(|docs| docs.iter().position(|doc| doc["_id"] == *id).map(|at| docs.remove(at))) {
+                Some(_) => data(json!({})),
                 None => absent(),
             },
             ("PUT", [collection, "docs", id]) => match collections.get_mut(*collection).and_then(|docs| docs.iter_mut().find(|doc| doc["_id"] == *id)) {
@@ -254,10 +287,39 @@ impl Respond for MemDb {
                 Some(_) => data(json!({})),
                 None => absent(),
             },
+            ("DELETE", [collection]) => match collections.remove(*collection) {
+                Some(_) => data(json!({})),
+                None => absent(),
+            },
+            ("POST", [collection, "docs", "_delete_by_query"]) => match collections.get_mut(*collection) {
+                Some(docs) => {
+                    let filter = body["filter"].as_object().cloned().unwrap_or_default();
+                    let held = docs.len();
+                    docs.retain(|doc| !matches(doc, &filter));
+                    data(json!({"deleted": held - docs.len()}))
+                }
+                None => absent(),
+            },
+            ("POST", [collection, "distinct"]) => match collections.get(*collection) {
+                Some(docs) => {
+                    let mut values: Vec<Value> = Vec::new();
+                    for value in docs.iter().filter_map(|doc| field(doc, body["field"].as_str().unwrap_or_default())) {
+                        if !values.contains(value) {
+                            values.push(value.clone());
+                        }
+                    }
+                    let limit = body["limit"].as_u64().unwrap_or(1000) as usize;
+                    let truncated = values.len() >= limit;
+                    values.truncate(limit);
+                    data(json!({"field": body["field"], "count": values.len(), "values": values, "truncated": truncated}))
+                }
+                None => absent(),
+            },
             ("POST", [collection, "query"]) => match collections.get(*collection) {
                 Some(docs) => {
                     let filter = body["filter"].as_object().cloned().unwrap_or_default();
-                    data(Value::Array(docs.iter().filter(|doc| filter.iter().all(|(key, want)| wanted(doc.get(key), want))).cloned().collect()))
+                    let found: Vec<Value> = docs.iter().filter(|doc| matches(doc, &filter)).cloned().collect();
+                    if body["count_only"] == true { data(json!({"count": found.len()})) } else { data(Value::Array(found)) }
                 }
                 None => absent(),
             },
@@ -299,6 +361,10 @@ mod tests {
         assert!(db.query("tools.turn_trace", &json!({"limit": 10})).await.unwrap().is_empty() && mem.docs("config.system").len() == 1);
         assert_eq!(db.read("config.system", "config").await.unwrap()["name"], "Embra");
         assert!(db.read("config.system", "other").await.is_err());
+        mem.put("config.system", json!({"_id": "other"}));
+        db.delete("config.system", "other").await.unwrap();
+        assert!(crate::db::error::is_not_found(&db.delete("config.system", "other").await.unwrap_err()));
+        assert_eq!(mem.docs("config.system").len(), 1);
         let taken = db.write("config.system", &json!({"_id": "config", "name": "Other"})).await.unwrap_err();
         assert!(taken.downcast_ref::<crate::db::WardsonDbError>().is_some_and(|error| error.is_conflict()), "{taken}");
 
@@ -309,6 +375,13 @@ mod tests {
             assert_eq!(db.query("reminders", &json!({"limit": 10, "filter": {"fired_at": {"$gt": since}}})).await.unwrap().len(), fired, "{since}");
         }
         assert_eq!(db.query("reminders", &json!({"limit": 10, "filter": {"message": {"$ne": "tea"}}})).await.unwrap().len(), 1);
+        assert_eq!(db.query("reminders", &json!({"limit": 10, "filter": {"message": {"$in": ["walk", "swim"]}}})).await.unwrap().len(), 1);
+
+        // The values of a field, each once, and whether it ended at the limit.
+        mem.put("reminders", json!({"message": "walk", "fired_at": "2026-12-10T22:00:00+00:00"}));
+        assert_eq!(db.distinct("reminders", "message", 10).await.unwrap(), (vec![json!("tea"), json!("walk")], false));
+        assert_eq!(db.distinct("reminders", "message", 1).await.unwrap(), (vec![json!("tea")], true));
+        assert!(crate::db::error::is_not_found(&db.distinct("nowhere", "message", 10).await.unwrap_err()));
 
         // What has a retention goes once it carries the field it goes by.
         assert!(crate::db::error::is_not_found(&db.set_ttl("nowhere", 7, "deleted_at").await.unwrap_err()));

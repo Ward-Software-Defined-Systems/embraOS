@@ -128,15 +128,9 @@ pub fn compare_values_total(a: &Value, b: &Value) -> std::cmp::Ordering {
     }
 }
 
-/// Build an index key for a single-field index: {encoded_value}\x00{doc_id}
-pub fn make_index_key(value: &Value, doc_id: &str) -> Vec<u8> {
-    let mut key = Vec::new();
-    make_index_key_into(value, doc_id, &mut key);
-    key
-}
-
-/// `make_index_key` into a reusable buffer (cleared first) — the index write
-/// path encodes one entry per doc per index and reuses one scratch.
+/// Build an index key for a single-field index: {encoded_value}\x00{doc_id},
+/// into a reusable buffer (cleared first) — the index write path encodes one
+/// entry per doc per index and reuses one scratch.
 pub fn make_index_key_into(value: &Value, doc_id: &str, out: &mut Vec<u8>) {
     out.clear();
     value_to_sortable_bytes_append(value, out);
@@ -300,7 +294,31 @@ pub fn range_scan_bounds(
     RangeScanBounds::Span { start, end }
 }
 
-/// Decode sortable bytes back into a JSON value (inverse of value_to_sortable_bytes).
+/// Past this an f64 no longer holds every integer: 2^53.
+const EXACT_INTEGERS: f64 = 9_007_199_254_740_992.0;
+
+/// A number as every answer that goes by its value shows it: one without a
+/// fraction is an integer. `3` and `3.0` are one value to a filter and to an
+/// index, and one group and one distinct value, whoever answers.
+pub fn plain_number(n: &serde_json::Number) -> serde_json::Number {
+    match n.as_f64() {
+        Some(f) if n.is_f64() && f.fract() == 0.0 && f.abs() < EXACT_INTEGERS => (f as i64).into(),
+        _ => n.clone(),
+    }
+}
+
+/// `value` with [`plain_number`] where it is a number.
+pub fn plain_value(value: &Value) -> Value {
+    match value {
+        Value::Number(n) => Value::Number(plain_number(n)),
+        other => other.clone(),
+    }
+}
+
+/// Decode sortable bytes back into a JSON value (inverse of
+/// value_to_sortable_bytes, with numbers as `plain_number` has them). `None`
+/// for a number the encoding cannot tell from its neighbour: the documents
+/// say which it is.
 pub fn decode_sortable_bytes(bytes: &[u8]) -> Option<Value> {
     if bytes.is_empty() {
         return None;
@@ -322,7 +340,10 @@ pub fn decode_sortable_bytes(bytes: &[u8]) -> Option<Value> {
                 !sortable // negative: flip all bits back
             };
             let f = f64::from_bits(bits);
-            serde_json::Number::from_f64(f).map(Value::Number)
+            if f.abs() >= EXACT_INTEGERS {
+                return None;
+            }
+            serde_json::Number::from_f64(f).map(|n| Value::Number(plain_number(&n)))
         }
         0x04 => {
             let s = std::str::from_utf8(&bytes[1..]).ok()?;

@@ -470,7 +470,7 @@ fn a_release_is_signed_from_images_that_were_read() {
     }
     // A signature here is the file itself, and every one verifies.
     host.program("openssl", "case \"$1 $2\" in version*) echo 'OpenSSL 3.0.0';; 'pkeyutl -sign') while [ $# -gt 0 ]; do [ \"$1\" != -in ] || cat \"$2\"; shift; done;; esac");
-    let stamp = |build: &str, buildroot: &str| host.write("image/etc/embraos-release", format!("VERSION=1.2.3\nBUILD_ID={build}\nARCH=x86_64\nENGINE=fjall\nBUILT=then\nBUILDROOT={buildroot}\n").as_bytes());
+    let stamp = |build: &str, buildroot: &str| host.write("image/etc/embraos-release", format!("VERSION=1.2.3\nBUILD_ID={build}\nARCH=x86_64\nENGINE=fjall\nBUILT=2026-11-05T10:12:00Z\nBUILDROOT={buildroot}\n").as_bytes());
     for file in ["boot/bzImage", "boot/initramfs.cpio.gz", "boot/firmware.cpio.gz", "boot/ucode.cpio", "boot/embraos-slot.cfg"] {
         host.write(&format!("image/{file}"), b"x");
     }
@@ -499,6 +499,12 @@ fn a_release_is_signed_from_images_that_were_read() {
     medium(&build);
     let (ok, said, written) = run(&[]);
     assert!(ok && written == 6, "{written}: {said}");
+    // `/update` shows the manifest's `built`: the image's time, not the signing's.
+    let manifest = std::fs::read_dir(tree.join("out")).unwrap().flatten().map(|f| f.path()).find(|f| f.to_string_lossy().ends_with(".json")).unwrap();
+    assert!(std::fs::read_to_string(manifest).unwrap().contains(r#""built":"2026-11-05T10:12:00Z","#));
+    host.write("image/etc/embraos-release", format!("VERSION=1.2.3\nBUILD_ID={build}\nARCH=x86_64\nENGINE=fjall\nBUILT=then\nBUILDROOT={buildroot}\n").as_bytes());
+    refused(&[], "does not say when it was built");
+    stamp(&build, &buildroot);
 
     // Another build of the slot image, another Buildroot, another build of the medium.
     let own: &[&[&str]] = &[&[], &["--allow-imported-cas"]];
@@ -596,6 +602,58 @@ fn an_images_partitions_are_mounted_as_data_and_a_restore_is_of_roots_files() {
         let out = Command::new("bash").arg(repo().join("scripts").join(script)).arg(argument).env("TMPDIR", host.path("tmp")).env("EMBRAOS_BACKUP_DIR", &backups).env_remove("SUDO_USER").output().unwrap();
         let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         assert!(out.status.success() && said.contains(word), "{script} {argument}: {said}");
+    }
+}
+
+/// `embraos-backup.sh verify` looks and changes nothing. It mounts both
+/// partitions read-only, and like a backup and a restore it goes nowhere
+/// near an image a VM of this host may have open. A filesystem whose VM was
+/// ended and not stopped has its last writes in the journal, which a
+/// read-only device cannot replay: it is mounted without the journal then,
+/// and that is said.
+#[test]
+fn a_look_at_an_image_writes_nothing_to_it_and_leaves_a_running_vms_alone() {
+    let host = Host::new("a-look-at-an-image");
+    host.program("id", "echo 0");
+    let script = repo().join("scripts/embraos-backup.sh");
+    let (disk, backups) = (host.path("disk.img"), host.path("backups"));
+    let run = |command: &str| {
+        let _ = std::fs::remove_file(host.root.join("asked"));
+        let line = format!("export EMBRAOS_BACKUP_DIR='{backups}'; unset SUDO_USER; bash '{}' --image '{disk}' {command} < /dev/null", script.display());
+        let (ok, said) = host.bash(&["-c", &line]);
+        (ok, said, std::fs::read_to_string(host.root.join("asked")).unwrap_or_default())
+    };
+    let options = |asked: &str| -> Vec<Vec<String>> {
+        asked.lines().filter_map(|l| l.strip_prefix("mount -o ")).map(|l| l.split(' ').next().unwrap().split(',').map(str::to_string).collect()).collect()
+    };
+    let has = |mount: &[String], option: &str| mount.iter().any(|o| o == option);
+
+    let (ok, said, asked) = run("verify");
+    assert!(ok, "{said}");
+    let mounts = options(&asked);
+    assert_eq!(mounts.len(), 2, "{asked}");
+    assert!(mounts.iter().all(|m| has(m, "ro") && !has(m, "noload")), "both read-only, with their journals: {asked}");
+    assert!(!said.contains("journal"), "{said}");
+    // A backup reads what the journal holds as well: it mounts as before.
+    let (ok, said, asked) = run("backup");
+    assert!(ok, "{said}");
+    assert!(options(&asked).iter().all(|m| !has(m, "ro")), "{asked}");
+
+    // A mount that the journal stands in the way of.
+    host.program("mount", &format!("{}\ncase \"$2\" in *,noload) exit 0 ;; *,ro) echo 'cannot mount read-only' >&2; exit 32 ;; esac", host.logged("mount", "\"$@\"")));
+    let (ok, said, asked) = run("verify");
+    assert!(ok, "{said}");
+    let mounts = options(&asked);
+    assert_eq!(mounts.len(), 4, "each once with its journal and once without: {asked}");
+    assert!(mounts.iter().all(|m| has(m, "ro")), "never writable: {asked}");
+    assert_eq!(said.matches("journal").count(), 2, "said of each of the two: {said}");
+
+    // A VM of this host runs: nothing is mounted, whatever is asked.
+    host.program("pgrep", "exit 0");
+    for command in ["verify", "backup", "restore"] {
+        let (ok, said, asked) = run(command);
+        assert!(!ok && said.contains("QEMU appears to be running with this image"), "{command}: {said}");
+        assert_eq!(asked, "", "{command}: nothing is mounted");
     }
 }
 
