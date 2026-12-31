@@ -417,8 +417,8 @@ pub async fn handle_guardian_slash(
                 /guardian status <name> | /guardian show <name> | \
                 /guardian approve <name> | /guardian reject <name> | \
                 /guardian rebuild <name> | /guardian rebuild --all | \
-                /guardian delete <name> | /guardian key brave <token> | \
-                /guardian secret <host> <header> <value> | /guardian egress allow <host> | \
+                /guardian delete <name> | /guardian key brave <token>|remove | \
+                /guardian secret <host> <header> <value> | /guardian egress allow|deny <host> | \
                 /guardian connections [close <id>|all]"
             .to_string(),
         other => format!(
@@ -433,10 +433,12 @@ pub async fn handle_guardian_slash(
 /// STATE 0600 like the other provider keys and is **never echoed back** —
 /// status replies only ever say SET / NOT set. v1 provider: `brave`.
 fn key_cmd(rest: &str) -> String {
-    key_cmd_at(rest, Path::new(BRAVE_KEY_PATH))
+    key_cmd_at(rest, Path::new(BRAVE_KEY_PATH), &ws::registry())
 }
 
-fn key_cmd_at(rest: &str, stored: &Path) -> String {
+/// `calls` is told of a key that was removed or replaced: a call that runs
+/// has the one that was stored when it began.
+fn key_cmd_at(rest: &str, stored: &Path, calls: &ws::Registry) -> String {
     let (provider, token) = match rest.split_once(char::is_whitespace) {
         Some((p, t)) => (p.trim(), t.trim()),
         None => (rest.trim(), ""),
@@ -459,11 +461,14 @@ fn key_cmd_at(rest: &str, stored: &Path) -> String {
             if !crate::grpc_service::one_word(token) {
                 return format!("guardian: not stored: {} The stored key, if there is one, is as it was.", crate::grpc_service::NOT_ONE_WORD);
             }
-            if token == "remove" {
+            if token.eq_ignore_ascii_case("remove") {
                 return match std::fs::remove_file(stored) {
-                    Ok(()) => "guardian: Brave Search API key removed from STATE. \
-                               web_search-capable tools return a 'not configured' result."
-                        .to_string(),
+                    Ok(()) => {
+                        calls.search_key_changed();
+                        "guardian: Brave Search API key removed from STATE. \
+                         web_search-capable tools return a 'not configured' result."
+                            .to_string()
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         "guardian: no Brave Search API key is set, so there is none to remove.".to_string()
                     }
@@ -471,9 +476,12 @@ fn key_cmd_at(rest: &str, stored: &Path) -> String {
                 };
             }
             match crate::config::write_credential_state(&stored.to_string_lossy(), token) {
-                Ok(()) => "guardian: Brave Search API key saved (STATE, 0600). \
-                           web_search-capable tools can now search."
-                    .to_string(),
+                Ok(()) => {
+                    calls.search_key_changed();
+                    "guardian: Brave Search API key saved (STATE, 0600). \
+                     web_search-capable tools can now search."
+                        .to_string()
+                }
                 Err(e) => format!("guardian: could not save Brave key — {e}"),
             }
         }
@@ -1398,8 +1406,9 @@ async fn approve(
         Ok(m) => m,
         Err(e) => {
             return format!(
-                "guardian: proposal '{name}' no longer validates ({e}). Not built — have the \
-                 intelligence re-propose."
+                "guardian: proposal '{name}' no longer validates ({e}). Not built — \
+                 /guardian reject {name} discards it, and the intelligence can propose the tool \
+                 again."
             );
         }
     };
@@ -1408,7 +1417,8 @@ async fn approve(
     if !doc.source_matches(&doc.source) {
         return format!(
             "guardian: proposal '{name}' changed since it was recorded (its source no longer \
-             matches its hash). Not built — have the intelligence re-propose."
+             matches its hash). Not built — /guardian reject {name} discards it, and the \
+             intelligence can propose the tool again."
         );
     }
     // The replicant check runs again, against the soul as it is sealed now;
@@ -3426,12 +3436,25 @@ mod replicant_gate_tests {
         let dir = std::env::temp_dir().join(format!("embra-brave-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let stored = dir.join("api_key_brave");
-        let run = |rest: &str| super::key_cmd_at(rest, &stored);
+        let calls = Arc::new(ws::Registry::new(ws::Limits::default()));
+        let run = |rest: &str| super::key_cmd_at(rest, &stored, &calls);
         assert!(run("brave remove").contains("there is none to remove"));
         assert!(run("brave made-up-key").contains("saved") && run("brave").contains("is SET"));
         assert_eq!(super::read_key_at(&stored).as_deref(), Some("made-up-key"));
-        assert!(run("brave remove").contains("removed from STATE") && run("brave").contains("NOT set"));
+        // In any case, as a host's secret is: the word was stored as the key.
+        assert!(run("brave REMOVE").contains("removed from STATE") && run("brave").contains("NOT set"));
         assert!(!stored.exists());
+
+        // A call that runs searches no more with a key that went, or that
+        // another took the place of. It has the one that was read for it.
+        for typed in ["brave another-made-up-key", "brave a-third-made-up-key", "brave remove"] {
+            let running = super::search_for(ws::Standing::of(calls.clone(), "web_search"), "made-up-key").unwrap();
+            run("brave");
+            run(typed);
+            let request = embra_guardian::caps::SearchRequest { q: "x".into(), freshness: None, offset: 0, count: 1, exclude: Vec::new(), extra_snippets: false };
+            let refused = running.search(&request, std::time::Duration::from_secs(1)).err().unwrap();
+            assert_eq!(refused, "the Brave Search key was removed or replaced while this call ran, so it searches no more: call the tool again", "{typed}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -353,6 +353,58 @@ const USE_ROOTS_OK: &[&str] =
     &["core", "alloc", "crate", "self", "super", "json", "host", "html_text", "inject"];
 
 impl<'ast> Visit<'ast> for Deny {
+    // What `syn` reads and has no form for it hands on as tokens, and the
+    // walk would pass over them: `use {::core::include_str as inc};` is such
+    // an item, and rustc takes it. Every kind of node that has the variant
+    // refuses it.
+    fn visit_item(&mut self, i: &'ast syn::Item) {
+        if let syn::Item::Verbatim(tokens) = i {
+            self.refuse_unread(tokens);
+        }
+        syn::visit::visit_item(self, i);
+    }
+    fn visit_impl_item(&mut self, i: &'ast syn::ImplItem) {
+        if let syn::ImplItem::Verbatim(tokens) = i {
+            self.refuse_unread(tokens);
+        }
+        syn::visit::visit_impl_item(self, i);
+    }
+    fn visit_trait_item(&mut self, i: &'ast syn::TraitItem) {
+        if let syn::TraitItem::Verbatim(tokens) = i {
+            self.refuse_unread(tokens);
+        }
+        syn::visit::visit_trait_item(self, i);
+    }
+    fn visit_expr(&mut self, e: &'ast syn::Expr) {
+        if let syn::Expr::Verbatim(tokens) = e {
+            self.refuse_unread(tokens);
+        }
+        syn::visit::visit_expr(self, e);
+    }
+    fn visit_type(&mut self, t: &'ast syn::Type) {
+        if let syn::Type::Verbatim(tokens) = t {
+            self.refuse_unread(tokens);
+        }
+        syn::visit::visit_type(self, t);
+    }
+    fn visit_pat(&mut self, p: &'ast syn::Pat) {
+        if let syn::Pat::Verbatim(tokens) = p {
+            self.refuse_unread(tokens);
+        }
+        syn::visit::visit_pat(self, p);
+    }
+    fn visit_type_param_bound(&mut self, b: &'ast syn::TypeParamBound) {
+        if let syn::TypeParamBound::Verbatim(tokens) = b {
+            self.refuse_unread(tokens);
+        }
+        syn::visit::visit_type_param_bound(self, b);
+    }
+    fn visit_lit(&mut self, l: &'ast syn::Lit) {
+        if let syn::Lit::Verbatim(literal) = l {
+            self.refuse_unread(&proc_macro2::TokenTree::from(literal.clone()).into());
+        }
+        syn::visit::visit_lit(self, l);
+    }
     fn visit_item_extern_crate(&mut self, i: &'ast syn::ItemExternCrate) {
         self.flag(err_at("extern_crate", "`extern crate` is not allowed", i.span()));
     }
@@ -499,6 +551,16 @@ fn flatten(tokens: proc_macro2::TokenStream, out: &mut Vec<proc_macro2::TokenTre
 }
 
 impl Deny {
+    /// Syntax that stays tokens in the parsed module.
+    fn refuse_unread(&mut self, tokens: &proc_macro2::TokenStream) {
+        self.flag(err_at(
+            "unread",
+            "this is written in a form the check does not read, so it is not allowed: \
+             write it another way (a `use` names each path from its root, with no group around the whole)",
+            tokens.span(),
+        ));
+    }
+
     /// An attribute by the last segment of its path.
     fn judge_attribute(&mut self, name: &str, span: proc_macro2::Span) {
         // `#[unsafe(no_mangle)]` is the edition-2024 spelling of an ABI
@@ -838,6 +900,18 @@ fn run(input: &str) -> String {
             ("macro", "fn run(input: &str) -> String { use core::include_bytes as b; let _ = b!(\"/x\"); String::new() }"),
             ("macro", "use core::r#include_str as inc;\nfn run(input: &str) -> String { inc!(\"/x\").into() }"),
             ("forbidden_path", "use core::arch as a;\nfn run(input: &str) -> String { String::new() }"),
+            // What `syn` has no form for it hands on as tokens: an import
+            // with a crate's root inside a group, which rustc takes, at the
+            // top level, in a body and inside a `const`'s; an item, a member
+            // and an expression of forms the compiler may refuse or not.
+            ("unread", "use {::core::include_str as inc};\nfn run(input: &str) -> String { inc!(\"/x\").into() }"),
+            ("unread", "use {::core::{include_str as inc}, core::fmt};\nfn run(input: &str) -> String { inc!(\"/x\").into() }"),
+            ("unread", "fn run(input: &str) -> String { use {::core::include_bytes as b}; let _ = b!(\"/x\"); String::new() }"),
+            ("unread", "const N: usize = { use {::core::include_str as inc}; inc!(\"/x\").len() };\nfn run(input: &str) -> String { String::new() }"),
+            ("unread", "const X<T>: &str = compile_error!(include_str!(\"/x\"));\nfn run(input: &str) -> String { String::new() }"),
+            ("unread", "struct S;\nimpl S { const X<U>: u8 = 1; }\nfn run(input: &str) -> String { String::new() }"),
+            ("unread", "trait T { const X<U>: u8; }\nfn run(input: &str) -> String { String::new() }"),
+            ("unread", "fn run(input: &str) -> String { let _ = builtin # offset_of(u8, x); String::new() }"),
             // An item inside a macro's arguments, which are tokens to `syn`:
             // the renamed import read a file into the tool as it was
             // compiled, and so did a module from a path (rustc, 2026-12-30).
