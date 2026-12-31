@@ -59,6 +59,18 @@ pub(crate) struct KindDraft {
     pub meaning: String,
 }
 
+/// Which of `names` a change means by `name`: the one of that spelling, or
+/// else the first that reads the same. A term may hold a character that a
+/// prompt hides (a joiner, which Persian and some emoji are written with),
+/// and the intelligence is shown the term without it.
+fn meant<'a>(mut names: impl Iterator<Item = &'a str> + Clone, name: &str) -> Option<usize> {
+    let reads = super::texts::whole;
+    names.clone().position(|held| held == name).or_else(|| {
+        let name = reads(name);
+        names.position(|held| reads(held) == name)
+    })
+}
+
 /// What a change of the frame looks like, said with every refusal of one.
 pub(crate) const SHAPE: &str = r#"A change of the frame is one JSON object: {"terms":[{"term":"…","meaning":"…"}],"kinds":[{"name":"…","from":"leader|any","expects_answer":true|false,"max_bytes":N,"meaning":"…"}],"remove":["…"],"version":N}. A term or a kind it names is added, or takes the place of the one of that name; one remove names goes; every other stays. version, when given, is the frame's version the change was written against."#;
 
@@ -91,7 +103,7 @@ pub(crate) fn read(text: &str, current: Option<&Frame>, by: u32) -> Result<Frame
     let Draft { terms, kinds, remove, .. } = draft;
     // A change names each term and each kind once.
     for (at, term) in terms.iter().enumerate() {
-        if terms[..at].iter().any(|before| before.term == term.term) {
+        if meant(terms[..at].iter().map(|before| before.term.as_str()), &term.term).is_some() {
             return Err(format!("term \"{}\" is declared twice", shown(&term.term, 64)));
         }
     }
@@ -103,18 +115,21 @@ pub(crate) fn read(text: &str, current: Option<&Frame>, by: u32) -> Result<Frame
     // What the frame had, unnumbered: the service numbers the next version.
     let mut frame = current.cloned().map_or_else(Frame::default, |have| Frame { version: 0, ..have });
     for name in &remove {
-        if terms.iter().any(|term| &term.term == name) || kinds.iter().any(|kind| &kind.name == name) {
+        if meant(terms.iter().map(|term| term.term.as_str()), name).is_some() || kinds.iter().any(|kind| &kind.name == name) {
             return Err(format!("\"{}\" is named both to remove and to keep", shown(name, 64)));
         }
         let had = frame.terms.len() + frame.kinds.len();
-        frame.terms.retain(|term| &term.term != name);
+        if let Some(at) = meant(frame.terms.iter().map(|term| term.term.as_str()), name) {
+            frame.terms.remove(at);
+        }
         frame.kinds.retain(|kind| &kind.name != name);
         if frame.terms.len() + frame.kinds.len() == had {
             return Err(format!("remove names \"{}\", and the frame has no term and no kind called that", shown(name, 64)));
         }
     }
     for term in terms {
-        match frame.terms.iter_mut().find(|held| held.term == term.term) {
+        let at = meant(frame.terms.iter().map(|held| held.term.as_str()), &term.term);
+        match at.and_then(|at| frame.terms.get_mut(at)) {
             Some(held) if held.meaning == term.meaning => {}
             Some(held) => {
                 held.meaning = term.meaning;
@@ -305,6 +320,25 @@ mod tests {
         }
         let emptied = read(r#"{"remove":["K7","challenge","ruling"]}"#, Some(&had), 2).unwrap();
         assert_eq!((emptied.terms.len(), emptied.kinds.len()), (0, 0), "every term and kind goes only where each is named");
+    }
+
+    /// A term can hold a character that a prompt hides, and the intelligence
+    /// is shown the term without it (`swarm_status`). By that word it is
+    /// changed and removed, and keeps its own spelling; a term of the word's
+    /// very spelling goes before it.
+    #[test]
+    fn a_term_is_meant_by_the_word_it_reads_as() {
+        let joined = "cold\u{200d}shelf";
+        let of = |terms: &[&str]| rules::numbered_first(Frame { terms: terms.iter().map(|term| FrameTerm { term: (*term).to_string(), meaning: "A storage tier.".into(), by: 0 }).collect(), ..Frame::default() });
+        let left = |frame: &Frame| frame.terms.iter().map(|term| (term.term.clone(), term.meaning.clone())).collect::<Vec<_>>();
+        let had = of(&[joined]);
+        let changed = read(r#"{"terms":[{"term":"coldshelf","meaning":"The lowest tier."}]}"#, Some(&had), 2).unwrap();
+        assert_eq!(left(&changed), [(joined.to_string(), "The lowest tier.".to_string())], "no second term beside it that looks the same");
+        assert!(read(r#"{"remove":["coldshelf"]}"#, Some(&had), 2).unwrap().terms.is_empty());
+        let kept = read(r#"{"terms":[{"term":"coldshelf","meaning":"x"}],"remove":["coldshelf"]}"#, Some(&had), 2).unwrap_err();
+        assert!(kept.ends_with("is named both to remove and to keep"), "{kept}");
+        let both = of(&[joined, "coldshelf"]);
+        assert_eq!(left(&read(r#"{"remove":["coldshelf"]}"#, Some(&both), 2).unwrap()), [(joined.to_string(), "A storage tier.".to_string())]);
     }
 
     /// A change that names the version it was written against is refused

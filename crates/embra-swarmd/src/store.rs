@@ -23,7 +23,8 @@
 //! ```
 //!
 //! A directory that is neither `current` nor `taking-back` is an epoch that
-//! was put away here: it is never taken back.
+//! was put away here: it is never taken back. One without a charter is of an
+//! epoch that never began here.
 //!
 //! An entry is written and synced before the service says it holds it:
 //! nothing of an own entry leaves the machine before that, and a head a
@@ -189,6 +190,9 @@ impl Store {
             (_, Err(e)) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
             _ => None,
         };
+        // The charter is written behind that name (`seal_again`): without it
+        // nothing was taken back yet.
+        let taking_back = taking_back.filter(|(name, _)| root.join(name).join("charter").exists());
         let held = current.clone().or_else(|| taking_back.as_ref().map(|(name, _)| name.clone()));
         stored.put_away = put_away(root, held.as_deref())?;
         let Some(current) = held else { return Ok((store, stored)) };
@@ -282,7 +286,8 @@ impl Store {
 
     /// An epoch is taken back after this directory was lost: its sealed
     /// charter is the epoch the own log is read back into, named by
-    /// `taking-back` and not yet `current` ([`Self::whole`]). A directory
+    /// `taking-back` and not yet `current` ([`Self::whole`]). The charter is
+    /// the last that is written, so what failed on the way is done over. A directory
     /// of the epoch that is here already is never written over.
     pub fn seal_again(&mut self, sealed: &SealedCharter, from: u32) -> Result<(), StoreError> {
         let charter = Charter::decode(sealed.charter.as_slice()).map_err(|e| StoreError::Corrupt(format!("a charter that does not read: {e}")))?;
@@ -295,8 +300,8 @@ impl Store {
             return Err(StoreError::Corrupt(format!("the epoch {name} is here already: it is not taken back")));
         }
         fs::DirBuilder::new().recursive(true).mode(0o700).create(dir.join("log"))?;
-        write_whole(&dir.join("charter"), &sealed.encode_to_vec())?;
         write_whole(&self.root.join("taking-back"), format!("{name} {from}\n").as_bytes())?;
+        write_whole(&dir.join("charter"), &sealed.encode_to_vec())?;
         self.logs = (0..charter.members.len()).map(|_| None).collect();
         self.ends = (0..charter.members.len()).map(|_| Vec::new()).collect();
         self.inbox = None;
@@ -441,14 +446,15 @@ fn read_taking_back(line: &str) -> Option<(String, u32)> {
     words.next().is_none().then_some((name, from))
 }
 
-/// The ids of the epochs whose directories are here, but the one held.
+/// The ids of the epochs whose directories are here, but the one held. A
+/// directory without a charter is of an epoch that never began here.
 fn put_away(root: &Path, held: Option<&str>) -> io::Result<Vec<Vec<u8>>> {
     let mut ids = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if name.len() != 32 || !name.bytes().all(|b| b.is_ascii_hexdigit()) || Some(name) == held || !entry.file_type()?.is_dir() {
+        if name.len() != 32 || !name.bytes().all(|b| b.is_ascii_hexdigit()) || Some(name) == held || !entry.file_type()?.is_dir() || !entry.path().join("charter").exists() {
             continue;
         }
         if let Ok(id) = (0..16).map(|at| u8::from_str_radix(&name[2 * at..2 * at + 2], 16)).collect::<Result<Vec<u8>, _>>() {
@@ -583,6 +589,37 @@ mod tests {
         assert_eq!((stored.sealed.as_ref(), stored.taking_back), (Some(&sealed), None), "the machine's own epoch");
         assert!(store.seal_again(&sealed, 2).is_err(), "its directory is here: it is not written over");
         assert_eq!(fs::read_to_string(root.join("current")).unwrap(), format!("{}\n", "be".repeat(16)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// DATA can fill between the files with which an epoch is taken back.
+    /// The next try writes them, and a start in between finds an epoch that
+    /// is not here yet, and none that was put away. The charter was written
+    /// first: the next try took the directory for one that was here before,
+    /// and every later start did as well.
+    #[test]
+    fn taking_an_epoch_back_is_tried_again_where_it_failed_on_the_way() {
+        let root = scratch("taking-back-again");
+        let (mut store, _) = Store::open(&root).unwrap();
+        let sealed = sealed_of(0xbe, 3);
+        // In the place of the file that names it stands what no file replaces.
+        fs::create_dir_all(root.join("taking-back").join("in-the-way")).unwrap();
+        assert!(matches!(store.seal_again(&sealed, 1), Err(StoreError::Io(_))));
+        fs::remove_dir_all(root.join("taking-back")).unwrap();
+        drop(store);
+        let (mut store, stored) = Store::open(&root).unwrap();
+        assert!(stored.sealed.is_none() && stored.put_away.is_empty(), "nothing of it is here yet");
+        store.seal_again(&sealed, 1).unwrap();
+        store.append(2, 1, &entry(4, 80)).unwrap();
+        drop(store);
+        // The machine stopped before the charter was written.
+        let charter = root.join("be".repeat(16)).join("charter");
+        let held = fs::read(&charter).unwrap();
+        fs::remove_file(&charter).unwrap();
+        let (_, stored) = Store::open(&root).expect("the service starts");
+        assert!(stored.sealed.is_none() && stored.taking_back.is_none() && stored.put_away.is_empty());
+        fs::write(&charter, held).unwrap();
+        assert_eq!(Store::open(&root).unwrap().1.taking_back, Some(1));
         let _ = fs::remove_dir_all(&root);
     }
 

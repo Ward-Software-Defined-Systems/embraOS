@@ -464,8 +464,8 @@ message DeclinedInvitation {
 
 // ---------------------------------------------------------------------------
 // The loopback service: what the brain, the web console and embrad ask of
-// the swarm service on 127.0.0.1. Like the OS's other loopback ports it
-// takes its callers by their certificates. Three groups keep a later rule per
+// the swarm service on 127.0.0.1. It takes its callers by their
+// certificates. Three groups keep a later rule per
 // caller simple: the brain's (`Attach`, `Send`, `Read`), the operator's
 // commands, which the brain passes on (`Control`), and the watchers'
 // (`Status`, `Watch`, `HealthCheck`). Of `Control` the intelligence reaches

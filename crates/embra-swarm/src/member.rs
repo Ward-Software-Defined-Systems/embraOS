@@ -825,17 +825,28 @@ impl Member {
         (self.state.term(), if self.state.leader() == self.me { self.settled } else { self.settled_seen })
     }
 
-    /// Whether entry `seq` of the log of `term`'s leader is in effect for
-    /// good: a majority holds it in its own term, or the claim that ended
-    /// that term, which a majority holds too, names it. An entry of a
-    /// leader's is judged in effect as soon as it is on this disk, and one
-    /// that no majority held is not when the lead passes.
-    pub fn is_settled(&self, term: u64, seq: u64) -> bool {
+    /// Whether entry `seq` of machine `author`'s log is in effect for good.
+    ///
+    /// An entry of a leader's is judged in effect as soon as it is on this
+    /// disk, and one that no majority held is not when the lead passes. It is
+    /// settled once a majority holds it in its own term, or once the claim
+    /// that ended that term, which a majority holds too, names it. A claim is
+    /// an entry of the term it claims, whose log it begins, and of the term
+    /// its author left in name alone: its place is one in another log than
+    /// that term's leader's. And a member's own word (it leaves) is settled
+    /// once what it was written under is.
+    pub fn is_settled(&self, author: usize, seq: u64) -> bool {
+        let Some(entry) = self.logs.get(author).and_then(|log| log.get(seq)) else { return false };
+        let (term, place) = match EpochState::claim_of(entry) {
+            Some(claim) => (claim.term, seq),
+            None if self.state.leader_of(entry.body.term) == author => (entry.body.term, seq),
+            None => (entry.body.term, entry.body.leader_seq),
+        };
         let (now, mark) = self.settled_known();
         if term == now {
-            return seq <= mark;
+            return place <= mark;
         }
-        mark >= self.state.term_from() && self.state.fence(term).is_some_and(|fence| seq <= fence)
+        mark >= self.state.term_from() && self.state.fence(term).is_some_and(|fence| place <= fence)
     }
 
     /// A start takes up what the store kept of [`Self::settled_known`],

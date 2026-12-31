@@ -785,7 +785,12 @@ impl Driver {
                     }
                     self.hand_the_brain(brain_down::Down::Withdrawn(at));
                 }
-                Do::Ledger(stand) => self.tell_the_ledger(ledger::Cmd::Make(stand)),
+                Do::Ledger(stand) => {
+                    // What is settled by now was in effect before what the
+                    // stand follows from: a pause behind it freezes the ledger.
+                    self.mirror_what_is_settled();
+                    self.tell_the_ledger(ledger::Cmd::Make(stand));
+                }
                 Do::Watch(event) => {
                     let event = *event;
                     self.mirror(&event);
@@ -871,7 +876,7 @@ impl Driver {
     /// majority never held stays out of it, and goes with the epoch.
     fn mirror_what_is_settled(&mut self) {
         let Some(member) = self.node.as_ref().and_then(Node::member).filter(|_| !self.unsettled.is_empty()) else { return };
-        let (settled, waits): (Vec<_>, Vec<_>) = std::mem::take(&mut self.unsettled).into_iter().partition(|entry| member.is_settled(entry.term, entry.seq));
+        let (settled, waits): (Vec<_>, Vec<_>) = std::mem::take(&mut self.unsettled).into_iter().partition(|entry| member.is_settled(member.me(), entry.seq));
         self.unsettled = waits;
         if !settled.is_empty() {
             self.tell_the_ledger(ledger::Cmd::Mirror(settled));

@@ -847,6 +847,30 @@ mod tests {
         }
     }
 
+    /// A leader can ratify a version of the frame and end the epoch in one
+    /// breath. What closes the ledger freezes it, and a frozen one takes no
+    /// record: the version's is written before that, and is in every sealed
+    /// ledger.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_version_of_the_frame_right_before_the_end_is_in_the_sealed_ledger() {
+        let net = crate::ledger::fake::Net::default();
+        let (cas, mut machines) = formed_with_ledgers("ledger-last-word", &net).await;
+        let collection = crate::ledger::collection_of(&machines[0].snapshot().await.epoch.unwrap().id);
+        let ders: Vec<Vec<u8>> = cas.iter().map(Ca::der).collect();
+        for der in &ders {
+            eventually("the machine's stream is bound", || own_stream_is_bound(&net, der, &collection)).await;
+        }
+        let mut next = machines[0].snapshot().await.frame.expect("the epoch's frame");
+        next.kinds.push(embra_swarm::proto::KindDecl { name: "challenge".to_string(), may_send: embra_swarm::proto::Sender::Any as i32, expects_answer: false, max_bytes: 2048, meaning: "A kind the members agreed on.".to_string(), ordinal: 0, by: 0 });
+        machines[0].control(Control::Ratify(embra_swarm::proto::RatifyFrame { proposal: None, frame: Some(next) })).await.unwrap();
+        assert_eq!(machines[0].control(end("Every archive is mapped.")).await.unwrap(), embra_swarm::node::CLOSING);
+        for der in &ders {
+            eventually("the database took the seal", || net.of(der, |db| db.collections[&collection].sealed.is_some())).await;
+            let logged: Vec<String> = net.of(der, |db| db.collections[&collection].documents().iter().filter(|document| document["kind"] == crate::ledger::KIND_LOG).map(|document| document["title"].to_string()).collect());
+            assert_eq!(logged, ["\"ratify\""]);
+        }
+    }
+
     fn hex_of(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }

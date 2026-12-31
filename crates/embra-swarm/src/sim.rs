@@ -1436,25 +1436,57 @@ mod tests {
     fn an_entry_that_no_majority_held_is_settled_nowhere_once_the_lead_passed() {
         let mut world = settled_world(14, 3);
         let pause = world.with(0, |member, wall, outs| member.pause(wall, true, outs)).unwrap();
-        assert!(!world.member(0).is_settled(1, pause.seq), "nobody else has it");
+        assert!(!world.member(0).is_settled(0, pause.seq), "nobody else has it");
         world.run(3_000);
         world.with(0, |member, wall, outs| member.pause(wall, false, outs)).unwrap();
         world.run(3_000);
-        assert!((0..3).all(|node| world.member(node).is_settled(1, pause.seq)));
+        assert!((0..3).all(|node| world.member(node).is_settled(0, pause.seq)));
 
         world.isolate(0);
         let lost = world.with(0, |member, wall, outs| member.pause(wall, true, outs)).unwrap();
         world.run(2_000);
         assert_eq!(world.verdict(0, lost), Some(None), "in effect, by its author's own log");
-        assert!(!world.member(0).is_settled(1, lost.seq));
+        assert!(!world.member(0).is_settled(0, lost.seq));
         assert!(world.run_until(40_000, |world| world.member(1).leads()), "the others take over");
-        assert!(!world.member(0).is_settled(1, lost.seq));
+        assert!(!world.member(0).is_settled(0, lost.seq));
         world.heal_all();
         assert!(world.run_until(10_000, |world| world.agree() && world.leader() == Some(1)));
         world.run(3_000);
         for node in 0..3 {
-            assert_eq!([pause, lost].map(|at| world.member(node).is_settled(1, at.seq)), [true, false], "machine {node}");
+            assert_eq!([pause, lost].map(|at| world.member(node).is_settled(0, at.seq)), [true, false], "machine {node}");
         }
+    }
+
+    /// A claim stands at a place of its author's own log, which has nothing
+    /// to do with where the log of the leader before ends: here behind it. It
+    /// is settled once a majority holds it in the term it begins, and stays
+    /// so when the lead passes on. A member's word that it leaves stands at
+    /// such a place too, and is settled with what it was written under.
+    #[test]
+    fn a_claim_and_a_members_own_word_are_settled_by_no_place_in_a_leaders_log() {
+        let mut world = settled_world(15, 5);
+        for node in [1, 4] {
+            for n in 0..9 {
+                world.send(node, frame::FINDING, &[], format!("finding {n}").as_bytes()).unwrap();
+            }
+        }
+        world.run(3_000);
+        world.crash(0, true);
+        assert!(world.run_until(60_000, |world| world.member(1).leads()), "the next member takes over");
+        let claim = world.member(1).state().term_from();
+        assert!(claim > world.member(1).state().fence(1).unwrap(), "behind the end of the first leader's log");
+        assert!(!world.member(1).is_settled(1, claim), "nobody else has it");
+        world.run(3_000);
+        assert!((1..5).all(|node| world.member(node).is_settled(1, claim)));
+
+        world.crash(1, true);
+        assert!(world.run_until(60_000, |world| world.member(2).leads()), "and the next");
+        world.run(3_000);
+        assert!((2..5).all(|node| world.member(node).is_settled(1, claim)));
+
+        let leaves = world.with(4, |member, wall, outs| member.leave(wall, "its operator asks for it", outs)).unwrap();
+        assert!(leaves.seq > world.member(4).settled_known().1, "at a place the leader's log has not reached");
+        assert!(world.member(4).is_settled(4, leaves.seq));
     }
 
     /// What a start takes up of what was settled counts in the term it
@@ -2235,6 +2267,12 @@ mod tests {
     /// it.
     fn a_claim_naming_what_its_author_alone_holds(seed: u64) -> (World, EntryRef) {
         let mut world = settled_world(seed, 5);
+        // More of the leader's log is settled than the claim's place in its
+        // author's: a place in one log says nothing of another.
+        for n in 0..4 {
+            world.send(0, frame::FINDING, &[], format!("finding {n}").as_bytes()).unwrap();
+        }
+        world.run(3_000);
         for other in 2..5 {
             world.cut(0, other);
         }
@@ -2286,6 +2324,8 @@ mod tests {
             let member = world.member(node);
             assert_eq!(member.state().former_leaders(), vec![(1, 0), (3, 2)], "machine {node}");
             assert_eq!(world.verdict(node, claim), Some(None), "machine {node}: the claim of term 2 holds, and no term followed from it");
+            assert!(claim.seq <= member.state().fence(1).unwrap(), "machine {node}: at a place inside the first leader's log");
+            assert!(!member.is_settled(1, claim.seq), "machine {node}: it is in effect nowhere");
             assert_eq!(member.claims_not_judged(), (0, 0), "machine {node}");
         }
         assert!(world.nodes[1].events.contains(&Event::Rebuilt), "it had followed its own claim");

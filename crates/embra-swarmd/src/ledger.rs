@@ -1233,6 +1233,17 @@ impl<D: Db> Worker<D> {
         if !wanted.is_empty() {
             peers = self.db.peers().await?;
         }
+        // What took effect before a freeze is a record of the ledger, and a
+        // frozen one takes none: these go first. One that is refused keeps
+        // no ledger from its freeze.
+        if matches!(self.make, Some(Stand::Frozen(_)))
+            && let Err(fault) = self.write_own(epoch, collection, &replica).await
+        {
+            if matches!(fault, Fault::Unreached(_)) {
+                return Err(fault);
+            }
+            tracing::warn!(%fault, "a record of this machine's own could not be written before the ledger is frozen");
+        }
         // What the protocol says the database is to be.
         if let Some(stand) = self.make.take() {
             let made = match &stand {
@@ -1253,6 +1264,33 @@ impl<D: Db> Worker<D> {
                 }
             }
         }
+        self.write_own(epoch, collection, &replica).await?;
+        // The epoch's seal, in this machine's own database and in each
+        // member's: the protocol is shown what they say of the end, each
+        // statement once, so that one it refuses hides no other. A machine
+        // whose logs say the end needs no such word; one that was away
+        // while the epoch ended and was put away has no other.
+        let own = replica.sealed.as_ref().or(replica.sealing.as_ref());
+        let members = epoch.machines.iter().enumerate().filter(|(machine, _)| *machine != epoch.me && is_member(epoch, *machine));
+        let theirs = members.filter_map(|(_, machine)| link_of(machine, collection, &peers)?.sealed.as_ref());
+        let mut shown: Vec<LedgerStatement> = Vec::new();
+        for statement in own.into_iter().chain(theirs).filter_map(|seal| statement_of(&seal.statement)) {
+            if !shown.contains(&statement) {
+                shown.push(statement);
+            }
+        }
+        for statement in shown {
+            let _ = self.out.send(Said::Sealed(statement)).await;
+        }
+        self.replica = Some(replica);
+        self.peers = peers;
+        Ok(())
+    }
+
+    /// Writes what is this machine's own to write into an open ledger: whose
+    /// its stream is, the charter by the machine that formed the epoch, and
+    /// the entries of its own log that are settled.
+    async fn write_own(&mut self, epoch: &Epoch, collection: &str, replica: &Replica) -> Result<(), Fault> {
         let open = replica.frozen.is_none() && replica.sealing.is_none() && replica.sealed.is_none();
         // How much of this machine's stream there was before this look: a
         // stream that holds records was written by this service's life
@@ -1327,25 +1365,6 @@ impl<D: Db> Worker<D> {
             }
             self.mirror.pop_front();
         }
-        // The epoch's seal, in this machine's own database and in each
-        // member's: the protocol is shown what they say of the end, each
-        // statement once, so that one it refuses hides no other. A machine
-        // whose logs say the end needs no such word; one that was away
-        // while the epoch ended and was put away has no other.
-        let own = replica.sealed.as_ref().or(replica.sealing.as_ref());
-        let members = epoch.machines.iter().enumerate().filter(|(machine, _)| *machine != epoch.me && is_member(epoch, *machine));
-        let theirs = members.filter_map(|(_, machine)| link_of(machine, collection, &peers)?.sealed.as_ref());
-        let mut shown: Vec<LedgerStatement> = Vec::new();
-        for statement in own.into_iter().chain(theirs).filter_map(|seal| statement_of(&seal.statement)) {
-            if !shown.contains(&statement) {
-                shown.push(statement);
-            }
-        }
-        for statement in shown {
-            let _ = self.out.send(Said::Sealed(statement)).await;
-        }
-        self.replica = Some(replica);
-        self.peers = peers;
         Ok(())
     }
 
