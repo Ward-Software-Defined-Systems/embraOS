@@ -1734,7 +1734,9 @@ mod tests {
         let epoch = dir.join("09".repeat(16));
         // Where a directory is to be stands a file: nothing can be written there.
         std::fs::write(&epoch, "").unwrap();
-        let (cmds, queue) = std::sync::mpsc::channel();
+        // A command is taken before the next is handed over, so that what waits
+        // here is what the store has seen, however slow its thread is.
+        let (cmds, queue) = std::sync::mpsc::sync_channel(0);
         let (inputs, mut arriving) = mpsc::channel(64);
         let thread = std::thread::spawn(move || store_thread(store, queue, inputs, Duration::from_millis(5)));
         let entry = Envelope { body: vec![1; 40], signature: vec![1; 64] };
