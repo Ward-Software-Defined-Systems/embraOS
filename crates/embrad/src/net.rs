@@ -572,6 +572,32 @@ pub(crate) fn boot(net: &mut Net, host: &mut dyn Host, pace: &mut dyn Pace) -> S
     }
 }
 
+/// Whether a card has a link, now or within `limit`. The boot goes on at an
+/// address the operator set, which stands on a card before its link does,
+/// and what it asks the network for next would find none there.
+#[cfg(target_os = "linux")]
+pub(crate) fn a_link_within(limit: Duration) -> bool {
+    a_link_comes_up(&mut this_machine::ThisMachine::new(), &mut this_machine::Clock, limit)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn a_link_within(_limit: Duration) -> bool {
+    false
+}
+
+fn a_link_comes_up(host: &mut dyn Host, pace: &mut dyn Pace, limit: Duration) -> bool {
+    let started = pace.now();
+    loop {
+        if host.cards().iter().any(|card| host.carrier(&card.name) == Some(true)) {
+            return true;
+        }
+        if pace.now().saturating_duration_since(started) >= limit {
+            return false;
+        }
+        pace.sleep(BOOT_TICK);
+    }
+}
+
 /// The keeper: one look every [`KEEPER_TICK`], for the life of the boot.
 #[cfg(target_os = "linux")]
 fn keep(mut net: Net, mut host: this_machine::ThisMachine) {
@@ -1965,7 +1991,8 @@ mod tests {
 
     /// An address the operator set stands on a card without its cable too,
     /// once the card had its time to find a link. No time server is reached
-    /// over it, and the boot does not wait for one.
+    /// over it, and the boot asks none; the link has the time of that
+    /// question to come up in, since a slow one is there a moment later.
     #[test]
     fn a_static_address_without_a_cable_is_no_network_to_ask_over() {
         let mut host = Fake { cards: vec![card("eth0", 2)], new_settings: Some(with_an_address(2)), ..Fake::default() };
@@ -1976,7 +2003,13 @@ mod tests {
         let summary = net.tick(&mut host, t + LINK_GRACE);
         assert_eq!((summary.leases.len(), summary.any_link, summary.no_link), (1, false, true));
         assert_eq!(crate::clock::network_missing(summary.cards, summary.leases.len(), summary.any_link, summary.no_link), Some("no network card has a link"));
+        let wait = crate::clock::FETCH_WAIT;
+        let mut pace = Stepped { now: t, slept: Duration::ZERO };
+        assert!(!a_link_comes_up(&mut host, &mut pace, wait));
+        assert_eq!(pace.slept, wait);
         host.link("eth0", Some(true));
+        let mut pace = Stepped { now: t, slept: Duration::ZERO };
+        assert!(a_link_comes_up(&mut host, &mut pace, wait) && pace.slept.is_zero(), "it goes on at the link");
         assert!(!net.tick(&mut host, t + LINK_GRACE + KEEPER_TICK).no_link);
     }
 

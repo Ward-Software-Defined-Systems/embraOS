@@ -2768,7 +2768,7 @@ pub(crate) mod test_support {
     fn every_test_that_starts_a_program_or_sweeps_holds_the_children() {
         let starts = |code: &str| {
             let made = code.contains("Command::new(") && [".spawn()", ".status()", ".output()"].iter().any(|run| code.contains(run));
-            made || ["Rig::new(", "run_until(", "reap_orphans(", "reap(Vec"].iter().any(|call| code.contains(call))
+            made || ["Rig::new(", "run_until(", "reap_orphans(", "reap(Vec", ".start_service(", ".restart_service(", ".start_all(", "passes_on("].iter().any(|call| code.contains(call))
         };
         let (mut held, mut bare) = (0, Vec::new());
         for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap().flatten() {
@@ -3504,6 +3504,7 @@ mod restart_budget_tests {
     /// no binary (#52).
     #[tokio::test]
     async fn a_service_past_its_restart_budget_is_halted_and_not_started() {
+        let _children = test_support::CHILDREN.lock().await;
         let mut sup = Supervisor::new();
         sup.services.push(ServiceState {
             def: ServiceDef {

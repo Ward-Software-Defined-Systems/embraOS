@@ -80,14 +80,17 @@ impl ResolvesServerCert for Leaf {
 #[derive(Clone, Debug)]
 pub struct Asked {
     view: LeafNames,
+    /// Whether the network's settings were read for it. trustd reads the
+    /// same file: a certificate that came without it can lack a name.
+    read: bool,
     expires_at: Option<i64>,
     steady: Instant,
     wall: i64,
 }
 
 impl Asked {
-    fn at(view: LeafNames, expires_at: Option<i64>) -> Asked {
-        Asked { view, expires_at, steady: Instant::now(), wall: wall_now() }
+    fn at((view, read): (LeafNames, bool), expires_at: Option<i64>) -> Asked {
+        Asked { view, read, expires_at, steady: Instant::now(), wall: wall_now() }
     }
 }
 
@@ -99,16 +102,39 @@ fn wall_now() -> i64 {
 /// `.local` while the operator has mDNS on, and the private addresses its
 /// cards hold. What the certificate carries of them is trustd's to say; a
 /// change here is a reason to ask.
-fn this_machine() -> std::io::Result<LeafNames> {
-    let settings = embra_boot::net_settings::read(std::path::Path::new(embra_boot::net_settings::SETTINGS_PATH));
-    if let Ok((settings, _)) = &settings {
+fn this_machine() -> (LeafNames, bool) {
+    let read = embra_boot::net_settings::read(std::path::Path::new(embra_boot::net_settings::SETTINGS_PATH));
+    if let Ok((settings, _)) = &read {
         crate::server::MDNS.heard(settings.mdns);
     }
-    Ok(this_machine_with(&settings?.0, std::path::Path::new(names::PKI_DIR)))
+    let was_read = read.is_ok();
+    let settings = SETTINGS.these_or_the_last(read.map(|(settings, _)| settings));
+    (this_machine_with(&settings, std::path::Path::new(names::PKI_DIR)), was_read)
 }
 
-/// [`this_machine`], with the network's settings and the authority's
-/// directory (its key's fingerprint) where a test keeps them.
+/// The network's settings as they were last read. Ones that cannot be read
+/// now do not say that the machine's name went, nor that mDNS is off: the
+/// look goes on with these, and an address that changed or a clock that was
+/// set brings a new certificate all the same.
+struct LastRead(std::sync::Mutex<Option<embra_boot::net_settings::Settings>>);
+
+static SETTINGS: LastRead = LastRead(std::sync::Mutex::new(None));
+
+impl LastRead {
+    fn these_or_the_last(&self, read: std::io::Result<embra_boot::net_settings::Settings>) -> embra_boot::net_settings::Settings {
+        let mut last = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match read {
+            Ok(settings) => last.insert(settings).clone(),
+            Err(e) => {
+                tracing::debug!("the network's settings could not be read, and the machine's names are looked at with those read before: {e}");
+                last.clone().unwrap_or_default()
+            }
+        }
+    }
+}
+
+/// [`this_machine`] with the settings given, and the authority's directory
+/// (its key's fingerprint) where a test keeps it.
 fn this_machine_with(settings: &embra_boot::net_settings::Settings, pki: &std::path::Path) -> LeafNames {
     let local = settings.mdns.then(|| names::local_name(settings.hostname.as_deref(), names::ca_id(pki).as_deref())).flatten();
     names::leaf_names(&CaSet::Unconstrained, names::hostname().as_deref(), local.as_deref(), &names::addresses())
@@ -118,17 +144,20 @@ fn this_machine_with(settings: &embra_boot::net_settings::Settings, pki: &std::p
 /// waits for the kernel's network lock, which a card's starting driver
 /// holds for seconds, and a look that stood still on one of the runtime's
 /// own threads would hold up the connections that thread serves. An error
-/// when the look could not be made: settings that cannot be read do not say
-/// that the machine's name went.
-async fn look_at_this_machine() -> anyhow::Result<LeafNames> {
-    tokio::task::spawn_blocking(this_machine).await.context("the look at the machine's names ended")?.context("the network's settings could not be read")
+/// when the look could not be made.
+async fn look_at_this_machine() -> anyhow::Result<(LeafNames, bool)> {
+    tokio::task::spawn_blocking(this_machine).await.context("the look at the machine's names ended")
 }
 
-/// Why a new certificate is asked for now, if it is: the names changed,
-/// the clock was set, or the certificate ends within [`RENEW_BEFORE`].
-fn due(view: &LeafNames, wall: i64, steady_elapsed: Duration, last: &Asked) -> Option<&'static str> {
+/// Why a new certificate is asked for now, if it is: the names changed, or
+/// can be read again, the clock was set, or the certificate ends within
+/// [`RENEW_BEFORE`].
+fn due((view, read): (&LeafNames, bool), wall: i64, steady_elapsed: Duration, last: &Asked) -> Option<&'static str> {
     if *view != last.view {
         return Some("the machine's name or addresses changed");
+    }
+    if read && !last.read {
+        return Some("the network's settings can be read again");
     }
     let expected = last.wall.saturating_add(steady_elapsed.as_secs() as i64);
     if (wall - expected).abs() > CLOCK_SET_BEYOND {
@@ -226,7 +255,7 @@ pub async fn acquire(trust: &TrustLink) -> anyhow::Result<(ServerConfig, Arc<Lea
     // A console without its machine's name is better than none.
     let view = look_at_this_machine().await.unwrap_or_else(|e| {
         tracing::warn!("the certificate is asked for without a look at the machine's names: {e:#}");
-        names::leaf_names(&CaSet::Unconstrained, None, None, &[])
+        (names::leaf_names(&CaSet::Unconstrained, None, None, &[]), false)
     });
     let (key, expires_at) = ask(&mut client, trust).await?;
     let leaf = Leaf::new(key);
@@ -242,15 +271,15 @@ pub async fn keep_current(trust: TrustLink, leaf: Arc<Leaf>, mut last: Asked) {
     let mut wait_until: Option<Instant> = None;
     loop {
         tokio::time::sleep(LOOK_EVERY).await;
-        let Ok(view) = look_at_this_machine().await else { continue };
-        let Some(why) = due(&view, wall_now(), last.steady.elapsed(), &last) else { continue };
+        let Ok((view, read)) = look_at_this_machine().await else { continue };
+        let Some(why) = due((&view, read), wall_now(), last.steady.elapsed(), &last) else { continue };
         if wait_until.is_some_and(|t| Instant::now() < t) {
             continue;
         }
         match renew(&trust, &leaf).await {
             Ok(expires_at) => {
                 tracing::info!(why, names = %view.listed().join(" "), "a new certificate from embra-trustd serves the next connection");
-                last = Asked::at(view, expires_at);
+                last = Asked::at((view, read), expires_at);
                 wait_until = None;
             }
             Err(e) => {
@@ -533,6 +562,21 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Settings that cannot be read say nothing of the machine's name: the
+    /// look goes on with those read before, so an address that changed, a
+    /// clock that was set and the certificate's end still bring a new one.
+    #[test]
+    fn a_look_goes_on_with_the_settings_read_before() {
+        let settings = LastRead(std::sync::Mutex::new(None));
+        let unread = || Err(std::io::Error::other("the disk does not answer"));
+        assert_eq!(settings.these_or_the_last(unread()), embra_boot::net_settings::Settings::default());
+        let named = embra_boot::net_settings::Settings { mdns: true, hostname: Some("aster".into()), ..Default::default() };
+        assert_eq!(settings.these_or_the_last(Ok(named.clone())), named);
+        assert_eq!(settings.these_or_the_last(unread()), named);
+        let later = embra_boot::net_settings::Settings::default();
+        assert_eq!(settings.these_or_the_last(Ok(later.clone())), later, "and with none longer than that");
+    }
+
     /// The operator switching mDNS on, or off, changes the names the
     /// machine answers to: a new certificate is asked for at the next look.
     #[test]
@@ -545,10 +589,10 @@ mod tests {
         let (off, on) = (with(false), with(true));
         assert!(on.dns.iter().any(|name| name == "embraos-3fa9.local") && !off.dns.iter().any(|name| name.ends_with(".local")), "{on:?} {off:?}");
         let wall = 1_800_000_000;
-        let last = Asked { view: off.clone(), expires_at: None, steady: Instant::now(), wall };
-        assert_eq!(due(&on, wall, Duration::ZERO, &last), Some("the machine's name or addresses changed"));
-        let last = Asked { view: on, expires_at: None, steady: Instant::now(), wall };
-        assert_eq!(due(&off, wall, Duration::ZERO, &last), Some("the machine's name or addresses changed"), "and switched off again");
+        let last = Asked { view: off.clone(), read: true, expires_at: None, steady: Instant::now(), wall };
+        assert_eq!(due((&on, true), wall, Duration::ZERO, &last), Some("the machine's name or addresses changed"));
+        let last = Asked { view: on, read: true, expires_at: None, steady: Instant::now(), wall };
+        assert_eq!(due((&off, true), wall, Duration::ZERO, &last), Some("the machine's name or addresses changed"), "and switched off again");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -559,29 +603,35 @@ mod tests {
         };
         let wall = 1_800_000_000;
         let year = 365 * 86_400;
-        let last = Asked { view: view("embraos", &["10.0.2.15"]), expires_at: Some(wall + year), steady: Instant::now(), wall };
+        let last = Asked { view: view("embraos", &["10.0.2.15"]), read: true, expires_at: Some(wall + year), steady: Instant::now(), wall };
         let minutes = |n: u64| Duration::from_secs(n * 60);
 
+        // A certificate that was asked for while the settings could not be
+        // read can lack the machine's name: one more is asked for once they can.
+        let unread = Asked { read: false, ..last.clone() };
+        assert_eq!(due((&last.view, false), wall + 60, minutes(1), &unread), None);
+        assert_eq!(due((&last.view, true), wall + 60, minutes(1), &unread), Some("the network's settings can be read again"));
+
         // Nothing changed: an hour on, the two clocks in step.
-        assert_eq!(due(&last.view, wall + 3600, minutes(60), &last), None);
+        assert_eq!(due((&last.view, true), wall + 3600, minutes(60), &last), None);
         // A slew or a few seconds of drift is not the clock being set.
-        assert_eq!(due(&last.view, wall + 3600 + 45, minutes(60), &last), None);
+        assert_eq!(due((&last.view, true), wall + 3600 + 45, minutes(60), &last), None);
         // An address that came (Wi-Fi after boot), one that went, a name the operator set.
-        assert_eq!(due(&view("embraos", &["10.0.2.15", "192.168.1.42"]), wall + 60, minutes(1), &last), Some("the machine's name or addresses changed"));
-        assert_eq!(due(&view("embraos", &[]), wall + 60, minutes(1), &last), Some("the machine's name or addresses changed"));
-        assert_eq!(due(&view("axiom", &["10.0.2.15"]), wall + 60, minutes(1), &last), Some("the machine's name or addresses changed"));
+        assert_eq!(due((&view("embraos", &["10.0.2.15", "10.0.2.16"]), true), wall + 60, minutes(1), &last), Some("the machine's name or addresses changed"));
+        assert_eq!(due((&view("embraos", &[]), true), wall + 60, minutes(1), &last), Some("the machine's name or addresses changed"));
+        assert_eq!(due((&view("aster", &["10.0.2.15"]), true), wall + 60, minutes(1), &last), Some("the machine's name or addresses changed"));
         // A public address is not on any certificate: its coming is no reason.
-        assert_eq!(due(&view("embraos", &["10.0.2.15", "203.0.113.7"]), wall + 60, minutes(1), &last), None);
+        assert_eq!(due((&view("embraos", &["10.0.2.15", "203.0.113.7"]), true), wall + 60, minutes(1), &last), None);
         // The clock stepped forwards by years (a board without a battery
         // that met a time server), or back.
-        assert_eq!(due(&last.view, wall + 3 * year, minutes(1), &last), Some("the clock was set"));
-        assert_eq!(due(&last.view, wall - 7200, minutes(1), &last), Some("the clock was set"));
+        assert_eq!(due((&last.view, true), wall + 3 * year, minutes(1), &last), Some("the clock was set"));
+        assert_eq!(due((&last.view, true), wall - 7200, minutes(1), &last), Some("the clock was set"));
         // Thirty days before the end, with the clocks in step.
         let near = Duration::from_secs((year - RENEW_BEFORE) as u64);
-        assert_eq!(due(&last.view, wall + year - RENEW_BEFORE, near, &last), Some("the certificate ends within thirty days"));
-        assert_eq!(due(&last.view, wall + year - RENEW_BEFORE - 120, near - Duration::from_secs(120), &last), None);
+        assert_eq!(due((&last.view, true), wall + year - RENEW_BEFORE, near, &last), Some("the certificate ends within thirty days"));
+        assert_eq!(due((&last.view, true), wall + year - RENEW_BEFORE - 120, near - Duration::from_secs(120), &last), None);
         // A trustd that names no end is never asked on account of it.
         let endless = Asked { expires_at: None, ..last.clone() };
-        assert_eq!(due(&endless.view, wall + 2 * year, Duration::from_secs(2 * year as u64), &endless), None);
+        assert_eq!(due((&endless.view, true), wall + 2 * year, Duration::from_secs(2 * year as u64), &endless), None);
     }
 }

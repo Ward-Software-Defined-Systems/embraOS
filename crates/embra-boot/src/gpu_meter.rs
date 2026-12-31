@@ -180,7 +180,8 @@ fn run_nvidia_smi() -> Option<String> {
 }
 
 /// What the program prints. It is given no environment: the web console's
-/// holds the access token, the brain's the providers' keys.
+/// holds the access token, the brain's the GitHub token and the bearers of
+/// the local servers.
 fn answer_of(program: &str, args: &[&str]) -> Option<String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
@@ -433,7 +434,7 @@ mod tests {
     const XE: &str = "drm-driver:\txe\ndrm-client-id:\t3\ndrm-pdev:\t0000:00:02.0\ndrm-cycles-rcs:\t28257900\ndrm-total-cycles-rcs:\t7655183225\ndrm-cycles-bcs:\t0\n";
 
     /// The web console's environment holds the access token and the brain's
-    /// a provider's key: the program that is asked gets neither.
+    /// the GitHub token: the program that is asked gets neither.
     #[test]
     fn the_program_that_is_asked_for_the_figures_is_given_no_environment() {
         assert!(std::env::vars_os().next().is_some(), "this test has one to hand on");

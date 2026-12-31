@@ -22,8 +22,9 @@
 //!    (`embra.ntp=<host>[:<port>]`, for that boot; `embra.ntp=off` asks
 //!    nobody), else the operator's (`/network time`, which can be `off`
 //!    too), else two of the time servers the DHCP leases name and then
-//!    [`DEFAULT_TIME_SERVER`]. The boot waits [`FETCH_WAIT`] at most. An
-//!    answer sets the clock, and the hardware clock when that was a second
+//!    [`DEFAULT_TIME_SERVER`]. The boot waits [`FETCH_WAIT`] at most, and
+//!    as long before it for the link of a card whose address the operator
+//!    set (`net::a_link_within`). An answer sets the clock, and the hardware clock when that was a second
 //!    or more off, so the next boot starts right without a network.
 //! 3. The checks while the services run ([`keep_checked`], a thread of its
 //!    own): the same servers are asked again every hour, a quarter of an
@@ -1064,7 +1065,7 @@ mod tests {
         // back; so do the keeper's checks.
         let main = include_str!("main.rs");
         let at = |text: &str| main.find(text).unwrap_or_else(|| panic!("{text}"));
-        let order = ["match clock::whom_to_ask(&kernel, ", "let missing = missing.or(unread.as_deref());", "clock::sync_at_boot_from(&clock::ThisMachine, targets.as_deref(), floored, built, missing)"].map(at);
+        let order = ["match clock::whom_to_ask(&kernel, ", "no_link).or(unread.as_deref());", "clock::sync_at_boot_from(&clock::ThisMachine, targets.as_deref(), floored, built, missing)"].map(at);
         assert!(order[0] < order[1] && order[1] < order[2], "{order:?}");
         let keeper = include_str!("clock.rs").split("pub fn keep_checked(").nth(1).and_then(|rest| rest.split("\n}\n").next()).unwrap();
         assert_eq!((keeper.matches("whom_to_ask(").count(), keeper.matches("targets(&").count()), (1, 0));

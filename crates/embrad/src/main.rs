@@ -135,7 +135,6 @@ fn main() -> Result<()> {
     // outcome is the record the banner and the brain read. The environment
     // is set by now, so the thread the lookup runs on meets no `set_var`.
     if pid == 1 {
-        let missing = clock::network_missing(network.cards, network.leases.len(), network.any_link, network.no_link);
         // Whom to ask: the kernel line's server for this boot, else the
         // operator's (`/network time`), else the time servers the leases
         // name and then the default.
@@ -145,7 +144,11 @@ fn main() -> Result<()> {
             Ok(targets) => (targets, None),
             Err(why) => (clock::targets(&kernel, &Default::default(), &network.leases), Some(why)),
         };
-        let missing = missing.or(unread.as_deref());
+        // An address the operator set stands on a card whose link may still
+        // be coming up: it has the time the question would have.
+        let asks = unread.is_none() && targets.as_ref().is_some_and(|targets| !targets.is_empty());
+        let no_link = network.no_link && !(asks && !network.leases.is_empty() && net::a_link_within(clock::FETCH_WAIT));
+        let missing = clock::network_missing(network.cards, network.leases.len(), network.any_link, no_link).or(unread.as_deref());
         // What the network had counted before this request left: a first
         // address that comes after it brings the keeper's first check.
         let network_events = net::events();
