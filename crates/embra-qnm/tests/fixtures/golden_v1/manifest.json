@@ -1,0 +1,17 @@
+{
+  "fixture_digests": {
+    "casimir_and_stress.json": "7d64b1cae8958f0502fdefd3456094706f7c9bd82d887e575bbb202dea1f9c7f",
+    "embra_algebra.json": "ac27043ef6b2674924a51eedcdce7c2d5dcbebd30cb9ef25fa5bff140e90f0b2",
+    "h_theta_and_lifts.json": "467284fd22fbbced008752dea6cd781890ea7e9373fca7eb35b4f694e376268a",
+    "midpoint_trajectories.json": "03e10e315844b72e5e948ec1196490a3f7b236bd499979452179de91a784117e",
+    "readout_vectors.json": "d5c7b801e262857125cba6fb0fbb57c04e35de053ad7f479b9d32af8b8fff85e"
+  },
+  "schema": "embra.qnm.golden/v1",
+  "source_digests": {
+    "Embra_IDENTITY-SOUL.graph.json": "cf26c6586120a6012db45a1773f15e8ae699071e0d7379fade8712b68499aee0",
+    "Embra_WEIGHTS.table.json": "180b4a78b3a337962371dc6144ca0db1c2b8d108128823acd741be6d75d2ac46",
+    "Meridian_IDENTITY-SOUL.graph.json": "f86198b49dd7b5d15a6eb614fa0925e3456a15289ef70cc5b1ac9c1c9b887800",
+    "Meridian_WEIGHTS.table.json": "77e74364d35cf56ff876381cda337dfd8774fa9f6922b635d7e4ab61c484c496",
+    "alphabet_choronal.json": "5de07ba54b687b1dcf5ab47ddbdca394106b926922398003b9f4402547047973"
+  }
+}

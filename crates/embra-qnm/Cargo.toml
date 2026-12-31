@@ -1,0 +1,20 @@
+[package]
+name = "embra-qnm"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+# Platform-agnostic Lie-Poisson algebra, symplectic midpoint integrator,
+# multigraph encoding, and Graph-JEPA core. Free of OS/daemon syscalls,
+# filesystem paths, async runtimes, and mTLS plumbing so it compiles and
+# tests standalone on any host and extracts cleanly into embraOS-QNM-Core.
+[dependencies]
+nalgebra = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+approx = { workspace = true }
+hex = { workspace = true }
+sha2 = { workspace = true }
