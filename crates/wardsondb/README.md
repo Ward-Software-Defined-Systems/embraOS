@@ -268,7 +268,7 @@ curl -X PUT http://localhost:8080/events/ttl \
 | `--api-key-file` | | File with API keys (one per line) |
 | `--ttl-interval` | `60` | TTL cleanup interval in seconds |
 | `--metrics-public` | `false` | Allow unauthenticated access to `/_metrics` |
-| `--log-level` | `info` | Log level (trace/debug/info/warn/error) |
+| `--log-level` | `info` | Log level (trace/debug/info/warn/error); `RUST_LOG`, where it is set, takes the place of this and of `--verbose` |
 | `--log-file` | `wardsondb.log` | Log file path (non-blocking writer; unwritable path = warn and continue without file logging) |
 | `--min-free-mb` | `256` | Free space in MiB the data directory's filesystem must have for a write that adds to it; below it such a write is `507` (below half of it a change of a document as well), and reads and deletes go on (0 = no floor) |
 | `--bitmap-fields` | | Comma-separated fields for bitmap scan acceleration |
@@ -377,11 +377,11 @@ The bitmap scan accelerator eliminates full-collection scans for queries on low-
 
 - On startup with `--bitmap-fields`, WardSONDB builds a position map (doc ID to sequential position) and per-field bitmaps from storage in **10K-document batches** (constant peak memory regardless of collection size)
 - New inserts/updates automatically maintain the bitmaps after commit
-- The query planner uses bitmaps when all filter fields are bitmap-covered and the query is count-only or aggregation
+- The query planner uses bitmaps for counts whose filter fields are all bitmap-covered, for groups that only count (`$count`) by a bitmap field, without a filter or with one on such fields, and for the pages of a query that no index serves or of an `$or` they cover whole, where the bitmaps narrow the documents and the rest of the filter is held against those
 - Bitmap AND/OR/NOT operations run entirely in memory with zero document reads
 - A restart rebuilds the bitmaps from storage, which is always the source of truth. A snapshot of them (`<data-dir>/bitmap`), written once nothing was written for a minute and where there is room for it above `--min-free-mb`, saves that where it is of the last write there is and was made for the same `--bitmap-fields` and `--bitmap-max-cardinality`
 - Dropping a collection takes its documents alone out of the bitmaps, and one made again under its name is accelerated at once
-- A **memory budget** (default: auto-sized to min(4GB, 10% system RAM)) prevents OOM — when exceeded, the accelerator lets go of its memory and is off until the next start, and queries use an index or a full scan
+- A **memory budget** (default: auto-sized to min(4GB, 10% system RAM)) prevents OOM — when exceeded, the accelerator lets go of its memory and is off until the next start, and queries use an index or a full scan. A rebuild that could not read a collection switches it off in the same way, and the log says so
 - A field with more distinct values than `--bitmap-max-cardinality`, over all collections, is answered without its bitmaps, never from part of them
 - **Automatic compaction**: when TTL deletes create >25% holes in the position map, a background rebuild reclaims memory
 
@@ -407,7 +407,7 @@ Verify the result with `GET /_stats` — the `scan_accelerator.bitmap_columns` a
 
 - Only effective for low-cardinality fields (< ~100 distinct values)
 - **Activation requires `--bitmap-fields` at startup.** Auto-detection is recommendation-only: it profiles the first N new inserts (default 10,000, `--bitmap-sample-size`) and logs a suggested `--bitmap-fields` value — it never enables bitmaps by itself, because documents inserted before detection completes would be missing from the bitmaps (the startup flag rebuilds them from storage before serving). Existing documents are not profiled
-- Bitmap scan is used for count-only queries and aggregations; document-return queries may still use index paths
+- Counts and aggregations go by the bitmaps first; a query that returns documents goes by an index where there is one, but an `$or` that the bitmaps cover whole goes by them
 
 ### Query Planner Priority
 
@@ -463,7 +463,7 @@ WardSONDB is designed for trusted network environments. Below are security consi
 
 | Concern | Severity | Status |
 |---|---|---|
-| Regex denial of service | **Critical** | **Mitigated** — uses the Rust `regex` crate which guarantees linear-time matching. Pattern length capped at 1024 characters. |
+| Regex denial of service | **Critical** | **Mitigated** — uses the Rust `regex` crate which guarantees linear-time matching. Pattern length capped at 1024 bytes. |
 | API key timing attacks | **Critical** | **Mitigated** — API key comparison uses constant-time equality (`subtle` crate) to prevent timing-based enumeration. |
 | Unbounded query results | **Medium** | **Mitigated** — query `limit` capped at 100,000 (configurable via `--max-query-limit`). Bulk insert capped at 10,000 documents. Pipeline stages capped at 100. |
 | Query resource exhaustion | **Medium** | **Mitigated** — queries timeout after 30 seconds (configurable via `--query-timeout`). Filter nesting capped at depth 20, branches at 1000. |

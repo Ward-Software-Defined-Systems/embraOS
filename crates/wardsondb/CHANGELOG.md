@@ -31,9 +31,11 @@ Behavior changes an existing client could observe, most significant first.
   (`507 INSUFFICIENT_STORAGE`): an insert, a new collection or index, and
   another database's changes, while the data directory's filesystem has less
   than `--min-free-mb` free (default 256; `0`: no floor), and a replace or an
-  update of a document that is there below half of that. A bulk insert asks
-  for twice its documents' size above that. Reads, deletes, drops and TTL
-  cleanup go on. With no room left, the fjall engine could answer a
+  update of a document that is there below half of that. A bulk insert and a
+  page of another database's changes ask for twice the size of what they
+  bring above that; a bulk insert of documents that are there goes on, and a
+  page that brings none goes on down to half of the floor. Reads, deletes,
+  drops and TTL cleanup go on. With no room left, the fjall engine could answer a
   document of 8 KiB or more with `201` that was gone after a restart.
 - **A `$group` counts the documents without its field, whoever answers.** They
   are the group `null` where the documents are read; an index
@@ -281,6 +283,11 @@ Behavior changes an existing client could observe, most significant first.
 - **A collection that is dropped beside inserts leaves nothing in the bitmap
   accelerator.** An insert whose hook ran after the drop's brought its document
   back, into the collection that was made next under the name.
+- **An update or a delete by a filter right behind an insert reaches the bitmap
+  accelerator in the order of the commits.** It could overtake the insert's own
+  hook, and the accelerator kept the document's former state.
+- **A collection that is made as a rebuild of the accelerator begins is part of
+  it.** It was in none, and an answer from the bitmaps left its documents out.
 - **A machine that stopped while a collection or an index was being made
   starts again (fjall).** The library writes a partition's `manifest` before
   its `levels`, and refused the whole data directory where the second was

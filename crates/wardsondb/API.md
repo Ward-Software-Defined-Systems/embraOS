@@ -42,7 +42,7 @@ wardsondb [OPTIONS]
 | `--bind <ADDR>` | | `0.0.0.0` | Address to listen on; `127.0.0.1` keeps the server off the network |
 | `--data-dir <PATH>` | `-d` | `./data` | Data directory (created automatically) |
 | `--storage-engine <ENGINE>` | | *required* | Storage backend: `rocksdb` or `fjall`. Required on every launch (no default). Locked per data directory via a `.engine` marker file. |
-| `--log-level <LEVEL>` | `-l` | `info` | Log level: `trace`, `debug`, `info`, `warn`, `error` |
+| `--log-level <LEVEL>` | `-l` | `info` | Log level: `trace`, `debug`, `info`, `warn`, `error`. `RUST_LOG`, where it is set in the environment, takes the place of this flag and of `--verbose` |
 | `--log-file <PATH>` | | `wardsondb.log` | Log file path. Written via a non-blocking appender; if the path can't be opened the server warns and runs without file logging |
 | `--verbose` | `-v` | `false` | Enable per-request logging on both sinks (terminal and file). Off by default — always-on request logs grow without bound over long uptimes |
 | `--tls` | | `false` | Enable TLS (HTTPS) |
@@ -368,6 +368,7 @@ curl -X POST http://localhost:8080/_collections \
 **Errors:**
 - `409 COLLECTION_EXISTS` — collection with that name already exists
 - `400 INVALID_DOCUMENT` — invalid collection name
+- `507 INSUFFICIENT_STORAGE` — the data directory's filesystem has less free space than `--min-free-mb`
 
 ### GET /{collection} — Collection Info
 
@@ -465,6 +466,7 @@ curl -X POST http://localhost:8080/events/docs \
 - `404 COLLECTION_NOT_FOUND`
 - `400 INVALID_DOCUMENT` — malformed JSON or invalid custom `_id`
 - `409 DOCUMENT_CONFLICT` — a document with the provided `_id` already exists
+- `507 INSUFFICIENT_STORAGE` — the data directory's filesystem has less free space than `--min-free-mb`
 
 ### POST /{collection}/docs/_bulk — Bulk Insert
 
@@ -534,6 +536,7 @@ curl -X POST http://localhost:8080/events/docs/_bulk \
 **Errors:**
 - `404 COLLECTION_NOT_FOUND`
 - `400 INVALID_DOCUMENT` — malformed JSON body (the outer request, not individual docs), or a document whose index entry is too long (Create Index): nothing is written then
+- `507 INSUFFICIENT_STORAGE` — the data directory's filesystem would have less free space than `--min-free-mb` with twice the size of the new documents written. Nothing is written then. A document whose `_id` is there is no new one: a batch of such documents alone is answered, each with its error
 
 ### GET /{collection}/docs/{id} — Get Document by ID
 
@@ -598,6 +601,7 @@ curl -X PUT http://localhost:8080/events/docs/0195e3a1-2b3c-7d4e-8f5a-6b7c8d9e0f
 - `404 DOCUMENT_NOT_FOUND`
 - `409 DOCUMENT_CONFLICT` — `_rev` mismatch
 - `400 INVALID_DOCUMENT` — malformed JSON
+- `507 INSUFFICIENT_STORAGE` — the data directory's filesystem has less free space than half of `--min-free-mb`
 
 ### PATCH /{collection}/docs/{id} — Partial Update
 
@@ -640,6 +644,7 @@ curl -X PATCH http://localhost:8080/events/docs/0195e3a1-... \
 - `404 DOCUMENT_NOT_FOUND`
 - `409 DOCUMENT_CONFLICT` — a `_rev` in the patch that is not the stored revision
 - `400 INVALID_DOCUMENT` — malformed JSON
+- `507 INSUFFICIENT_STORAGE` — the data directory's filesystem has less free space than half of `--min-free-mb`
 
 ### DELETE /{collection}/docs/{id} — Delete Document
 
@@ -752,6 +757,10 @@ curl -X POST http://localhost:8080/events/query \
 {"tags": {"$contains": "important"}}
 ```
 
+**A field that is not there:** `$ne` and `$nin` match no document that lacks the field; `$not` around an equality does.
+
+**Numbers are compared as 64-bit floats:** two integers from 2^53 on, and two numbers less than 2.2e-16 apart, can be one value to a filter.
+
 **Range comparisons are type-bracketed:** `$gt`/`$gte`/`$lt`/`$lte` only match values of the operand's own comparable type — a number operand matches numbers, a string operand strings, a boolean operand booleans (`{"$gt": false}` matches `true`). Operands of type `null`, array, or object match nothing, even against values of the same type. Indexed and in-memory evaluation agree on this. (Cross-type *ordering* exists too, but only for sorting — see [Sorting](#sorting).)
 
 #### Logical Operators
@@ -801,7 +810,7 @@ Dot notation is supported for sorting on nested fields:
 
 Validation is strict: an unrecognized direction value, a sort entry with more than one field, or an empty-object sort is rejected with `400 INVALID_QUERY`. Multi-field specs must use the array form — a flat object with several fields is rejected because JSON object key order is not preserved after parsing.
 
-Documents missing a sort field sort to the **beginning** in ascending order, **end** in descending order.
+Documents missing a sort field sort to the **beginning** in ascending order, **end** in descending order. An answer from a compound index that holds the sort's field leaves them out: such an index holds no document that lacks one of its fields (**Selective indexing**), and neither its pages nor its counts have one.
 
 **Cross-type ordering:** when a sort field holds values of different JSON types, they order `null < false < true < numbers < strings < arrays < objects` (ascending; reversed descending). Arrays and objects order among themselves by their serialized JSON text. This is the same order the index key encoding defines, so indexed and in-memory sorts agree. A missing field is **not** the same as `null`: missing sorts before every present value ascending (`null` is the smallest *present* value).
 
@@ -881,7 +890,7 @@ Get just the count of matching documents without returning them:
 
 **Unfiltered counts are O(1):** with no `filter`, the count is served from the collection's document counter (maintained on every insert/delete path, seeded by a full count at startup) instead of scanning — `scan_strategy: "doc_counter"`, `docs_scanned: 0`, regardless of collection size. Filtered counts use the index fast paths where possible (see below) or a scan. Every `count_only` response reports how it counted in `scan_strategy` (`doc_counter`, `index_eq`, `index_in`, `index_range`, `compound_eq`, `compound_range`, `bitmap`, `or_union`, or `full_scan`).
 
-**Windowed pages:** when an index or bitmap scan needs no post-filter, sort, or cursor, only the requested `offset`/`limit` window of documents is loaded. On this path `total_count` is the index-entry (or bitmap) count and `docs_scanned` reports the window actually fetched; for single-condition and compound-index plans the total comes from a keys-only count and only the window's ids are ever read (the count and the window scan are two reads instants apart — the same snapshot-gap class as the rest of this path). A document deleted between the index read and the load shortens the page rather than shifting it, exactly like the count fast paths. Offset tiling with a constant filter still covers every document exactly once.
+**Windowed pages:** when an index or bitmap scan needs no post-filter, sort, or cursor, only the requested `offset`/`limit` window of documents is loaded. On this path `total_count` is the index-entry (or bitmap) count and `docs_scanned` reports the window actually fetched; for compound-index plans and those of one condition, except an `$in` of several values, the total comes from a keys-only count and only the window's ids are ever read (the count and the window scan are two reads instants apart — the same snapshot-gap class as the rest of this path). A document deleted between the index read and the load shortens the page rather than shifting it, exactly like the count fast paths. Offset tiling with a constant filter still covers every document exactly once.
 
 **Streaming scans:** scans that must evaluate a filter per document stream instead of materializing. An **unsorted** filtered page stops as soon as the page plus one probe row is full: `has_more` stays exact, page contents and offset tiling are unchanged (same deterministic scan order), and `meta.total_count` is included only when the scan ran to natural exhaustion — i.e. it is omitted exactly when `has_more` is `true`. Clients that need the count of a multi-page result use `count_only`, which always evaluates fully and stays exact. **Sorted** pages keep exact `total_count` (every match is still evaluated; only the requested window stays resident). Unfiltered full-scan pages skip `offset` entries without parsing them and take `total_count` from the collection's document counter. Throughout, `meta.docs_scanned` reports the documents actually loaded and parsed by the scan, so it shrinks when a page early-exits.
 
@@ -975,13 +984,13 @@ For queries on low-cardinality fields (e.g., `event_type`, `severity`, `network.
 **Bitmap-accelerated aggregation** — `$group` by a bitmap field with only `$count` accumulators returns results with zero doc reads (`scan_strategy: "bitmap_aggregate"`). A `$match` + `$group` pipeline where both fields have bitmaps uses `scan_strategy: "bitmap_filtered_aggregate"`. A document without the field is counted in the group `null`, as it is where the documents are read.
 
 **When it activates:**
-- The bitmap scan accelerator must be enabled and ready (not `--no-bitmap`), and within its memory budget: over it (`over_budget` in `GET /_stats`) it is off until the next start
+- The bitmap scan accelerator must be enabled and ready (not `--no-bitmap`), and within its memory budget: over it (`over_budget` in `GET /_stats`) it is off until the next start, and so it is after a rebuild that could not read a collection, which the log says (`ready` and `over_budget` are both `false` then)
 - The filtered field(s) must be named in `--bitmap-fields` (the sampling only suggests the flag in the log)
 - The field must have at most `--bitmap-max-cardinality` distinct values (default: 1000) over all collections: with one more its column is `disabled` until the bitmaps are rebuilt from storage. A start that takes the bitmaps' snapshot keeps it disabled
 - For `count_only` queries: bitmap is preferred over indexes when all filter fields have bitmap columns (~2500x faster than index counting at scale)
-- For document-returning queries: indexes take priority over bitmaps
+- For document-returning queries: indexes take priority over bitmaps, but for an `$or` that the bitmaps cover whole
 
-**Supported filter operators:** `$eq`, `$ne`, `$in`, `$exists`, `$and`, `$or`. For `$and` filters mixing bitmap and non-bitmap fields, the bitmap narrows the candidate set and a residual post-filter applies to the reduced set.
+**Supported filter operators:** `$eq`, `$ne`, `$in`, `$exists: true`, `$and`, `$or`. For `$and` filters mixing bitmap and non-bitmap fields, the bitmap narrows the candidate set and a residual post-filter applies to the reduced set.
 
 **Sort caveat:** Bitmap scans do not provide sort order. For sort + limit queries where a compound index exists, `IndexSorted` is preferred.
 
@@ -1223,13 +1232,14 @@ curl -X POST http://localhost:8080/events/aggregate \
 }
 ```
 
-When the unique value cap (1000) is reached, the `$collect` result becomes an object with `_truncated: true`:
+When there are more unique values than the cap (1000), the `$collect` result becomes an object with `_truncated: true`:
 ```json
 {"ports": {"values": [...], "_truncated": true}}
 ```
 
 **Errors:**
 - `400 INVALID_PIPELINE` — empty pipeline, unknown stage, malformed $group spec, unknown accumulator
+- `400 INVALID_QUERY` — a `$match` that does not read
 - `404 COLLECTION_NOT_FOUND`
 
 ---
@@ -1344,6 +1354,7 @@ The response always includes `fields` as an array, regardless of whether the ind
   only contain documents carrying **all** their component fields, so they
   never serve single-field lookups — the single-field index is the real one
 - `400 INVALID_INDEX` — an empty name or one with another character, an empty field or list, or neither `field` nor `fields`
+- `507 INSUFFICIENT_STORAGE` — the data directory's filesystem has less free space than `--min-free-mb`
 
 ### GET /{collection}/indexes — List Indexes
 
@@ -1739,7 +1750,7 @@ A **seal** ends a collection: it names, for each stream, the last change that be
 ```
 
 - A replica that holds every stream as far as the seal names it is **sealed** by the call. What it holds past the heads is taken back out of its documents, newest first, and **set aside**: `GET /{collection}/replication/discarded` lists those changes, in the order they were journaled. Nothing is dropped.
-- A replica that holds less is frozen and **waits** (`sealing` in its status). From then on it takes only the changes the seal names (any other is `outside`), and the apply that brings the last of them seals it. A thaw forgets a seal that waits, and another seal replaces it; either way every source's journal is read from its start again, since changes outside the seal were passed by. A server that was stopped while it set changes aside goes on when it is started.
+- A replica that holds less is frozen and **waits** (`sealing` in its status). From then on it takes only the changes the seal names (any other is `outside`), and the apply that brings the last of them seals it. Where the collection lists the streams it takes, one the list lacks stays `unadmitted` though the seal names it, and the replica waits until the list has it. A thaw forgets a seal that waits, and another seal replaces it; either way every source's journal is read from its start again, since changes outside the seal were passed by. A server that was stopped while it set changes aside goes on when it is started.
 - A sealed collection takes no change, of this database or of another (`409 COLLECTION_SEALED`), and is not thawed. Its journal's pages carry the seal, so a replica that was away reads the seal and the changes it names from any replica that sealed.
 - A seal that names another change of a stream than the one this replica holds is `400`, and so is one that names no change of a stream. A second seal of a sealed collection is `409`, unless it is the same seal.
 
@@ -1854,7 +1865,7 @@ curl -H "X-API-Key: my-secret-key" http://localhost:8080/_stats
 
 ### Behavior
 
-- No keys configured → open access (current default)
+- No keys configured → open access (current default). A key file that cannot be read, or that holds no key, configures none: the log has a warning for the first and nothing for the second
 - Keys configured → all endpoints require auth except `GET /_health`
 - `GET /_metrics` follows auth policy unless `--metrics-public` is set
 - Invalid/missing key returns `401 UNAUTHORIZED`
@@ -1893,7 +1904,7 @@ curl http://localhost:8080/events/storage
 }
 ```
 
-`oldest_doc` and `newest_doc` are the times of the first and the last id (O(1) lookup, no full scan): the oldest and the newest document where the ids are generated. For a custom id it is that document's `_received_at`. The `scan_accelerator` section is only present when the accelerator is ready.
+`oldest_doc` and `newest_doc` are the times of the first and the last id (O(1) lookup, no full scan): the oldest and the newest document where the ids are generated, but in an append-only replicated collection, whose generated ids begin with the stream that wrote them. For an id that is no UUID with a time in it (most custom ones, and one that begins with a stream) it is that document's `_received_at`. The `scan_accelerator` section is only present when the accelerator is ready.
 
 ---
 
@@ -1962,7 +1973,7 @@ By default follows auth policy. Use `--metrics-public` to allow unauthenticated 
 | 400 | `INVALID_REPLICATION` | See [Replication](#errors) |
 | 409 | `COLLECTION_FROZEN`, `COLLECTION_SEALED`, `APPEND_ONLY`, `CHECKPOINT_MOVED` | See [Replication](#errors) |
 | 500 | `INTERNAL_ERROR` | Unexpected server error |
-| 507 | `INSUFFICIENT_STORAGE` | The data directory's filesystem has less free space than `--min-free-mb`. An insert, a new collection or index and another database's changes are refused, a replace and an update below half of it; reads, deletes, drops and TTL cleanup go on. `GET /_health` stays healthy: the server serves what it has |
+| 507 | `INSUFFICIENT_STORAGE` | The data directory's filesystem has less free space than `--min-free-mb`. An insert, a new collection or index, the first enabling of replication on a collection and another database's documents are refused; below half of it a replace, an update and another database's changes that bring no document are refused as well. Reads, this database's own deletes, drops and TTL cleanup go on. `GET /_health` stays healthy: the server serves what it has |
 | 503 | `STORAGE_POISONED` | Storage engine suffered a fatal flush/compaction failure. Writes rejected, reads may continue. Restart required. |
 
 ---
@@ -2028,10 +2039,10 @@ These values are reported in the `GET /_stats` response under `memory_config`. I
 | Filter nesting depth | 20 | `$and`/`$or`/`$not` nesting |
 | Filter branch count | 1,000 | Max children per `$and`/`$or` |
 | Dot-notation depth | 20 | Max segments in `a.b.c...` paths |
-| Regex pattern length | 1,024 chars | Regex uses Rust `regex` crate (linear-time, no backtracking) |
+| Regex pattern length | 1,024 bytes | Regex uses Rust `regex` crate (linear-time, no backtracking) |
 | Document size | 16 MB | Per document |
 | Query timeout | 30 seconds | Applies to query, aggregate, distinct, get-by-id, a collection's storage info, and its replication status, conflicts and discarded changes; configurable via `--query-timeout` (0 = no timeout) |
-| `$collect` accumulator | 1,000 unique values | Returns `{"values": [...], "_truncated": true}` if cap is reached |
+| `$collect` accumulator | 1,000 unique values | Returns `{"values": [...], "_truncated": true}` where there are more |
 | API key comparison | Constant-time | Uses `subtle` crate to prevent timing attacks |
 
 ---
