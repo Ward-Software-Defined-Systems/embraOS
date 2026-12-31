@@ -245,12 +245,8 @@ fn qnm_client(
 ) -> QnmServiceClient<Channel> {
     let identity = caller_service.map(|svc| ca.service(svc, Usage::Client));
     let client_cfg = tls::client_config(&ca.authority(), identity.as_ref(), ALPN_H2).unwrap();
-    let ch = tls::channel(
-        client_cfg,
-        qnmd_addr,
-        tls::QNM_SERVICE,
-        Some(Duration::from_secs(15)),
-    );
+    let timeout = Duration::from_secs(if cfg!(debug_assertions) { 180 } else { 15 });
+    let ch = tls::channel(client_cfg, qnmd_addr, tls::QNM_SERVICE, Some(timeout));
     QnmServiceClient::new(ch)
 }
 

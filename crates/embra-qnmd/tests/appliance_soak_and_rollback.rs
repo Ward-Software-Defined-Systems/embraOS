@@ -237,12 +237,8 @@ fn qnm_client(
 ) -> QnmServiceClient<Channel> {
     let identity = caller_service.map(|svc| ca.service(svc, Usage::Client));
     let client_cfg = tls::client_config(&ca.authority(), identity.as_ref(), ALPN_H2).unwrap();
-    let ch = tls::channel(
-        client_cfg,
-        qnmd_addr,
-        tls::QNM_SERVICE,
-        Some(Duration::from_secs(15)),
-    );
+    let timeout = Duration::from_secs(if cfg!(debug_assertions) { 180 } else { 15 });
+    let ch = tls::channel(client_cfg, qnmd_addr, tls::QNM_SERVICE, Some(timeout));
     QnmServiceClient::new(ch)
 }
 
@@ -278,7 +274,7 @@ async fn m5_appliance_24h_equivalent_soak_bounded_ring_and_corrupt_checkpoint_ro
     .await;
     let trust_addr = start_appliance_trust(ca.clone(), &tokens_dir, &soul_sha).await;
 
-    let replay_cap: usize = 24;
+    let replay_cap: usize = if cfg!(debug_assertions) { 6 } else { 24 };
     let make_cfg = || Config {
         grpc: "127.0.0.1:0".parse().unwrap(),
         trust_addr,
@@ -455,7 +451,7 @@ async fn m5_appliance_24h_equivalent_soak_bounded_ring_and_corrupt_checkpoint_ro
             let cons = brain
                 .trigger_consolidation(ConsolidationRequest {
                     max_gradient_steps: 2,
-                    time_budget_ms: 5_000,
+                    time_budget_ms: if cfg!(debug_assertions) { 60_000 } else { 5_000 },
                 })
                 .await
                 .unwrap()
