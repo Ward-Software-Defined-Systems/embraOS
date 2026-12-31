@@ -216,7 +216,7 @@ impl SoulVerifier {
             // missing hash is a lost or tampered STATE, and embrad halts on
             // this report (#14: the recovery is named).
             anyhow::bail!(
-                "No stored soul hash at {} while a soul document exists — restore STATE, or remove the soul with seed-state.sh --wipe data to start over",
+                "No stored soul hash at {} while a soul document exists — restore STATE, or start over: with a clean install from the installer's medium, or on an unencrypted disk image with seed-state.sh --wipe data on its host",
                 path.display()
             );
         }
@@ -567,7 +567,7 @@ mod tests {
         // The last case is the honest soul with no stored hash: the report
         // names the recovery and is not a first run either.
         let (_, _, _, err) = verify_against(soul_server_doc(), None).await;
-        assert!(err.starts_with("No stored soul hash at") && err.contains("seed-state.sh --wipe data"), "{err}");
+        assert!(err.starts_with("No stored soul hash at") && err.contains("a clean install") && err.contains("on an unencrypted disk image with seed-state.sh --wipe data"), "{err}");
         // A database that cannot be reached at all.
         let (valid, _, _, err) = verifier("/nonexistent/soul.sha256").verify().await;
         assert!(!valid);

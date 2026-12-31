@@ -829,7 +829,7 @@ pub fn restore_with(roots: &Roots, name: &str, release: Option<&Release>, out: &
         && data_engine != &rel.engine
     {
         return Ok(RestoreOutcome::Refused(format!(
-            "restore: \"{name}\" holds a {data_engine} database and this release runs {}; a database of the other engine cannot be opened. seed-state.sh --wipe data on the host is the way to start over; nothing was changed",
+            "restore: \"{name}\" holds a {data_engine} database and this release runs {}; a database of the other engine cannot be opened. An embraOS built with {data_engine} can restore it; nothing was changed",
             rel.engine
         )));
     }

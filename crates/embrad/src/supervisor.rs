@@ -3437,7 +3437,7 @@ mod first_run_tests {
         for failed in [
             "Hash mismatch",
             "Soul hash mismatch: computed=aa, stored=bb",
-            "No stored soul hash at /embra/state/soul.sha256 while a soul document exists — restore STATE, or remove the soul with seed-state.sh --wipe data to start over",
+            "No stored soul hash at /embra/state/soul.sha256 while a soul document exists — restore STATE, or start over: with a clean install from the installer's medium, or on an unencrypted disk image with seed-state.sh --wipe data on its host",
             "Stored soul hash is empty",
             // A database whose own message says "not found", and the
             // sentence with anything around it: neither is a first boot.

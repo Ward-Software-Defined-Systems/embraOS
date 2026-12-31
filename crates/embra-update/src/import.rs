@@ -520,7 +520,7 @@ mod tests {
         assert_eq!(fs::read(fresh.data().join("wardsondb/journal0")).unwrap(), fs::read(&journal).unwrap(), "the journal, holes and all");
         // The other engine's release refuses it, by the engine the import read.
         let mut out = Vec::new();
-        assert!(matches!(restore(&fresh, &made.name, Some(&release("rocksdb")), &mut out).unwrap(), RestoreOutcome::Refused(m) if m.contains("fjall") && m.contains("rocksdb")));
+        assert!(matches!(restore(&fresh, &made.name, Some(&release("rocksdb")), &mut out).unwrap(), RestoreOutcome::Refused(m) if m.contains("rocksdb") && m.contains("An embraOS built with fjall can restore it")));
         fs::remove_dir_all(&home.parent).unwrap();
         fs::remove_dir_all(&fresh.parent).unwrap();
     }
