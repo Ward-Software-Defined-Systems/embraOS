@@ -233,6 +233,12 @@ Behavior changes an existing client could observe, most significant first.
 
 ### Fixed
 
+- **A machine that stopped while a collection or an index was being made
+  starts again (fjall).** The library writes a partition's `manifest` before
+  its `levels`, and refused the whole data directory where the second was
+  missing: "No such file or directory" at every start. Nothing was ever
+  written to such a partition, and the start removes it. One that holds data
+  and has no `levels` is refused as before.
 - **A first start that was cut short no longer leaves a data directory that
   is refused.** The `.engine` marker is on the disk whole or not at all, and
   one that an earlier version left empty is written again.

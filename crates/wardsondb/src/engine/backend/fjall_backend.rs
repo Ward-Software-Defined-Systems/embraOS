@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use fjall::{Batch, Config, PartitionCreateOptions, PersistMode, TxKeyspace};
+use tracing::warn;
 
 use super::{
     BackendError, BackendResult, EngineConfig, PartitionId, ScanVisitor, StorageBackend,
@@ -19,6 +20,7 @@ pub struct FjallBackend {
 
 impl FjallBackend {
     pub fn open(path: &Path, config: &EngineConfig) -> BackendResult<Self> {
+        remove_half_made_partitions(path)?;
         let db = Config::new(path)
             .cache_size(config.cache_size_bytes)
             .max_write_buffer_size(config.write_buffer_bytes)
@@ -50,6 +52,54 @@ impl FjallBackend {
             }
         }
     }
+}
+
+/// Removes every partition whose making was cut short behind its `manifest`.
+///
+/// The library makes a partition's directory, writes its `manifest`, syncs
+/// both, and writes `levels` after that; at a start it takes a directory
+/// with a `manifest` for a whole partition. A machine that stopped between
+/// the two was left with a data directory that does not open, "No such file
+/// or directory" at every start. Nothing was ever written to such a
+/// partition: it is handed out once `levels` stands. One that holds data
+/// and lost its `levels` some other way is left, and the start refuses it.
+///
+/// The `manifest` goes first. A directory without one is a partition that
+/// the library removes by itself, so a stop in the middle of this leaves
+/// nothing that keeps the next start from opening.
+fn remove_half_made_partitions(data_dir: &Path) -> BackendResult<()> {
+    let partitions = data_dir.join("partitions");
+    let failed = |at: &Path, e: std::io::Error| {
+        BackendError::Internal(format!(
+            "a partition whose making was cut short could not be removed ({}): {e}",
+            at.display()
+        ))
+    };
+    let entries = match std::fs::read_dir(&partitions) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(failed(&partitions, e)),
+    };
+    for entry in entries {
+        let dir = entry.map_err(|e| failed(&partitions, e))?.path();
+        let there = |name: &str| dir.join(name).try_exists().map_err(|e| failed(&dir, e));
+        if !there("manifest")? || there("levels")? {
+            continue;
+        }
+        let holds_data = ["segments", "blobs"].iter().any(|within| {
+            std::fs::read_dir(dir.join(within)).is_ok_and(|mut files| files.next().is_some())
+        });
+        if holds_data {
+            continue;
+        }
+        std::fs::remove_file(dir.join("manifest")).map_err(|e| failed(&dir, e))?;
+        std::fs::remove_dir_all(&dir).map_err(|e| failed(&dir, e))?;
+        warn!(
+            partition = %dir.file_name().unwrap_or_default().to_string_lossy(),
+            "The machine stopped while this partition was being made; it is empty and is removed"
+        );
+    }
+    Ok(())
 }
 
 /// The fjall handle inside a partition id. The mismatch arm exists only

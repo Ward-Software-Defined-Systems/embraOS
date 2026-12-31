@@ -488,6 +488,43 @@ mod tests {
         }
     }
 
+    /// A machine that stopped while fjall was making a partition left one
+    /// with a `manifest` and no `levels`, and no start opened the directory
+    /// from then on. It is removed, and everything that was written is
+    /// there. One that holds data is not taken for it.
+    #[cfg(feature = "fjall")]
+    #[test]
+    fn a_partition_whose_making_was_cut_short_keeps_no_start_from_opening() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let open = || Engine::open("fjall", tmp.path(), &test_engine_config());
+        let of = |partition: &str| tmp.path().join("partitions").join(partition);
+        let engine = open().unwrap();
+        let written = seed(&engine);
+        for name in ["half#docs", "half#idx#by_time"] {
+            engine.create_or_open_partition(name).unwrap();
+        }
+        drop((written, engine));
+        for name in ["half#docs", "half#idx#by_time"] {
+            std::fs::remove_file(of(name).join("levels")).unwrap();
+        }
+
+        let engine = open().expect("the start goes on without the two");
+        assert!(!of("half#docs").exists() && !of("half#idx#by_time").exists());
+        let written = engine.create_or_open_partition("scan_test").unwrap();
+        assert_eq!(engine.count_prefix(&written, b"").unwrap(), 20);
+        let again = engine.create_or_open_partition("half#docs").unwrap();
+        let mut batch = engine.write_batch();
+        batch.insert(&again, b"k", b"v").unwrap();
+        engine.commit_batch(batch).unwrap();
+        assert_eq!(engine.get(&again, b"k").unwrap(), Some(b"v".to_vec()));
+        drop((written, again, engine));
+
+        std::fs::remove_file(of("scan_test").join("levels")).unwrap();
+        std::fs::write(of("scan_test").join("segments").join("0"), b"data").unwrap();
+        assert!(open().is_err(), "a partition with data is not made anew");
+        assert!(of("scan_test").join("manifest").exists());
+    }
+
     /// 20 pairs: `a:00`..`a:09` -> `va0`..`va9`, `b:00`..`b:09` -> `vb0`..`vb9`.
     fn seed(engine: &Engine) -> PartitionId {
         let p = engine.create_or_open_partition("scan_test").unwrap();
