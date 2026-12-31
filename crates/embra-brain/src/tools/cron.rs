@@ -1002,7 +1002,7 @@ impl CronAddArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "cron_list",
-    description = "List all scheduled cron jobs with their id, schedule, command, enabled flag, and next-run timestamp. With runs=N, each job's last N recorded runs are listed under it: when each started, whether the dispatch failed, how long it took, and a preview of its result. Runs are kept for thirty days."
+    description = "List all scheduled cron jobs with their id, schedule, command, enabled flag, and when each runs next and ran last. With runs=N, each job's last N recorded runs are listed under it: when each started, whether the dispatch failed, how long it took, and a preview of its result. Runs are kept for thirty days."
 )]
 pub struct CronListArgs {
     /// Recorded runs to show per job, newest first (default 0, at most 20).
@@ -1021,7 +1021,7 @@ impl CronListArgs {
 #[embra_tool(
     name = "cron_remove",
     is_side_effectful = true,
-    description = "Remove a cron job by id."
+    description = "Remove a cron job by its id, or by the first eight characters of it or more where they name one job."
 )]
 pub struct CronRemoveArgs {
     pub id: String,

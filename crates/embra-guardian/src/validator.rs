@@ -44,7 +44,7 @@ pub const GUARDIAN_TEMPLATE: &str = r##"// guardian-tool: example_tool
 // crates. vec!/format! are fine; run must never panic (a panic becomes a
 // tool error).
 const GUARDIAN_NAME: &str = "example_tool";  // == marker above; ^[a-z][a-z0-9_]{2,39}$
-const GUARDIAN_DESC: &str = "What this tool does and when to call it.";  // 1..=600 chars
+const GUARDIAN_DESC: &str = "What this tool does and when to call it.";  // 1..=600 bytes
 const GUARDIAN_SCHEMA: &str = r#"{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}"#;  // valid JSON, object root, <=8 KiB
 // const GUARDIAN_CAPS: &[&str] = &["http_get"];  // optional: "http_get", "http_request", "web_search" and/or "websocket"; omit for pure compute
 
@@ -200,7 +200,7 @@ pub fn validate(source: &str, reserved: &[&str]) -> Result<ValidatedModule, Vali
     let description =
         desc_lit.ok_or_else(|| err("contract", "missing `const GUARDIAN_DESC: &str`"))?;
     if description.trim().is_empty() || description.len() > MAX_DESC {
-        return Err(err("description", format!("description must be 1..={MAX_DESC} chars")));
+        return Err(err("description", format!("description must be 1..={MAX_DESC} bytes")));
     }
     let schema_str =
         schema_lit.ok_or_else(|| err("contract", "missing `const GUARDIAN_SCHEMA: &str`"))?;

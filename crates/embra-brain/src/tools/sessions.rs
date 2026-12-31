@@ -2260,7 +2260,7 @@ use crate::tools::registry::DispatchContext;
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "session_list",
-    description = "List all sessions with turn counts, status, and dates."
+    description = "List all sessions, the last active first: each with its status, its provider, its turn count, when it was last active and when it was created."
 )]
 pub struct SessionListArgs {}
 
@@ -2324,7 +2324,7 @@ impl SessionSearchArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "session_meta",
-    description = "Structured metadata for a session: turn count, created-at, last activity."
+    description = "A session's record: its status, its provider, when it was created and last active, its turn count with the operator's messages and yours counted apart, and whether a summary is saved."
 )]
 pub struct SessionMetaArgs {
     pub name: String,
@@ -2389,7 +2389,7 @@ impl MemoryDedupArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "session_summarize",
-    description = "Generate or retrieve a structured summary for a session."
+    description = "Return a session's saved summary while it is current. Otherwise return the session's transcript (of more than 50 turns the first 5 and the last 10; session_read shows the rest) for you to write one, which session_summary_save stores."
 )]
 pub struct SessionSummarizeArgs {
     pub name: String,
@@ -2422,7 +2422,7 @@ impl SessionSummarySaveArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "session_extract",
-    description = "Extract durable learnings from a session into memory. range (optional) narrows to a specific turn range like \"10-30\"."
+    description = "Return a session's transcript for you to draw durable learnings from; of more than 50 turns the first 5 and the last 10, so ask for a long session in ranges. It saves nothing itself: its answer says whether the operator approves the learnings first, and each is saved with remember. range (optional) narrows to a specific turn range like \"10-30\"."
 )]
 pub struct SessionExtractArgs {
     pub name: String,

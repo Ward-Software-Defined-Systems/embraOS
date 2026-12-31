@@ -4163,7 +4163,7 @@ impl KnowledgeUnlinkNodeArgs {
 #[embra_tool(
     name = "knowledge_update",
     is_side_effectful = true,
-    description = "Update fields on a semantic or procedural node in place while preserving all referencing edges. Immutable fields (provenance, timestamps, access counters) are rejected. patch_json is a JSON object of the fields to patch. Prefer this over unlink + re-promote when node identity and provenance should stay intact. If you substantially change tags, auto-derived tag_overlap edges may be stale — clean specific ones with knowledge_unlink_edge."
+    description = "Update fields on a semantic or procedural node in place while preserving all referencing edges. The fields the OS keeps (the id, the entry and the session it came from, timestamps, access counters, the embedding) are rejected, and so is superseded_by: a supersession is declared with knowledge_link. patch_json is a JSON object of the fields to patch. Prefer this over unlink + re-promote when node identity and provenance should stay intact. If you substantially change tags, auto-derived tag_overlap edges may be stale — clean specific ones with knowledge_unlink_edge."
 )]
 pub struct KnowledgeUpdateArgs {
     pub collection: String,
@@ -4237,7 +4237,7 @@ impl KnowledgeQueryArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "knowledge_graph_stats",
-    description = "Return summary statistics of the knowledge graph: node counts by collection, edge counts by type, total density, the orphan-edge count and the promotion nodes no entry's pointer names, listed."
+    description = "Return statistics of the knowledge graph: the nodes of each collection, with the categories of the semantic ones, those edited in place and those a seed pack brought, with the ids of the ones edited here; the edges by type and by who wrote them; the entries that are in the graph and those that are not; the density; the orphan-edge count; and the promotion nodes no entry's pointer names, listed."
 )]
 pub struct KnowledgeGraphStatsArgs {}
 

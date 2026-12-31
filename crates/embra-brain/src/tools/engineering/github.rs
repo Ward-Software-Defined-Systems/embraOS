@@ -756,7 +756,7 @@ impl GhPrsArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "gh_pr_view",
-    description = "Fetch a single GitHub pull request by number. Returns title, body, author, state, head/base refs, merge status (merged, mergeable, draft), labels, assignees, and the conversation-thread comments as JSON. Symmetric with gh_issue_view — same core fields plus PR-specific merge metadata."
+    description = "Fetch a single GitHub pull request by number. Returns title, body, author, state, head/base refs, merge status (merged, mergeable, draft), labels, assignees, and the conversation thread's comments (the first 100) as JSON. Symmetric with gh_issue_view — same core fields plus PR-specific merge metadata."
 )]
 pub struct GhPrViewArgs {
     /// owner/repo, e.g. `Ward-Software-Defined-Systems/embraOS`.

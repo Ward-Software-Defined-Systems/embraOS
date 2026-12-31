@@ -831,7 +831,7 @@ impl SessionSummaryArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "introspect",
-    description = "Reflect on your own soul and identity documents and your operator's profile. Omit focus for all of them. focus \"soul\" shows the soul alone, \"identity\" or \"user\" adds that document to it, \"knowledge\" shows the knowledge graph's statistics instead; any other word narrows a flat soul to the keys that match it, and a soul that is an identity graph is shown whole."
+    description = "Reflect on your own soul and identity documents and your operator's profile. Omit focus for all of them. focus \"soul\" shows the soul alone; \"identity\" or \"user\" shows that document where there is one (an imported identity stands in the soul's graph alone), behind a soul that is an identity graph, or behind the keys of a flat soul that match the word; \"knowledge\" shows the knowledge graph's statistics instead; any other word narrows a flat soul to the keys that match it, and a soul that is an identity graph is shown whole."
 )]
 pub struct IntrospectArgs {
     /// Optional: soul, identity, user or knowledge, or a key of a flat soul. Empty for all.

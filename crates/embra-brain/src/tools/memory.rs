@@ -78,12 +78,7 @@ async fn recall(db: &WardsonDbClient, query: &str, unpromoted_only: bool) -> Str
         return "No memory entries found.".into();
     }
 
-    let query_lower = query.trim_start_matches('#').to_lowercase();
-    let query_tokens: Vec<String> = query_lower
-        .split_whitespace()
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
+    let query_tokens = query_words(query);
 
     // The node lines mark a superseded node; the worklist lists no nodes.
     let superseders = if unpromoted_only {
@@ -118,6 +113,12 @@ async fn recall(db: &WardsonDbClient, query: &str, unpromoted_only: bool) -> Str
         output_lines.truncate(RECALL_DISPLAY_CAP);
         format!("Found {} matching entries:\n{}", total, output_lines.join("\n"))
     }
+}
+
+/// The words of a query, in lower case. A tag is stored without its `#`, and
+/// is asked for with it or without, wherever it stands in the query.
+fn query_words(query: &str) -> Vec<String> {
+    query.to_lowercase().split_whitespace().map(|word| word.trim_start_matches('#')).filter(|word| !word.is_empty()).map(str::to_string).collect()
 }
 
 /// The lines `recall` prints, before its display cap: the matching nodes
@@ -1367,6 +1368,15 @@ mod forget_tests {
         );
     }
 
+    /// A tag is stored without its `#`: asked for with it, anywhere in the
+    /// query, it is found, and a lone `#` asks for nothing.
+    #[test]
+    fn a_tag_is_asked_for_with_its_mark_or_without() {
+        assert_eq!(super::query_words("Renewal #certs  ##Docs #"), ["renewal", "certs", "docs"]);
+        assert_eq!(super::query_words("c# notes"), ["c#", "notes"], "a mark behind a word is the word's");
+        assert!(super::query_words(" # ").is_empty());
+    }
+
     #[test]
     fn the_entries_of_a_node_are_read_from_the_pointer_under_a_window() {
         let body = entries_of_node_query_body("memory.semantic", "n1");
@@ -1609,10 +1619,10 @@ mod forget_tests {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "recall",
-    description = "Search past conversations and saved memories. Free-text query; unquoted terms AND-match (all must appear); hashtags supported; empty query lists recent entries. A memory that is in the knowledge graph is listed once, as its node. Set unpromoted_only=true to list the memory.entries that are not in the knowledge graph (up to 200 shown, newest first; query still narrows it)."
+    description = "Search the saved memories: the episodic entries and the semantic and procedural nodes of the knowledge graph (session_search searches past conversations). Free-text query: every word of it must appear, in the text or among the tags, a tag with or without its #; a quotation mark is searched for as part of its word. An empty query lists the newest, nodes before entries. Up to ten are shown. A memory that is in the knowledge graph is listed once, as its node. Set unpromoted_only=true to list the memory.entries that are not in the knowledge graph (up to 200 shown, newest first; query still narrows it)."
 )]
 pub struct RecallArgs {
-    /// Search query. Free-text; hashtags supported; empty to list all.
+    /// Search query. Free-text; tags with or without their #; empty lists the newest.
     #[serde(default)]
     pub query: String,
     /// When true, list only memory.entries that have NOT been promoted to
@@ -1632,7 +1642,7 @@ impl RecallArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "memory_search",
-    description = "Alias for recall. Search past memories by free-text query; unquoted terms AND-match; hashtags supported."
+    description = "Alias for recall. Search the saved memories by free-text query: every word must appear, in the text or among the tags, a tag with or without its #."
 )]
 pub struct MemorySearchArgs {
     #[serde(default)]

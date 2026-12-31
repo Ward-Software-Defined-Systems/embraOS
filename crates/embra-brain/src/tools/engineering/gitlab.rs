@@ -909,7 +909,7 @@ impl GlMrCreateArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "gl_issue_view",
-    description = "View one issue on a self-hosted GitLab instance, with its full description and comment thread (system notes are filtered out). iid is the per-project issue number shown as #N. host/token via /git-token, project is the full path e.g. `group/repo`."
+    description = "View one issue on a self-hosted GitLab instance, with its full description and the comments among its newest 100 notes (system notes are left out). iid is the per-project issue number shown as #N. host/token via /git-token, project is the full path e.g. `group/repo`."
 )]
 pub struct GlIssueViewArgs {
     /// GitLab hostname, e.g. `gitlab.example.com`. Optional when exactly one
@@ -931,7 +931,7 @@ impl GlIssueViewArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "gl_mr_view",
-    description = "View one merge request on a self-hosted GitLab instance, with branches, head commit, merge status, description, and comment thread. iid is the per-project MR number shown as !N. host/token via /git-token, project is the full path e.g. `group/repo`."
+    description = "View one merge request on a self-hosted GitLab instance, with branches, head commit, merge status, description, and the comments among its newest 100 notes (system notes are left out). iid is the per-project MR number shown as !N. host/token via /git-token, project is the full path e.g. `group/repo`."
 )]
 pub struct GlMrViewArgs {
     /// GitLab hostname, e.g. `gitlab.example.com`. Optional when exactly one

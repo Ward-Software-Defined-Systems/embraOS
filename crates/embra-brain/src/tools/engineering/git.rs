@@ -1471,7 +1471,7 @@ impl GitPullArgs {
 #[embra_tool(
     name = "git_fetch",
     is_side_effectful = true,
-    description = "Fetch from a remote into a workspace repository without merging: updates the remote-tracking branches (and tags with tags=true) and leaves the working tree and the current branch untouched. Use it before git_log or git_diff against origin/<branch> to review incoming work, before git_push to learn whether the remote moved, or with prune=true to drop remote-tracking branches the remote has deleted. remote defaults to origin; branch narrows the fetch to one branch. path may be absolute (`/embra/workspace/repo`) or relative (`repo`)."
+    description = "Fetch from a remote into a workspace repository without merging: updates the remote-tracking branches (and tags with tags=true) and leaves the working tree and the current branch untouched. Use it before git_log with a revision like main..origin/main to review incoming work, before git_push to learn whether the remote moved, or with prune=true to drop remote-tracking branches the remote has deleted. remote defaults to origin; branch narrows the fetch to one branch. path may be absolute (`/embra/workspace/repo`) or relative (`repo`)."
 )]
 pub struct GitFetchArgs {
     pub path: String,
