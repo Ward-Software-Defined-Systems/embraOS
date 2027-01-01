@@ -296,24 +296,63 @@ fn finish_topk(
     )
 }
 
-/// Hydrate one index entry's doc from its borrowed key: id suffix → get →
-/// parse. Missing docs (snapshot gap) and corrupt docs skip-and-continue —
-/// the id-loop policy every index path has always had (S2-8 owns changing
-/// it). Increments `docs_scanned` only for docs actually loaded+parsed.
-fn hydrate_index_entry(
+/// One document by its id, `None` where it is gone since its id was read.
+fn load_doc(
     storage: &Storage,
     docs_partition: &PartitionId,
-    key: &[u8],
-    docs_scanned: &mut u64,
-) -> Option<Value> {
-    let doc_id = extract_doc_id_from_key(key)?;
-    let bytes = storage
-        .engine
-        .get(docs_partition, doc_id.as_bytes())
-        .ok()??;
-    let doc = serde_json::from_slice::<Value>(&bytes).ok()?;
-    *docs_scanned += 1;
-    Some(doc)
+    id: &str,
+) -> Result<Option<Value>, AppError> {
+    match storage.engine.get(docs_partition, id.as_bytes())? {
+        Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        None => Ok(None),
+    }
+}
+
+/// The documents of the entries an index scan comes to, each from its
+/// borrowed key: id suffix → get → parse. One that is gone (snapshot gap) is
+/// passed over. One that is there and cannot be read ends the scan, and
+/// `over` has the error: an answer that lacks it would read as whole.
+struct Entries<'a> {
+    storage: &'a Storage,
+    docs_partition: &'a PartitionId,
+    /// Documents that were loaded and parsed.
+    docs_scanned: u64,
+    failed: Option<AppError>,
+}
+
+impl<'a> Entries<'a> {
+    fn of(storage: &'a Storage, docs_partition: &'a PartitionId) -> Self {
+        Self {
+            storage,
+            docs_partition,
+            docs_scanned: 0,
+            failed: None,
+        }
+    }
+
+    /// The document of the entry with this key, or how the scan goes on
+    /// without one.
+    fn read(&mut self, key: &[u8]) -> Result<Value, ControlFlow<()>> {
+        let Some(id) = extract_doc_id_from_key(key) else {
+            return Err(ControlFlow::Continue(()));
+        };
+        match load_doc(self.storage, self.docs_partition, &id) {
+            Ok(Some(doc)) => {
+                self.docs_scanned += 1;
+                Ok(doc)
+            }
+            Ok(None) => Err(ControlFlow::Continue(())),
+            Err(e) => {
+                self.failed = Some(e);
+                Err(ControlFlow::Break(()))
+            }
+        }
+    }
+
+    /// Asked behind each scan: what it ended on.
+    fn over(&mut self) -> Result<(), AppError> {
+        self.failed.take().map_or(Ok(()), Err)
+    }
 }
 
 /// Collect every candidate id for the given scan shapes, in candidate order.
@@ -352,7 +391,7 @@ fn execute_index_stream(
     label_docs: bool,
 ) -> Result<QueryResult, AppError> {
     let docs_partition = storage.get_docs_partition(collection)?;
-    let mut docs_scanned = 0u64;
+    let mut entries = Entries::of(storage, &docs_partition);
     let doc_strategy = label_docs.then(|| plan.scan.name().to_string());
 
     if query.count_only {
@@ -361,20 +400,21 @@ fn execute_index_stream(
         let mut matches = 0u64;
         for shape in shapes {
             shape.scan(&storage.engine, partition, &mut |k, _| {
-                let Some(doc) = hydrate_index_entry(storage, &docs_partition, k, &mut docs_scanned)
-                else {
-                    return ControlFlow::Continue(());
+                let doc = match entries.read(k) {
+                    Ok(doc) => doc,
+                    Err(go_on) => return go_on,
                 };
                 if plan.post_filter.as_ref().is_none_or(|f| f.matches(&doc)) {
                     matches += 1;
                 }
                 ControlFlow::Continue(())
             })?;
+            entries.over()?;
         }
         return Ok(QueryResult {
             docs: vec![],
             total_count: Some(matches),
-            docs_scanned,
+            docs_scanned: entries.docs_scanned,
             index_used: Some(index_name.to_string()),
             scan_strategy: Some(plan.scan.name().to_string()),
             has_more: false,
@@ -389,9 +429,9 @@ fn execute_index_stream(
         let mut pre_cursor = 0u64;
         for shape in shapes {
             shape.scan(&storage.engine, partition, &mut |k, _| {
-                let Some(doc) = hydrate_index_entry(storage, &docs_partition, k, &mut docs_scanned)
-                else {
-                    return ControlFlow::Continue(());
+                let doc = match entries.read(k) {
+                    Ok(doc) => doc,
+                    Err(go_on) => return go_on,
                 };
                 if let Some(ref pf) = plan.post_filter
                     && !pf.matches(&doc)
@@ -408,13 +448,14 @@ fn execute_index_stream(
                 topk.push(doc);
                 ControlFlow::Continue(())
             })?;
+            entries.over()?;
         }
         let (docs, total_count, has_more, next_cursor) =
             finish_topk(topk, pre_cursor, query, collection);
         return Ok(QueryResult {
             docs,
             total_count,
-            docs_scanned,
+            docs_scanned: entries.docs_scanned,
             index_used: Some(index_name.to_string()),
             scan_strategy: doc_strategy,
             has_more,
@@ -426,9 +467,9 @@ fn execute_index_stream(
     let mut sink = UnsortedPage::new(query.offset as usize, query.limit as usize);
     for shape in shapes {
         shape.scan(&storage.engine, partition, &mut |k, _| {
-            let Some(doc) = hydrate_index_entry(storage, &docs_partition, k, &mut docs_scanned)
-            else {
-                return ControlFlow::Continue(());
+            let doc = match entries.read(k) {
+                Ok(doc) => doc,
+                Err(go_on) => return go_on,
             };
             if let Some(ref pf) = plan.post_filter
                 && !pf.matches(&doc)
@@ -437,6 +478,7 @@ fn execute_index_stream(
             }
             sink.push(doc)
         })?;
+        entries.over()?;
         if sink.broke_early {
             break;
         }
@@ -445,7 +487,7 @@ fn execute_index_stream(
     Ok(QueryResult {
         docs: apply_projection(page, &query.fields),
         total_count,
-        docs_scanned,
+        docs_scanned: entries.docs_scanned,
         index_used: Some(index_name.to_string()),
         scan_strategy: doc_strategy,
         has_more,
@@ -526,13 +568,7 @@ fn execute_id_stream<S: AsRef<str>>(
     let mut seen = 0u64;
     for doc_id in ids {
         cancel::checkpoint(&mut seen)?;
-        let Ok(Some(bytes)) = storage
-            .engine
-            .get(&docs_partition, doc_id.as_ref().as_bytes())
-        else {
-            continue;
-        };
-        let Ok(doc) = serde_json::from_slice::<Value>(&bytes) else {
+        let Some(doc) = load_doc(storage, &docs_partition, doc_id.as_ref())? else {
             continue;
         };
         docs_scanned += 1;
@@ -654,9 +690,8 @@ fn execute_full_scan(
     let docs_partition = storage.get_docs_partition(collection)?;
     let filter = plan.original_filter.as_ref();
 
-    // Corrupt-doc policy parity with the scan_all_documents path this
-    // replaces: a document that fails to parse fails the whole query (the
-    // id-hydration loops skip instead — S2-8 owns unifying that).
+    // A document that fails to parse fails the whole query, as in every
+    // other way to answer one (`Entries`, `load_docs_by_ids`).
     let mut parse_err: Option<AppError> = None;
 
     if query.count_only {
@@ -845,10 +880,12 @@ fn execute_full_scan_id_seek(
                 scan_err = Some(e);
                 return ControlFlow::Break(());
             }
-            // Parse failures skip-and-continue — this path's long-standing
-            // policy (unlike the main full scan's fail), preserved verbatim.
-            let Ok(doc) = serde_json::from_slice::<Value>(v) else {
-                return ControlFlow::Continue(());
+            let doc: Value = match serde_json::from_slice(v) {
+                Ok(doc) => doc,
+                Err(e) => {
+                    scan_err = Some(e.into());
+                    return ControlFlow::Break(());
+                }
             };
             docs_scanned += 1;
             if let Some(filter) = &plan.original_filter
@@ -1244,7 +1281,7 @@ fn execute_index_sorted(
     // batch, so the window is only the snapshot gap.
     let mut results: Vec<Value> = Vec::new();
     let mut skipped = 0usize;
-    let mut docs_scanned = 0u64;
+    let mut entries = Entries::of(storage, &docs_partition);
     // With no post-filter every entry is a match, so offset rows are skipped
     // at the KEY level — previously they were hydrated and then discarded.
     // With a post-filter, skipping must count post-filter MATCHES, so the
@@ -1266,8 +1303,9 @@ fn execute_index_sorted(
             entry_skip -= 1;
             return ControlFlow::Continue(());
         }
-        let Some(doc) = hydrate_index_entry(storage, &docs_partition, k, &mut docs_scanned) else {
-            return ControlFlow::Continue(());
+        let doc = match entries.read(k) {
+            Ok(doc) => doc,
+            Err(go_on) => return go_on,
         };
         if let Some(ref pf) = plan.post_filter {
             if !pf.matches(&doc) {
@@ -1296,6 +1334,7 @@ fn execute_index_sorted(
     if let Some(e) = scan_err {
         return Err(e);
     }
+    entries.over()?;
 
     let has_more = results.len() > limit;
     results.truncate(limit);
@@ -1320,7 +1359,7 @@ fn execute_index_sorted(
     Ok(QueryResult {
         docs,
         total_count: None, // Unknown with early termination
-        docs_scanned,
+        docs_scanned: entries.docs_scanned,
         index_used: Some(index_name.to_string()),
         scan_strategy: Some(plan.scan.name().to_string()),
         has_more,
@@ -1626,14 +1665,7 @@ fn execute_bitmap_scan(
         ids.truncate(limit);
 
         let docs_partition = storage.get_docs_partition(collection)?;
-        let mut docs = Vec::with_capacity(ids.len());
-        for doc_id in &ids {
-            if let Ok(Some(bytes)) = storage.engine.get(&docs_partition, doc_id.as_bytes())
-                && let Ok(doc) = serde_json::from_slice::<Value>(&bytes)
-            {
-                docs.push(doc);
-            }
-        }
+        let docs = load_docs_by_ids(storage, &docs_partition, &ids)?;
         let docs_scanned = ids.len() as u64;
         let docs = if let Some(ref fields) = query.fields {
             docs.iter().map(|doc| project_fields(doc, fields)).collect()

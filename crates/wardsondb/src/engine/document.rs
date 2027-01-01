@@ -690,6 +690,18 @@ impl Storage {
     /// its index entries are removed from the revision that is stored, never
     /// from the scan's stale copy. One batch commits each chunk.
     pub fn delete_by_query(&self, collection: &str, filter: &FilterNode) -> Result<u64, AppError> {
+        self.delete_while(collection, filter, || Ok(true))
+    }
+
+    /// [`Self::delete_by_query`] for as long as `stands` says so: it is asked
+    /// once the write of each chunk has begun, and what it goes by changes
+    /// between two writes alone (`between_writes`).
+    pub(crate) fn delete_while(
+        &self,
+        collection: &str,
+        filter: &FilterNode,
+        stands: impl Fn() -> Result<bool, AppError>,
+    ) -> Result<u64, AppError> {
         self.check_not_poisoned()?;
 
         let ids = self.matching_ids(collection, filter)?;
@@ -703,6 +715,9 @@ impl Storage {
         for chunk in ids.chunks(BULK_MUTATION_CHUNK) {
             let _shards = self.lock_documents(collection, chunk.iter().map(String::as_str));
             let _write = self.write_into(collection, replicated.as_deref())?;
+            if !stands()? {
+                break;
+            }
             let mut batch = self.write_batch();
             let mut journal = match &replicated {
                 Some(replicated) => Some(replicated.local_rewrite()?),

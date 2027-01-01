@@ -1119,15 +1119,21 @@ mod tests {
             let tmp = tempfile::TempDir::new().unwrap();
             let storage =
                 Storage::open_with_config(tmp.path(), engine, MemoryConfig::default()).unwrap();
-            storage.create_collection("c").unwrap();
-            storage.create_collection("stays").unwrap();
+            storage.replication.set_on(true);
+            for name in ["c", "stays"] {
+                storage.create_collection(name).unwrap();
+                let all = crate::replication::Admit::All;
+                storage.enable_replication(name, all, None, None).unwrap();
+            }
             for n in 0..3 {
                 let doc = serde_json::json!({"_id": format!("d{n}")});
                 storage.insert_document("c", doc).unwrap();
             }
             let listed = || -> Vec<String> {
                 let listed = storage.list_collections().unwrap();
-                listed.into_iter().map(|row| row.name).collect()
+                let listed: Vec<String> = listed.into_iter().map(|row| row.name).collect();
+                assert_eq!(storage.replicated_collections(), listed, "{engine}");
+                listed
             };
             assert_eq!(listed(), ["c", "stays"], "{engine}");
             std::thread::scope(|scope| {
@@ -1163,35 +1169,61 @@ mod tests {
         }
     }
 
-    /// A document that is there and cannot be read is an error to a query by
-    /// an index, as it is to a scan: the answer without it read as whole.
+    /// A document that is there and cannot be read is an error to a query,
+    /// whichever way it is answered: an answer without it read as whole.
     #[test]
-    fn a_query_by_an_index_passes_over_no_document_it_cannot_read() {
+    fn no_query_passes_over_a_document_it_cannot_read() {
         let tmp = tempfile::TempDir::new().unwrap();
         let storage =
             Storage::open_with_config(tmp.path(), "fjall", MemoryConfig::default()).unwrap();
         storage.create_collection("c").unwrap();
         let by = vec!["a".to_string()];
         storage.create_index("c", "by_a", &by).unwrap();
-        for id in ["d1", "d2"] {
-            let doc = serde_json::json!({"_id": id, "a": 1});
+        for (b, id) in ["d0", "d1"].into_iter().enumerate() {
+            let doc = serde_json::json!({"_id": id, "a": 1, "b": b, "c": 1, "k": "x"});
             storage.insert_document("c", doc).unwrap();
         }
-        let query = crate::query::parser::ParsedQuery {
-            filter: Some(crate::query::filter::parse_filter(&serde_json::json!({"a": 1})).unwrap()),
-            sort: vec![],
-            limit: 10,
-            offset: 0,
-            fields: None,
-            count_only: false,
-            cursor: None,
-        };
-        let ask = || crate::query::executor::execute_query(&storage, "c", &query);
-        let found = ask().unwrap();
-        assert_eq!(
-            (found.docs.len(), found.index_used.as_deref()),
-            (2, Some("by_a"))
+        let by_two = vec!["a".to_string(), "b".to_string()];
+        storage.create_index("c", "by_a_and_b", &by_two).unwrap();
+        storage
+            .scan_accelerator
+            .configure_fields(vec!["k".to_string()]);
+        storage.scan_accelerator.rebuild_from_storage(
+            "c",
+            &storage
+                .scan_all_documents("c")
+                .unwrap()
+                .into_iter()
+                .map(|doc| (doc["_id"].as_str().unwrap().to_string(), doc))
+                .collect::<Vec<_>>(),
         );
+        // Each way there is to answer one, by what the plan calls it.
+        let ask = |body: serde_json::Value| {
+            let request = serde_json::from_value(body).unwrap();
+            let query = crate::query::parser::parse_query(request, 1000, "c").unwrap();
+            crate::query::executor::execute_query(&storage, "c", &query)
+        };
+        let first = ask(serde_json::json!({"limit": 1})).unwrap();
+        let behind = first.next_cursor.expect("a second page");
+        let (a, rest) = (
+            serde_json::json!({"a": 1}),
+            serde_json::json!({"a": 1, "c": 1}),
+        );
+        let bodies = [
+            serde_json::json!({"filter": a}),
+            serde_json::json!({"filter": rest}),
+            serde_json::json!({"filter": a, "sort": [{"b": "asc"}]}),
+            serde_json::json!({"filter": rest, "sort": [{"b": "asc"}]}),
+            serde_json::json!({"filter": a, "sort": [{"c": "asc"}]}),
+            serde_json::json!({"filter": rest, "count_only": true}),
+            serde_json::json!({"filter": {"$or": [a, {"a": 2}]}}),
+            serde_json::json!({"filter": {"$or": [a, {"a": 2}]}, "sort": [{"c": "asc"}]}),
+            serde_json::json!({"filter": {"k": "x"}}),
+            serde_json::json!({"filter": {"k": "x", "c": 1}}),
+            serde_json::json!({"filter": {"k": "x", "c": 1}, "count_only": true}),
+            serde_json::json!({"filter": {"c": 1}}),
+            serde_json::json!({"limit": 10, "cursor": behind}),
+        ];
         let docs = storage.get_docs_partition("c").unwrap();
         let put = |bytes: Option<&[u8]>| {
             let mut batch = storage.write_batch();
@@ -1201,11 +1233,28 @@ mod tests {
             }
             storage.commit_batch(batch).unwrap();
         };
+        let found = |answer: crate::query::executor::QueryResult| {
+            (answer.docs.len() as u64).max(answer.total_count.unwrap_or(0))
+        };
+        let mut ways = std::collections::BTreeSet::new();
+        for body in &bodies {
+            let whole = ask(body.clone()).unwrap();
+            ways.insert(whole.scan_strategy.clone().or(whole.index_used.clone()));
+            let all = if body["cursor"].is_null() { 2 } else { 1 };
+            assert_eq!(found(whole), all, "{body}");
+        }
+        assert!(ways.len() >= 5, "{ways:?}");
         put(Some(b"{\"a\": 1, \"cut"));
-        assert!(ask().is_err() && storage.scan_all_documents("c").is_err());
+        assert!(storage.scan_all_documents("c").is_err());
+        for body in &bodies {
+            assert!(ask(body.clone()).is_err(), "{body}");
+        }
         // One that went since the index was read is none there is.
         put(None);
-        assert_eq!(ask().unwrap().docs.len(), 1);
+        for body in &bodies {
+            let docs = ask(body.clone()).unwrap().docs.len() as u64;
+            assert!(docs <= 1, "{body}");
+        }
     }
 
     /// Replication is enabled between two writes: what is written is in the

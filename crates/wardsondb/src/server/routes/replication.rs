@@ -38,7 +38,7 @@ pub async fn overview(State(state): State<Arc<AppState>>) -> Result<Json<ApiResp
         .map(|peer| peer.name.clone())
         .collect();
     let data = serde_json::json!({
-        "collections": replication.names(),
+        "collections": state.storage.replicated_collections(),
         "certificate": {
             "port": *replication.shown_by_port.read(),
             "pullers": *replication.shown_by_pullers.read(),

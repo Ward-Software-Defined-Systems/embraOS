@@ -1560,6 +1560,8 @@ curl http://localhost:8080/events/ttl
 curl -X DELETE http://localhost:8080/events/ttl
 ```
 
+A policy that is set, changed or removed holds from the answer on: a cleanup that runs by the one before ends there.
+
 TTL status is included in `GET /_stats` (active policies count, last cleanup timestamp).
 
 ---

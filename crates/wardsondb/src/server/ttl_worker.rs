@@ -184,6 +184,39 @@ mod tests {
         assert_eq!(run_one_policy(&storage, "events"), 1);
     }
 
+    /// Nor does a sweep go on by a policy that is changed or removed while it
+    /// runs: whoever asked for that was answered, and the documents went all
+    /// the same.
+    #[test]
+    fn a_sweep_ends_where_its_policy_is_changed_or_removed_under_it() {
+        let tmp = TempDir::new().unwrap();
+        let storage = Storage::open(tmp.path()).unwrap();
+        let old = (chrono::Utc::now() - chrono::Duration::days(3)).to_rfc3339();
+        type Change = fn(&Storage, &str);
+        let changes: [(&str, Change, u64); 4] = [
+            ("longer", |s, c| drop(s.set_ttl(c, 7, "at").unwrap()), 0),
+            ("removed", |s, c| s.delete_ttl(c).unwrap(), 0),
+            (
+                "another-field",
+                |s, c| drop(s.set_ttl(c, 1, "seen").unwrap()),
+                0,
+            ),
+            ("the-same", |s, c| drop(s.set_ttl(c, 1, "at").unwrap()), 1),
+        ];
+        for (name, change, swept) in changes {
+            storage.create_collection(name).unwrap();
+            let doc = serde_json::json!({"_id": "e1", "at": old});
+            storage.insert_document(name, doc).unwrap();
+            storage.set_ttl(name, 1, "at").unwrap();
+            storage.write_begins.until(
+                || assert_eq!(run_one_policy(&storage, name), swept, "{name}"),
+                || change(&storage, name),
+            );
+            let left = storage.collection_doc_count(name).unwrap();
+            assert_eq!(left, 1 - swept, "{name}");
+        }
+    }
+
     /// A drop that fails gives its collection back, and the policy with it:
     /// while it was under way the policy read as one without a collection,
     /// and was discarded.

@@ -7,7 +7,7 @@ use crate::query::filter::parse_filter;
 
 use super::storage::Storage;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TtlConfig {
     pub retention_days: u64,
     pub field: String,
@@ -15,6 +15,8 @@ pub struct TtlConfig {
 }
 
 impl Storage {
+    /// Give a collection its policy. It holds from here on: a sweep that is
+    /// under way by the one before ends at its next chunk.
     pub fn set_ttl(
         &self,
         collection: &str,
@@ -44,6 +46,7 @@ impl Storage {
         let bytes = serde_json::to_vec(&config)?;
         let mut batch = self.write_batch();
         batch.insert(&self.meta, meta_key.as_bytes(), &bytes)?;
+        let _sweeps_wait = self.between_writes();
         self.commit_batch(batch)?;
 
         Ok(config)
@@ -61,12 +64,15 @@ impl Storage {
         }
     }
 
+    /// Take a collection's policy away: nothing goes by it from here on, a
+    /// sweep that is under way among it.
     pub fn delete_ttl(&self, collection: &str) -> Result<(), AppError> {
         self.check_not_poisoned()?;
         self.ensure_collection_exists(collection)?;
         let meta_key = format!("ttl:{collection}");
         let mut batch = self.write_batch();
         batch.remove(&self.meta, meta_key.as_bytes())?;
+        let _sweeps_wait = self.between_writes();
         self.commit_batch(batch)?;
         Ok(())
     }
@@ -127,6 +133,8 @@ impl Storage {
         Ok(results)
     }
 
+    /// Delete what `config` says is past its time, for as long as that is the
+    /// collection's policy.
     pub fn run_ttl_cleanup(&self, collection: &str, config: &TtlConfig) -> Result<u64, AppError> {
         if !config.enabled {
             return Ok(0);
@@ -140,7 +148,9 @@ impl Storage {
         });
         let filter = parse_filter(&filter_json)?;
 
-        let deleted = self.delete_by_query(collection, &filter)?;
+        let deleted = self.delete_while(collection, &filter, || {
+            Ok(self.get_ttl(collection)?.as_ref() == Some(config))
+        })?;
         if deleted > 0 {
             info!(
                 collection = collection,

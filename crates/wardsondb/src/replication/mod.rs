@@ -836,6 +836,14 @@ impl Storage {
         Ok(())
     }
 
+    /// The names of the replicated collections, without one that is being
+    /// dropped: it is no more, here as in each request.
+    pub fn replicated_collections(&self) -> Vec<String> {
+        let mut names = self.replication.names();
+        names.retain(|name| self.collection_exists(name).unwrap_or(true));
+        names
+    }
+
     /// Stage the removal of everything a dropped collection's replication
     /// holds, and take it out of the registry: the caller commits the batch
     /// and puts it back if the commit fails.

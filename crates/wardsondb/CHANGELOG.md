@@ -274,9 +274,12 @@ Behavior changes an existing client could observe, most significant first.
   step on the collection is `404 COLLECTION_NOT_FOUND`, and in no list. So it
   is with another database's changes, a freeze, a thaw, a rotation and a seal,
   which could leave the next collection of that name replicated from the next
-  start on, and with a replace, an update and a delete, whose document was read
-  before the drop and written into the next collection. The drop's commit and
-  the end of its count are one write for a group by an index beside it.
+  start on, and with a replace and an update, whose document was read before
+  the drop and written into the next collection, and a delete, which was taken
+  off the next one's count. The drop's commit and the end of its count are one
+  write for a group by an index beside it. A rebuild of the scan accelerator
+  reads a collection whose drop is under way too: where the drop fails the
+  collection is there again, and the accelerator answered as if it were empty.
 - **Replication is enabled between two writes.** A document that was written
   as its collection was enabled could be in no change, and no other replica
   ever held it. A write that had looked at the collection before and not
@@ -286,11 +289,14 @@ Behavior changes an existing client could observe, most significant first.
   once one is refused.
 - **A TTL sweep goes by the policy as it is.** The worker read every policy at
   its tick's start, and one that was removed or changed while the sweeps before
-  it ran deleted documents by what it had been. One whose collection is being
-  dropped is discarded once the drop is over, and not where it failed.
-- **A query by an index passes over no document that it cannot read.** It
-  answered without it, as if it had been whole, where a scan of the same
-  collection is an error.
+  it ran deleted documents by what it had been. So did one that was removed or
+  changed while its own collection was swept: the sweep ends there now. One
+  whose collection is being dropped is discarded once the drop is over, and not
+  where it failed.
+- **No query passes over a document that it cannot read.** One by an index or
+  by the scan accelerator, and a page of a scan behind a cursor, answered
+  without it, as if it had been whole, where a scan of the same collection is an
+  error.
 - **Of two requests that make one collection at once one makes it**, and the
   other is `409 COLLECTION_EXISTS`. Both were `201`, and the second set the
   count of its documents back to 0.
