@@ -1260,6 +1260,17 @@ fn proposal_is_blocked_by(existing: &ToolDoc) -> Option<&'static str> {
     }
 }
 
+/// A proposal never clobbers a working (or building) operator tool, and
+/// never replaces a pending proposal under the operator.
+async fn name_may_be_proposed(db: &WardsonDbClient, name: &str) -> Result<(), DispatchError> {
+    let existing = load_doc(db, name).await.map_err(|why| DispatchError::Handler(format!("{why}. No proposal recorded — try again.")))?;
+    let Some(existing) = existing else { return Ok(()) };
+    match proposal_is_blocked_by(&existing) {
+        Some(why) => Err(DispatchError::Handler(format!("guardian: a tool named '{name}' {why} (status: {}).", format!("{:?}", existing.status).to_lowercase()))),
+        None => Ok(()),
+    }
+}
+
 /// Brain-side draft — the backend for the `guardian_propose` meta-tool.
 /// Statically validates the module (Gate 1), runs the soul-spec
 /// **replicant check** (Gate 2, an independent verdict call), and on a
@@ -1290,18 +1301,7 @@ pub async fn propose(
         ))
     })?;
 
-    // A proposal never clobbers a working (or building) operator tool, and
-    // never replaces a pending proposal under the operator.
-    let existing = load_doc(db, &module.name).await.map_err(|why| DispatchError::Handler(format!("{why}. No proposal recorded — try again.")))?;
-    if let Some(existing) = existing
-        && let Some(why) = proposal_is_blocked_by(&existing)
-    {
-        return Err(DispatchError::Handler(format!(
-            "guardian: a tool named '{}' {why} (status: {}).",
-            module.name,
-            format!("{:?}", existing.status).to_lowercase()
-        )));
-    }
+    name_may_be_proposed(db, &module.name).await?;
 
     // Gate 2 — the replicant check (independent soul-verdict model call).
     // No sealed soul fails CLOSED here: the brain must not self-author an
@@ -1333,7 +1333,10 @@ pub async fn propose(
         )));
     }
 
-    // allow | escalate → persist as Proposed with the verdict attached.
+    // allow | escalate → persist as Proposed with the verdict attached. The
+    // check took its time, in which the operator can have defined a tool of
+    // the name.
+    name_may_be_proposed(db, &module.name).await?;
     let tv = toolchain_version();
     let now = chrono::Utc::now().to_rfc3339();
     let doc = proposal(&module, &tv, &now, replicant_record(&verdict, &model, &now));
@@ -1613,6 +1616,9 @@ async fn rebuild_gates(
     db: &WardsonDbClient,
     doc: &ToolDoc,
 ) -> Result<(ValidatedModule, Option<ReplicantRecord>), String> {
+    if !doc.source_matches(&doc.source) {
+        return Err("the stored module changed since it was recorded (its source no longer matches its hash)".to_string());
+    }
     let module = embra_guardian::validate(&doc.source, &reserved_names())
         .map_err(|e| format!("the stored module no longer validates ({e})"))?;
     if module.name != doc.name {
@@ -2009,14 +2015,16 @@ pub fn ensure_shipped_tools(db: WardsonDbClient) {
     let db = Arc::new(db);
     tokio::spawn(async move {
         let _batch = BatchGuard;
-        let declined = declined_names_at(Path::new(DECLINED_PATH));
         for tool in embra_guardian::shipped::SHIPPED {
-            ensure_shipped_tool(&db, tool, &declined).await;
+            ensure_shipped_tool(&db, tool, Path::new(DECLINED_PATH)).await;
         }
     });
 }
 
-async fn ensure_shipped_tool(db: &Arc<WardsonDbClient>, tool: &ShippedTool, declined: &[String]) {
+/// One shipped tool. The list of the declined ones is read here, for each
+/// tool as its turn comes: the builds before it take minutes, and one the
+/// operator deletes meanwhile is not installed again.
+async fn ensure_shipped_tool(db: &Arc<WardsonDbClient>, tool: &ShippedTool, declined: &Path) {
     let module = match embra_guardian::validate(tool.stored_source(), &reserved_names()) {
         Ok(m) => m,
         Err(e) => {
@@ -2038,7 +2046,7 @@ async fn ensure_shipped_tool(db: &Arc<WardsonDbClient>, tool: &ShippedTool, decl
         existing.as_ref(),
         &current,
         embra_guardian::shipped::known_sha256s(tool.name),
-        declined.iter().any(|n| n == tool.name),
+        declined_names_at(declined).iter().any(|n| n == tool.name),
         is_loaded(tool.name),
     );
     let now = chrono::Utc::now().to_rfc3339();
@@ -2213,6 +2221,8 @@ async fn build_and_register(db: Arc<WardsonDbClient>, module: ValidatedModule) {
     };
     match build::build(&paths, &env, build::DEFAULT_BUILD_TIMEOUT).await {
         Ok(art) => match embra_guardian::runtime() {
+            // Looked at before the module is put in: what is put in runs.
+            Some(_) if record_that_waits(&db, &module).await.is_none() => {}
             Some(rt) => match rt.compile_insert(
                 &module.name,
                 &module.description,
@@ -2244,6 +2254,49 @@ async fn build_and_register(db: Arc<WardsonDbClient>, module: ValidatedModule) {
 /// build's outcome.
 const OUTCOME_RETRY: std::time::Duration = if cfg!(test) { std::time::Duration::from_millis(5) } else { std::time::Duration::from_secs(2) };
 
+/// The record that this build of `m` was begun for, while it waits for the
+/// build's end: with this source, and `Building`. None where it does not wait,
+/// with the reason in the log.
+async fn record_that_waits(db: &WardsonDbClient, m: &ValidatedModule) -> Option<ToolDoc> {
+    // A read that fails is tried again and never taken for no record: that
+    // would write the verdict and the mark of a shipped tool away.
+    let mut tries = 0;
+    let record = loop {
+        match load_doc(db, &m.name).await {
+            Ok(record) => break record,
+            Err(why) if tries == 5 => {
+                error!("{why}: how its build ended is not on record, and the next boot marks it failed");
+                return None;
+            }
+            Err(_) => {
+                tries += 1;
+                tokio::time::sleep(OUTCOME_RETRY).await;
+            }
+        }
+    };
+    // Deleted while it was built: what the build left goes as well. A
+    // record made anew for it had no verdict and no mark of a shipped tool,
+    // and the deleted tool was listed, and loaded, again.
+    let Some(d) = record else {
+        info!("guardian: '{}' was deleted while it was built, and stays deleted", m.name);
+        take_away(&m.name);
+        return None;
+    };
+    // Defined anew meanwhile: the record is the other module's, and that
+    // one's build says how it ended.
+    if !d.source_matches(&m.source) {
+        info!("guardian: '{}' was defined anew while an earlier module of it was built; that build's outcome is not recorded", m.name);
+        return None;
+    }
+    // Deleted, and proposed again with the source it had: it waits for the
+    // operator's word. Marked ready by a build of before, it ran without.
+    if d.status != ToolStatus::Building {
+        info!("guardian: '{}' is on record as {:?} and waits for no build; the outcome of an earlier one is not recorded", m.name, d.status);
+        return None;
+    }
+    Some(d)
+}
+
 /// Persist a build's outcome: `artifact_sha256` is the hash of the loaded
 /// artifact on success and `None` on a failure, which trusts no artifact.
 async fn mark(
@@ -2258,36 +2311,7 @@ async fn mark(
     // Load-merge so fields not derivable from the module — the replicant
     // verdict and the original created_at — survive proposed→building→
     // ready/failed.
-    // A read that fails is tried again and never taken for no record: that
-    // would write the verdict and the mark of a shipped tool away.
-    let mut tries = 0;
-    let earlier = loop {
-        match load_doc(db, &m.name).await {
-            Ok(earlier) => break earlier,
-            Err(why) if tries == 5 => {
-                error!("{why}: how its build ended is not on record, and the next boot marks it failed");
-                return;
-            }
-            Err(_) => {
-                tries += 1;
-                tokio::time::sleep(OUTCOME_RETRY).await;
-            }
-        }
-    };
-    // Deleted while it was built: what the build left goes as well. A
-    // record made anew for it had no verdict and no mark of a shipped tool,
-    // and the deleted tool was listed, and loaded, again.
-    let Some(mut d) = earlier else {
-        info!("guardian: '{}' was deleted while it was built, and stays deleted", m.name);
-        take_away(&m.name);
-        return;
-    };
-    // Defined anew meanwhile: the record is the other module's, and that
-    // one's build says how it ended.
-    if !d.source_matches(&m.source) {
-        info!("guardian: '{}' was defined anew while an earlier module of it was built; that build's outcome is not recorded", m.name);
-        return;
-    }
+    let Some(mut d) = record_that_waits(db, m).await else { return };
     d.status = status;
     d.toolchain_version = tv.to_string();
     d.build_log_tail = log_tail.chars().take(8 * 1024).collect();
@@ -2940,9 +2964,18 @@ mod tests {
         mem.put(COLLECTION, record.clone());
 
         mem.fail_calls(COLLECTION, 0, 1);
-        ensure_shipped_tool(&db, shipped, &[]).await;
+        ensure_shipped_tool(&db, shipped, Path::new("/nonexistent/declined")).await;
         assert_eq!(mem.refused(), 1);
         assert_eq!(mem.docs(COLLECTION), [record.clone()]);
+
+        // One that the operator deleted is not installed again, by the list as it is when its turn comes.
+        let declined = std::env::temp_dir().join(format!("embra-declined-at-its-turn-{}", std::process::id()));
+        std::fs::write(&declined, format!("{}\n", shipped.name)).unwrap();
+        mem.clear(COLLECTION);
+        ensure_shipped_tool(&db, shipped, &declined).await;
+        assert!(mem.docs(COLLECTION).is_empty());
+        std::fs::remove_file(&declined).unwrap();
+        mem.put(COLLECTION, record.clone());
 
         mem.fail(COLLECTION, true);
         let unread = |answer: String| assert!(answer.contains("could not be read") && !answer.contains("no such") && !answer.contains("not found") && !answer.contains("no dynamic tools"), "{answer}");
@@ -3368,6 +3401,26 @@ mod replicant_gate_tests {
         // The approval looks behind its check as well.
         let approve = include_str!("mod.rs").split("async fn approve(").nth(1).unwrap().split("\n}").next().unwrap();
         assert!(approve.find("run_replicant_check(").unwrap() < approve.find("as_it_was_judged(db, &doc)").unwrap() && !approve.contains("upsert("));
+        // So does a proposal: a tool of the name that the operator defined meanwhile is not written over.
+        let propose = include_str!("mod.rs").split("pub async fn propose(").nth(1).unwrap().split("\n}").next().unwrap();
+        let looks: Vec<usize> = propose.match_indices("name_may_be_proposed(db, &module.name).await?").map(|(at, _)| at).collect();
+        let checked = propose.find("run_replicant_check(").unwrap();
+        assert!(looks.len() == 2 && looks[0] < checked && checked < looks[1] && looks[1] < propose.find("upsert(").unwrap());
+        assert!(name_may_be_proposed(&db, "tides").await.is_ok());
+        mem.put(COLLECTION, stored(&on_record("tides", "the operator's", ToolStatus::Building)));
+        let DispatchError::Handler(why) = name_may_be_proposed(&db, "tides").await.unwrap_err() else { panic!("a sentence") };
+        assert!(why.contains("a tool named 'tides' already exists") && why.contains("(status: building)"), "{why}");
+    }
+
+    /// A stored module is rebuilt by its record's hash: one that was changed
+    /// in the database is not the one that was approved.
+    #[tokio::test]
+    async fn a_rebuild_is_of_the_module_that_was_recorded() {
+        let (_server, _mem, db) = crate::db::mem::MemDb::start().await;
+        let mut changed = on_record("tides", "the source that was approved", ToolStatus::Ready);
+        changed.source = "another one".to_string();
+        let why = rebuild_gates(&db, &changed).await.unwrap_err();
+        assert!(why.contains("no longer matches its hash"), "{why}");
     }
 
     /// The end of a build belongs to the record it was begun for. A tool that
@@ -3387,6 +3440,17 @@ mod replicant_gate_tests {
         mem.put(COLLECTION, stored(&anew));
         mark(&db, &module, "1.98.1", ToolStatus::Ready, "", Some("ab".into())).await;
         assert_eq!(mem.docs(COLLECTION), [stored(&anew)]);
+
+        // Deleted and proposed again with the source it had: it waits for the operator's word, and no build of before gives it.
+        for waits in [ToolStatus::Proposed, ToolStatus::Failed, ToolStatus::Ready] {
+            let proposed = on_record(&module.name, &module.source, waits);
+            mem.put(COLLECTION, stored(&proposed));
+            mark(&db, &module, "1.98.1", ToolStatus::Ready, "", Some("ab".into())).await;
+            assert_eq!(mem.docs(COLLECTION), [stored(&proposed)]);
+        }
+        // The module is put in behind that look: what is put in runs.
+        let build = include_str!("mod.rs").split("async fn build_and_register(").nth(1).unwrap().split("\n}").next().unwrap();
+        assert!(build.find("record_that_waits(&db, &module)").unwrap() < build.find("rt.compile_insert(").unwrap());
 
         let its_own = on_record(&module.name, &module.source, ToolStatus::Building);
         mem.put(COLLECTION, stored(&its_own));

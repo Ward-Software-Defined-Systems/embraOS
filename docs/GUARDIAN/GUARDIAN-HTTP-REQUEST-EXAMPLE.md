@@ -38,9 +38,11 @@ lives on the host:
    turn as the session keeps it, which the model reads again at later turns)
    masks as `[masked]` the value of a credential-shaped one (`Authorization`,
    `Proxy-Authorization`, `Cookie`, `X-API-Key`, `Api-Key`, `X-Auth-Token`,
-   `Private-Token`, and any other whose name ends in `-api-key`, `-token` or
-   `-authorization`), whether the input came as an object or as JSON text, and
-   a stored secret anywhere in an input is replaced by its kind.
+   `Private-Token`, and any other whose name ends in `apikey`, `-key`,
+   `-token`, `-authorization` or `-secret`, but for the keys that open nothing:
+   `Idempotency-Key`, `Cache-Key`, `Surrogate-Key` and `Sec-WebSocket-Key`),
+   whether the input came as an object or as JSON text, and a stored secret
+   anywhere in an input is replaced by its kind.
    What the operator takes away while a call runs, the host's entry on the
    allowlist, a secret of it or the tool, holds for the call's next request
    to that host as well, a redirect's included: it is not sent, and the call
