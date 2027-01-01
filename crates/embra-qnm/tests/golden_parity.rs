@@ -24,9 +24,12 @@ fn imported_intelligence_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Imported_Intelligence")
 }
 
-fn sibling_qnm_core_fixtures_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../embraOS-QNM-Core/fixtures/golden_v1")
-}
+/// The manifest's own SHA-256. The five fixtures are held by the manifest, and the manifest by
+/// this line: together they are embraOS-QNM-Core's `fixtures/golden_v1` as its commit `67e7fae`
+/// has them. A newer set is taken in on purpose, with this line and the port in one commit. No
+/// test reads a checkout of that project: what stands beside this repository is not this
+/// repository's to fail on.
+const MANIFEST_SHA256: &str = "e351750378e11c03026176f54f2a8b933d86d3960ff2441382f0266f5a5638f2";
 
 fn load_fixture_json(file_name: &str) -> Value {
     let path = fixtures_dir().join(file_name);
@@ -87,8 +90,10 @@ fn load_sealed_embra_and_meridian() -> (GraphPoissonAlgebra, GraphPoissonAlgebra
 }
 
 #[test]
-fn golden_v1_manifest_checksums_and_cross_repo_sync_hold() {
+fn the_vendored_fixtures_are_the_ones_their_manifest_names_and_the_manifest_is_pinned() {
     let dir = fixtures_dir();
+    let manifest_bytes = std::fs::read(dir.join("manifest.json")).expect("the vendored manifest");
+    assert_eq!(hex::encode(Sha256::digest(&manifest_bytes)), MANIFEST_SHA256, "the manifest is not the pinned one");
     let manifest = load_fixture_json("manifest.json");
     assert_eq!(manifest["schema"].as_str(), Some("embra.qnm.golden/v1"));
 
@@ -106,30 +111,6 @@ fn golden_v1_manifest_checksums_and_cross_repo_sync_hold() {
             actual_sha, expected_sha,
             "SHA-256 mismatch in vendored fixture {fname}"
         );
-    }
-
-    let sibling = sibling_qnm_core_fixtures_dir();
-    if sibling.is_dir() {
-        for fname in [
-            "manifest.json",
-            "embra_algebra.json",
-            "casimir_and_stress.json",
-            "midpoint_trajectories.json",
-            "h_theta_and_lifts.json",
-            "readout_vectors.json",
-        ] {
-            let ours = std::fs::read(dir.join(fname)).unwrap();
-            let theirs = std::fs::read(sibling.join(fname)).unwrap_or_else(|e| {
-                panic!(
-                    "missing {} in sibling embraOS-QNM-Core: {e}",
-                    sibling.join(fname).display()
-                )
-            });
-            assert_eq!(
-                ours, theirs,
-                "vendored fixture {fname} drifted from embraOS-QNM-Core/fixtures/golden_v1/{fname}"
-            );
-        }
     }
 }
 
