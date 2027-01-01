@@ -28,9 +28,6 @@ pub struct WebConfig {
     /// The swarm service's loopback address (embraOS-Epoch-Swarm,
     /// experimental): the swarm page's feed is its watch stream.
     pub swarmd_addr: std::net::SocketAddr,
-    /// The QNM world-state co-processor's loopback address (`phase2-qnm`
-    /// experimental): probed over verified TLS for its status strip pill.
-    pub qnm_addr: std::net::SocketAddr,
     /// Path to the `embra-console` binary the PTY bridge spawns.
     pub console_bin: String,
     /// The access token, from `EMBRA_WEB_TOKEN` (embrad keeps it on STATE
@@ -50,7 +47,6 @@ impl Default for WebConfig {
             apid_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 50000)),
             trust_addr: embra_common::tls::TRUST_ADDRESS,
             swarmd_addr: embra_boot::swarm::LOOPBACK,
-            qnm_addr: embra_common::tls::QNM_ADDRESS,
             console_bin: "/usr/bin/embra-console".to_string(),
             token: None,
         }
@@ -71,7 +67,7 @@ impl WebConfig {
     pub fn from_args_iter<I: IntoIterator<Item = String>>(args: I, token: Option<String>) -> Self {
         let flags = Flags::parse(
             args,
-            &["--port", "--swarm-port", "--apid-addr", "--trust-addr", "--swarmd-addr", "--qnm-addr", "--console-bin", embra_boot::web::CONSOLE_DOOR_FLAG, embra_boot::web::SWARM_DOOR_FLAG],
+            &["--port", "--swarm-port", "--apid-addr", "--trust-addr", "--swarmd-addr", "--console-bin", embra_boot::web::CONSOLE_DOOR_FLAG, embra_boot::web::SWARM_DOOR_FLAG],
         )
         .unwrap_or_else(|e| panic!("{e}"));
         let mut cfg = WebConfig { token, ..WebConfig::default() };
@@ -91,9 +87,6 @@ impl WebConfig {
         }
         if let Some(addr) = flags.value("--swarmd-addr") {
             cfg.swarmd_addr = addr.parse().expect("Invalid --swarmd-addr");
-        }
-        if let Some(addr) = flags.value("--qnm-addr") {
-            cfg.qnm_addr = addr.parse().expect("Invalid --qnm-addr");
         }
         if let Some(bin) = flags.value("--console-bin") {
             cfg.console_bin = bin.to_string();

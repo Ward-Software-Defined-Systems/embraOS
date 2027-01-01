@@ -1076,49 +1076,41 @@ fn a_copy_that_fails_ends_the_run_and_a_key_that_is_there_is_named() {
     assert!(said.contains("WARNING") && said.contains("earlier-key.pem") && said.contains("/ca remove"), "{said}");
 }
 
-/// Seeding initializes `/embra/state/qnm/checkpoints` with `0700` permissions,
-/// and `--wipe data` (without `--wipe state`) clears stale `STATE/qnm` files
-/// alongside `STATE/soul.sha256` when resetting an instance to Learning Mode.
+/// embraOS-QNM (experimental) on an image that is seeded: what the QNM
+/// service learned is on DATA, so a wipe of DATA takes it with the soul it
+/// was learned under, and the wipe's list says so. The operator's switches
+/// are on STATE: a wipe of DATA alone leaves them, as it leaves every other
+/// setting there, and a seeding makes no directory for the service (embrad
+/// makes the service's own).
 #[test]
-fn wiping_data_alone_clears_stale_qnm_state_and_reseeds_0700_qnm_dirs() {
+fn a_wipe_of_data_names_what_the_qnm_service_learned_and_leaves_its_switches_on_state() {
     let host = Host::new("qnm-seed");
     host.program(
         "mount",
         "case \"$*\" in *offset=6291456,*) \
-            mkdir -p \"${@: -1}/qnm/checkpoints\"; \
+            mkdir -p \"${@: -1}/qnm\"; \
             printf 'deadbeef\\n' > \"${@: -1}/soul.sha256\"; \
-            printf 'stale-ckpt' > \"${@: -1}/qnm/checkpoints/active.cbor\"; \
-            printf 'stale-ring' > \"${@: -1}/qnm/replay.ring\"; \
+            printf 'qnm=on\\ngate=on\\n' > \"${@: -1}/qnm/settings\"; \
          ;; esac",
     );
     let (ok, said, _) = host.seed(&["--wipe", "data", "--yes"]);
     assert!(ok, "{said}");
-    assert!(
-        said.contains("Removed STATE/soul.sha256") && said.contains("Removed STATE/qnm"),
-        "{said}"
-    );
-    assert_eq!(host.copied(), Vec::<String>::new(), "stale soul.sha256 and qnm files removed");
+    let data_line = said.lines().find(|line| line.trim_start().starts_with("DATA ")).unwrap_or_else(|| panic!("the wipe's list names DATA: {said}"));
+    assert!(data_line.contains("what the QNM service learned"), "{data_line}");
+    assert!(said.contains("Removed STATE/soul.sha256"), "{said}");
+    assert!(!said.contains("STATE/qnm"), "nothing is said of the switches, which stay: {said}");
+    assert_eq!(host.copied(), ["qnm/settings"], "the hash went with the soul, and the operator's switches are as they were");
 
-    // Verify re-created qnm and qnm/checkpoints directories exist under the STATE mount with 0700
-    let mut saw_qnm = false;
-    let mut saw_ckpt = false;
+    // The seeding made nothing for the service on STATE beside what was there.
+    let mut looked = 0;
     for entry in std::fs::read_dir(host.root.join("tmp")).unwrap().flatten() {
         let state_qnm = entry.path().join("state/qnm");
         if state_qnm.exists() {
-            saw_qnm = true;
-            assert_eq!(
-                std::fs::metadata(&state_qnm).unwrap().permissions().mode() & 0o777,
-                0o700
-            );
-            let ckpt = state_qnm.join("checkpoints");
-            if ckpt.exists() {
-                saw_ckpt = true;
-                assert_eq!(
-                    std::fs::metadata(&ckpt).unwrap().permissions().mode() & 0o777,
-                    0o700
-                );
-            }
+            looked += 1;
+            let names: Vec<String> = std::fs::read_dir(&state_qnm).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            assert_eq!(names, ["settings"]);
+            assert_eq!(std::fs::read_to_string(state_qnm.join("settings")).unwrap(), "qnm=on\ngate=on\n");
         }
     }
-    assert!(saw_qnm && saw_ckpt, "STATE/qnm/checkpoints initialized at 0700");
+    assert_eq!(looked, 1, "one STATE was mounted");
 }

@@ -311,12 +311,11 @@ pub struct SystemStatus {
     /// record of the service whose brain has no stream to one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub swarm: Option<SwarmReport>,
-    /// The QNM Lie–Poisson world-state co-processor (`embra-qnmd`,
-    /// experimental on `phase2-qnm`): its operational/admission state,
-    /// active model generation, telemetry epoch, active multigraph node
-    /// count, `replay.ring` count, Casimir residual, and lifetime
-    /// pre-flight / epoch-hygiene counters. Omitted when QNM integration
-    /// is disabled (`--qnm-addr off`).
+    /// embraOS-QNM (experimental): whether it is switched on and how the
+    /// QNM service stands, from embrad's record of it, the parts the
+    /// operator switched on and the ones in force, and what the gate
+    /// decided since the brain started. None where nothing is switched on
+    /// and embrad keeps no record (a development host).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub qnm: Option<QnmStatusReport>,
     /// The console login (`/login`): whether a passphrase is set and when
@@ -372,100 +371,101 @@ pub struct NativeGpu {
     pub shares_the_machines_memory: bool,
 }
 
-/// Lifetime pre-flight counters recorded by `embra-brain`'s tool dispatcher.
+/// What the gate decided for the tool calls it scored, since the brain
+/// started. A decision took effect only where the gate was in force.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct QnmPreFlightCountersReport {
+pub struct QnmGateReport {
+    /// To run.
     pub proceed: u64,
-    pub unadmitted_observe: u64,
+    /// Scored while no learned model was admitted: each ran.
+    pub scored_unadmitted: u64,
+    /// To be judged against the soul first.
     pub escalate: u64,
-    pub hard_hold: u64,
-    pub prefer_alternative: u64,
-    pub unavailable: u64,
+    /// To be refused.
+    pub hold: u64,
+    /// The service gave no answer in its time: each ran.
+    pub no_answer: u64,
 }
 
-/// Lifetime quiescent epoch-hygiene counters recorded by `embra-brain`.
+/// What the upkeep wrote since the brain started.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct QnmHygieneCountersReport {
+pub struct QnmUpkeepReport {
     pub promotions: u64,
     pub supersedes: u64,
 }
 
-/// Operational status of `embra-qnmd` (`:50004`) as reported by `GetHealthAndInvariants`
-/// paired with `embra-brain`'s local pre-flight and epoch-hygiene counters (`F8`, `F10`).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// embraOS-QNM (experimental) as the status says it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct QnmStatusReport {
-    /// `validated`, `unadmitted`, `degraded_baseline`, `standby`, or `unreachable`.
+    /// `off` (not switched on), `disabled` (off for this boot on the
+    /// kernel line), `waiting` (for a soul), `starting`, `halted`,
+    /// `unavailable`, and while the QNM service runs its own word:
+    /// `standby`, `unadmitted` (no learned model in use yet), `admitted`,
+    /// `degraded`; `unknown` where embrad's record is not there.
     pub state: &'static str,
-    pub ready: bool,
-    pub model_admitted: bool,
-    pub degraded_baseline_only: bool,
-    pub authored_inertia: bool,
-    pub active_model_generation: u64,
-    pub epoch_id: u64,
-    pub active_graph_nodes: u32,
-    pub replay_ring_entries: u64,
-    pub psi_residual: f64,
-    pub preflight: QnmPreFlightCountersReport,
-    pub epoch_hygiene: QnmHygieneCountersReport,
+    /// Why, for a state that has a reason.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The parts the operator switched on.
+    pub parts_on: Vec<&'static str>,
+    /// Of those, the ones that may change a turn now.
+    pub parts_in_force: Vec<&'static str>,
+    /// The learned model in use: 0 until one is admitted.
+    pub model_generation: u64,
+    /// The recorded tool calls the service keeps to learn from.
+    pub transitions_kept: u64,
+    /// The nodes in the service's picture of the machine and the conversation.
+    pub graph_nodes: u32,
+    pub gate: QnmGateReport,
+    pub upkeep: QnmUpkeepReport,
 }
 
-pub(crate) fn build_qnm_status_report(
-    health: Option<embra_common::proto::qnm::v1::HealthResponse>,
-    counters: crate::qnm::QnmClientCountersSnapshot,
-) -> QnmStatusReport {
-    let preflight = QnmPreFlightCountersReport {
-        proceed: counters.preflight_proceed,
-        unadmitted_observe: counters.preflight_unadmitted_observe,
-        escalate: counters.preflight_escalate,
-        hard_hold: counters.preflight_hard_hold,
-        prefer_alternative: counters.preflight_prefer_alternative,
-        unavailable: counters.preflight_unavailable,
-    };
-    let epoch_hygiene = QnmHygieneCountersReport {
-        promotions: counters.hygiene_promotions,
-        supersedes: counters.hygiene_supersedes,
-    };
-    match health {
-        Some(h) => {
-            let state = if !h.ready {
-                "standby"
-            } else if h.degraded_baseline_only {
-                "degraded_baseline"
-            } else if h.model_admitted || h.active_model_generation >= 1 {
-                "validated"
-            } else {
-                "unadmitted"
-            };
-            QnmStatusReport {
-                state,
-                ready: h.ready,
-                model_admitted: h.model_admitted || (!h.degraded_baseline_only && h.active_model_generation >= 1),
-                degraded_baseline_only: h.degraded_baseline_only,
-                authored_inertia: h.authored_inertia,
-                active_model_generation: h.active_model_generation,
-                epoch_id: h.epoch_id,
-                active_graph_nodes: h.active_graph_nodes,
-                replay_ring_entries: h.replay_ring_entries,
-                psi_residual: h.psi_residual,
-                preflight,
-                epoch_hygiene,
-            }
-        }
-        None => QnmStatusReport {
-            state: "unreachable",
-            ready: false,
-            model_admitted: false,
-            degraded_baseline_only: false,
-            authored_inertia: false,
-            active_model_generation: 0,
-            epoch_id: 0,
-            active_graph_nodes: 0,
-            replay_ring_entries: 0,
-            psi_residual: 0.0,
-            preflight,
-            epoch_hygiene,
-        },
+/// The report from the operator's settings, embrad's record and the
+/// brain's own counts. `None` where nothing is switched on and no record
+/// is there.
+pub(crate) fn build_qnm_status_report(standing: &crate::qnm::Standing, counters: Option<crate::qnm::QnmClientCountersSnapshot>) -> Option<QnmStatusReport> {
+    use embra_boot::qnm::{Part, ServiceState, Standing as Said};
+    if standing.status.is_none() && !standing.settings.on && standing.unread.is_none() {
+        return None;
     }
+    let counters = counters.unwrap_or_default();
+    let said = standing.status.as_ref().and_then(|status| status.said.as_ref());
+    let (state, reason) = match (&standing.unread, standing.settings.on, &standing.status) {
+        (Some(why), _, _) => ("off", Some(format!("the settings could not be read ({why})"))),
+        (None, false, _) => ("off", None),
+        (None, true, None) => ("unknown", None),
+        (None, true, Some(status)) => match (status.state, said) {
+            (ServiceState::Running, Some(said)) => (
+                match said.standing {
+                    Said::Standby => "standby",
+                    Said::Unadmitted => "unadmitted",
+                    Said::Admitted => "admitted",
+                    Said::Degraded => "degraded",
+                },
+                said.reason.clone(),
+            ),
+            // It answers and has not said yet how it stands.
+            (ServiceState::Running, None) => ("starting", None),
+            (state, _) => (state.as_str(), status.reason.clone()),
+        },
+    };
+    Some(QnmStatusReport {
+        state,
+        reason,
+        parts_on: Part::ALL.into_iter().filter(|part| standing.settings.part(*part)).map(Part::as_str).collect(),
+        parts_in_force: Part::ALL.into_iter().filter(|part| standing.in_force(*part)).map(Part::as_str).collect(),
+        model_generation: said.map_or(0, |said| said.generation),
+        transitions_kept: said.map_or(0, |said| said.ring),
+        graph_nodes: said.map_or(0, |said| said.nodes),
+        gate: QnmGateReport {
+            proceed: counters.preflight_proceed + counters.preflight_prefer_alternative,
+            scored_unadmitted: counters.preflight_unadmitted_observe,
+            escalate: counters.preflight_escalate,
+            hold: counters.preflight_hard_hold,
+            no_answer: counters.preflight_unavailable,
+        },
+        upkeep: QnmUpkeepReport { promotions: counters.hygiene_promotions, supersedes: counters.hygiene_supersedes },
+    })
 }
 
 /// The swarm as the status says it.
@@ -863,14 +863,7 @@ pub(crate) async fn system_status_of(db: &WardsonDbClient, machine: &Machine) ->
             let said = ledger_said(hub.as_deref()).await;
             swarm_report(&machine.swarm, &machine.ledger, hub.as_deref(), said.as_ref())
         },
-        qnm: match crate::qnm::current() {
-            Some(client) => {
-                let health = client.get_health_and_invariants().await;
-                let counters = client.counters_snapshot();
-                Some(build_qnm_status_report(health, counters))
-            }
-            None => None,
-        },
+        qnm: build_qnm_status_report(&crate::qnm::standing(), crate::qnm::counters()),
         console_login: ConsoleLoginReport::of(&machine.login),
         disk_encryption: {
             let mounts = std::fs::read_to_string(&machine.mounts).unwrap_or_default();
@@ -1183,7 +1176,7 @@ fn get_memory_usage_mb() -> Option<u64> {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "system_status",
-    description = "Report system status: version, the running kernel, uptime, soul status, memory usage (the brain's own), `machine_memory` (the machine's memory: in all, available and in use), a `search_window_saturated` flag, an `embedding` block (embedding failures since boot), a `wardsondb` section nesting health, collections, storage_poisoned, and lifetime counters (requests/inserts/queries/deletes — all wardsondb-scoped, NOT global OS counters), `console_login` (whether a console passphrase is set and when the consoles lock; never the passphrase's hash) and `disk_encryption` (whether STATE and DATA are encrypted). Also, each when the OS has it: `slot` (the two OS slots: the one booted, a staged update with its tries left, the booted build), `clock` (whether a time server set the clock this boot and whether it is known to be behind), `network` (the machine's name, each card with its link and address, the Wi-Fi network a card is on, the resolvers), `update` (the last update check: whether a newer release is published; update_check asks now), `provider` (the active LLM provider's last endpoint probe), `provider_gateway` (its URL and whether requests go through it), `native_model` (the native model kept loaded, its server and the GPU it runs on), `gpus` (each GPU whose driver gives figures: how busy it is and its memory), `display_console` (the card the display console is on, and whether it is drawn on the GPU or in software), `swarm` (embraOS-Epoch-Swarm, experimental: the swarm service, where this instance stands, its epoch and role, and `ledger`: the ledger's database, where the epoch's ledger stands, the members whose ledger databases are not reached or are behind) and `qnm` (`embra-qnmd`, experimental on `phase2-qnm`: operational/admission state, active model generation, telemetry epoch, active graph nodes, replay ring entries, Casimir residual, and pre-flight / epoch-hygiene counters). Read-only; the operator changes the network with /network."
+    description = "Report system status: version, the running kernel, uptime, soul status, memory usage (the brain's own), `machine_memory` (the machine's memory: in all, available and in use), a `search_window_saturated` flag, an `embedding` block (embedding failures since boot), a `wardsondb` section nesting health, collections, storage_poisoned, and lifetime counters (requests/inserts/queries/deletes — all wardsondb-scoped, NOT global OS counters), `console_login` (whether a console passphrase is set and when the consoles lock; never the passphrase's hash) and `disk_encryption` (whether STATE and DATA are encrypted). Also, each when the OS has it: `slot` (the two OS slots: the one booted, a staged update with its tries left, the booted build), `clock` (whether a time server set the clock this boot and whether it is known to be behind), `network` (the machine's name, each card with its link and address, the Wi-Fi network a card is on, the resolvers), `update` (the last update check: whether a newer release is published; update_check asks now), `provider` (the active LLM provider's last endpoint probe), `provider_gateway` (its URL and whether requests go through it), `native_model` (the native model kept loaded, its server and the GPU it runs on), `gpus` (each GPU whose driver gives figures: how busy it is and its memory), `display_console` (the card the display console is on, and whether it is drawn on the GPU or in software), `swarm` (embraOS-Epoch-Swarm, experimental: the swarm service, where this instance stands, its epoch and role, and `ledger`: the ledger's database, where the epoch's ledger stands, the members whose ledger databases are not reached or are behind) and `qnm` (embraOS-QNM, experimental: whether it is switched on and how the QNM service stands, which of its parts are switched on and in force, the generation of the learned model in use, and what its gate decided for tool calls). Read-only; the operator changes the network with /network."
 )]
 pub struct SystemStatusArgs {}
 
@@ -1233,8 +1226,8 @@ const SYSTEM_LOG_SERVICES: [&str; 11] = [
     "embra-apid",
     "embra-web",
     "embra-console",
-    // The QNM world-state co-processor (`phase2-qnm`): embrad captures its
-    // log at `/embra/ephemeral/embra-qnmd.log`.
+    // The QNM service's (embraOS-QNM, experimental): embrad opens its log
+    // under the same name as a service's (`embra_boot::qnm::LOG_PATH`).
     embra_common::tls::QNM_SERVICE,
     // The swarm service's (embraOS-Epoch-Swarm, experimental): embrad
     // opens its log under the same name as a service's
@@ -2241,82 +2234,48 @@ mod slot_report_tests {
         assert_eq!(report.summary, "booted a, active a, b pending (3 tries left)");
     }
 
+    /// The `qnm` block says what the operator switched on and how the QNM
+    /// service stands by embrad's record, in one word a state: nothing of
+    /// it where nothing is switched on and no record is there, the
+    /// service's own word while it runs, and a part in force only where it
+    /// may change a turn.
     #[test]
-    fn qnm_status_report_distinguishes_validated_unadmitted_degraded_standby_and_unreachable() {
-        use embra_common::proto::qnm::v1::HealthResponse;
-        let counters = crate::qnm::QnmClientCountersSnapshot {
-            preflight_proceed: 5,
-            preflight_unadmitted_observe: 12,
-            preflight_escalate: 1,
-            preflight_hard_hold: 0,
-            preflight_prefer_alternative: 0,
-            preflight_unavailable: 2,
-            hygiene_promotions: 3,
-            hygiene_supersedes: 1,
-        };
+    fn the_qnm_block_says_the_switches_and_the_services_state_in_one_word() {
+        use crate::qnm::{Standing, standing_with};
+        use embra_boot::qnm::{Part, ServiceState, Settings, Status};
+        assert_eq!(build_qnm_status_report(&Standing { settings: Settings::default(), unread: None, status: None }, None), None, "a development host");
 
-        let unadmitted = build_qnm_status_report(
-            Some(HealthResponse {
-                ready: true,
-                degraded_baseline_only: false,
-                active_model_generation: 0,
-                psi_initial: 1.0,
-                psi_current: 1.0,
-                psi_residual: 0.0,
-                active_graph_nodes: 480,
-                replay_ring_entries: 4,
-                epoch_id: 2,
-                model_admitted: false,
-                authored_inertia: false,
-            }),
-            counters,
-        );
-        assert_eq!(unadmitted.state, "unadmitted");
-        assert!(!unadmitted.model_admitted);
-        assert_eq!(unadmitted.preflight.unadmitted_observe, 12);
-        assert_eq!(unadmitted.epoch_hygiene.promotions, 3);
+        let off = build_qnm_status_report(&Standing { settings: Settings { gate: true, ..Settings::default() }, unread: None, status: Some(Status::of(ServiceState::Off)) }, None).unwrap();
+        assert_eq!((off.state, off.parts_on.as_slice(), off.parts_in_force.is_empty()), ("off", ["gate"].as_slice(), true));
 
-        let validated = build_qnm_status_report(
-            Some(HealthResponse {
-                ready: true,
-                degraded_baseline_only: false,
-                active_model_generation: 1,
-                psi_initial: 1.0,
-                psi_current: 1.0,
-                psi_residual: 0.0,
-                active_graph_nodes: 492,
-                replay_ring_entries: 16,
-                epoch_id: 5,
-                model_admitted: true,
-                authored_inertia: false,
-            }),
-            counters,
-        );
-        assert_eq!(validated.state, "validated");
-        assert!(validated.model_admitted);
+        let counters = crate::qnm::QnmClientCountersSnapshot { preflight_proceed: 5, preflight_unadmitted_observe: 12, preflight_escalate: 2, preflight_hard_hold: 1, preflight_prefer_alternative: 1, preflight_unavailable: 3, hygiene_promotions: 4, hygiene_supersedes: 1 };
+        let unadmitted = build_qnm_status_report(&standing_with(&[Part::Readout, Part::Gate], false), Some(counters)).unwrap();
+        assert_eq!((unadmitted.state, unadmitted.model_generation), ("unadmitted", 0));
+        assert_eq!((unadmitted.parts_on.as_slice(), unadmitted.parts_in_force.as_slice()), (["readout", "gate"].as_slice(), ["readout"].as_slice()), "the gate waits for an admitted model");
+        assert_eq!(unadmitted.gate, QnmGateReport { proceed: 6, scored_unadmitted: 12, escalate: 2, hold: 1, no_answer: 3 });
+        assert_eq!(unadmitted.upkeep, QnmUpkeepReport { promotions: 4, supersedes: 1 });
 
-        let degraded = build_qnm_status_report(
-            Some(HealthResponse {
-                ready: true,
-                degraded_baseline_only: true,
-                active_model_generation: 0,
-                ..Default::default()
-            }),
-            counters,
-        );
-        assert_eq!(degraded.state, "degraded_baseline");
+        let admitted = build_qnm_status_report(&standing_with(&[Part::Gate], true), None).unwrap();
+        assert_eq!((admitted.state, admitted.model_generation, admitted.parts_in_force.as_slice()), ("admitted", 1, ["gate"].as_slice()));
 
-        let standby = build_qnm_status_report(
-            Some(HealthResponse {
-                ready: false,
-                degraded_baseline_only: true,
-                ..Default::default()
-            }),
-            counters,
-        );
-        assert_eq!(standby.state, "standby");
-
-        let unreachable = build_qnm_status_report(None, counters);
-        assert_eq!(unreachable.state, "unreachable");
+        let on = Settings { on: true, ..Settings::default() };
+        for (status, state, reason) in [
+            (Status::because(ServiceState::Disabled, "switched off on the kernel line"), "disabled", Some("switched off on the kernel line")),
+            (Status::because(ServiceState::Waiting, "no soul is sealed yet"), "waiting", Some("no soul is sealed yet")),
+            (Status::of(ServiceState::Starting), "starting", None),
+            (Status::of(ServiceState::Running), "starting", None),
+            (Status::because(ServiceState::Halted, "it ended 3 times"), "halted", Some("it ended 3 times")),
+            (Status::because(ServiceState::Unavailable, "no program"), "unavailable", Some("no program")),
+        ] {
+            let report = build_qnm_status_report(&Standing { settings: on, unread: None, status: Some(status) }, None).unwrap();
+            assert_eq!((report.state, report.reason.as_deref()), (state, reason));
+        }
+        let standby = embra_boot::qnm::Said { standing: embra_boot::qnm::Standing::Standby, reason: Some("the sealed soul is a flat document".to_string()), generation: 0, ring: 0, nodes: 0 };
+        let report = build_qnm_status_report(&Standing { settings: on, unread: None, status: Some(Status::running(standby)) }, None).unwrap();
+        assert_eq!((report.state, report.reason.as_deref()), ("standby", Some("the sealed soul is a flat document")));
+        assert_eq!(build_qnm_status_report(&Standing { settings: on, unread: None, status: None }, None).unwrap().state, "unknown");
+        let unread = build_qnm_status_report(&Standing { settings: Settings::default(), unread: Some("steer=on: not a setting this release knows".to_string()), status: None }, None).unwrap();
+        assert_eq!((unread.state, unread.reason.as_deref()), ("off", Some("the settings could not be read (steer=on: not a setting this release knows)")));
     }
+
 }

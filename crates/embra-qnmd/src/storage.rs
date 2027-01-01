@@ -1,4 +1,11 @@
-//! `/embra/state/qnm/` persistence for `embra-qnmd`:
+//! What the service keeps, under its own directory (`embra_boot::qnm::STORE_DIR`).
+//!
+//! Each soul has a directory of its own there, named by the soul's hash
+//! ([`soul_dir`]): nothing that was learned under one soul is read under
+//! another, whatever the files say of themselves. The directory of the soul
+//! used before the current one is kept, older ones go ([`give_up_older_souls`]).
+//!
+//! In a soul's directory:
 //! - Symlink-refusing `0700` directory initialization (strictly isolated from `soul.sha256` and
 //!   `soul.invariant` per Hard Engineering Rule #3).
 //! - SHA-256-manifested CBOR checkpoints (`checkpoints/{active,previous,shadow}.cbor`) with
@@ -29,10 +36,10 @@ const REPLAY_MAGIC_V1: [u8; 4] = *b"QNR1";
 /// Compact, bit-exact 4-byte record magic for `"QNR2"` `replay.ring` frames (`SlimTransitionSampleDto`).
 const REPLAY_MAGIC_V2: [u8; 4] = *b"QNR2";
 
-/// Schema format version for `/embra/state/qnm/state.cbor` arena & epoch-gate persistence (`F4`).
+/// Schema format version for `/embra/data/qnm/<soul>/state.cbor` arena & epoch-gate persistence (`F4`).
 pub const QNM_ARENA_STATE_FORMAT_VERSION: u32 = 1;
 
-/// Validated-bound arena trajectory & epoch-gate snapshot persisted at `/embra/state/qnm/state.cbor`.
+/// Validated-bound arena trajectory & epoch-gate snapshot persisted at `/embra/data/qnm/<soul>/state.cbor`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PersistedArenaStateDto {
     pub format_version: u32,
@@ -48,15 +55,15 @@ pub struct PersistedArenaStateDto {
 /// Maximum single serialized transition frame size (`4 MiB` guard against corrupt length headers).
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
-/// Hard byte ceiling (`16 MiB`) on `/embra/state/qnm/replay.ring` so QNM persistence (including
-/// temporary atomic compaction files and model checkpoints) remains comfortably bounded inside the
-/// `256 MiB` `STATE` partition (`layout.sh`).
+/// Hard byte ceiling (`16 MiB`) on `/embra/data/qnm/<soul>/replay.ring`, so that what the service
+/// keeps under a soul (with the files a compaction writes beside the ring and the model
+/// checkpoints) stays small beside what else is on DATA.
 pub const MAX_REPLAY_RING_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Post-compaction target byte watermark (`12 MiB`) when byte-budget eviction triggers.
 const COMPACT_TARGET_RING_BYTES: usize = (MAX_REPLAY_RING_BYTES as usize * 3) / 4;
 
-/// Outcome of loading `/embra/state/qnm/checkpoints/` at daemon startup or rollback.
+/// Outcome of loading `/embra/data/qnm/<soul>/checkpoints/` at daemon startup or rollback.
 pub enum CheckpointLoadOutcome<B: Backend> {
     LoadedActive {
         model: QnmWorldModel<B>,
@@ -73,7 +80,7 @@ pub enum CheckpointLoadOutcome<B: Backend> {
     },
 }
 
-/// Persistent checkpoint and `replay.ring` manager rooted at `/embra/state/qnm`.
+/// Persistent checkpoint and `replay.ring` manager rooted at `/embra/data/qnm/<soul>`.
 pub struct QnmStore {
     state_dir: PathBuf,
     checkpoints_dir: PathBuf,
@@ -181,7 +188,7 @@ impl QnmStore {
     }
 
     /// Atomically persists validated arena state `x_t` and `EpochGateState` to
-    /// `/embra/state/qnm/state.{cbor,sha256}` (`F4`).
+    /// `/embra/data/qnm/<soul>/state.{cbor,sha256}` (`F4`).
     pub fn save_arena_state(&self, dto: &PersistedArenaStateDto) -> Result<()> {
         let mut cbor_bytes = Vec::new();
         ciborium::into_writer(dto, &mut cbor_bytes)
@@ -196,7 +203,7 @@ impl QnmStore {
         Ok(())
     }
 
-    /// Restores `/embra/state/qnm/state.cbor` iff `active_model_generation >= 1` (`Validated`) and
+    /// Restores `/embra/data/qnm/<soul>/state.cbor` iff `active_model_generation >= 1` (`Validated`) and
     /// the stored snapshot matches `(soul_sha256, n_generators, m_edges, active_model_generation)`
     /// with finite coordinates within the Casimir tolerance (`F4`).
     pub fn load_validated_arena_state(
@@ -410,6 +417,102 @@ impl QnmStore {
         self.bytes_on_disk = buf.len() as u64;
         Ok(())
     }
+}
+
+/// What giving up the model in use came to ([`QnmStore::roll_back`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RollbackOutcome {
+    /// The model before it verifies and is the one in use now. It is the
+    /// only one: a second roll-back finds none.
+    ToPrevious,
+    /// No model before it verifies: both are gone, and the service starts
+    /// from a new one.
+    ToBaseline,
+}
+
+impl QnmStore {
+    /// Gives up the model in use, on embrad's word that its invariant check
+    /// failed (`--roll-back once`), before anything is loaded: the model
+    /// before it takes its place where it verifies, otherwise both go. The
+    /// arena's stored state names the generation it was kept under, so it
+    /// is not read back over another model.
+    pub fn roll_back(&self) -> Result<RollbackOutcome> {
+        let [active_cbor, active_sha, prev_cbor, prev_sha] =
+            ["active.cbor", "active.sha256", "previous.cbor", "previous.sha256"].map(|name| self.checkpoints_dir.join(name));
+        let gone = |path: &Path| match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("failed to remove {}", path.display())),
+        };
+        if let Ok((bytes, sha_hex)) = read_and_verify_blob(&prev_cbor, &prev_sha) {
+            write_atomic_secure(&active_cbor, &bytes)?;
+            write_atomic_secure(&active_sha, format!("{sha_hex}\n").as_bytes())?;
+            gone(&prev_cbor)?;
+            gone(&prev_sha)?;
+            sync_dir(&self.checkpoints_dir)?;
+            return Ok(RollbackOutcome::ToPrevious);
+        }
+        for path in [&active_cbor, &active_sha, &prev_cbor, &prev_sha] {
+            gone(path)?;
+        }
+        sync_dir(&self.checkpoints_dir)?;
+        Ok(RollbackOutcome::ToBaseline)
+    }
+}
+
+/// How many other souls' directories are kept beside the current one's.
+pub const OTHER_SOULS_KEPT: usize = 1;
+
+/// The file whose writing marks a soul's directory as the one used last.
+const OPENED_MARK: &str = "opened";
+
+/// Whether a name is a soul's hash as the seal stores it: 64 lowercase
+/// hexadecimal digits. Nothing else is taken for a directory's name.
+fn is_soul_hash(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The directory of one soul's files under the service's own, made ready:
+/// the service's directory and the soul's, each `0700` and no link, and
+/// the soul's marked as the one used last.
+pub fn soul_dir(store_dir: &Path, soul_sha256: &str) -> Result<PathBuf> {
+    if !is_soul_hash(soul_sha256) {
+        bail!("{soul_sha256:?} is no soul's hash: no directory is named after it");
+    }
+    ensure_secure_dir(store_dir)?;
+    let dir = store_dir.join(soul_sha256);
+    ensure_secure_dir(&dir)?;
+    write_atomic_secure(&dir.join(OPENED_MARK), b"")?;
+    Ok(dir)
+}
+
+/// Removes the directories of souls other than `current` but the
+/// [`OTHER_SOULS_KEPT`] used last, and says which went. Only a directory
+/// that is named as a soul's hash is one: anything else in the service's
+/// directory is left alone, and a directory that cannot be removed is
+/// left, with a warning.
+pub fn give_up_older_souls(store_dir: &Path, current: &str) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(store_dir) else {
+        return Vec::new();
+    };
+    let mut others: Vec<(std::time::SystemTime, String)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let meta = std::fs::symlink_metadata(entry.path()).ok()?;
+            (meta.is_dir() && is_soul_hash(&name) && name != current).then(|| (meta.modified().unwrap_or(std::time::UNIX_EPOCH), name))
+        })
+        .collect();
+    // The one used last first; the name settles two of one time.
+    others.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut gone = Vec::new();
+    for (_, name) in others.into_iter().skip(OTHER_SOULS_KEPT) {
+        match std::fs::remove_dir_all(store_dir.join(&name)) {
+            Ok(()) => gone.push(name),
+            Err(e) => warn!(soul = %name, error = %e, "an older soul's directory could not be removed"),
+        }
+    }
+    gone
 }
 
 /// Convenience helper for CPU `NdArray<f32>` checkpoint loading.

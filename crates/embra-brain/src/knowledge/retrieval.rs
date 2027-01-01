@@ -485,10 +485,17 @@ pub async fn retrieve_relevant_knowledge(
     stats.top_cosine_raw = top_cosine_raw;
     stats.top_cosine_expanded = top_cosine_expanded;
 
-    // Step 3d: QNM foresight subgraph activation + Reciprocal Rank Fusion (`QNM-BRIDGE-SPEC.md` §5).
-    // If `embra-qnmd` is offline, warming up, or reporting high epistemic uncertainty, falls back
-    // cleanly to exact baseline multi-signal ranking.
-    let mut ranked = if let Some(qnm_client) = crate::qnm::current()
+    // Step 3d, embraOS-QNM (experimental): the QNM service's frame for this turn, asked only
+    // where the operator switched on a part that reads it. With none in force, which is how
+    // every machine starts, nothing is asked and the ranking is the one above. The readout is
+    // kept for the turn's message, the foresight nodes join the candidates by Reciprocal Rank
+    // Fusion, and the epoch's boundary is told to the upkeep, each only for its own part. A
+    // service that does not answer in its time leaves the ranking as it is.
+    use embra_boot::qnm::Part;
+    let qnm = crate::qnm::standing();
+    let (readout, foresight, upkeep) = (qnm.in_force(Part::Readout), qnm.in_force(Part::Foresight), qnm.in_force(Part::Upkeep));
+    let mut ranked = if (readout || foresight || upkeep)
+        && let Some(qnm_client) = crate::qnm::current()
         && !query_text.trim().is_empty()
     {
         let baseline_full = score_and_rank(collected.values().cloned().collect(), tags, usize::MAX);
@@ -510,14 +517,14 @@ pub async fn retrieve_relevant_knowledge(
 
         if let Some(frame) = frame_opt {
             stats.qnm_epoch_id = Some(frame.epoch_id);
-            stats.qnm_epoch_boundary_crossed = frame.epoch_boundary_crossed;
+            stats.qnm_epoch_boundary_crossed = upkeep && frame.epoch_boundary_crossed;
             stats.qnm_world_surprise = Some(frame.world_surprise);
-            if !frame.structured_readout_block.trim().is_empty() {
+            if readout && !frame.structured_readout_block.trim().is_empty() {
                 stats.qnm_readout_block = Some(frame.structured_readout_block);
             }
 
             let confident = frame.world_surprise.is_finite() && frame.world_surprise <= 2.5;
-            if confident && !frame.foresight_nodes.is_empty() {
+            if foresight && confident && !frame.foresight_nodes.is_empty() {
                 let mut foresight_signals: Vec<((String, String), f64)> = Vec::new();
                 for fnode in &frame.foresight_nodes {
                     if !fnode.activation_score.is_finite() || fnode.activation_score <= 0.05 {

@@ -36,6 +36,43 @@ const SOUL_FIELD_MISSING_ERROR: &str =
 const DB_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const DB_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The soul as the seal serializes it: the `soul` field of the document,
+/// the way the brain's `seal_soul` writes it. The hash is of these bytes.
+fn canonical(soul_json: &serde_json::Value) -> Result<String> {
+    let soul_content = soul_json
+        .get("soul")
+        .ok_or_else(|| anyhow::anyhow!("{SOUL_FIELD_MISSING_ERROR}"))?;
+
+    // Use to_string_pretty to match embra-brain's seal_soul() serialization
+    serde_json::to_string_pretty(soul_content)
+        .context("The stored soul document does not serialize; the seal cannot be checked")
+}
+
+/// The SHA-256 of a soul's serialization, as the seal's hash file holds it.
+pub fn hash_of(canonical: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+/// How the soul stands for a service that works from it
+/// (`GetSealedSoul`). Four answers, and never one for another: a service
+/// that is told there is no soul waits for one, and one that is told the
+/// soul was not read asks again.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Sealed {
+    /// The soul verifies: the hash it was held against, and the soul in
+    /// the seal's own serialization, whose SHA-256 is that hash.
+    Soul { hash: String, text: String },
+    /// No soul is sealed on this machine: no document and no hash.
+    None,
+    /// A soul is there, or was, and does not verify: the report.
+    Refused(String),
+    /// The database did not answer, or answered with an error: nothing is
+    /// known of the soul.
+    Unread(String),
+}
+
 pub struct SoulVerifier {
     wardsondb_url: String,
     hash_path: std::path::PathBuf,
@@ -137,6 +174,36 @@ impl SoulVerifier {
         Ok((computed_hash, stored_hash))
     }
 
+    /// The sealed soul for a service that works from it: verified here, by
+    /// the same steps as [`verify`](Self::verify), and handed over as the
+    /// bytes the hash is of. A database that does not answer is told apart
+    /// from a soul that is not there and from one that does not verify.
+    pub async fn sealed(&self) -> Sealed {
+        let document = match self.read_soul_from_db().await {
+            Ok(Some(document)) => document,
+            Ok(None) => {
+                // Presence is the question, as in `verify_inner`: a hash
+                // file of any content beside no document is no first run.
+                return match self.stored_hash_is_present() {
+                    Ok(false) => Sealed::None,
+                    Ok(true) => Sealed::Refused(format!("{SEALED_HASH_WITHOUT_SOUL_ERROR} at {}", self.hash_path.display())),
+                    Err(e) => Sealed::Refused(format!("Soul document missing and the seal hash at {} could not be checked ({e})", self.hash_path.display())),
+                };
+            }
+            Err(e) => return Sealed::Unread(format!("{e:#}")),
+        };
+        let text = match canonical(&document) {
+            Ok(text) => text,
+            Err(e) => return Sealed::Refused(format!("{e:#}")),
+        };
+        let computed = hash_of(&text);
+        match self.read_stored_hash(&computed) {
+            Ok(stored) if stored == computed => Sealed::Soul { hash: computed, text },
+            Ok(_) => Sealed::Refused("Hash mismatch".to_string()),
+            Err(e) => Sealed::Refused(format!("{e:#}")),
+        }
+    }
+
     /// The soul document, or `None` when the database has no such document.
     async fn read_soul_from_db(&self) -> Result<Option<serde_json::Value>> {
         let url = format!("{}/soul.invariant/docs/soul", self.wardsondb_url);
@@ -175,17 +242,7 @@ impl SoulVerifier {
     /// does not serialize, is a failed verification, never a hash over a
     /// stand-in such as `null` or the empty string (#13).
     fn compute_hash(&self, soul_json: &serde_json::Value) -> Result<String> {
-        let soul_content = soul_json
-            .get("soul")
-            .ok_or_else(|| anyhow::anyhow!("{SOUL_FIELD_MISSING_ERROR}"))?;
-
-        // Use to_string_pretty to match embra-brain's seal_soul() serialization
-        let canonical = serde_json::to_string_pretty(soul_content)
-            .context("The stored soul document does not serialize; the seal cannot be checked")?;
-
-        let mut hasher = Sha256::new();
-        hasher.update(canonical.as_bytes());
-        Ok(format!("{:x}", hasher.finalize()))
+        Ok(hash_of(&canonical(soul_json)?))
     }
 
     /// Whether a seal hash file is present: `Ok(true)` for a file of any
@@ -320,6 +377,57 @@ mod tests {
         let (valid, _, _, err) = SoulVerifier::new(server.uri(), dir.join("absent.sha256")).verify().await;
         assert!(!valid);
         assert_eq!(err, NO_SOUL_ERROR, "no hash: a first run");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// For a service that works from the soul, the four standings are told
+    /// apart: the soul that verifies comes as the bytes its hash is of; no
+    /// document and no hash is no soul; a document that does not verify, or
+    /// a hash without a document, is a refusal; and a database that answers
+    /// with an error, or not at all, says nothing of the soul. A service
+    /// told "none" waits, and one told "unread" asks again: neither may be
+    /// taken for the other.
+    #[tokio::test]
+    async fn the_sealed_soul_is_handed_over_as_the_bytes_its_hash_is_of_and_each_other_standing_is_told_apart() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let soul: serde_json::Value = serde_json::from_str(PARITY_SOUL).unwrap();
+        let answers = async |status: u16, body: serde_json::Value| {
+            let server = MockServer::start().await;
+            Mock::given(method("GET")).and(path("/soul.invariant/docs/soul")).respond_with(ResponseTemplate::new(status).set_body_json(body)).mount(&server).await;
+            server
+        };
+        let held = answers(200, serde_json::json!({"ok": true, "data": {"_id": "soul", "soul": soul, "sealed_at": "2026-01-01T00:00:00Z"}, "meta": {}})).await;
+        let fieldless = answers(200, serde_json::json!({"ok": true, "data": {"_id": "soul"}, "meta": {}})).await;
+        let failing = answers(500, serde_json::json!({"ok": false, "error": {"message": "the storage engine is poisoned"}})).await;
+        let empty = MockServer::start().await;
+        let dir = std::env::temp_dir().join(format!("embra-trustd-sealed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (hash, absent) = (dir.join("soul.sha256"), dir.join("absent.sha256"));
+        std::fs::write(&hash, format!("{PARITY_HASH}\n")).unwrap();
+        let sealed = async |url: String, hash: &std::path::Path| SoulVerifier::new(url, hash.to_path_buf()).sealed().await;
+
+        let Sealed::Soul { hash: verified, text } = sealed(held.uri(), &hash).await else { panic!("the soul verifies") };
+        assert_eq!(verified, PARITY_HASH);
+        assert_eq!(hash_of(&text), PARITY_HASH, "the bytes handed over are the ones the hash is of");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap(), soul, "the soul alone, without the document around it");
+
+        assert_eq!(sealed(empty.uri(), &absent).await, Sealed::None, "no document and no hash");
+        let lost = sealed(empty.uri(), &hash).await;
+        assert!(matches!(&lost, Sealed::Refused(why) if why.starts_with(SEALED_HASH_WITHOUT_SOUL_ERROR)), "a hash without its soul: {lost:?}");
+        std::fs::write(&hash, "0".repeat(64)).unwrap();
+        assert_eq!(sealed(held.uri(), &hash).await, Sealed::Refused("Hash mismatch".to_string()));
+        assert!(matches!(sealed(held.uri(), &absent).await, Sealed::Refused(why) if why.starts_with("No stored soul hash")), "a soul without its hash");
+        assert_eq!(sealed(fieldless.uri(), &hash).await, Sealed::Refused(SOUL_FIELD_MISSING_ERROR.to_string()));
+
+        for (url, said) in [(failing.uri(), "an error of the database's"), ("http://127.0.0.1:1".to_string(), "no database")] {
+            let unread = sealed(url, &hash).await;
+            assert!(matches!(&unread, Sealed::Unread(why) if !why.is_empty()), "{said}: {unread:?}");
+        }
+        // Nor is a database that does not answer a first run where no hash
+        // is stored: nothing was read, so nothing is known.
+        assert!(matches!(sealed("http://127.0.0.1:1".to_string(), &absent).await, Sealed::Unread(_)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

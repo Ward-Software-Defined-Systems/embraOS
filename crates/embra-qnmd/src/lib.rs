@@ -1,4 +1,4 @@
-//! `embra-qnmd` library surface: TLS 1.3 bootstrap, soul verification, `/embra/state/qnm/`
+//! `embra-qnmd` library surface: TLS 1.3 bootstrap, soul verification, `/embra/data/qnm/<soul>/`
 //! recovery, dual-loop `ArcSwap` actor + `SCHED_IDLE` shadow learner orchestration, and graceful
 //! wind-down.
 
@@ -32,7 +32,7 @@ use crate::config::Config;
 use crate::grpc::{QnmGrpcService, loopback_callers};
 use crate::ingest::IngestHandle;
 use crate::learner::{LearnerHandle, spawn_shadow_learner};
-use crate::soul::{VerifiedSoul, verify_and_load_soul};
+use crate::soul::VerifiedSoul;
 use crate::storage::{CheckpointLoadOutcome, QnmStore, load_cpu_checkpoint};
 
 type CpuBackend = NdArray<f32>;
@@ -94,26 +94,38 @@ pub async fn start_on_listener(config: Config, listener: TcpListener) -> Result<
     let authority = trust
         .authority()
         .map_err(|e| anyhow::anyhow!("embra-qnmd could not load machine CA authority: {e}"))?;
+
+    // The soul before the port answers: a caller finds the service with
+    // its soul, or standing by with the reason, and never in between.
+    let soul_state = soul::sealed_soul(&config, &trust, soul::ASKED_EVERY).await?;
     let incoming = tls::serving(listener, &authority, &identity, loopback_callers())
         .map_err(|e| anyhow::anyhow!("failed to initialize TLS 1.3 incoming stream: {e}"))?;
-
-    let soul_state = verify_and_load_soul(&config, &trust).await?;
 
     let (grpc_service, actor_tx_opt, learner_opt, sched_idle_active) = match soul_state {
         VerifiedSoul::Sealed {
             algebra,
             soul_sha256,
         } => {
+            // What was learned under this soul lies in a directory of its
+            // hash, and under another soul nothing of it is read.
+            let soul_dir = storage::soul_dir(&config.store_dir, &soul_sha256)?;
+            for gone in storage::give_up_older_souls(&config.store_dir, &soul_sha256) {
+                info!(soul_sha256 = %gone, "an older soul's directory was removed: the one used before this soul is kept");
+            }
             info!(
                 soul_sha256 = %soul_sha256,
-                state_dir = %config.state_dir.display(),
-                "initializing /embra/state/qnm store and active neuro-geometric runtime"
+                soul_dir = %soul_dir.display(),
+                "opening what was kept for this soul"
             );
             let (store, recovered_replay) = QnmStore::open(
-                &config.state_dir,
+                &soul_dir,
                 config.replay_capacity,
                 Some(algebra.vertex_dim()),
             )?;
+            if config.roll_back {
+                let outcome = store.roll_back()?;
+                warn!(?outcome, "the model in use was given up on embrad's word: its invariant check failed");
+            }
             let coupling_cfg =
                 CouplingConfig::for_algebra_dims(algebra.vertex_dim(), algebra.edge_dim());
             let device = NdArrayDevice::Cpu;
@@ -171,36 +183,18 @@ pub async fn start_on_listener(config: Config, listener: TcpListener) -> Result<
                 runtime,
                 ingest_handle,
                 learner.clone(),
-                config.tokens_dir.clone(),
             );
             (svc, Some(actor_tx), Some(learner), sched_idle)
         }
-        VerifiedSoul::UnsealedFirstBoot => {
+        VerifiedSoul::Standby { reason } => {
+            info!(reason = %reason, "standing by: there is nothing to work from");
             let (dummy_tx, _dummy_rx) = mpsc::channel(1);
             let runtime = RuntimeShared {
                 published: Arc::new(ArcSwap::from_pointee(PublishedSnapshot::standby())),
                 replay_entries: Arc::new(AtomicU64::new(0)),
                 actor_tx: dummy_tx,
             };
-            let svc = QnmGrpcService::standby(
-                runtime,
-                config.tokens_dir.clone(),
-                "soul is not yet sealed (Learning Mode)".to_string(),
-            );
-            (svc, None, None, false)
-        }
-        VerifiedSoul::Tampered { reason } => {
-            let (dummy_tx, _dummy_rx) = mpsc::channel(1);
-            let runtime = RuntimeShared {
-                published: Arc::new(ArcSwap::from_pointee(PublishedSnapshot::standby())),
-                replay_entries: Arc::new(AtomicU64::new(0)),
-                actor_tx: dummy_tx,
-            };
-            let svc = QnmGrpcService::standby(
-                runtime,
-                config.tokens_dir.clone(),
-                format!("soul verification failed: {reason}"),
-            );
+            let svc = QnmGrpcService::standby(runtime, reason);
             (svc, None, None, false)
         }
     };

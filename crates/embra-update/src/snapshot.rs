@@ -1916,6 +1916,62 @@ mod tests {
         assert!(!words(&list("STATE_MACHINE_OWN")).iter().any(|word| word == "swarm"), "{}", list("STATE_MACHINE_OWN"));
     }
 
+    /// What the QNM service learned on a machine (embraOS-QNM,
+    /// experimental) is the machine's own, at DATA's root beside the swarm's
+    /// files: it is in no snapshot, and a restore leaves it as the machine
+    /// has it. Its files are the service's own user's, and a restore writes
+    /// as root. The operator's switches are on STATE: a snapshot holds them
+    /// and a restore brings them back. The host's backup script keeps the
+    /// same two rules.
+    #[test]
+    fn what_the_qnm_service_learned_is_in_no_snapshot_and_a_restore_leaves_it() {
+        let own = Path::new(embra_boot::qnm::STORE_DIR).file_name().and_then(|name| name.to_str()).expect("the QNM service's directory on DATA");
+        assert_eq!(embra_boot::qnm::STORE_DIR, format!("/embra/data/{own}"));
+        assert!(!DATA_TAKEN.iter().any(|taken| Path::new(taken).file_name().and_then(|name| name.to_str()) == Some(own)));
+        let settings = Path::new(embra_boot::qnm::SETTINGS_PATH).strip_prefix("/embra/state").expect("the settings are on STATE").to_path_buf();
+        let roots = temp_roots("qnm");
+        populate(&roots);
+        let soul = roots.data().join(own).join("a".repeat(64));
+        fs::create_dir_all(soul.join("checkpoints")).unwrap();
+        fs::write(soul.join("checkpoints/active.cbor"), "LEARNED-1").unwrap();
+        fs::write(soul.join("replay.ring"), "RING-1").unwrap();
+        let on_state = roots.state().join(&settings);
+        fs::create_dir_all(on_state.parent().unwrap()).unwrap();
+        fs::write(&on_state, "qnm=on\ngate=on\n").unwrap();
+
+        let mut out = Vec::new();
+        let record = match create(&roots, "manual", "manual", Some(&release("fjall")), None, &mut out).unwrap() {
+            CreateOutcome::Created(r) => *r,
+            CreateOutcome::Refused(m) => panic!("refused: {m}"),
+        };
+        let mut ar = tar::Archive::new(GzDecoder::new(File::open(roots.backups.join(&record.name).join(ARCHIVE)).unwrap()));
+        let names: Vec<String> = ar.entries().unwrap().map(|e| e.unwrap().path().unwrap().to_string_lossy().to_string()).collect();
+        assert!(!names.iter().any(|name| name.starts_with(&format!("data/{own}"))), "nothing of what the service learned is in a snapshot: {names:?}");
+        let in_archive = format!("state/{}", settings.display());
+        assert!(names.contains(&in_archive), "the operator's switches are: {names:?}");
+
+        // The service learns on, the operator switches it off, and the snapshot is restored.
+        fs::write(soul.join("checkpoints/active.cbor"), "LEARNED-2").unwrap();
+        fs::write(&on_state, "qnm=off\n").unwrap();
+        let mut out = Vec::new();
+        assert!(matches!(restore(&roots, &record.name, Some(&release("fjall")), &mut out).unwrap(), RestoreOutcome::Restored));
+        let files = tree_files(&roots.parent);
+        let learned = format!("data/{own}/{}/checkpoints/active.cbor", "a".repeat(64));
+        assert_eq!(files.get(&learned).map(String::as_str), Some("LEARNED-2"), "what it learned is as the machine left it");
+        assert_eq!(files.get(&format!("data/{own}/{}/replay.ring", "a".repeat(64))).map(String::as_str), Some("RING-1"));
+        assert_eq!(files.get(&in_archive).map(String::as_str), Some("qnm=on\ngate=on\n"), "the switches are the snapshot's");
+        let on_state_root = settings.components().next().and_then(|first| first.as_os_str().to_str()).expect("a directory of STATE");
+        assert!(!state_excluded(Path::new(on_state_root)) && !STATE_KEPT_BY_RESTORE.contains(&on_state_root));
+        fs::remove_dir_all(&roots.parent).unwrap();
+
+        // The host's script: the directory on DATA is the machine's own, STATE's is not.
+        let script = include_str!("../../../scripts/embraos-backup.sh");
+        let list = |name: &str| script.lines().find(|l| l.starts_with(&format!("{name}=("))).unwrap_or_else(|| panic!("the script's {name}")).to_string();
+        let words = |line: &str| line.split(['(', ')', ' ']).map(str::to_string).collect::<Vec<_>>();
+        assert!(words(&list("DATA_MACHINE_OWN")).iter().any(|word| word == own), "{}", list("DATA_MACHINE_OWN"));
+        assert!(!words(&list("STATE_MACHINE_OWN")).iter().any(|word| word == on_state_root), "{}", list("STATE_MACHINE_OWN"));
+    }
+
     /// The console login is the instance's, unlike the access token, which
     /// is the machine's: a snapshot holds its record and a restore brings it
     /// back, and so does the host's backup script. A backup from before a

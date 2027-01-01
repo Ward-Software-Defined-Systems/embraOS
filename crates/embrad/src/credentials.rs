@@ -4,8 +4,8 @@
 //! At every boot, before the first service, embrad makes one token a
 //! service (`tls::token_holders`) and writes each to
 //! `/run/embra/trust/<service>.token`, root's and readable by the user that
-//! service runs as and by nobody else (0400; the swarm service's 0440, its
-//! group's to read). The trust service
+//! service runs as and by nobody else (0400; the swarm service's and the
+//! QNM service's 0440, each its own group's to read). The trust service
 //! mints a certificate for the holder of its service's token alone. Once the
 //! trust service answers, embrad copies its CA certificate beside the tokens
 //! (`tls::CA_PATH`), before any of its clients starts, and makes what the
@@ -25,9 +25,16 @@ use embra_common::proto::trust::trust_service_client::TrustServiceClient;
 use embra_common::tls;
 
 /// The group that reads a service's files where embrad is root: the swarm
-/// service's own, which no other program has, root's for every other.
+/// service's own and the QNM service's own, each of which no other program
+/// has, root's for every other.
 pub(crate) fn group_of(service: &str) -> u32 {
-    if service == embra_boot::swarm::SERVICE_NAME { embra_boot::swarm::SERVICE_ID } else { 0 }
+    if service == embra_boot::swarm::SERVICE_NAME {
+        embra_boot::swarm::SERVICE_ID
+    } else if service == embra_boot::qnm::SERVICE_NAME {
+        embra_boot::qnm::SERVICE_ID
+    } else {
+        0
+    }
 }
 
 /// The tokens' directory: root's, and every user may enter it, so that each
@@ -239,8 +246,9 @@ mod tests {
     /// Every service but the trust service gets a token of its own, new at
     /// every boot, in a file its user alone reads, in a directory every user
     /// may enter and only root writes. Every file is root's: root reads them
-    /// whole, so no other user may write one. The swarm service's is
-    /// readable by its group, which no other program has.
+    /// whole, so no other user may write one. The swarm service's and the
+    /// QNM service's are each readable by its own group, which no other
+    /// program has: those two run as users of their own.
     #[test]
     fn every_service_gets_a_token_of_its_own_that_its_user_alone_reads() {
         let root = scratch("tokens");
@@ -250,7 +258,7 @@ mod tests {
         let mut seen = Vec::new();
         for service in tls::token_holders() {
             let path = tls::token_path(&dir, service);
-            let mode = if service == "embra-swarmd" { 0o440 } else { 0o400 };
+            let mode = if service == "embra-swarmd" || service == "embra-qnmd" { 0o440 } else { 0o400 };
             assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o7777, mode, "{service}");
             let token = tls::read_token(&path).unwrap_or_else(|| panic!("{service}'s token reads back"));
             assert!(!seen.contains(&token), "{service}'s token is its own");
@@ -264,6 +272,9 @@ mod tests {
         make_tokens(&dir, false).unwrap();
         assert_ne!(tls::read_token(&tls::token_path(&dir, "embra-web")).unwrap(), first);
         assert_eq!((group_of("embra-swarmd"), group_of("embra-web"), group_of("wardsondb")), (embra_boot::swarm::SERVICE_ID, 0, 0));
+        assert_eq!(group_of("embra-qnmd"), embra_boot::qnm::SERVICE_ID);
+        assert_eq!(embra_boot::qnm::SERVICE_NAME, "embra-qnmd", "the table's name for the QNM service");
+        assert_ne!(embra_boot::qnm::SERVICE_ID, embra_boot::swarm::SERVICE_ID, "neither reads the other's token");
         // The ledger's database's token is embrad's to ask with, as the
         // database's is: its program never sees it.
         assert_eq!(group_of(tls::LEDGER_SERVICE), 0);

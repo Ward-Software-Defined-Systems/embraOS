@@ -163,6 +163,7 @@ message HealthResponse {
   uint64 epoch_id = 9;
   bool model_admitted = 10;          // true once active_model_generation >= 1 && !degraded_baseline_only
   bool authored_inertia = 11;        // true when sealed with an authored weight/inertia table
+  string standby_reason = 12;      // while ready is false: why the service works from nothing
 }
 
 message ConsolidationRequest {

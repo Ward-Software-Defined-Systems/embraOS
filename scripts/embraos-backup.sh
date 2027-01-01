@@ -41,15 +41,16 @@
 #       The storage engine's own directory, copied whole; its `.engine` marker
 #       names the engine (fjall: one directory per collection under partitions/;
 #       rocksdb: the column families inside one directory of .sst files)
-#     - workspace/, and everything else on it but five directories at DATA's
+#     - workspace/, and everything else on it but six directories at DATA's
 #       root: backups/ (the OS's own snapshots, each a copy of STATE and DATA
 #       already), models/ (the files of the native models, experimental:
 #       gigabytes each and installed again when wanted),
 #       native-model-cache/ (what the model server's GPU drivers compiled
 #       for this machine's GPU), swarm/ (the charter and the logs of the
-#       epoch this machine is in: embraOS-Epoch-Swarm, experimental) and
+#       epoch this machine is in: embraOS-Epoch-Swarm, experimental),
 #       ledger/ (the epochs' ledgers as this machine's ledger database
-#       holds them). A
+#       holds them) and qnm/ (what the QNM service learned on this machine:
+#       embraOS-QNM, experimental). A
 #       restore leaves the image's own of each where they are
 #       (DATA_MACHINE_OWN below). A directory of one of those names inside
 #       the workspace is copied like any other.
@@ -274,13 +275,18 @@ copy_state_in() {
 # ledger database keeps them (crates/embra-boot/src/swarm.rs,
 # LEDGER_DATA_DIR): each change is one of a stream this database numbers
 # and signs, and a stream brought back from a backup would number a second
-# change where the other members hold a first. The OS's own snapshot holds
-# none of the five and
+# change where the other members hold a first. qnm/ holds what the QNM
+# service learned on this machine under its soul (embraOS-QNM, experimental;
+# crates/embra-boot/src/qnm.rs, STORE_DIR): its files are the service's own
+# user's, a restore writes as root, and the service learns again from what
+# the machine and the conversation tell it. The operator's switches for it
+# are on STATE and travel with a backup. The OS's own snapshot holds
+# none of the six and
 # its restore leaves them where they are (it names the two directories of
 # DATA it archives and replaces: crates/embra-update/src/snapshot.rs). This
 # script does the same: a backup carries none of them, and a restore leaves
 # the image's own of each in place, so a restore from the host does not take
-# the machine's snapshots with it. All five are names at DATA's root: a
+# the machine's snapshots with it. All six are names at DATA's root: a
 # directory of one of those names inside the workspace is the operator's and
 # is copied. (Until this rule the snapshots were left out by a pattern that
 # matched the name at any depth, so a workspace directory called backups was
@@ -289,7 +295,7 @@ copy_state_in() {
 # made before the rule for native-model-cache/ the shaders its image had
 # compiled; neither is copied back. `self-test` runs the three steps on
 # scratch directories.
-DATA_MACHINE_OWN=(backups models native-model-cache swarm ledger)
+DATA_MACHINE_OWN=(backups models native-model-cache swarm ledger qnm)
 
 # rsync's exclusions for those names, at DATA's root and nowhere deeper.
 data_excludes() {
@@ -1020,7 +1026,9 @@ do_self_test() {
 
     # A machine's DATA: the database, the workspace, the OS's own snapshots,
     # a native model, what the model server compiled for the GPU, the epoch
-    # the machine is in and its ledger database.
+    # the machine is in, its ledger database and what the QNM service learned.
+    mkdir -p "$t/data/qnm/0a1b/checkpoints" "$t/data/workspace/project/qnm"
+    echo learned > "$t/data/qnm/0a1b/checkpoints/active.cbor"; echo paper > "$t/data/workspace/project/qnm/notes"
     mkdir -p "$t/data/swarm/1f2e" "$t/data/workspace/project/swarm"
     echo charter > "$t/data/swarm/1f2e/charter"; echo plan > "$t/data/workspace/project/swarm/notes"
     mkdir -p "$t/data/ledger/journal" "$t/data/workspace/project/ledger"
@@ -1046,6 +1054,8 @@ do_self_test() {
     check "a directory called swarm inside the workspace is no exclusion" holds "$t/backup/data/workspace/project/swarm/notes" plan
     check "a backup holds nothing of the machine's ledger database" absent "$t/backup/data/ledger"
     check "a directory called ledger inside the workspace is no exclusion" holds "$t/backup/data/workspace/project/ledger/book" sums
+    check "a backup holds nothing of what the QNM service learned" absent "$t/backup/data/qnm"
+    check "a directory called qnm inside the workspace is no exclusion" holds "$t/backup/data/workspace/project/qnm/notes" paper
 
     # A backup of before the rule, which carries a model, and one made by
     # hand that carries a snapshot, onto an image with a model and snapshots
@@ -1062,6 +1072,8 @@ do_self_test() {
     echo charter-of-the-backup > "$t/olddata/swarm/0a0b/charter"; echo charter-of-the-image > "$t/imgdata/swarm/1f2e/charter"
     mkdir -p "$t/olddata/ledger/journal" "$t/imgdata/ledger/journal"
     echo changes-of-the-backup > "$t/olddata/ledger/journal/old"; echo changes-of-the-image > "$t/imgdata/ledger/journal/0"
+    mkdir -p "$t/olddata/qnm/0c0d/checkpoints" "$t/imgdata/qnm/0a1b/checkpoints"
+    echo learned-in-the-backup > "$t/olddata/qnm/0c0d/checkpoints/active.cbor"; echo learned-here > "$t/imgdata/qnm/0a1b/checkpoints/active.cbor"
     chmod 4755 "$t/olddata/workspace/project/tool"; mkfifo "$t/olddata/workspace/project/pipe"
     clear_data "$t/imgdata"
     check "a restore removes the image's database" absent "$t/imgdata/wardsondb"
@@ -1080,6 +1092,8 @@ do_self_test() {
     check "a restore copies no epoch from a backup that carries one" absent "$t/imgdata/swarm/0a0b"
     check "a restore keeps the image's machine's ledger database" holds "$t/imgdata/ledger/journal/0" changes-of-the-image
     check "a restore copies no ledger from a backup that carries one" absent "$t/imgdata/ledger/journal/old"
+    check "a restore keeps what the image's QNM service learned" holds "$t/imgdata/qnm/0a1b/checkpoints/active.cbor" learned-here
+    check "a restore copies nothing the QNM service learned from a backup that carries it" absent "$t/imgdata/qnm/0c0d"
 
     # An image without a model: a backup's is still not copied.
     mkdir -p "$t/newdata"
@@ -1089,6 +1103,7 @@ do_self_test() {
     check "a restore onto a new image copies nothing compiled either" absent "$t/newdata/native-model-cache"
     check "a restore onto a new image copies no epoch either" absent "$t/newdata/swarm"
     check "a restore onto a new image copies no ledger either" absent "$t/newdata/ledger"
+    check "a restore onto a new image copies nothing the QNM service learned either" absent "$t/newdata/qnm"
     check "a restore onto a new image brings the rest of DATA" test -f "$t/newdata/wardsondb/seg" -a -f "$t/newdata/workspace/project/models/file"
 
     # A backup that finished holds backup.json; a restore takes no other.

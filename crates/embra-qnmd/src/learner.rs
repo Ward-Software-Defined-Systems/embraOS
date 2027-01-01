@@ -3,7 +3,7 @@
 //! Runs reverse-mode `Autodiff<NdArray<f32>>` Graph-JEPA + operational cost + contrastive
 //! Hamiltonian + variance-floor gradient steps on a dedicated OS thread scheduled under
 //! `SCHED_IDLE` (with `nice(19)` fallback), validates candidates through the 64-step
-//! [`InvariantGate`], persists accepted checkpoints to `/embra/state/qnm/checkpoints/`, and
+//! [`InvariantGate`], persists accepted checkpoints to `/embra/data/qnm/<soul>/checkpoints/`, and
 //! hands promoted inner models to the state actor for lock-free `ArcSwap` publication.
 
 use std::collections::VecDeque;

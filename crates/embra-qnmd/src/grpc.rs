@@ -1,12 +1,12 @@
 //! Loopback TLS 1.3 Tonic implementation of `embra.qnm.v1.QnmService` (`QNM-BRIDGE-SPEC.md` §4).
 //!
-//! Enforces mTLS client-certificate caller scopes (`embra-brain`, `embra-swarmd`, and nameless
-//! `embrad` health / boot-token-authenticated somatic deltas) and executes non-mutating hot-path
+//! Takes each call by the caller's client certificate (`embra-brain` for everything,
+//! `embra-swarmd` for what it tells of the swarm; a caller without one may ask the health, as
+//! embrad does, and nothing else) and executes non-mutating hot-path
 //! rollouts (`EvaluatePreFlight`, `QueryCognitiveFrame`) directly against wait-free `ArcSwap`
 //! snapshots on `tokio::task::spawn_blocking`.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -36,7 +36,8 @@ use crate::learner::LearnerHandle;
 pub const LOOPBACK_CERT_CALLERS: &[&str] = &["embra-brain", "embra-swarmd"];
 
 /// Returns the `Callers::OneOfOrNone` configuration for `embra-qnmd` (`embra-brain` and
-/// `embra-swarmd` by client certificate, plus nameless loopback connections for `embrad`).
+/// `embra-swarmd` by client certificate, plus connections without one, which may ask the
+/// health alone: embrad's look).
 pub fn loopback_callers() -> Callers {
     Callers::OneOfOrNone(
         LOOPBACK_CERT_CALLERS
@@ -50,9 +51,11 @@ pub fn loopback_callers() -> Callers {
 enum RpcScope {
     /// Full cognitive/governance control (`embra-brain` client cert alone).
     BrainOnly,
-    /// Graph delta ingestion (`embra-brain`, `embra-swarmd`, or nameless `embrad` holding boot token).
+    /// What the service is told (`embra-brain`, `embra-swarmd`): nobody without a certificate
+    /// tells it anything, whatever token the caller shows.
     WorldDeltas,
-    /// Read-only invariant & health checks (`embra-brain`, `embra-swarmd`, or nameless `embrad`).
+    /// Read-only invariant & health checks (`embra-brain`, `embra-swarmd`, or a caller without
+    /// a certificate).
     Health,
 }
 
@@ -61,7 +64,6 @@ pub struct QnmGrpcService {
     runtime: RuntimeShared,
     ingest: Option<IngestHandle>,
     learner: Option<LearnerHandle>,
-    tokens_dir: PathBuf,
     started_at: Instant,
     unready_reason: Option<String>,
 }
@@ -71,24 +73,21 @@ impl QnmGrpcService {
         runtime: RuntimeShared,
         ingest: IngestHandle,
         learner: LearnerHandle,
-        tokens_dir: PathBuf,
     ) -> Self {
         Self {
             runtime,
             ingest: Some(ingest),
             learner: Some(learner),
-            tokens_dir,
             started_at: Instant::now(),
             unready_reason: None,
         }
     }
 
-    pub fn standby(runtime: RuntimeShared, tokens_dir: PathBuf, reason: String) -> Self {
+    pub fn standby(runtime: RuntimeShared, reason: String) -> Self {
         Self {
             runtime,
             ingest: None,
             learner: None,
-            tokens_dir,
             started_at: Instant::now(),
             unready_reason: Some(reason),
         }
@@ -96,13 +95,10 @@ impl QnmGrpcService {
 
     fn authorize<T>(&self, request: &Request<T>, scope: RpcScope) -> Result<(), Status> {
         let cert_service = Caller::of(request).and_then(|c| c.service.as_deref());
-        let allowed = match (scope, cert_service) {
-            (_, Some("embra-brain")) => true,
-            (RpcScope::WorldDeltas | RpcScope::Health, Some("embra-swarmd")) => true,
-            (RpcScope::Health, None) => true,
-            (RpcScope::WorldDeltas, None) => self.has_valid_daemon_boot_token(request),
-            _ => false,
-        };
+        let allowed = matches!(
+            (scope, cert_service),
+            (_, Some("embra-brain")) | (RpcScope::WorldDeltas | RpcScope::Health, Some("embra-swarmd")) | (RpcScope::Health, None)
+        );
 
         if allowed {
             Ok(())
@@ -112,14 +108,6 @@ impl QnmGrpcService {
                 "{who} is not permitted to invoke this QnmService method"
             )))
         }
-    }
-
-    fn has_valid_daemon_boot_token<T>(&self, request: &Request<T>) -> bool {
-        let Some(shown) = tls::token_of(request) else {
-            return false;
-        };
-        let path = tls::token_path(&self.tokens_dir, tls::QNM_SERVICE);
-        tls::read_token(&path).is_some_and(|held| tls::same_token(&held, shown))
     }
 
     fn ensure_ready_reason(&self) -> Status {
@@ -373,6 +361,7 @@ impl QnmService for QnmGrpcService {
             epoch_id: snap.epoch_id,
             model_admitted,
             authored_inertia,
+            standby_reason: self.unready_reason.clone().unwrap_or_default(),
         }))
     }
 

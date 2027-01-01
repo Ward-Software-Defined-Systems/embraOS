@@ -14,7 +14,7 @@ pub const WORKSPACE_DIR: &str = "workspace";
 /// workspace. Everything else at DATA's root is the machine's own and is
 /// left out, by name in the snapshot's record: the backups themselves, the
 /// native models' files, what the model server compiled, an epoch's files,
-/// the filesystem's own `lost+found`.
+/// what the QNM service learned, the filesystem's own `lost+found`.
 pub const DATA_TAKEN: [&str; 2] = [DATABASE_DIR, WORKSPACE_DIR];
 /// WardSONDB's engine marker under its directory.
 pub const ENGINE_MARKER: &str = ".engine";

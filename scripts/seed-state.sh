@@ -385,7 +385,7 @@ if [ -n "$WIPE" ]; then
     echo ""
     echo "WIPE — reformats these partitions in $IMAGE:"
     [ "$wipe_state" -eq 1 ] && echo "  STATE ('$STATE_PART') — soul hash, PKI, API keys and tokens, the console passphrase, the network's settings"
-    [ "$wipe_data" -eq 1 ]  && echo "  DATA  ('$DATA_PART') — the configuration with the keys and tokens stored in it, WardSONDB (all memory and sessions), the workspace, the in-OS backups, the native models' files, the epoch the machine is in, and the ledger's database"
+    [ "$wipe_data" -eq 1 ]  && echo "  DATA  ('$DATA_PART') — the configuration with the keys and tokens stored in it, WardSONDB (all memory and sessions), the workspace, the in-OS backups, the native models' files, the epoch the machine is in, the ledger's database, and what the QNM service learned"
     if [ "$wipe_data" -eq 1 ] && [ "$wipe_state" -eq 0 ]; then
         echo "  and STATE/soul.sha256 (a sealed hash with no soul document halts the boot)"
     fi
@@ -431,17 +431,9 @@ echo "DATA mounted at $MOUNT_DATA"
 
 # A DATA wipe without a STATE wipe would leave the seal's hash behind, and
 # a stored hash with no soul document halts the next boot (embra-trustd).
-# Any learned QNM checkpoints/replay ring from the wiped soul are cleared at
-# the same time so the next Learning Mode seal begins cleanly.
-if [ "${wipe_data:-0}" -eq 1 ] && [ "${wipe_state:-0}" -eq 0 ]; then
-    if [ -f "$MOUNT_STATE/soul.sha256" ]; then
-        $SUDO rm -f "$MOUNT_STATE/soul.sha256"
-        echo "Removed STATE/soul.sha256 (DATA was wiped; the next boot enters Learning Mode)."
-    fi
-    if [ -d "$MOUNT_STATE/qnm" ]; then
-        $SUDO rm -rf "$MOUNT_STATE/qnm"
-        echo "Removed STATE/qnm (DATA was wiped; QNM state reset for Learning Mode)."
-    fi
+if [ "${wipe_data:-0}" -eq 1 ] && [ "${wipe_state:-0}" -eq 0 ] && [ -f "$MOUNT_STATE/soul.sha256" ]; then
+    $SUDO rm -f "$MOUNT_STATE/soul.sha256"
+    echo "Removed STATE/soul.sha256 (DATA was wiped; the next boot enters Learning Mode)."
 fi
 
 # copy_into <directory of STATE> <file>…: each file into the directory, a
@@ -563,11 +555,8 @@ if [ -n "$CA_DIR" ]; then
     fi
 fi
 
-# Create PKI directory (embra-trustd will generate CA on first run) and
-# isolated 0700 QNM persistence directory (/embra/state/qnm/checkpoints).
+# Create PKI directory (embra-trustd will generate CA on first run)
 $SUDO mkdir -p "$MOUNT_STATE/pki"
-$SUDO mkdir -p "$MOUNT_STATE/qnm/checkpoints"
-$SUDO chmod 0700 "$MOUNT_STATE/qnm" "$MOUNT_STATE/qnm/checkpoints"
 
 sync
 SEEDED=1

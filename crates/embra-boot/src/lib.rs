@@ -17,7 +17,9 @@
 //! volume is, the mappings STATE and DATA are opened as, and the one builder
 //! of a cryptsetup call. So has the swarm (experimental): the ports and the
 //! group its service speaks on, where its files are, the operator's setting
-//! and embrad's record of the service; the web console's two pages, with
+//! and embrad's record of the service. So has embraOS-QNM (experimental):
+//! its service's port and files, the operator's settings and embrad's record
+//! of the service; the web console's two pages, with
 //! the URLs the banner prints for each; what a program is handed of its
 //! parent's descriptors; which URL the updater may fetch from; and where the
 //! soul's seal stands on STATE. No runtime
@@ -49,6 +51,7 @@ pub mod net_settings;
 pub mod next_boot;
 pub mod partitions;
 mod private_file;
+pub mod qnm;
 pub mod release;
 pub mod seal;
 pub mod slot;

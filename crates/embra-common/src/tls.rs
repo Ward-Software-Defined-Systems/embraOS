@@ -248,6 +248,11 @@ pub fn token_holders() -> Vec<&'static str> {
     holders
 }
 
+/// The services the trust service hands the sealed soul to
+/// (`GetSealedSoul`): those that work from it, run as a user of their own
+/// and hold no key of the database's. Each shows its own token.
+pub const SOUL_READERS: &[&str] = &[QNM_SERVICE];
+
 /// The provider every config of the OS's services is built with.
 pub fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
@@ -888,7 +893,7 @@ pub mod test_support {
     use super::*;
     use crate::proto::common::{HealthCheckRequest, HealthCheckResponse, HealthStatus};
     use crate::proto::trust::trust_service_server::{TrustService, TrustServiceServer};
-    use crate::proto::trust::{GenerateCertResponse, GetCaRequest, GetCaResponse, GetSoulStatusRequest, GetSoulStatusResponse, VerifySoulRequest, VerifySoulResponse};
+    use crate::proto::trust::{GenerateCertResponse, GetCaRequest, GetCaResponse, GetSealedSoulRequest, GetSealedSoulResponse, GetSoulStatusRequest, GetSoulStatusResponse, SoulStanding, VerifySoulRequest, VerifySoulResponse};
 
     pub struct TestCa {
         cert: rcgen::Certificate,
@@ -1052,6 +1057,9 @@ pub mod test_support {
             async fn get_soul_status(&self, _: tonic::Request<GetSoulStatusRequest>) -> Result<tonic::Response<GetSoulStatusResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("a stand-in"))
             }
+            async fn get_sealed_soul(&self, _: tonic::Request<GetSealedSoulRequest>) -> Result<tonic::Response<GetSealedSoulResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("a stand-in"))
+            }
             async fn generate_certificate(&self, _: tonic::Request<GenerateCertRequest>) -> Result<tonic::Response<GenerateCertResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("a stand-in"))
             }
@@ -1105,12 +1113,16 @@ pub mod test_support {
         /// Its CA, for a service of the test's that serves under it.
         pub ca: Arc<TestCa>,
         pub asked: Arc<std::sync::Mutex<Vec<TrustAsked>>>,
+        /// What it answers for the sealed soul: none sealed, until a test
+        /// says otherwise ([`StandInTrust::says_of_the_soul`]).
+        pub soul: Arc<std::sync::Mutex<GetSealedSoulResponse>>,
     }
 
     struct StandIn {
         ca: Arc<TestCa>,
         tokens: Vec<(String, String)>,
         asked: Arc<std::sync::Mutex<Vec<TrustAsked>>>,
+        soul: Arc<std::sync::Mutex<GetSealedSoulResponse>>,
     }
 
     #[tonic::async_trait]
@@ -1121,6 +1133,19 @@ pub mod test_support {
 
         async fn get_soul_status(&self, _: tonic::Request<GetSoulStatusRequest>) -> Result<tonic::Response<GetSoulStatusResponse>, tonic::Status> {
             Ok(tonic::Response::new(GetSoulStatusResponse::default()))
+        }
+
+        async fn get_sealed_soul(&self, request: tonic::Request<GetSealedSoulRequest>) -> Result<tonic::Response<GetSealedSoulResponse>, tonic::Status> {
+            // As the trust service does: the list, then the service's token.
+            let service = request.get_ref().service.clone();
+            if !SOUL_READERS.contains(&service.as_str()) {
+                return Err(tonic::Status::permission_denied(format!("{service:?} is no service the sealed soul is handed to")));
+            }
+            let held = self.tokens.iter().find(|(name, _)| *name == service).map(|(_, token)| token.clone());
+            if !matches!((held, token_of(&request)), (Some(held), Some(shown)) if same_token(&held, shown)) {
+                return Err(tonic::Status::unauthenticated(format!("the sealed soul is handed to the holder of {service}'s token alone")));
+            }
+            Ok(tonic::Response::new(self.soul.lock().unwrap().clone()))
         }
 
         async fn generate_certificate(&self, request: tonic::Request<GenerateCertRequest>) -> Result<tonic::Response<GenerateCertResponse>, tonic::Status> {
@@ -1167,9 +1192,15 @@ pub mod test_support {
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port of its own");
             let address = listener.local_addr().expect("its address");
             let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let service = StandIn { ca: ca.clone(), tokens: tokens.iter().map(|(service, token)| (service.to_string(), token.to_string())).collect(), asked: asked.clone() };
+            let soul = Arc::new(std::sync::Mutex::new(GetSealedSoulResponse { standing: SoulStanding::None as i32, ..Default::default() }));
+            let service = StandIn { ca: ca.clone(), tokens: tokens.iter().map(|(service, token)| (service.to_string(), token.to_string())).collect(), asked: asked.clone(), soul: soul.clone() };
             tokio::spawn(tonic::transport::Server::builder().add_service(TrustServiceServer::new(service)).serve_with_incoming(incoming(listener, config, Callers::Anyone)));
-            StandInTrust { address, ca_file, ca_pem: ca.pem.clone(), ca, asked }
+            StandInTrust { address, ca_file, ca_pem: ca.pem.clone(), ca, asked, soul }
+        }
+
+        /// What it answers for the sealed soul from here on.
+        pub fn says_of_the_soul(&self, answer: GetSealedSoulResponse) {
+            *self.soul.lock().unwrap() = answer;
         }
 
         /// What was asked so far.
@@ -1548,6 +1579,9 @@ mod tests {
             async fn get_soul_status(&self, _: tonic::Request<GetSoulStatusRequest>) -> Result<tonic::Response<GetSoulStatusResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("a stand-in"))
             }
+            async fn get_sealed_soul(&self, _: tonic::Request<GetSealedSoulRequest>) -> Result<tonic::Response<GetSealedSoulResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("a stand-in"))
+            }
             async fn generate_certificate(&self, _: tonic::Request<GenerateCertRequest>) -> Result<tonic::Response<GenerateCertResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("a stand-in"))
             }
@@ -1585,6 +1619,9 @@ mod tests {
                 Err(tonic::Status::unimplemented("a stand-in"))
             }
             async fn get_soul_status(&self, _: tonic::Request<GetSoulStatusRequest>) -> Result<tonic::Response<GetSoulStatusResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("a stand-in"))
+            }
+            async fn get_sealed_soul(&self, _: tonic::Request<GetSealedSoulRequest>) -> Result<tonic::Response<GetSealedSoulResponse>, tonic::Status> {
                 Err(tonic::Status::unimplemented("a stand-in"))
             }
             async fn generate_certificate(&self, _: tonic::Request<GenerateCertRequest>) -> Result<tonic::Response<GenerateCertResponse>, tonic::Status> {

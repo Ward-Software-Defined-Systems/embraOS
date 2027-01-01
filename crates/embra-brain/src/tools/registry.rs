@@ -327,9 +327,12 @@ async fn dispatch_with(
         return Err(DispatchError::Handler(refusal));
     }
 
-    // QNM Pre-Flight Safety Gate (`QNM-BRIDGE-SPEC.md` §5): evaluate counterfactual rollout prior
-    // to mutating, dynamic-WASM, or outbound/swarm tools, degrading cleanly to Simplex fallback
-    // when `embra-qnmd` is offline, warming up, or in standby.
+    // embraOS-QNM's gate (experimental). While the QNM service runs, a call that changes or
+    // sends something is scored before it runs, and what the gate decided is counted. The
+    // decision takes effect only where the operator switched the gate on and a learned model
+    // is in use (`qnm::in_force`): otherwise the call runs as it would without the service,
+    // and the count says what the gate would have done. A service that does not answer in its
+    // time decides nothing.
     let requires_preflight = desc.is_side_effectful
         || OUTBOUND_TOOLS.contains(&name)
         || crate::swarm::ALSO_REFUSED.contains(&name);
@@ -347,6 +350,7 @@ async fn dispatch_with(
         && let (Some(qnm_client), Some(action_id)) = (&qnm_active, qnm_action_id.as_deref())
     {
         use embra_common::proto::qnm::v1::{GateDecision, PreFlightRequest};
+        let gate_switched_on = crate::qnm::in_force(embra_boot::qnm::Part::Gate);
         let redacted_input = crate::tool_calls::input_for_record(&input, secrets);
         let candidate =
             crate::qnm::build_candidate_action(action_id, name, &redacted_input, true);
@@ -359,8 +363,19 @@ async fn dispatch_with(
             .await
             && let Some(ev) = resp.evaluations.first()
         {
+            // A decision of a model nobody admitted decides nothing: embrad's record says
+            // whether one is in use, and the answer says which model scored this call.
+            let gate_in_force = gate_switched_on && resp.model_generation > 0;
             let attributions = format_preflight_attributions(&ev.top_attributions);
             match GateDecision::try_from(ev.decision).unwrap_or(GateDecision::Unspecified) {
+                GateDecision::GateHardHold if !gate_in_force => {
+                    qnm_client.note_preflight_hard_hold();
+                    qnm_preflight_word = Some("would_hold");
+                }
+                GateDecision::GateEscalateReplicant if !gate_in_force => {
+                    qnm_client.note_preflight_escalate();
+                    qnm_preflight_word = Some("would_escalate");
+                }
                 GateDecision::GateHardHold => {
                     qnm_client.note_preflight_hard_hold();
                     let elapsed = dispatch_started.elapsed().as_millis() as u64;

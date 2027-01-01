@@ -379,7 +379,9 @@ const STATE_READABLE_FILES: &[&str] = &["halt_reason", "timezone", "api_provider
 /// database's own files, the backups on DATA (each a copy of STATE), the
 /// swarm service's files on DATA and its log on the tmpfs (what other
 /// instances wrote, raw), the
-/// ledger's database's files on DATA and its keys on the tmpfs, the
+/// ledger's database's files on DATA and its keys on the tmpfs, the QNM
+/// service's files on DATA (its own records, which name what the swarm
+/// service told it), the
 /// services' keys and their tokens for the trust service on the tmpfs, and
 /// the workspace SSH key, the Wi-Fi passphrases as the supplicant is given
 /// them, and the display console's log and profile, which carry the web
@@ -422,6 +424,15 @@ pub(crate) fn read_denied(canonical: &Path) -> Option<&'static str> {
     // other instances, raw, and each stream's signing key.
     if canonical.starts_with(embra_boot::swarm::LEDGER_DATA_DIR) {
         return Some("the ledger's database's own files");
+    }
+    // What the QNM service keeps (embraOS-QNM, experimental): the model it
+    // learned and the tool calls it recorded to learn from, in its own
+    // form. Those records name what it was told, by the swarm service of
+    // other machines too, and no reader here shows such a name as another
+    // instance's text is shown. The intelligence reads how the service
+    // stands in system_status.
+    if canonical.starts_with(embra_boot::qnm::STORE_DIR) {
+        return Some("the QNM service's own files (system_status says how the service stands)");
     }
     // What the ledger's database is started with: its API key and its
     // certificates' keys.
@@ -1157,6 +1168,8 @@ mod read_tests {
             ("/embra/data/backups/2026-11-05_101200_manual/backup.tar.gz", "the backups on DATA (they carry the operator's STATE)"),
             ("/embra/data/swarm", "the swarm service's own files (swarm_status shows the epoch)"),
             ("/embra/data/swarm/3f9a1c2e77b00102030405060708090a/log/1.log", "the swarm service's own files (swarm_status shows the epoch)"),
+            ("/embra/data/qnm", "the QNM service's own files (system_status says how the service stands)"),
+            ("/embra/data/qnm/3f9a1c2e77b00102030405060708090a3f9a1c2e77b00102030405060708090a/replay.ring", "the QNM service's own files (system_status says how the service stands)"),
             ("/embra/data/ledger", "the ledger's database's own files"),
             ("/embra/data/ledger/fjall/journal", "the ledger's database's own files"),
             ("/run/embra/ledger", "the ledger's database's keys"),

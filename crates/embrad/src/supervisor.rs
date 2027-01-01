@@ -204,8 +204,9 @@ pub struct Supervisor {
     /// of the list above either, kept by the reconcile loop's tick while
     /// the operator's setting on STATE says on (`swarm.rs`).
     swarm: crate::swarm::Keeper,
-    /// The QNM neuro-geometric world-state co-processor (`phase2-qnm`):
-    /// kept non-blockingly by the reconcile loop's tick (`qnm.rs`).
+    /// The QNM service (embraOS-QNM, experimental): no service of the list
+    /// above either, kept by the reconcile loop's tick while the operator's
+    /// setting on STATE says on and a soul is sealed (`qnm.rs`).
     qnm: crate::qnm::Keeper,
 }
 
@@ -272,25 +273,18 @@ impl Supervisor {
         self.swarm.announce();
     }
 
-    /// One tick of the QNM world-state service's keeper: supervises
-    /// `embra-qnmd`, checks Casimir conservation (`psi_residual <= 1e-7`),
-    /// and emits `STRATUM_SOMATIC` service/GPU/network deltas.
+    /// The QNM service's first record of the boot, before any service
+    /// starts: what the setting and the seal ask, nothing started yet
+    /// (`qnm::Keeper::announce`).
+    pub fn announce_qnm(&mut self) {
+        self.qnm.announce();
+    }
+
+    /// One tick of the QNM service's keeper: the operator's setting and
+    /// the seal are followed, the service is started, found answering,
+    /// asked how it stands, or ended.
     pub async fn keep_qnm(&mut self) {
-        let mut somatic: Vec<crate::qnm::SomaticService> = self
-            .services
-            .iter()
-            .map(|s| crate::qnm::SomaticService {
-                name: s.def.name.clone(),
-                running: s.status == ServiceStatus::Running,
-                restarts: s.restart_count,
-            })
-            .collect();
-        somatic.push(crate::qnm::SomaticService {
-            name: embra_common::tls::QNM_SERVICE.to_string(),
-            running: self.qnm.is_running(),
-            restarts: 0,
-        });
-        self.qnm.tick(&somatic).await;
+        self.qnm.tick().await;
     }
 
     /// Register all embraOS services in dependency order: `start_all`
@@ -1135,7 +1129,8 @@ impl Supervisor {
         // The swarm service after the brain and the web console, its two
         // clients.
         self.swarm.stop().await;
-        // The QNM co-processor after the brain and the swarm service.
+        // The QNM service after the brain and the swarm service, its two
+        // clients.
         self.qnm.stop().await;
     }
 
@@ -2964,7 +2959,7 @@ mod web_token_tests {
                 ports.insert(pair[1].parse().unwrap_or_else(|_| panic!("wardsondb-ledger: {} {}", pair[0], pair[1])));
             }
         }
-        let qnm = crate::qnm::qnm_args(&crate::qnm::Paths::os());
+        let qnm = crate::qnm::qnm_args(&crate::qnm::Paths::os(), false);
         for pair in qnm.windows(2) {
             if pair[0] == "--grpc" {
                 ports.insert(pair[1].parse::<std::net::SocketAddr>().unwrap_or_else(|_| panic!("embra-qnmd: --grpc {}", pair[1])).port());

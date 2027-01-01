@@ -1756,7 +1756,7 @@ pub async fn run(sources: Sources) -> anyhow::Result<()> {
     let (watch, _) = broadcast::channel(WATCH_HOLDS);
 
     let qnm = match (&leaf, config.qnm_addr) {
-        (LeafFrom::Trustd(link), Some(addr)) => Some(crate::qnm::spawn(link.clone(), addr)),
+        (LeafFrom::Trustd(link), Some(addr)) => Some(crate::qnm::spawn(link.clone(), addr, std::path::PathBuf::from(embra_boot::qnm::STATUS_PATH))),
         _ => None,
     };
 

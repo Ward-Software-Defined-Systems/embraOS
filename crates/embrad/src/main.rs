@@ -381,6 +381,10 @@ async fn run(cmdline: &Cmdline, mode: BootMode, built: Option<i64>) -> Result<St
     // The swarm service's too: the brain reads it for `/swarm` and the web
     // console for the page.
     supervisor.announce_swarm();
+    // The QNM service's too: the brain, the web console and the swarm
+    // service read it, and none of them dials a service it says is not
+    // there.
+    supervisor.announce_qnm();
 
     // Start all services — this calls embra-trustd for soul verification
     // and HALTs the system if it fails. Any other startup failure comes

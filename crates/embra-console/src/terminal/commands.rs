@@ -148,6 +148,11 @@ System:
                                  sets the font for the whole machine and /font size <12-32> the terminal's text in
                                  pixels: every browser, the phone's page and the display console follow, and the
                                  serial console keeps its terminal's font; /font reset goes back to the default
+  /qnm                           embraOS-QNM (experimental): what is switched on and how the QNM service stands;
+                                 on | off switches the service, which changes nothing of a turn by itself;
+                                 readout|foresight|gate|upkeep on|off switches one of its four parts (a block in
+                                 front of a message, predicted memories in retrieval, the gate on tool calls,
+                                 the upkeep of memories), each off until it is switched on
   /feedback-loop                 Trigger Phase 2 Continuity Engine self-evaluation (experimental)
 
 Keyboard:

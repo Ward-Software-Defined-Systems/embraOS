@@ -1,4 +1,14 @@
-//! Loopback mTLS client and Simplex fallback envelope for `embra-qnmd` (`127.0.0.1:50004`).
+//! The brain's side of embraOS-QNM (experimental): its client of the QNM service
+//! (`embra-qnmd`, `127.0.0.1:50004`), and what the operator switched on.
+//!
+//! The service is dialled only while the operator's setting says on and embrad's record says
+//! the service is there ([`current`]): with the feature off, which is how every machine
+//! starts, nothing here reaches a socket, nothing is queued, and a turn is what it is without
+//! this module. Switched on, the service is told of turns, memories and tool calls and scores
+//! tool calls, and still changes nothing of a turn. What it may change is four parts, each a
+//! switch of the operator's ([`in_force`]): the readout in front of a message, the predicted
+//! memories in retrieval, the gate's refusals, and the upkeep of memories. All but the readout
+//! wait for a learned model the service admitted.
 //!
 //! - Authenticates over TLS 1.3 as `CN=embra-brain.localhost` (`CertRole::Client`) issued by
 //!   `embra-trustd`.
@@ -13,10 +23,12 @@ use std::collections::{HashMap, HashSet};
 #[cfg(test)]
 use std::future::Future;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use embra_boot::qnm::{Part, Settings, Status};
 use embra_common::proto::qnm::v1::qnm_service_client::QnmServiceClient;
 use embra_common::proto::qnm::v1::{
     CandidateAction, CognitiveFrameRequest, CognitiveFrameResponse, ConsolidationRequest,
@@ -53,24 +65,151 @@ static GLOBAL_QNM: OnceLock<Arc<QnmClient>> = OnceLock::new();
 
 tokio::task_local! {
     static SCOPED_QNM: Arc<QnmClient>;
+    static SCOPED_STANDING: Standing;
 }
 
-/// Active `QnmClient` for the current task (test-scoped override first, then process-wide client).
+/// How embraOS-QNM stands on this machine, as the brain goes by it: what the operator switched
+/// on, and what embrad made of the service.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Standing {
+    /// The operator's settings; everything off where they could not be read.
+    pub settings: Settings,
+    /// Why the settings could not be read, where they could not.
+    pub unread: Option<String>,
+    /// embrad's record of the service; `None` on a machine without embrad, or where the record
+    /// could not be read.
+    pub status: Option<Status>,
+}
+
+impl Standing {
+    /// From the two records at `settings` and `status`. Settings that do not read switch
+    /// nothing on: a record of a later release is never half taken.
+    pub(crate) fn read(settings: &Path, status: &Path) -> Standing {
+        let (settings, unread) = match embra_boot::qnm::read_settings(settings) {
+            Ok(settings) => (settings, None),
+            Err(why) => (Settings::default(), Some(why)),
+        };
+        Standing { settings, unread, status: embra_boot::qnm::read_status(status).ok().flatten() }
+    }
+
+    /// Whether there is a service to dial: switched on, and started by embrad.
+    pub(crate) fn reachable(&self) -> bool {
+        self.settings.on && self.status.as_ref().is_some_and(|status| status.state.is_coming())
+    }
+
+    /// Whether a learned model is in use, by the service's own word to embrad.
+    pub(crate) fn admitted(&self) -> bool {
+        self.status.as_ref().is_some_and(Status::admitted)
+    }
+
+    /// Whether `part` may change a turn: the service is there, the operator switched the part
+    /// on, and a learned model is in use. The readout alone needs no admitted model: it names
+    /// the generation it was made under.
+    pub(crate) fn in_force(&self, part: Part) -> bool {
+        self.reachable() && self.settings.in_force(part) && (part == Part::Readout || self.admitted())
+    }
+}
+
+/// How long a reading of the two records is gone by: the paths that ask are hot (every memory
+/// write, every tool call), and embrad follows a change within its tick anyway.
+const STANDING_GOOD_FOR: Duration = Duration::from_secs(1);
+
+static STANDING: std::sync::Mutex<Option<(Instant, Standing)>> = std::sync::Mutex::new(None);
+
+/// How embraOS-QNM stands now (a test's own first, then the two records, read at most once a
+/// second).
+pub(crate) fn standing() -> Standing {
+    if let Ok(scoped) = SCOPED_STANDING.try_with(Clone::clone) {
+        return scoped;
+    }
+    // A test's machine is the test's own: it reads no record of the host that runs it.
+    if cfg!(test) {
+        return Standing { settings: Settings::default(), unread: None, status: None };
+    }
+    let mut kept = STANDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((read_at, standing)) = kept.as_ref()
+        && read_at.elapsed() < STANDING_GOOD_FOR
+    {
+        return standing.clone();
+    }
+    let standing = Standing::read(Path::new(embra_boot::qnm::SETTINGS_PATH), Path::new(embra_boot::qnm::STATUS_PATH));
+    *kept = Some((Instant::now(), standing.clone()));
+    standing
+}
+
+/// What the gate decided and what the upkeep wrote since the brain started, whether or not the
+/// service is there now: `None` for a brain without a client (`--qnm-addr off`).
+pub(crate) fn counters() -> Option<QnmClientCountersSnapshot> {
+    SCOPED_QNM.try_with(|client| client.counters_snapshot()).ok().or_else(|| GLOBAL_QNM.get().map(|client| client.counters_snapshot()))
+}
+
+/// Forgets the reading that is kept: what `/qnm` just wrote is gone by at once.
+pub(crate) fn standing_changed() {
+    *STANDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
+
+/// Whether `part` may change a turn now ([`Standing::in_force`]).
+pub(crate) fn in_force(part: Part) -> bool {
+    standing().in_force(part)
+}
+
+/// Whether the service said, since this was last asked, that a stretch of the conversation
+/// ended, and the upkeep is in force. What it said is taken either way, and so said once: a
+/// stretch that ended while the upkeep was off is not acted on when it is switched on later.
+pub(crate) fn epoch_closed() -> bool {
+    let Some(client) = current() else {
+        return false;
+    };
+    let closed = client.take_suggest_epoch_close();
+    closed && in_force(Part::Upkeep)
+}
+
+/// The client of the service, while there is a service to dial (a test's own first): `None`
+/// while the operator's setting is off, under `embra.qnm=0`, before a soul is sealed and
+/// wherever embrad did not start the service.
 pub(crate) fn current() -> Option<Arc<QnmClient>> {
-    SCOPED_QNM
-        .try_with(Clone::clone)
-        .ok()
-        .or_else(|| GLOBAL_QNM.get().cloned())
+    if let Ok(scoped) = SCOPED_QNM.try_with(Clone::clone) {
+        return Some(scoped);
+    }
+    let client = GLOBAL_QNM.get()?;
+    standing().reachable().then(|| client.clone())
 }
 
-/// Runs `fut` with an isolated `QnmClient` bound to the current task scope (used by M4 tests so
-/// parallel tests never interfere with each other).
+/// Runs `fut` with a client of the test's own and the standing the test names: what is switched
+/// on, and whether a model is admitted.
+#[cfg(test)]
+pub(crate) async fn with_client_standing<F, T>(client: Arc<QnmClient>, standing: Standing, fut: F) -> T
+where
+    F: Future<Output = T>,
+{
+    SCOPED_STANDING.scope(standing, SCOPED_QNM.scope(client, fut)).await
+}
+
+/// A standing for a test: the service running, `parts` switched on, and a model admitted or not.
+#[cfg(test)]
+pub(crate) fn standing_with(parts: &[Part], admitted: bool) -> Standing {
+    let mut settings = Settings { on: true, ..Settings::default() };
+    for part in parts {
+        settings.set(*part, true);
+    }
+    let said = embra_boot::qnm::Said {
+        standing: if admitted { embra_boot::qnm::Standing::Admitted } else { embra_boot::qnm::Standing::Unadmitted },
+        reason: None,
+        generation: u64::from(admitted),
+        ring: 0,
+        nodes: 0,
+    };
+    Standing { settings, unread: None, status: Some(Status::running(said)) }
+}
+
+/// Runs `fut` with a client of the test's own, every part switched on and a model admitted: the
+/// service as it is at its most.
 #[cfg(test)]
 pub(crate) async fn with_client<F, T>(client: Arc<QnmClient>, fut: F) -> T
 where
     F: Future<Output = T>,
 {
-    SCOPED_QNM.scope(client, fut).await
+    with_client_standing(client, standing_with(&Part::ALL, true), fut).await
 }
 
 enum BgItem {
@@ -504,8 +643,9 @@ impl QnmClient {
     }
 }
 
-/// Initializes the process-wide `QnmClient` (called from `main::serve`). Pass `Some("off")` to
-/// disable QNM integration explicitly.
+/// Makes the process's client of the service (called from `main::serve`). It is dialled only
+/// while the operator's setting and embrad's record say there is a service ([`current`]).
+/// `--qnm-addr off` leaves the brain without a client at all, for a development run.
 pub(crate) fn start(addr_flag: Option<&str>) {
     if matches!(addr_flag, Some("off")) {
         info!("qnm: disabled via --qnm-addr off");
@@ -1066,5 +1206,96 @@ pub(crate) async fn run_quiescent_epoch_hygiene(
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod standing_tests {
+    use super::*;
+    use embra_boot::qnm::{Said, ServiceState, Standing as SaidStanding};
+
+    fn scratch(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("embra-brain-qnm-standing-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        (dir.join("settings"), dir.join("qnm-status"))
+    }
+
+    fn said(standing: SaidStanding, generation: u64) -> Said {
+        Said { standing, reason: None, generation, ring: 0, nodes: 0 }
+    }
+
+    /// A part changes a turn only where all of it holds: the operator switched the service on
+    /// and the part on, embrad started the service, and (for all but the readout) the service
+    /// said that a learned model is in use. Every other state of the service, and the kernel
+    /// line's switch, leaves nothing in force and nothing to dial.
+    #[test]
+    fn a_part_is_in_force_only_switched_on_with_the_service_there_and_a_model_admitted() {
+        let every = Settings { on: true, readout: true, foresight: true, gate: true, upkeep: true };
+        let with = |settings: Settings, status: Option<Status>| Standing { settings, unread: None, status };
+        let in_force = |standing: &Standing| Part::ALL.into_iter().filter(|part| standing.in_force(*part)).collect::<Vec<_>>();
+
+        // Nothing is on anywhere, which is how a machine starts.
+        let start = with(Settings::default(), Some(Status::of(ServiceState::Off)));
+        assert!(!start.reachable() && in_force(&start).is_empty());
+
+        // Every part switched on, and the service off: nothing.
+        let parts_alone = with(Settings { on: false, ..every }, Some(Status::running(said(SaidStanding::Admitted, 4))));
+        assert!(!parts_alone.reachable() && in_force(&parts_alone).is_empty(), "the operator's switch wins over a record that lags");
+
+        // The service in each state that is not there.
+        for state in [ServiceState::Off, ServiceState::Disabled, ServiceState::Waiting, ServiceState::Halted, ServiceState::Unavailable] {
+            let standing = with(every, Some(Status::of(state)));
+            assert!(!standing.reachable() && in_force(&standing).is_empty(), "{state:?}");
+        }
+        let no_record = with(every, None);
+        assert!(!no_record.reachable() && in_force(&no_record).is_empty(), "a machine without embrad's record");
+
+        // Started, and it has not answered yet: there is something to dial, and the readout alone may act.
+        let starting = with(every, Some(Status::of(ServiceState::Starting)));
+        assert!(starting.reachable() && !starting.admitted());
+        assert_eq!(in_force(&starting), [Part::Readout]);
+
+        // Running without an admitted model, standing by, or on a new model after its stored ones did not read: the readout alone.
+        for standing in [SaidStanding::Unadmitted, SaidStanding::Standby, SaidStanding::Degraded] {
+            let running = with(every, Some(Status::running(said(standing, 0))));
+            assert!(running.reachable() && !running.admitted(), "{standing:?}");
+            assert_eq!(in_force(&running), [Part::Readout], "{standing:?}");
+        }
+
+        // An admitted model: each part that is switched on, and no other.
+        let admitted = Some(Status::running(said(SaidStanding::Admitted, 2)));
+        assert_eq!(in_force(&with(every, admitted.clone())), Part::ALL);
+        for part in Part::ALL {
+            let mut one = Settings { on: true, ..Settings::default() };
+            one.set(part, true);
+            assert_eq!(in_force(&with(one, admitted.clone())), [part]);
+        }
+        assert!(in_force(&with(Settings { on: true, ..Settings::default() }, admitted)).is_empty(), "the service alone changes nothing");
+    }
+
+    /// The two records are read as they stand: no settings file is everything off, settings
+    /// that do not read switch nothing on and say why, and a record of embrad's that does not
+    /// read is no record.
+    #[test]
+    fn the_standing_is_read_from_the_two_records_and_what_does_not_read_switches_nothing_on() {
+        let (settings, status) = scratch("read");
+        assert_eq!(Standing::read(&settings, &status), Standing { settings: Settings::default(), unread: None, status: None });
+
+        embra_boot::qnm::write_settings(&settings, &Settings { on: true, gate: true, ..Settings::default() }).unwrap();
+        embra_boot::qnm::write_status(&status, &Status::running(said(SaidStanding::Admitted, 5))).unwrap();
+        let read = Standing::read(&settings, &status);
+        assert!(read.unread.is_none() && read.reachable() && read.admitted() && read.in_force(Part::Gate) && !read.in_force(Part::Readout));
+
+        std::fs::write(&settings, "qnm=on\ngate=on\nsteer=on\n").unwrap();
+        let read = Standing::read(&settings, &status);
+        assert_eq!(read.settings, Settings::default(), "nothing of a record that does not read is taken");
+        assert!(read.unread.as_deref().is_some_and(|why| why.contains("steer=on")), "{:?}", read.unread);
+        assert!(!read.reachable() && !read.in_force(Part::Gate));
+
+        embra_boot::qnm::write_settings(&settings, &Settings { on: true, gate: true, ..Settings::default() }).unwrap();
+        std::fs::write(&status, "state=dancing\n").unwrap();
+        let read = Standing::read(&settings, &status);
+        assert!(read.status.is_none() && !read.reachable(), "a record that does not read is no record: {read:?}");
     }
 }

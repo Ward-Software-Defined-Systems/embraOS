@@ -111,6 +111,28 @@ impl TrustService for TrustServiceImpl {
         }))
     }
 
+    async fn get_sealed_soul(
+        &self,
+        request: Request<GetSealedSoulRequest>,
+    ) -> Result<Response<GetSealedSoulResponse>, Status> {
+        // The list first, before a path is built from the name; then the
+        // service's token, before the database is asked anything.
+        let service = request.get_ref().service.as_str();
+        if !tls::SOUL_READERS.contains(&service) {
+            return Err(Status::permission_denied(format!("{service:?} is no service the sealed soul is handed to")));
+        }
+        if !holds(tls::token_of(&request), || tls::read_token(&tls::token_path(&self.tokens, service))) {
+            return Err(Status::unauthenticated(format!("the sealed soul is handed to the holder of {service}'s token alone")));
+        }
+        let (standing, hash, soul_json, reason) = match self.verifier.sealed().await {
+            soul::Sealed::Soul { hash, text } => (SoulStanding::Sealed, hash, text, String::new()),
+            soul::Sealed::None => (SoulStanding::None, String::new(), String::new(), String::new()),
+            soul::Sealed::Refused(reason) => (SoulStanding::Refused, String::new(), String::new(), reason),
+            soul::Sealed::Unread(reason) => (SoulStanding::Unread, String::new(), String::new(), reason),
+        };
+        Ok(Response::new(GetSealedSoulResponse { standing: standing as i32, hash, soul_json, reason }))
+    }
+
     async fn generate_certificate(
         &self,
         request: Request<GenerateCertRequest>,
@@ -812,6 +834,65 @@ mod minting_gate_tests {
         assert!(verifies(&ca_now, &minted.cert_pem, "orrery"), "the operator's name, under the CA issued again for it");
         let swarm = client.generate_certificate(asked(tls::loopback_request("embra-swarmd", CertRole::Server))).await.expect("the swarm service's own, with its token").into_inner();
         assert!(verifies(&ca_now, &swarm.cert_pem, "embra-swarmd.localhost"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The sealed soul is handed to a service of the list that shows its own
+    /// token, as the bytes its hash is of: not to a caller without a token,
+    /// not to one that shows another service's, and not to a service the
+    /// soul is not handed to, whatever it shows. Before a seal the answer is
+    /// that there is none, and a soul that does not verify is handed to
+    /// nobody.
+    #[tokio::test]
+    async fn the_sealed_soul_is_handed_to_the_holder_of_a_listed_services_token_alone() {
+        use embra_common::proto::trust::trust_service_client::TrustServiceClient;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let database = MockServer::start().await;
+        let (mut service, dir) = service_on("sealed-soul", seen(Some("embraos"), None, &[]));
+        let hash_file = dir.join("soul.sha256");
+        service.verifier = Arc::new(SoulVerifier::new(database.uri(), hash_file.clone()));
+        let ca = dir.join("ca-copy.crt");
+        std::fs::write(&ca, service.pki.read().await.ca_cert_pem().unwrap()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, service));
+        let mut client = TrustServiceClient::new(tls::trust_channel(&ca, address, Some(std::time::Duration::from_secs(20))).unwrap());
+        let ask = |service: &str| GetSealedSoulRequest { service: service.to_string() };
+        let as_itself = |service: &str| tls::with_token(ask(service), &token_for(service));
+
+        assert_eq!(tls::SOUL_READERS, [tls::QNM_SERVICE], "the services the soul is handed to");
+        for (request, said) in [
+            (Request::new(ask(tls::QNM_SERVICE)), "no token"),
+            (tls::with_token(ask(tls::QNM_SERVICE), &token_for("embra-swarmd")), "the swarm service's token"),
+            (tls::with_token(ask(tls::QNM_SERVICE), &"0".repeat(32)), "no service's token"),
+        ] {
+            let refused = client.get_sealed_soul(request).await.expect_err(said);
+            assert_eq!(refused.code(), tonic::Code::Unauthenticated, "{said}");
+            assert_eq!(refused.message(), "the sealed soul is handed to the holder of embra-qnmd's token alone");
+        }
+        for unlisted in ["embra-swarmd", "embra-web", "embra-brain", "nobody", ""] {
+            let refused = client.get_sealed_soul(as_itself(unlisted)).await.expect_err(unlisted);
+            assert_eq!(refused.code(), tonic::Code::PermissionDenied, "{unlisted}: its own token opens nothing here");
+        }
+
+        // No document and no hash: no soul is sealed.
+        let none = client.get_sealed_soul(as_itself(tls::QNM_SERVICE)).await.expect("its own token").into_inner();
+        assert_eq!((none.standing(), none.hash.as_str(), none.soul_json.as_str()), (SoulStanding::None, "", ""));
+
+        let soul = serde_json::json!({"format": "graph.v1", "name": "Aster", "nodes": [{"id": "aster", "type": "self", "text": "a"}, {"id": "candor", "type": "value", "text": "b"}], "edges": [{"src": "aster", "dst": "candor", "relation": "holds_value"}]});
+        let sealed_hash = soul::hash_of(&serde_json::to_string_pretty(&soul).unwrap());
+        Mock::given(method("GET")).and(path("/soul.invariant/docs/soul")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true, "data": {"_id": "soul", "soul": soul}, "meta": {}}))).mount(&database).await;
+        std::fs::write(&hash_file, format!("{sealed_hash}\n")).unwrap();
+        let sealed = client.get_sealed_soul(as_itself(tls::QNM_SERVICE)).await.unwrap().into_inner();
+        assert_eq!((sealed.standing(), sealed.hash.as_str(), sealed.reason.as_str()), (SoulStanding::Sealed, sealed_hash.as_str(), ""));
+        assert_eq!(soul::hash_of(&sealed.soul_json), sealed_hash, "the receiver can hold the bytes against the hash itself");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&sealed.soul_json).unwrap(), soul);
+
+        // A soul that does not verify is handed to nobody.
+        std::fs::write(&hash_file, "0".repeat(64)).unwrap();
+        let refused = client.get_sealed_soul(as_itself(tls::QNM_SERVICE)).await.unwrap().into_inner();
+        assert_eq!((refused.standing(), refused.hash.as_str(), refused.soul_json.as_str(), refused.reason.as_str()), (SoulStanding::Refused, "", "", "Hash mismatch"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

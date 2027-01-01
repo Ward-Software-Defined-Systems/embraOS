@@ -12,6 +12,7 @@ mod native;
 mod network;
 mod notices;
 mod provider_setup;
+pub(crate) mod qnm;
 mod questions;
 mod slash;
 mod swarm;

@@ -3,9 +3,9 @@
 //! Verifies:
 //! 1. Loopback TLS 1.3 certificate minting (`CN=embra-qnmd.localhost`), `embra-trustd` +
 //!    `wardsondb` startup soul verification (including TOCTOU hash mismatch refusal), and
-//!    client-certificate caller authorization (`embra-brain`, `embra-swarmd`, nameless `embrad`,
-//!    boot-token somatic push, and rogue caller rejection).
-//! 2. `/embra/state/qnm/` `0700` directory isolation, `replay.ring` truncated-tail CRC32 recovery,
+//!    client-certificate caller authorization (`embra-brain`, `embra-swarmd`, a caller without a
+//!    certificate for the health alone, and rogue caller rejection).
+//! 2. `/embra/data/qnm/<soul>/` `0700` directory isolation, `replay.ring` truncated-tail CRC32 recovery,
 //!    and automatic `active -> previous -> H_0 baseline` corrupt-checkpoint rollback.
 //! 3. Multi-client TLS 1.3 gRPC load test on the 100-node / 321-edge `Embra` soul confirming
 //!    `libc::SCHED_IDLE` learner scheduling and hot-path `ArcSwap` p99 latency decoupling during
@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use burn_ndarray::{NdArray, NdArrayDevice};
-use embra_common::proto::common::{HealthCheckRequest, HealthStatus, SoulStatus};
+use embra_common::proto::common::{HealthCheckRequest, HealthStatus};
 use embra_common::proto::qnm::v1::qnm_service_client::QnmServiceClient;
 use embra_common::proto::qnm::v1::{
     CandidateAction, CognitiveFrameRequest, ConsolidationRequest, EdgeDelta, HealthRequest,
@@ -27,9 +27,10 @@ use embra_common::proto::qnm::v1::{
 use embra_common::proto::trust::trust_service_server::{TrustService, TrustServiceServer};
 use embra_common::proto::trust::{
     CertRole, GenerateCertRequest, GenerateCertResponse, GetCaRequest, GetCaResponse,
-    GetSoulStatusRequest, GetSoulStatusResponse, VerifySoulRequest, VerifySoulResponse,
+    GetSealedSoulRequest, GetSealedSoulResponse, GetSoulStatusRequest, GetSoulStatusResponse,
+    SoulStanding, VerifySoulRequest, VerifySoulResponse,
 };
-use embra_common::tls::test_support::{StandInDatabase, StandInTrust, TestCa, Usage};
+use embra_common::tls::test_support::{StandInTrust, TestCa, Usage};
 use embra_common::tls::{self, ALPN_H2, Callers};
 use embra_qnm::{
     CouplingConfig, DEFAULT_EMA_TAU, EmaTargetEncoder, QnmWorldModel, RawIdentityGraph,
@@ -44,7 +45,6 @@ use tonic::Code;
 use tonic::transport::Channel;
 
 const QNMD_TOKEN: &str = "0123456789abcdef0123456789abcdef";
-const DB_API_KEY: &str = "fedcba9876543210fedcba9876543210";
 
 fn scratch_dir(tag: &str) -> PathBuf {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -68,9 +68,9 @@ fn golden_algebra_fixture() -> Value {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
-/// Converts a `.graph.json` file into a canonical `wardsondb` `/soul.invariant/docs/soul` JSON
-/// envelope and returns `(envelope_json_string, canonical_soul_sha256, weight_table_json_string)`.
-fn build_wardsondb_soul_fixture(soul_key: &str, graph_filename: &str) -> (String, String, String) {
+/// A shipped `.graph.json` file as a sealed soul: its serialization, that serialization's hash, and
+/// the authored table of weights the Python fixtures were made with.
+fn build_soul_fixture(soul_key: &str, graph_filename: &str) -> (String, String, String) {
     let raw_text = std::fs::read_to_string(imported_intelligence_dir().join(graph_filename)).unwrap();
     let parsed = RawIdentityGraph::from_json_str(&raw_text).unwrap();
 
@@ -93,30 +93,27 @@ fn build_wardsondb_soul_fixture(soul_key: &str, graph_filename: &str) -> (String
     let canonical = serde_json::to_string_pretty(&soul_obj).unwrap();
     let sha_hex = hex::encode(Sha256::digest(canonical.as_bytes()));
 
-    let envelope = json!({
-        "ok": true,
-        "data": {
-            "_id": "soul",
-            "soul": soul_obj,
-            "sealed": true,
-        }
-    });
-
     let alg_fix = golden_algebra_fixture();
     let weights_str = serde_json::to_string_pretty(&alg_fix[soul_key]["weight_table"]).unwrap();
-    (envelope.to_string(), sha_hex, weights_str)
+    (canonical, sha_hex, weights_str)
 }
 
-/// Custom trust stand-in returning exact `computed_hash` / `stored_hash` so `embra-qnmd`'s TOCTOU
-/// soul-hash check against `wardsondb` is exercised end-to-end.
+/// The trust service's answer for a soul that verifies: the bytes, and their hash.
+fn sealed(soul_json: &str, soul_sha256: &str) -> GetSealedSoulResponse {
+    GetSealedSoulResponse {
+        standing: SoulStanding::Sealed as i32,
+        hash: soul_sha256.to_string(),
+        soul_json: soul_json.to_string(),
+        reason: String::new(),
+    }
+}
+
+/// A trust service of the test's own: it answers what the test says of the sealed soul, to the
+/// holder of the service's token alone, and mints the service's certificate for that token.
 struct HashAwareTrust {
     ca: Arc<TestCa>,
     qnmd_token: String,
-    soul_valid: bool,
-    soul_sealed: bool,
-    computed_hash: String,
-    stored_hash: String,
-    error: String,
+    answer: GetSealedSoulResponse,
 }
 
 #[tonic::async_trait]
@@ -125,26 +122,27 @@ impl TrustService for HashAwareTrust {
         &self,
         _: tonic::Request<VerifySoulRequest>,
     ) -> Result<tonic::Response<VerifySoulResponse>, tonic::Status> {
-        Ok(tonic::Response::new(VerifySoulResponse {
-            valid: self.soul_valid,
-            computed_hash: self.computed_hash.clone(),
-            stored_hash: self.stored_hash.clone(),
-            error: self.error.clone(),
-        }))
+        Err(tonic::Status::unimplemented("the service asks for the sealed soul, not for a verdict"))
     }
 
     async fn get_soul_status(
         &self,
         _: tonic::Request<GetSoulStatusRequest>,
     ) -> Result<tonic::Response<GetSoulStatusResponse>, tonic::Status> {
-        Ok(tonic::Response::new(GetSoulStatusResponse {
-            status: Some(SoulStatus {
-                sealed: self.soul_sealed,
-                sha256: self.computed_hash.clone(),
-                sealed_at: None,
-                verified: self.soul_valid,
-            }),
-        }))
+        Err(tonic::Status::unimplemented("the service asks for the sealed soul, not for its status"))
+    }
+
+    async fn get_sealed_soul(
+        &self,
+        request: tonic::Request<GetSealedSoulRequest>,
+    ) -> Result<tonic::Response<GetSealedSoulResponse>, tonic::Status> {
+        let shown = tls::token_of(&request).map(str::to_string);
+        if request.get_ref().service != tls::QNM_SERVICE
+            || !shown.as_deref().is_some_and(|t| tls::same_token(&self.qnmd_token, t))
+        {
+            return Err(tonic::Status::unauthenticated("the sealed soul is handed to the holder of the service's token alone"));
+        }
+        Ok(tonic::Response::new(self.answer.clone()))
     }
 
     async fn generate_certificate(
@@ -195,10 +193,7 @@ impl TrustService for HashAwareTrust {
 async fn start_hash_aware_trust(
     ca: Arc<TestCa>,
     tokens_dir: &Path,
-    soul_valid: bool,
-    soul_sealed: bool,
-    expected_hash: &str,
-    error: &str,
+    answer: GetSealedSoulResponse,
 ) -> std::net::SocketAddr {
     std::fs::create_dir_all(tokens_dir).unwrap();
     std::fs::write(tokens_dir.join(tls::CA_FILE), &ca.pem).unwrap();
@@ -220,15 +215,7 @@ async fn start_hash_aware_trust(
     let svc = HashAwareTrust {
         ca,
         qnmd_token: QNMD_TOKEN.to_string(),
-        soul_valid,
-        soul_sealed,
-        computed_hash: expected_hash.to_string(),
-        stored_hash: if soul_sealed {
-            expected_hash.to_string()
-        } else {
-            String::new()
-        },
-        error: error.to_string(),
+        answer,
     };
     tokio::spawn(
         tonic::transport::Server::builder()
@@ -254,43 +241,23 @@ fn qnm_client(
 async fn mtls_caller_admission_soul_verification_and_tamper_standby() {
     let root = scratch_dir("security");
     let tokens_dir = root.join("trust");
-    let state_dir = root.join("qnm_state");
-    let key_file = root.join("wardsondb-api.key");
-    std::fs::write(&key_file, format!("{DB_API_KEY}\n")).unwrap();
+    let store_dir = root.join("qnm_store");
 
-    let (envelope_body, soul_sha, weights_json) =
-        build_wardsondb_soul_fixture("meridian", "Meridian_IDENTITY-SOUL.graph.json");
-    let weights_path = root.join("Meridian_WEIGHTS.table.json");
-    std::fs::write(&weights_path, weights_json).unwrap();
+    let (soul_json, soul_sha, weights_json) =
+        build_soul_fixture("meridian", "Meridian_IDENTITY-SOUL.graph.json");
 
     let ca = Arc::new(TestCa::new());
-    let body_clone = envelope_body.clone();
-    let db = StandInDatabase::start(&ca, "wardsondb.localhost", move |path, key| {
-        if path == "/soul.invariant/docs/soul" && key == Some(DB_API_KEY) {
-            (200, body_clone.clone())
-        } else {
-            (
-                401,
-                r#"{"ok":false,"error":{"message":"unauthorized"}}"#.to_string(),
-            )
-        }
-    })
-    .await;
-
     let trust_addr =
-        start_hash_aware_trust(ca.clone(), &tokens_dir, true, true, &soul_sha, "").await;
+        start_hash_aware_trust(ca.clone(), &tokens_dir, sealed(&soul_json, &soul_sha)).await;
 
     let cfg = Config {
         grpc: "127.0.0.1:0".parse().unwrap(),
         trust_addr,
         tokens_dir: tokens_dir.clone(),
-        state_dir: state_dir.clone(),
-        wardsondb_url: format!("https://wardsondb.localhost:{}", db.address.port()),
-        wardsondb_addr: db.address.ip(),
-        wardsondb_key_file: key_file.clone(),
-        soul_file: None,
-        weights_file: Some(weights_path.clone()),
+        store_dir: store_dir.clone(),
         replay_capacity: 64,
+        roll_back: false,
+        weights: Some(weights_json),
     };
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -414,8 +381,8 @@ async fn mtls_caller_admission_soul_verification_and_tamper_standby() {
         Code::PermissionDenied
     );
 
-    // 3. Nameless loopback caller (`embrad`): allowed on Health, denied on unauthenticated PushWorldDeltas,
-    //    allowed on PushWorldDeltas when presenting `embra-qnmd`'s boot token!
+    // 3. A caller without a certificate (embrad's look): the health, and nothing else. It tells the
+    //    service nothing, and showing the service's own token changes that for nobody.
     let mut nameless = qnm_client(&ca, None, addr);
     assert!(nameless.health_check(HealthCheckRequest {}).await.is_ok());
     assert!(
@@ -448,7 +415,7 @@ async fn mtls_caller_admission_soul_verification_and_tamper_standby() {
         },
         QNMD_TOKEN,
     );
-    assert!(nameless.push_world_deltas(somatic_req).await.is_ok());
+    assert_eq!(nameless.push_world_deltas(somatic_req).await.unwrap_err().code(), Code::PermissionDenied);
 
     // 4. Unlisted client certificate (`embra-console`) is refused at the TLS 1.3 handshake!
     let mut console_client = qnm_client(&ca, Some("embra-console"), addr);
@@ -472,44 +439,50 @@ async fn mtls_caller_admission_soul_verification_and_tamper_standby() {
 
     daemon.shutdown().await.unwrap();
 
-    // 6. TOCTOU soul hash mismatch between `embra-trustd` and `wardsondb` enters safe unready standby!
-    let bad_trust_dir = root.join("trust_tampered");
-    let wrong_hash = "f".repeat(64);
-    let bad_trust_addr =
-        start_hash_aware_trust(ca.clone(), &bad_trust_dir, true, true, &wrong_hash, "").await;
-    let bad_cfg = Config {
-        grpc: "127.0.0.1:0".parse().unwrap(),
-        trust_addr: bad_trust_addr,
-        tokens_dir: bad_trust_dir,
-        state_dir: root.join("qnm_tampered"),
-        wardsondb_url: format!("https://wardsondb.localhost:{}", db.address.port()),
-        wardsondb_addr: db.address.ip(),
-        wardsondb_key_file: key_file,
-        soul_file: None,
-        weights_file: None,
-        replay_capacity: 16,
-    };
-    let bad_daemon =
-        start_on_listener(bad_cfg, TcpListener::bind("127.0.0.1:0").await.unwrap())
+    // 6. A soul no algebra comes of is a reason to stand by, said in the health answer, and never an
+    //    exit: bytes that are not the ones their hash names, a soul the trust service refuses, no
+    //    soul yet. Nothing is made in the service's directory for it.
+    let refused = |reason: &str| GetSealedSoulResponse { standing: SoulStanding::Refused as i32, reason: reason.to_string(), ..Default::default() };
+    let none = GetSealedSoulResponse { standing: SoulStanding::None as i32, ..Default::default() };
+    for (tag, answer, said) in [
+        ("other-bytes", sealed(&soul_json, &"f".repeat(64)), embra_qnmd::soul::NOT_THE_HASHED.to_string()),
+        ("refused", refused("Hash mismatch"), format!("{}: Hash mismatch", embra_qnmd::soul::REFUSED)),
+        ("none", none, embra_qnmd::soul::NO_SOUL.to_string()),
+    ] {
+        let trust_dir = root.join(format!("trust_{tag}"));
+        let standby_store = root.join(format!("qnm_store_{tag}"));
+        let standby_cfg = Config {
+            grpc: "127.0.0.1:0".parse().unwrap(),
+            trust_addr: start_hash_aware_trust(ca.clone(), &trust_dir, answer).await,
+            tokens_dir: trust_dir,
+            store_dir: standby_store.clone(),
+            replay_capacity: 16,
+            roll_back: false,
+            weights: None,
+        };
+        let standing_by = start_on_listener(standby_cfg, TcpListener::bind("127.0.0.1:0").await.unwrap())
             .await
-            .unwrap();
-    let mut brain_bad = qnm_client(&ca, Some("embra-brain"), bad_daemon.listen_addr);
-    let h_bad = brain_bad
-        .get_health_and_invariants(HealthRequest {})
-        .await
-        .unwrap()
-        .into_inner();
-    assert!(!h_bad.ready);
-    assert!(h_bad.degraded_baseline_only);
-    assert_eq!(
-        brain_bad
-            .evaluate_pre_flight(PreFlightRequest::default())
+            .unwrap_or_else(|e| panic!("{tag}: a reason to stand by is no failed start: {e}"));
+        let mut brain_standby = qnm_client(&ca, Some("embra-brain"), standing_by.listen_addr);
+        let health = brain_standby
+            .get_health_and_invariants(HealthRequest {})
             .await
-            .unwrap_err()
-            .code(),
-        Code::FailedPrecondition
-    );
-    bad_daemon.shutdown().await.unwrap();
+            .unwrap()
+            .into_inner();
+        assert!(!health.ready, "{tag}");
+        assert_eq!(health.standby_reason, said, "{tag}");
+        assert_eq!(
+            brain_standby
+                .evaluate_pre_flight(PreFlightRequest::default())
+                .await
+                .unwrap_err()
+                .code(),
+            Code::FailedPrecondition,
+            "{tag}"
+        );
+        assert!(!standby_store.exists(), "{tag}: nothing is kept for a soul there is no algebra of");
+        standing_by.shutdown().await.unwrap();
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -517,13 +490,10 @@ async fn mtls_caller_admission_soul_verification_and_tamper_standby() {
 async fn persistence_replay_ring_recovery_and_corrupt_checkpoint_rollback() {
     let root = scratch_dir("persistence");
     let tokens_dir = root.join("trust");
-    let state_dir = root.join("qnm_state");
+    let store_dir = root.join("qnm_store");
 
     // Small 6-node soul for rapid multi-restart checkpoint & replay.ring drills
-    let mini_soul_path = root.join("mini_soul.graph.json");
-    std::fs::write(
-        &mini_soul_path,
-        r#"{
+    let mini_soul = r#"{
             "name": "MiniSix",
             "format": "graph.v1",
             "nodes": [
@@ -541,9 +511,10 @@ async fn persistence_replay_ring_recovery_and_corrupt_checkpoint_rollback() {
                 {"src": "a0", "dst": "a2", "relation": "enables"},
                 {"src": "a3", "dst": "a4", "relation": "refines"}
             ]
-        }"#,
-    )
-    .unwrap();
+        }"#;
+    let mini_soul_sha = hex::encode(Sha256::digest(mini_soul.as_bytes()));
+    // What is kept for this soul lies in the directory of its hash.
+    let state_dir = embra_qnmd::storage::soul_dir(&store_dir, &mini_soul_sha).unwrap();
 
     let ca = TestCa::new();
     std::fs::create_dir_all(&tokens_dir).unwrap();
@@ -554,17 +525,15 @@ async fn persistence_replay_ring_recovery_and_corrupt_checkpoint_rollback() {
         format!("{QNMD_TOKEN}\n"),
     )
     .unwrap();
+    stand_in_trust.says_of_the_soul(sealed(mini_soul, &mini_soul_sha));
 
     let make_cfg = || Config {
         grpc: "127.0.0.1:0".parse().unwrap(),
         trust_addr: stand_in_trust.address,
         tokens_dir: tokens_dir.clone(),
-        state_dir: state_dir.clone(),
-        wardsondb_url: "http://127.0.0.1:1".to_string(),
-        wardsondb_addr: "127.0.0.1".parse().unwrap(),
-        wardsondb_key_file: root.join("unused.key"),
-        soul_file: Some(mini_soul_path.clone()),
-        weights_file: None,
+        store_dir: store_dir.clone(),
+        roll_back: false,
+        weights: None,
         replay_capacity: 16,
     };
 
@@ -739,38 +708,23 @@ async fn persistence_replay_ring_recovery_and_corrupt_checkpoint_rollback() {
 async fn multi_client_grpc_load_keeps_hot_path_p99_decoupled_during_sched_idle_consolidation() {
     let root = scratch_dir("load_decoupling");
     let tokens_dir = root.join("trust");
-    let state_dir = root.join("qnm_state");
-    let key_file = root.join("wardsondb-api.key");
-    std::fs::write(&key_file, format!("{DB_API_KEY}\n")).unwrap();
+    let store_dir = root.join("qnm_store");
 
     // Full 100-node / 321-edge Embra soul!
-    let (envelope_body, soul_sha, weights_json) =
-        build_wardsondb_soul_fixture("embra", "Embra_IDENTITY-SOUL.graph.json");
-    let weights_path = root.join("Embra_WEIGHTS.table.json");
-    std::fs::write(&weights_path, weights_json).unwrap();
+    let (soul_json, soul_sha, weights_json) =
+        build_soul_fixture("embra", "Embra_IDENTITY-SOUL.graph.json");
 
     let ca = Arc::new(TestCa::new());
-    let db = StandInDatabase::start(&ca, "wardsondb.localhost", move |path, key| {
-        if path == "/soul.invariant/docs/soul" && key == Some(DB_API_KEY) {
-            (200, envelope_body.clone())
-        } else {
-            (401, String::new())
-        }
-    })
-    .await;
     let trust_addr =
-        start_hash_aware_trust(ca.clone(), &tokens_dir, true, true, &soul_sha, "").await;
+        start_hash_aware_trust(ca.clone(), &tokens_dir, sealed(&soul_json, &soul_sha)).await;
 
     let cfg = Config {
         grpc: "127.0.0.1:0".parse().unwrap(),
         trust_addr,
         tokens_dir,
-        state_dir,
-        wardsondb_url: format!("https://wardsondb.localhost:{}", db.address.port()),
-        wardsondb_addr: db.address.ip(),
-        wardsondb_key_file: key_file,
-        soul_file: None,
-        weights_file: Some(weights_path),
+        store_dir,
+        roll_back: false,
+        weights: Some(weights_json),
         replay_capacity: 128,
     };
 

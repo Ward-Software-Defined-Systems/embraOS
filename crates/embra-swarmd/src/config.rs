@@ -86,8 +86,10 @@ pub struct Config {
     /// (`embra_swarm::builds`). Empty without the flag: the service then
     /// forms, joins and takes up no epoch.
     pub build: String,
-    /// Loopback address of `embra-qnmd` (`127.0.0.1:50004` by default, or
-    /// `None` when `--qnm-addr off`).
+    /// Where the QNM service listens on loopback (embraOS-QNM, experimental;
+    /// `127.0.0.1:50004` unless `--qnm-addr` names another, `None` with
+    /// `--qnm-addr off`). Whether anything is sent there is embrad's record
+    /// of that service (`qnm::there`), not this address.
     pub qnm_addr: Option<SocketAddr>,
 }
 

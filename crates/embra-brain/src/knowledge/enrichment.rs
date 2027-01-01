@@ -155,8 +155,7 @@ async fn retrieved_block_with_qnm(
     // the parser.
     if trimmed.len() < MIN_MESSAGE_LEN || is_chatty_filler(trimmed) {
         crate::qnm::emit_session_turn(session_name, history.len() / 2, trimmed, &[]);
-        let crossed = crate::qnm::current().is_some_and(|c| c.take_suggest_epoch_close());
-        return (None, crossed);
+        return (None, crate::qnm::epoch_closed());
     }
 
     // Shared rule (knowledge/text.rs): punctuation-trimmed, deduped —
@@ -202,8 +201,7 @@ async fn retrieved_block_with_qnm(
         .map(|r| (r.node.collection.clone(), r.node.id.clone()))
         .collect();
     crate::qnm::emit_session_turn(session_name, history.len() / 2, trimmed, &cited_pairs);
-    let epoch_crossed = stats.qnm_epoch_boundary_crossed
-        || crate::qnm::current().is_some_and(|c| c.take_suggest_epoch_close());
+    let epoch_crossed = stats.qnm_epoch_boundary_crossed || crate::qnm::epoch_closed();
     let readout_block = stats.qnm_readout_block.as_deref().and_then(|raw| {
         crate::brain::render_cognitive_readout_block(
             raw,

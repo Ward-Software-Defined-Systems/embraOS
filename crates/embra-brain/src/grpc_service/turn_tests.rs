@@ -3532,23 +3532,34 @@ async fn qnm_active_turn_enrichment_outcome_and_mid_session_qnmd_restart_fallbac
     std::fs::write(tokens_dir.join("embra-qnmd.token"), format!("{qnmd_tok}\n")).unwrap();
     std::fs::write(tokens_dir.join("embra-brain.token"), format!("{brain_tok}\n")).unwrap();
 
-    let soul_path = std::path::PathBuf::from(concat!(
+    // The service is handed the sealed soul by the trust service, as the bytes its hash is of:
+    // the shipped graph, in the form the brain seals an import in.
+    let imported = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../Imported_Intelligence/Embra_IDENTITY-SOUL.graph.json"
-    ));
+    ))
+    .unwrap();
+    let graph = crate::identity_graph::format::parse_import(&imported).expect("the shipped graph imports");
+    let soul_json = serde_json::to_string_pretty(&graph.canonicalize("Embra")).unwrap();
+    {
+        use sha2::Digest;
+        trust.says_of_the_soul(embra_common::proto::trust::GetSealedSoulResponse {
+            standing: embra_common::proto::trust::SoulStanding::Sealed as i32,
+            hash: hex::encode(sha2::Sha256::digest(soul_json.as_bytes())),
+            soul_json,
+            reason: String::new(),
+        });
+    }
 
     let (listener, qnm_addr) = bind_non_ephemeral_loopback();
     let make_qnm_cfg = || embra_qnmd::config::Config {
         grpc: qnm_addr,
         trust_addr: trust.address,
         tokens_dir: tokens_dir.clone(),
-        state_dir: qnm_state_dir.clone(),
-        wardsondb_url: "https://wardsondb.localhost:8090".to_string(),
-        wardsondb_addr: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        wardsondb_key_file: dir.join("unused-db.key"),
-        soul_file: Some(soul_path.clone()),
-        weights_file: None,
+        store_dir: qnm_state_dir.join("store"),
         replay_capacity: 64,
+        roll_back: false,
+        weights: None,
     };
 
     let daemon = embra_qnmd::start_on_listener(make_qnm_cfg(), listener)
@@ -3590,7 +3601,10 @@ async fn qnm_active_turn_enrichment_outcome_and_mid_session_qnmd_restart_fallbac
         .mount(&rig.server)
         .await;
 
-    crate::qnm::with_client(qnm_client.clone(), async {
+    // The service runs without an admitted model, and of its parts the operator switched the
+    // readout on, which needs none.
+    let standing = crate::qnm::standing_with(&[embra_boot::qnm::Part::Readout], false);
+    crate::qnm::with_client_standing(qnm_client.clone(), standing, async {
         // 1. Active `embra-qnmd`: enrichment + `<cognitive_state>` readout + pre-flight + outcome
         rig.then(remembers(
             "",
@@ -3715,26 +3729,68 @@ async fn qnm_active_turn_enrichment_outcome_and_mid_session_qnmd_restart_fallbac
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
-async fn qnm_preflight_blocks_4bit_native_escalation_and_hard_hold_with_blocked_outcomes() {
+/// A QNM service for a test. It scores each call with the next of the decisions it was given
+/// (and lets a call run once they are used up), answers a frame with a readout, a predicted
+/// node and the end of an epoch, and counts what it is asked.
+mod qnm_stand_in {
+    use super::*;
     use embra_common::proto::qnm::v1::qnm_service_server::{QnmService, QnmServiceServer};
     use embra_common::proto::qnm::v1::{
         AttributionAnchor, CandidateEvaluation, CognitiveFrameRequest, CognitiveFrameResponse,
-        ConsolidationRequest, ConsolidationResponse, EpochStateSummary, GateDecision,
+        ConsolidationRequest, ConsolidationResponse, EpochStateSummary, ForesightNode, GateDecision,
         HealthRequest, HealthResponse, OutcomeRecord, PreFlightRequest, PreFlightResponse,
         PushWorldDeltasRequest, RecordAck,
     };
     use embra_common::tls;
     use embra_common::tls::test_support::{TestCa, Usage};
+    pub(super) use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    #[derive(Clone)]
-    struct GateMockQnm {
-        decisions: Arc<StdMutex<VecDeque<GateDecision>>>,
-        outcomes: Arc<StdMutex<Vec<OutcomeRecord>>>,
+    #[derive(Clone, Default)]
+    pub(super) struct GateStandIn {
+        pub decisions: Arc<StdMutex<VecDeque<GateDecision>>>,
+        pub outcomes: Arc<StdMutex<Vec<OutcomeRecord>>>,
+        /// The generation of the learned model it says it scores with: 0 is none admitted.
+        pub generation: u64,
+        /// The calls it scored.
+        pub scored: Arc<AtomicUsize>,
+        /// The frames it was asked.
+        pub frames: Arc<AtomicUsize>,
+        /// Whether it says, with each thing it is told, that a stretch of the conversation ended.
+        pub closes: Arc<AtomicBool>,
+    }
+
+    impl GateStandIn {
+        /// Serves it on a loopback port to the brain alone, and gives the brain's client of it.
+        pub(super) async fn serve(&self) -> (Arc<crate::qnm::QnmClient>, tokio::task::JoinHandle<()>) {
+            let ca = TestCa::new();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let qnm_addr = listener.local_addr().unwrap();
+            let incoming = tls::serving(
+                listener,
+                &ca.authority(),
+                &ca.service(tls::QNM_SERVICE, Usage::Server),
+                tls::Callers::Only(vec!["embra-brain".to_string()]),
+            )
+            .unwrap();
+            let service = self.clone();
+            let served = tokio::spawn(async move {
+                let _ = tonic::transport::Server::builder()
+                    .add_service(QnmServiceServer::new(service))
+                    .serve_with_incoming(incoming)
+                    .await;
+            });
+            let brain_tls = tls::client_config(
+                &ca.authority(),
+                Some(&ca.service("embra-brain", Usage::Client)),
+                tls::ALPN_H2,
+            )
+            .unwrap();
+            (crate::qnm::QnmClient::spawn_with_tls(qnm_addr, brain_tls), served)
+        }
     }
 
     #[tonic::async_trait]
-    impl QnmService for GateMockQnm {
+    impl QnmService for GateStandIn {
         async fn push_world_deltas(
             &self,
             _: tonic::Request<PushWorldDeltasRequest>,
@@ -3743,7 +3799,7 @@ async fn qnm_preflight_blocks_4bit_native_escalation_and_hard_hold_with_blocked_
                 epoch_id: 1,
                 psi_residual: 0.0,
                 latest_surprise: 0.1,
-                suggest_epoch_close: false,
+                suggest_epoch_close: self.closes.load(Ordering::SeqCst),
             }))
         }
 
@@ -3752,6 +3808,7 @@ async fn qnm_preflight_blocks_4bit_native_escalation_and_hard_hold_with_blocked_
             request: tonic::Request<PreFlightRequest>,
         ) -> Result<tonic::Response<PreFlightResponse>, Status> {
             let req = request.into_inner();
+            self.scored.fetch_add(1, Ordering::SeqCst);
             let decision = self
                 .decisions
                 .lock()
@@ -3779,7 +3836,7 @@ async fn qnm_preflight_blocks_4bit_native_escalation_and_hard_hold_with_blocked_
                 .collect();
             Ok(tonic::Response::new(PreFlightResponse {
                 epoch_id: 1,
-                model_generation: 0,
+                model_generation: self.generation,
                 evaluations,
             }))
         }
@@ -3788,11 +3845,16 @@ async fn qnm_preflight_blocks_4bit_native_escalation_and_hard_hold_with_blocked_
             &self,
             _: tonic::Request<CognitiveFrameRequest>,
         ) -> Result<tonic::Response<CognitiveFrameResponse>, Status> {
+            self.frames.fetch_add(1, Ordering::SeqCst);
             Ok(tonic::Response::new(CognitiveFrameResponse {
                 epoch_id: 1,
-                epoch_boundary_crossed: false,
+                epoch_boundary_crossed: true,
                 world_surprise: 0.1,
-                foresight_nodes: Vec::new(),
+                foresight_nodes: vec![ForesightNode {
+                    kg_node_id: "memory.semantic:predicted".to_string(),
+                    activation_score: 0.9,
+                    predicted_step_offset: 1,
+                }],
                 structured_readout_block: "anchor=self:0.91".to_string(),
             }))
         }
@@ -3829,41 +3891,18 @@ async fn qnm_preflight_blocks_4bit_native_escalation_and_hard_hold_with_blocked_
             Err(Status::unimplemented("unused"))
         }
     }
+}
 
-    let ca = TestCa::new();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let qnm_addr = listener.local_addr().unwrap();
-    let incoming = tls::serving(
-        listener,
-        &ca.authority(),
-        &ca.service(tls::QNM_SERVICE, Usage::Server),
-        tls::Callers::Only(vec!["embra-brain".to_string()]),
-    )
-    .unwrap();
+#[tokio::test]
+async fn qnm_preflight_blocks_4bit_native_escalation_and_hard_hold_with_blocked_outcomes() {
+    use embra_common::proto::qnm::v1::GateDecision;
+    use qnm_stand_in::GateStandIn;
 
-    let decisions = Arc::new(StdMutex::new(VecDeque::from([
-        GateDecision::GateEscalateReplicant,
-        GateDecision::GateHardHold,
-    ])));
-    let outcomes = Arc::new(StdMutex::new(Vec::new()));
-    let mock = GateMockQnm {
-        decisions,
-        outcomes: outcomes.clone(),
-    };
-    let server_task = tokio::spawn(async move {
-        let _ = tonic::transport::Server::builder()
-            .add_service(QnmServiceServer::new(mock))
-            .serve_with_incoming(incoming)
-            .await;
-    });
-
-    let brain_tls = tls::client_config(
-        &ca.authority(),
-        Some(&ca.service("embra-brain", Usage::Client)),
-        tls::ALPN_H2,
-    )
-    .unwrap();
-    let qnm_client = crate::qnm::QnmClient::spawn_with_tls(qnm_addr, brain_tls);
+    // The gate's decisions take effect under an admitted model: the service says it has one.
+    let service = GateStandIn { generation: 1, ..Default::default() };
+    service.decisions.lock().unwrap().extend([GateDecision::GateEscalateReplicant, GateDecision::GateHardHold]);
+    let outcomes = service.outcomes.clone();
+    let (qnm_client, server_task) = service.serve().await;
 
     let rig = Rig::new().await;
     // Configure Native Model as judge so the 4-bit Native Model escalation guard fires in-turn
@@ -3915,3 +3954,219 @@ async fn qnm_preflight_blocks_4bit_native_escalation_and_hard_hold_with_blocked_
 
     server_task.abort();
 }
+
+/// The memory collections a turn that remembers writes to and reads: the entries and the links
+/// are handed back.
+async fn memory_collections(rig: &Rig) -> (Kept, Kept) {
+    let entries = Kept::new();
+    entries.mount(&rig.server, "memory.entries").await;
+    let semantic = Kept::new();
+    semantic.mount(&rig.server, "memory.semantic").await;
+    let procedural = Kept::new();
+    procedural.mount(&rig.server, "memory.procedural").await;
+    let edges = Kept::new();
+    edges.mount(&rig.server, "memory.edges").await;
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::path_regex(r"^/memory\.entries/docs/.*$"))
+        .respond_with(data(json!({
+            "_id": "d1",
+            "content": "the gate of the manifold would refuse a note like this one",
+            "tags": ["risk"],
+            "session": SESSION,
+            "promoted_to": Value::Null,
+            "created_at": "2026-12-30T00:00:00Z"
+        })))
+        .mount(&rig.server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(wiremock::matchers::path_regex(r"^/memory\.entries/docs/.*$"))
+        .respond_with(data(json!({})))
+        .mount(&rig.server)
+        .await;
+    (entries, edges)
+}
+
+/// While no part is switched on, the QNM service changes nothing of a turn, though it runs on
+/// an admitted model, would refuse the call, has a readout, predicts a memory and says a
+/// stretch of the conversation ended. The model is sent what it is sent on a machine without
+/// the service, to the byte; the call runs; no frame is asked of the service; and what the
+/// gate would have done is counted.
+#[tokio::test]
+async fn with_no_part_switched_on_a_turn_is_what_it_is_without_the_qnm_service() {
+    use embra_common::proto::qnm::v1::GateDecision;
+    use qnm_stand_in::{GateStandIn, Ordering};
+
+    /// Two turns, the first of which writes a memory: what the model was sent in each call,
+    /// the memories written, and the links.
+    async fn two_turns() -> (Vec<Value>, usize, usize) {
+        let rig = Rig::new().await;
+        let (entries, edges) = memory_collections(&rig).await;
+
+        rig.then(remembers("", "the gate of the manifold would refuse a note like this one #risk", "fact")).then(says("Saved."));
+        let first = rig.say("Save a note which the gate of the manifold would refuse, right now please.").await;
+        assert_eq!(dones(&first), ["", "Saved."]);
+        rig.then(says("Only that it was saved."));
+        let second = rig.say("What do we know of the note which the gate of the manifold would refuse?").await;
+        assert_eq!(dones(&second), ["Only that it was saved."]);
+        (rig.asked().await, entries.docs.lock().unwrap().len(), edges.docs.lock().unwrap().len())
+    }
+
+    let without = two_turns().await;
+    assert_eq!(without.0.len(), 3, "the call, the call with its result, the second turn");
+
+    let service = GateStandIn { generation: 3, ..Default::default() };
+    service.decisions.lock().unwrap().push_back(GateDecision::GateHardHold);
+    let (client, served) = service.serve().await;
+    // The service runs and its model is admitted; the operator switched no part on.
+    let standing = crate::qnm::standing_with(&[], true);
+    let with = crate::qnm::with_client_standing(client.clone(), standing, two_turns()).await;
+    client.flush_for_test().await;
+
+    for (call, (with, without)) in with.0.iter().zip(&without.0).enumerate() {
+        assert_eq!(with, without, "call {call}: the model is sent the same, to the byte");
+    }
+    assert_eq!(with.0.len(), without.0.len());
+    assert!(!serde_json::to_string(&with.0).unwrap().contains("cognitive_state"));
+    assert_eq!((with.1, with.2), (without.1, without.2), "the same memories and links are written");
+    assert_eq!(with.1, 1, "the call that the gate would have refused ran");
+    assert_eq!(service.frames.load(Ordering::SeqCst), 0, "no frame is asked while no part reads one");
+    assert_eq!(service.scored.load(Ordering::SeqCst), 1, "the call was scored all the same");
+    let counted = client.counters_snapshot();
+    assert_eq!((counted.preflight_hard_hold, counted.hygiene_promotions, counted.hygiene_supersedes), (1, 0, 0), "what the gate would have done is counted, and the upkeep wrote nothing");
+    {
+        let outcomes = service.outcomes.lock().unwrap();
+        assert_eq!(outcomes.len(), 1, "the call's outcome is told to the service");
+        assert!(outcomes[0].succeeded && !outcomes[0].guardian_blocked, "as a call that ran: {:?}", outcomes[0]);
+    }
+    served.abort();
+}
+
+/// The gate goes by the model that scored the call as well. embrad's record is a few seconds
+/// old: where it still says that a model is admitted and the service answers with generation 0,
+/// having given its model up, a hold and an escalation refuse nothing. Both are counted.
+#[tokio::test]
+async fn a_score_of_a_model_nobody_admitted_refuses_nothing_though_the_gate_is_switched_on() {
+    use embra_common::proto::qnm::v1::GateDecision;
+    use qnm_stand_in::GateStandIn;
+
+    let service = GateStandIn::default();
+    assert_eq!(service.generation, 0);
+    service.decisions.lock().unwrap().extend([GateDecision::GateHardHold, GateDecision::GateEscalateReplicant]);
+    let (client, served) = service.serve().await;
+    let rig = Rig::new().await;
+    let (entries, _) = memory_collections(&rig).await;
+    let standing = crate::qnm::standing_with(&[embra_boot::qnm::Part::Gate], true);
+    assert!(standing.in_force(embra_boot::qnm::Part::Gate), "by the record the gate is in force");
+    crate::qnm::with_client_standing(client.clone(), standing, async {
+        rig.then(remembers("", "the first note under a score of no model #risk", "fact")).then(says("Saved one."));
+        assert_eq!(dones(&rig.say("Save the first note under a score of no model, please.").await), ["", "Saved one."]);
+        rig.then(remembers("", "the second note under a score of no model #risk", "fact")).then(says("Saved two."));
+        assert_eq!(dones(&rig.say("Save the second note under a score of no model, please.").await), ["", "Saved two."]);
+    })
+    .await;
+    client.flush_for_test().await;
+
+    assert_eq!(entries.docs.lock().unwrap().len(), 2, "both calls ran");
+    let counted = client.counters_snapshot();
+    assert_eq!((counted.preflight_hard_hold, counted.preflight_escalate), (1, 1), "what the gate would have done is counted");
+    let asked = serde_json::to_string(&rig.asked().await).unwrap();
+    assert!(!asked.contains("GATE_HARD_HOLD") && !asked.contains("GATE_ESCALATE"), "the model is told of no refusal: {asked}");
+    served.abort();
+}
+
+/// One part switched on leaves the others off. With the readout alone in force, under an
+/// admitted model, the message carries the service's block; a call the gate would refuse runs;
+/// a memory the service predicts is not looked up; and the end of a stretch that the service
+/// reports is no reason for the upkeep. Each of the two comes with its own switch and not
+/// before.
+#[tokio::test]
+async fn a_part_that_is_off_changes_nothing_while_another_is_on() {
+    use embra_boot::qnm::Part;
+    use embra_common::proto::qnm::v1::GateDecision;
+    use qnm_stand_in::{GateStandIn, Ordering};
+    const ASKED: &str = "What do we know of the note which the gate of the manifold would refuse?";
+
+    let service = GateStandIn { generation: 2, ..Default::default() };
+    service.decisions.lock().unwrap().push_back(GateDecision::GateHardHold);
+    let (client, served) = service.serve().await;
+    let rig = Rig::new().await;
+    let (entries, _) = memory_collections(&rig).await;
+    let looked_up = || async { rig.server.received_requests().await.unwrap_or_default().iter().filter(|r| r.url.path().contains("predicted")).count() };
+    // What the enrichment makes of one message under a standing: the text for the model, and
+    // whether a stretch ended that the upkeep is to act on.
+    let enriched = |parts: &'static [Part]| {
+        let (client, db) = (client.clone(), rig.ctx.db.clone());
+        async move {
+            crate::qnm::with_client_standing(client, crate::qnm::standing_with(parts, true), async {
+                let config = crate::config::load_config(&db).await.expect("the stored configuration");
+                crate::knowledge::enrichment::build_turn_context_with_qnm(&db, ASKED, SESSION, &[], &config).await
+            })
+            .await
+        }
+    };
+
+    crate::qnm::with_client_standing(client.clone(), crate::qnm::standing_with(&[Part::Readout], true), async {
+        rig.then(remembers("", "the gate of the manifold would refuse a note like this one #risk", "fact")).then(says("Saved."));
+        let frames = rig.say("Save a note which the gate of the manifold would refuse, right now please.").await;
+        assert_eq!(dones(&frames), ["", "Saved."]);
+    })
+    .await;
+    client.flush_for_test().await;
+    let first = serde_json::to_string(&rig.asked().await[0]).unwrap();
+    assert!(first.contains("<cognitive_state epoch="), "the readout is in force: {first}");
+    assert_eq!(entries.docs.lock().unwrap().len(), 1, "the gate is off: the call it would have refused ran");
+    assert!(service.frames.load(Ordering::SeqCst) >= 1);
+    assert_eq!(looked_up().await, 0, "foresight is off: the memory the service predicts is not looked up");
+    let counted = client.counters_snapshot();
+    assert_eq!((counted.preflight_hard_hold, counted.hygiene_promotions, counted.hygiene_supersedes), (1, 0, 0));
+
+    // The same message under each standing.
+    let (text, crossed) = enriched(&[Part::Readout]).await;
+    assert!(text.starts_with("<cognitive_state epoch=") && text.ends_with(ASKED), "{text}");
+    assert!(!crossed, "the upkeep is off: the stretch that the service says ended is nobody's to act on");
+    assert_eq!(looked_up().await, 0);
+
+    let (text, crossed) = enriched(&[Part::Upkeep]).await;
+    assert!(crossed, "with the upkeep on it is");
+    assert_eq!(text, ASKED, "and without the readout the message carries no block");
+    assert_eq!(looked_up().await, 0);
+
+    let (_, crossed) = enriched(&[Part::Foresight]).await;
+    assert!(!crossed);
+    assert!(looked_up().await >= 1, "with foresight on the predicted memory is looked up");
+    served.abort();
+}
+
+/// What the service says of a stretch of the conversation that ended is acted on only while the
+/// upkeep is in force, once, and is not kept for a later switch: a stretch that ended while the
+/// upkeep was off starts nothing when it is switched on.
+#[tokio::test]
+async fn the_end_of_a_stretch_is_acted_on_only_while_the_upkeep_is_in_force_and_is_not_kept_for_later() {
+    use embra_boot::qnm::Part;
+    use qnm_stand_in::{GateStandIn, Ordering};
+
+    let service = GateStandIn { generation: 1, ..Default::default() };
+    service.closes.store(true, Ordering::SeqCst);
+    let (client, served) = service.serve().await;
+    // The service is told of a turn under a standing, answers that a stretch ended, and the
+    // brain is asked twice whether it is to act on that.
+    let told = |turn: usize, parts: &'static [Part], admitted: bool| {
+        let client = client.clone();
+        async move {
+            crate::qnm::with_client_standing(client.clone(), crate::qnm::standing_with(parts, admitted), async {
+                crate::qnm::emit_session_turn(SESSION, turn, "a turn the service is told of", &[]);
+                client.flush_for_test().await;
+                (crate::qnm::epoch_closed(), crate::qnm::epoch_closed())
+            })
+            .await
+        }
+    };
+    assert_eq!(told(1, &[Part::Readout, Part::Foresight, Part::Gate], true).await, (false, false), "the upkeep is off");
+    // Switched on afterwards: what was said before is gone.
+    let later = crate::qnm::with_client_standing(client.clone(), crate::qnm::standing_with(&[Part::Upkeep], true), async { crate::qnm::epoch_closed() }).await;
+    assert!(!later, "a stretch that ended while the upkeep was off is not acted on later");
+    assert_eq!(told(2, &[Part::Upkeep], true).await, (true, false), "in force: acted on, once");
+    assert_eq!(told(3, &[Part::Upkeep], false).await, (false, false), "switched on without an admitted model: not in force");
+    served.abort();
+}
+

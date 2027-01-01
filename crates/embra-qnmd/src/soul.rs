@@ -1,228 +1,202 @@
-//! Startup soul verification & Dani–Mainkar coalgebra sealing (`QNM-BRIDGE-SPEC.md` §3.1).
+//! The soul the service works from.
 //!
-//! Queries `embra-trustd` (`GetSoulStatus` + `VerifySoul`), fetches `/soul.invariant/docs/soul`
-//! from `wardsondb` over verified loopback TLS (or `--soul-file` in standalone mode), recomputes
-//! the canonical `serde_json::to_string_pretty(&doc["soul"])` SHA-256 digest in-memory to prevent
-//! TOCTOU drift, and constructs [`GraphPoissonAlgebra`]. Never writes or mutates `soul.sha256`
-//! or `soul.invariant` (Hard Engineering Rule #3).
+//! The trust service hands it over (`GetSealedSoul`): verified there
+//! against the seal's hash, and sent as the bytes that hash is of, which
+//! are hashed here once more. The service holds no key of the database's
+//! and reads no file of the soul's: it runs as a user of its own.
+//!
+//! What comes of it is an algebra, or a reason to stand by. A soul that is
+//! not sealed yet, one the trust service refuses, a flat soul and a graph
+//! no algebra is built from are each a state the service says, never an
+//! exit: embrad would start the program again for nothing. Only a soul
+//! that could not be read at all ends the start, after it was asked for
+//! several times.
 
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Result, bail};
 use embra_common::proto::trust::trust_service_client::TrustServiceClient;
-use embra_common::proto::trust::{GetSoulStatusRequest, VerifySoulRequest};
+use embra_common::proto::trust::{GetSealedSoulRequest, GetSealedSoulResponse, SoulStanding};
 use embra_common::tls;
 use embra_qnm::{GraphPoissonAlgebra, RawIdentityGraph, WeightTable};
 use sha2::{Digest, Sha256};
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use crate::config::Config;
 
-const DB_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const DB_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long the service waits between two asks while the trust service
+/// says that it could not read the soul.
+pub const ASKED_EVERY: Duration = Duration::from_secs(5);
 
-/// Boot soul verification state determining whether `embra-qnmd` enters active symplectic
-/// inference or safe standby.
+/// How often the soul is asked for before the start gives up.
+pub const ASKED_AT_MOST: u32 = 12;
+
+/// How long one answer may take: the trust service bounds its own read of
+/// the database below this.
+const ANSWER_WITHIN: Duration = Duration::from_secs(45);
+
+/// The largest answer that is taken. A graph of several hundred nodes is a
+/// few hundred kilobytes of JSON.
+const ANSWER_BYTES_MAX: usize = 16 * 1024 * 1024;
+
+/// The reasons to stand by, as an operator reads them (`/qnm`, the pill).
+pub const NO_SOUL: &str = "no soul is sealed on this machine yet";
+pub const FLAT_SOUL: &str = "the sealed soul is a flat document, and embraOS-QNM works from a graph soul";
+pub const REFUSED: &str = "the trust service does not hand the soul over";
+pub const NOT_THE_HASHED: &str = "the soul that was handed over is not the one its hash names";
+pub const NO_ALGEBRA: &str = "the sealed graph is one no algebra is built from";
+
+/// What the service starts with.
 pub enum VerifiedSoul {
-    Sealed {
-        algebra: Arc<GraphPoissonAlgebra>,
-        soul_sha256: String,
-    },
-    UnsealedFirstBoot,
-    Tampered {
-        reason: String,
-    },
+    /// The algebra of the sealed graph, and the soul's hash.
+    Sealed { algebra: Arc<GraphPoissonAlgebra>, soul_sha256: String },
+    /// Nothing to work from, and why.
+    Standby { reason: String },
 }
 
-/// Verifies soul integrity via `embra-trustd` and loads the sealed [`GraphPoissonAlgebra`].
-pub async fn verify_and_load_soul(config: &Config, trust: &tls::Trust) -> Result<VerifiedSoul> {
-    let channel = tls::trust_channel(&trust.ca, trust.address, Some(Duration::from_secs(15)))
-        .map_err(|e| anyhow::anyhow!("failed to build trustd TLS channel: {e}"))?;
-    let mut trust_client = TrustServiceClient::new(channel);
-
-    let status_resp = trust_client
-        .get_soul_status(GetSoulStatusRequest {})
-        .await
-        .context("GetSoulStatus RPC to embra-trustd failed")?
-        .into_inner();
-    let sealed_flag = status_resp.status.as_ref().is_some_and(|s| s.sealed);
-
-    let verify_resp = trust_client
-        .verify_soul(VerifySoulRequest {
-            expected_hash: String::new(),
-        })
-        .await
-        .context("VerifySoul RPC to embra-trustd failed")?
-        .into_inner();
-
-    if !verify_resp.valid {
-        if !sealed_flag && verify_resp.stored_hash.is_empty() {
-            info!(
-                report = %verify_resp.error,
-                "instance is unsealed (first boot / Learning Mode); embra-qnmd entering standby"
-            );
-            return Ok(VerifiedSoul::UnsealedFirstBoot);
-        }
-        error!(
-            error = %verify_resp.error,
-            computed = %verify_resp.computed_hash,
-            stored = %verify_resp.stored_hash,
-            "embra-trustd reported failed soul verification; refusing active QNM inference"
-        );
-        return Ok(VerifiedSoul::Tampered {
-            reason: if verify_resp.error.is_empty() {
-                "soul hash verification failed".to_string()
-            } else {
-                verify_resp.error
+/// The sealed soul, asked of the trust service with the service's own
+/// token. While the answer is that the soul could not be read, or the
+/// trust service does not answer, it is asked again every `pause`, up to
+/// [`ASKED_AT_MOST`] times; a refusal of the caller ends the start at once.
+pub async fn sealed_soul(config: &Config, trust: &tls::Trust, pause: Duration) -> Result<VerifiedSoul> {
+    let token_path = tls::token_path(&config.tokens_dir, tls::QNM_SERVICE);
+    let Some(token) = tls::read_token(&token_path) else {
+        bail!("the service's token could not be read at {}", token_path.display());
+    };
+    let mut last = String::new();
+    for attempt in 1..=ASKED_AT_MOST {
+        match ask(trust, &token).await {
+            Ok(answer) => match answer.standing() {
+                SoulStanding::Sealed => return from_sealed(config, &answer),
+                SoulStanding::None => return Ok(VerifiedSoul::Standby { reason: NO_SOUL.to_string() }),
+                SoulStanding::Refused => return Ok(VerifiedSoul::Standby { reason: format!("{REFUSED}: {}", answer.reason) }),
+                SoulStanding::Unread | SoulStanding::Unspecified => last = answer.reason,
             },
-        });
-    }
-
-    // Load soul JSON from `--soul-file` (if explicitly configured for offline tests) or `wardsondb`
-    let raw_graph = match &config.soul_file {
-        Some(path) => load_graph_from_local_file(path)?,
-        None => {
-            let doc = fetch_soul_doc_from_wardsondb(config, trust).await?;
-            let Some(soul_inner) = doc.get("soul") else {
-                return Ok(VerifiedSoul::Tampered {
-                    reason: "wardsondb soul document lacks inner 'soul' field".to_string(),
-                });
-            };
-            let canonical = serde_json::to_string_pretty(soul_inner)
-                .context("failed to canonicalize soul document for TOCTOU check")?;
-            let local_hash = hex::encode(Sha256::digest(canonical.as_bytes()));
-            if !verify_resp.computed_hash.is_empty() && local_hash != verify_resp.computed_hash {
-                error!(
-                    trustd_hash = %verify_resp.computed_hash,
-                    fetched_hash = %local_hash,
-                    "TOCTOU soul hash mismatch between embra-trustd and wardsondb fetch"
-                );
-                return Ok(VerifiedSoul::Tampered {
-                    reason: format!(
-                        "TOCTOU soul hash mismatch (trustd={}, fetched={})",
-                        verify_resp.computed_hash, local_hash
-                    ),
-                });
+            Err(status) if matches!(status.code(), tonic::Code::Unauthenticated | tonic::Code::PermissionDenied) => {
+                bail!("the trust service refuses this service: {}", status.message());
             }
-            RawIdentityGraph::from_json_value(&doc)
-                .map_err(|e| anyhow::anyhow!("failed to parse sealed soul graph.v1: {e}"))?
+            Err(status) => last = format!("the trust service did not answer: {}", status.message()),
         }
-    };
+        if attempt < ASKED_AT_MOST {
+            warn!(attempt, reason = %last, "the sealed soul could not be read; asking again");
+            tokio::time::sleep(pause).await;
+        }
+    }
+    bail!("the sealed soul could not be read in {ASKED_AT_MOST} tries: {last}")
+}
 
-    let staged_weights = config.state_dir.join("weights.table.json");
-    let effective_weights = config.weights_file.as_deref().or_else(|| {
-        std::fs::symlink_metadata(&staged_weights)
-            .ok()
-            .filter(|m| m.is_file())
-            .map(|_| staged_weights.as_path())
-    });
-    let algebra = build_algebra_with_optional_weights(&raw_graph, effective_weights)?;
+async fn ask(trust: &tls::Trust, token: &str) -> Result<GetSealedSoulResponse, tonic::Status> {
+    let channel = tls::trust_channel(&trust.ca, trust.address, Some(ANSWER_WITHIN)).map_err(|e| tonic::Status::unavailable(e.to_string()))?;
+    let mut client = TrustServiceClient::new(channel).max_decoding_message_size(ANSWER_BYTES_MAX);
+    let request = tls::with_token(GetSealedSoulRequest { service: tls::QNM_SERVICE.to_string() }, token);
+    Ok(client.get_sealed_soul(request).await?.into_inner())
+}
+
+/// Whether a soul is a graph, by the rule the brain tells the two kinds
+/// apart with (`identity_graph::is_graph_soul`).
+fn is_graph(soul: &serde_json::Value) -> bool {
+    soul.get("format").and_then(|f| f.as_str()) == Some("graph.v1") && soul.get("nodes").is_some_and(|nodes| nodes.is_array())
+}
+
+/// The algebra of a soul that was handed over, or the reason there is none.
+fn from_sealed(config: &Config, answer: &GetSealedSoulResponse) -> Result<VerifiedSoul> {
+    let standby = |reason: String| Ok(VerifiedSoul::Standby { reason });
+    let soul_sha256 = hex::encode(Sha256::digest(answer.soul_json.as_bytes()));
+    if soul_sha256 != answer.hash {
+        return standby(NOT_THE_HASHED.to_string());
+    }
+    let soul: serde_json::Value = match serde_json::from_str(&answer.soul_json) {
+        Ok(soul) => soul,
+        Err(e) => return standby(format!("{NO_ALGEBRA}: it does not parse ({e})")),
+    };
+    if !is_graph(&soul) {
+        return standby(FLAT_SOUL.to_string());
+    }
+    let graph = match RawIdentityGraph::from_json_value(&soul) {
+        Ok(graph) => graph,
+        Err(e) => return standby(format!("{NO_ALGEBRA}: {e}")),
+    };
+    let built = match &config.weights {
+        // A test's table: one that does not fit its graph is the test's fault.
+        Some(table) => {
+            let table = WeightTable::from_json_str(table).map_err(|e| anyhow::anyhow!("the table of weights does not parse: {e}"))?;
+            GraphPoissonAlgebra::from_sealed_soul(&graph, &table)
+        }
+        None => GraphPoissonAlgebra::from_graph_unweighted(&graph),
+    };
+    let algebra = match built {
+        Ok(algebra) => algebra,
+        Err(e) => return standby(format!("{NO_ALGEBRA}: {e}")),
+    };
     info!(
-        n_generators = algebra.vertex_dim(),
-        m_edges = algebra.edge_dim(),
-        rank_j0 = algebra.rank_j0(),
-        authored_inertia = algebra.has_authored_inertia(),
-        "sealed Dani-Mainkar identity coalgebra loaded"
+        nodes = algebra.vertex_dim(),
+        pairs = algebra.edge_dim(),
+        rank = algebra.rank_j0(),
+        authored_weights = algebra.has_authored_inertia(),
+        soul_sha256 = %soul_sha256,
+        "the algebra of the sealed graph is built"
     );
-
-    Ok(VerifiedSoul::Sealed {
-        algebra: Arc::new(algebra),
-        soul_sha256: verify_resp.computed_hash,
-    })
+    Ok(VerifiedSoul::Sealed { algebra: Arc::new(algebra), soul_sha256 })
 }
 
-fn load_graph_from_local_file(path: &Path) -> Result<RawIdentityGraph> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read --soul-file {}", path.display()))?;
-    RawIdentityGraph::from_json_str(&text)
-        .map_err(|e| anyhow::anyhow!("failed to parse --soul-file {}: {e}", path.display()))
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn build_algebra_with_optional_weights(
-    graph: &RawIdentityGraph,
-    weights_path: Option<&Path>,
-) -> Result<GraphPoissonAlgebra> {
-    if let Some(path) = weights_path {
-        match std::fs::read_to_string(path) {
-            Ok(raw_table) => {
-                let table = WeightTable::from_json_str(&raw_table).map_err(|e| {
-                    anyhow::anyhow!("invalid weight table {}: {e}", path.display())
-                })?;
-                return GraphPoissonAlgebra::from_sealed_soul(graph, &table).map_err(|e| {
-                    anyhow::anyhow!("failed to seal soul with weight table {}: {e}", path.display())
-                });
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                warn!(
-                    path = %path.display(),
-                    "weights table file not found; falling back to unweighted triple-count soul"
-                );
-            }
-            Err(e) => {
-                return Err(e)
-                    .with_context(|| format!("failed to read weights file {}", path.display()));
-            }
+    fn answer(soul: &serde_json::Value) -> GetSealedSoulResponse {
+        let text = serde_json::to_string_pretty(soul).unwrap();
+        GetSealedSoulResponse { standing: SoulStanding::Sealed as i32, hash: hex::encode(Sha256::digest(text.as_bytes())), soul_json: text, reason: String::new() }
+    }
+
+    fn graph(nodes: &[&str], edges: &[(&str, &str)]) -> serde_json::Value {
+        serde_json::json!({
+            "format": "graph.v1",
+            "name": "Aster",
+            "nodes": nodes.iter().map(|id| serde_json::json!({"id": id, "type": "trait", "text": format!("the node {id}")})).collect::<Vec<_>>(),
+            "edges": edges.iter().map(|(src, dst)| serde_json::json!({"src": src, "dst": dst, "relation": "related_to"})).collect::<Vec<_>>(),
+        })
+    }
+
+    fn reason_of(soul: VerifiedSoul) -> String {
+        match soul {
+            VerifiedSoul::Standby { reason } => reason,
+            VerifiedSoul::Sealed { .. } => panic!("an algebra was built"),
         }
     }
-    GraphPoissonAlgebra::from_graph_unweighted(graph)
-        .map_err(|e| anyhow::anyhow!("failed to construct unweighted sealed coalgebra: {e}"))
-}
 
-async fn fetch_soul_doc_from_wardsondb(
-    config: &Config,
-    trust: &tls::Trust,
-) -> Result<serde_json::Value> {
-    let client = if config.wardsondb_url.starts_with("https://") {
-        let authority = trust
-            .authority()
-            .map_err(|e| anyhow::anyhow!("failed to read CA authority for wardsondb: {e}"))?;
-        let api_key = tls::read_token(&config.wardsondb_key_file).ok_or_else(|| {
-            anyhow::anyhow!(
-                "wardsondb API key could not be read at {}",
-                config.wardsondb_key_file.display()
-            )
-        })?;
-        tls::database_client(&authority, config.wardsondb_addr, Some(&api_key))
-            .map_err(|e| anyhow::anyhow!("failed to configure wardsondb TLS client: {e}"))?
-            .connect_timeout(DB_CONNECT_TIMEOUT)
-            .timeout(DB_REQUEST_TIMEOUT)
-            .build()
-            .context("failed to build wardsondb reqwest client")?
-    } else {
-        reqwest::Client::builder()
-            .connect_timeout(DB_CONNECT_TIMEOUT)
-            .timeout(DB_REQUEST_TIMEOUT)
-            .build()
-            .context("failed to build development HTTP wardsondb client")?
-    };
+    /// A graph soul gives an algebra with one coordinate for each node and
+    /// one charge for each pair of linked nodes, under the hash of the
+    /// bytes that were handed over.
+    #[test]
+    fn a_graph_soul_gives_its_algebra_under_the_hash_of_what_was_handed_over() {
+        let soul = graph(&["aster", "candor", "light", "patience"], &[("aster", "candor"), ("aster", "light"), ("candor", "light"), ("light", "patience")]);
+        let handed = answer(&soul);
+        let VerifiedSoul::Sealed { algebra, soul_sha256 } = from_sealed(&Config::default(), &handed).unwrap() else { panic!("a graph of four linked nodes") };
+        assert_eq!((algebra.vertex_dim(), algebra.edge_dim()), (4, 4));
+        assert_eq!(soul_sha256, handed.hash);
+        assert!(!algebra.has_authored_inertia(), "the program is handed no table of weights");
+    }
 
-    let url = format!(
-        "{}/soul.invariant/docs/soul",
-        config.wardsondb_url.trim_end_matches('/')
-    );
-    let resp = client
-        .get(&url)
-        .send()
-        .await
-        .context("failed to fetch /soul.invariant/docs/soul from wardsondb")?;
-    if !resp.status().is_success() {
-        anyhow::bail!("wardsondb returned HTTP {} for soul.invariant", resp.status());
+    /// What no algebra comes of is a reason to stand by, in a sentence, and
+    /// never an error that ends the program: a flat soul, a graph with a
+    /// node no link reaches, a link from a node to itself, bytes that are
+    /// not the hashed ones.
+    #[test]
+    fn a_soul_no_algebra_comes_of_is_a_reason_to_stand_by_and_no_exit() {
+        let flat = serde_json::json!({"name": "Aster", "traits": ["candid"], "values": ["truth"], "soul_lines": ["never deceive"]});
+        assert_eq!(reason_of(from_sealed(&Config::default(), &answer(&flat)).unwrap()), FLAT_SOUL);
+
+        let alone = graph(&["aster", "candor", "adrift"], &[("aster", "candor")]);
+        let said = reason_of(from_sealed(&Config::default(), &answer(&alone)).unwrap());
+        assert!(said.starts_with(NO_ALGEBRA) && said.contains("isolated"), "{said}");
+
+        let looped = graph(&["aster", "candor"], &[("aster", "candor"), ("candor", "candor")]);
+        let said = reason_of(from_sealed(&Config::default(), &answer(&looped)).unwrap());
+        assert!(said.starts_with(NO_ALGEBRA) && said.contains("self-loop"), "{said}");
+
+        let mut other = answer(&graph(&["aster", "candor"], &[("aster", "candor")]));
+        other.soul_json.push(' ');
+        assert_eq!(reason_of(from_sealed(&Config::default(), &other).unwrap()), NOT_THE_HASHED);
     }
-    let envelope: serde_json::Value = resp
-        .json()
-        .await
-        .context("failed to decode wardsondb JSON envelope")?;
-    if !envelope["ok"].as_bool().unwrap_or(false) {
-        let msg = envelope["error"]["message"]
-            .as_str()
-            .unwrap_or("unknown wardsondb error");
-        anyhow::bail!("wardsondb error reading soul.invariant: {msg}");
-    }
-    let doc = envelope["data"].clone();
-    if doc.is_null() {
-        anyhow::bail!("wardsondb soul.invariant data is null");
-    }
-    Ok(doc)
 }

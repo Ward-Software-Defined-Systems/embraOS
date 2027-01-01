@@ -309,25 +309,32 @@ pub fn start_proactive_engine(
         }
     });
 
-    // QNM idle sleep consolidation (`QNM-BRIDGE-SPEC.md` §5): checks every 60s
-    // during quiet windows, gated on `embra_boot::gpu_meter::Sampler` VRAM/busy
-    // and sysfs thermal headroom without waking suspended GPUs.
+    // embraOS-QNM (experimental): once a minute, while there is a QNM service
+    // and every session is idle, the service is asked to learn from what it
+    // recorded, where the GPUs and the processor's temperature leave room
+    // (`maybe_consolidate_qnm_on_idle`; a GPU that sleeps is not woken for
+    // the look). While the feature is off, which is how every machine
+    // starts, a look reads the two records and nothing else: no GPU is
+    // sampled and nothing is dialled.
     let db_qnm = db;
     supervise("qnm-consolidation", move || {
         let db_qnm = db_qnm.clone();
         async move {
             tokio::time::sleep(Duration::from_secs(60)).await;
-            let mut sampler = embra_boot::gpu_meter::Sampler::of_this_machine();
+            let mut sampler: Option<embra_boot::gpu_meter::Sampler> = None;
             let thermal_dir = std::path::Path::new(crate::sessions::away::SYSFS_THERMAL);
             loop {
-                let _ = crate::sessions::away::maybe_consolidate_qnm_on_idle(
-                    &db_qnm,
-                    &mut sampler,
-                    thermal_dir,
-                    chrono::Utc::now(),
-                    crate::sessions::away::IDLE_CONSOLIDATION_MIN_SECS,
-                )
-                .await;
+                if crate::qnm::current().is_some() {
+                    let sampler = sampler.get_or_insert_with(embra_boot::gpu_meter::Sampler::of_this_machine);
+                    let _ = crate::sessions::away::maybe_consolidate_qnm_on_idle(
+                        &db_qnm,
+                        sampler,
+                        thermal_dir,
+                        chrono::Utc::now(),
+                        crate::sessions::away::IDLE_CONSOLIDATION_MIN_SECS,
+                    )
+                    .await;
+                }
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
         }

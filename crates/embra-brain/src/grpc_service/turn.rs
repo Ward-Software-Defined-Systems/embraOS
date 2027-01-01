@@ -2153,12 +2153,14 @@ async fn run_request(
                                 );
                             }
                         }
+                        // The upkeep of memories (embraOS-QNM, experimental): only
+                        // where the operator switched it on and a learned model is in
+                        // use, which is what `epoch_closed` and the frame's own word
+                        // (`build_turn_context_with_qnm`) go by.
                         if !cut
                             && !stopped
                             && delete_exec.is_none()
-                            && (qnm_epoch_crossed
-                                || crate::qnm::current()
-                                    .is_some_and(|c| c.take_suggest_epoch_close()))
+                            && (qnm_epoch_crossed || crate::qnm::epoch_closed())
                         {
                             crate::qnm::spawn_quiescent_epoch_hygiene(
                                 db.clone(),

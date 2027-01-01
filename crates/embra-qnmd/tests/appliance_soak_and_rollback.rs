@@ -3,19 +3,19 @@
 //!
 //! Validates the full appliance runtime contract on the production 100-node / 321-edge `Embra`
 //! identity coalgebra:
-//! 1. Boot passes `embra-trustd` (`GetSoulStatus` + `VerifySoul`) and `wardsondb` HTTPS
-//!    `/soul.invariant/docs/soul` TOCTOU SHA-256 verification without touching `/embra/state/soul.sha256`.
+//! 1. The start is handed the sealed soul by the trust service (`GetSealedSoul`, the service's
+//!    own token) and hashes it once more, without touching `/embra/state/soul.sha256`.
 //! 2. Accelerated 24-hour multi-stratum soak:
 //!    - High-churn `STRATUM_SOMATIC`, `STRATUM_COGNITIVE`, and `STRATUM_COLLECTIVE` deltas verify
 //!      stratum LRU node eviction and bounded process RSS (`/proc/self/statm`).
 //!    - `4x` `replay_capacity` closed `RecordOutcome` transitions force multiple on-disk
-//!      `replay.ring` compactions, proving disk footprint remains strictly bounded well inside the
-//!      `256 MiB` `STATE` partition.
+//!      `replay.ring` compactions, proving disk footprint remains strictly bounded at the ring's
+//!      own ceiling.
 //!    - Periodic `TriggerConsolidation` shadow-learner updates promote verified checkpoints while
 //!      holding Casimir drift `psi_residual <= 1e-7`.
 //! 3. Corrupt-checkpoint rollback drill:
-//!    - Injects byte corruption into `/embra/state/qnm/checkpoints/active.cbor`, restarts
-//!      `embra-qnmd` against the persisted `/embra/state/qnm/` directory, and confirms automatic
+//!    - Injects byte corruption into `/embra/data/qnm/<soul>/checkpoints/active.cbor`, restarts
+//!      `embra-qnmd` against the persisted `/embra/data/qnm/<soul>/` directory, and confirms automatic
 //!      recovery to verified `previous.cbor` with intact `replay.ring` and `psi_residual <= 1e-9`.
 //!    - Injects double corruption (`active.cbor` + `previous.cbor`) and confirms clean fallback to
 //!      the pure `H_0` symplectic baseline without crash-looping.
@@ -35,9 +35,10 @@ use embra_common::proto::qnm::v1::{
 use embra_common::proto::trust::trust_service_server::{TrustService, TrustServiceServer};
 use embra_common::proto::trust::{
     CertRole, GenerateCertRequest, GenerateCertResponse, GetCaRequest, GetCaResponse,
-    GetSoulStatusRequest, GetSoulStatusResponse, VerifySoulRequest, VerifySoulResponse,
+    GetSealedSoulRequest, GetSealedSoulResponse, GetSoulStatusRequest, GetSoulStatusResponse,
+    SoulStanding, VerifySoulRequest, VerifySoulResponse,
 };
-use embra_common::tls::test_support::{StandInDatabase, TestCa, Usage};
+use embra_common::tls::test_support::{TestCa, Usage};
 use embra_common::tls::{self, ALPN_H2, Callers};
 use embra_qnm::RawIdentityGraph;
 use embra_qnmd::config::Config;
@@ -49,7 +50,6 @@ use tokio::net::TcpListener;
 use tonic::transport::Channel;
 
 const QNMD_TOKEN: &str = "0123456789abcdef0123456789abcdef";
-const DB_API_KEY: &str = "fedcba9876543210fedcba9876543210";
 
 fn scratch_dir(tag: &str) -> PathBuf {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -70,7 +70,9 @@ fn read_process_rss_kib() -> Option<u64> {
     Some(resident_pages * page_size_kib)
 }
 
-fn build_embra_wardsondb_fixture() -> (String, String, String) {
+/// The shipped Embra graph as a sealed soul: its serialization, that serialization's hash, and
+/// the authored table of weights the Python fixtures were made with.
+fn build_embra_soul_fixture() -> (String, String, String) {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let raw_text = std::fs::read_to_string(
         repo_root.join("Imported_Intelligence/Embra_IDENTITY-SOUL.graph.json"),
@@ -97,15 +99,6 @@ fn build_embra_wardsondb_fixture() -> (String, String, String) {
     let canonical = serde_json::to_string_pretty(&soul_obj).unwrap();
     let sha_hex = hex::encode(Sha256::digest(canonical.as_bytes()));
 
-    let envelope = json!({
-        "ok": true,
-        "data": {
-            "_id": "soul",
-            "soul": soul_obj,
-            "sealed": true,
-        }
-    });
-
     let golden: Value = serde_json::from_str(
         &std::fs::read_to_string(
             Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -115,12 +108,13 @@ fn build_embra_wardsondb_fixture() -> (String, String, String) {
     )
     .unwrap();
     let weights_str = serde_json::to_string_pretty(&golden["embra"]["weight_table"]).unwrap();
-    (envelope.to_string(), sha_hex, weights_str)
+    (canonical, sha_hex, weights_str)
 }
 
 struct ApplianceTrust {
     ca: Arc<TestCa>,
     soul_sha256: String,
+    soul_json: String,
 }
 
 #[tonic::async_trait]
@@ -148,6 +142,24 @@ impl TrustService for ApplianceTrust {
                 sealed_at: None,
                 verified: true,
             }),
+        }))
+    }
+
+    async fn get_sealed_soul(
+        &self,
+        request: tonic::Request<GetSealedSoulRequest>,
+    ) -> Result<tonic::Response<GetSealedSoulResponse>, tonic::Status> {
+        let shown = tls::token_of(&request).map(str::to_string);
+        if request.get_ref().service != tls::QNM_SERVICE
+            || !shown.as_deref().is_some_and(|t| tls::same_token(QNMD_TOKEN, t))
+        {
+            return Err(tonic::Status::unauthenticated("the sealed soul is handed to the holder of the service's token alone"));
+        }
+        Ok(tonic::Response::new(GetSealedSoulResponse {
+            standing: SoulStanding::Sealed as i32,
+            hash: self.soul_sha256.clone(),
+            soul_json: self.soul_json.clone(),
+            reason: String::new(),
         }))
     }
 
@@ -200,6 +212,7 @@ async fn start_appliance_trust(
     ca: Arc<TestCa>,
     tokens_dir: &Path,
     soul_sha256: &str,
+    soul_json: &str,
 ) -> std::net::SocketAddr {
     std::fs::create_dir_all(tokens_dir).unwrap();
     std::fs::write(tokens_dir.join(tls::CA_FILE), &ca.pem).unwrap();
@@ -221,6 +234,7 @@ async fn start_appliance_trust(
     let svc = ApplianceTrust {
         ca,
         soul_sha256: soul_sha256.to_string(),
+        soul_json: soul_json.to_string(),
     };
     tokio::spawn(
         tonic::transport::Server::builder()
@@ -250,54 +264,39 @@ async fn m5_appliance_24h_equivalent_soak_bounded_ring_and_corrupt_checkpoint_ro
 
     // Sacred `/embra/state/soul.sha256` on STATE must remain completely untouched by QNM
     let sacred_soul_hash_path = state_partition.join("soul.sha256");
-    let (envelope_body, soul_sha, weights_json) = build_embra_wardsondb_fixture();
+    let (soul_json, soul_sha, weights_json) = build_embra_soul_fixture();
     std::fs::write(&sacred_soul_hash_path, format!("{soul_sha}\n")).unwrap();
 
-    let qnm_state_dir = state_partition.join("qnm");
+    // The service's own directory, and below it the one of this soul's hash. embrad makes the
+    // directory above it, which is root's: the service makes its own and nothing above.
+    std::fs::create_dir_all(state_partition.join("qnm")).unwrap();
+    let qnm_store_dir = state_partition.join("qnm").join("store");
+    let qnm_state_dir = qnm_store_dir.join(&soul_sha);
     let tokens_dir = root.join("trust");
-    let key_file = root.join("wardsondb-api.key");
-    let weights_path = root.join("Embra_WEIGHTS.table.json");
-    std::fs::write(&key_file, format!("{DB_API_KEY}\n")).unwrap();
-    std::fs::write(&weights_path, weights_json).unwrap();
 
     let ca = Arc::new(TestCa::new());
-    let db = StandInDatabase::start(&ca, "wardsondb.localhost", move |path, key| {
-        if path == "/soul.invariant/docs/soul" && key == Some(DB_API_KEY) {
-            (200, envelope_body.clone())
-        } else {
-            (
-                401,
-                r#"{"ok":false,"error":{"message":"unauthorized"}}"#.to_string(),
-            )
-        }
-    })
-    .await;
-    let trust_addr = start_appliance_trust(ca.clone(), &tokens_dir, &soul_sha).await;
+    let trust_addr = start_appliance_trust(ca.clone(), &tokens_dir, &soul_sha, &soul_json).await;
 
     let replay_cap: usize = if cfg!(debug_assertions) { 6 } else { 24 };
     let make_cfg = || Config {
         grpc: "127.0.0.1:0".parse().unwrap(),
         trust_addr,
         tokens_dir: tokens_dir.clone(),
-        state_dir: qnm_state_dir.clone(),
-        wardsondb_url: format!("https://wardsondb.localhost:{}", db.address.port()),
-        wardsondb_addr: db.address.ip(),
-        wardsondb_key_file: key_file.clone(),
-        soul_file: None,
-        weights_file: Some(weights_path.clone()),
+        store_dir: qnm_store_dir.clone(),
         replay_capacity: replay_cap,
+        roll_back: false,
+        weights: Some(weights_json.clone()),
     };
 
-    // --- Phase 1: Boot soul verification & `/embra/state/qnm/` 0700 partition init ---
+    // --- Phase 1: Boot soul verification & `/embra/data/qnm/<soul>/` 0700 partition init ---
     let daemon = start_on_listener(make_cfg(), TcpListener::bind("127.0.0.1:0").await.unwrap())
         .await
-        .expect("embra-qnmd booted after trustd + wardsondb soul verification");
+        .expect("embra-qnmd started with the soul the trust service handed it");
     let addr = daemon.listen_addr;
 
-    assert_eq!(
-        std::fs::metadata(&qnm_state_dir).unwrap().permissions().mode() & 0o777,
-        0o700
-    );
+    for own in [&qnm_store_dir, &qnm_state_dir] {
+        assert_eq!(std::fs::metadata(own).unwrap().permissions().mode() & 0o777, 0o700, "{}", own.display());
+    }
     assert_eq!(
         std::fs::metadata(qnm_state_dir.join("checkpoints"))
             .unwrap()
@@ -329,24 +328,21 @@ async fn m5_appliance_24h_equivalent_soak_bounded_ring_and_corrupt_checkpoint_ro
     for cycle in 0..total_soak_cycles {
         let ts_ms = 1_798_761_600_000_u64 + (cycle as u64) * 900_000; // 15-min simulated intervals = 24h
 
-        // 1. Somatic heartbeat from `embrad` (authenticated via boot token)
-        let somatic_req = tls::with_token(
-            PushWorldDeltasRequest {
-                emitter_service: "embrad".to_string(),
-                nodes: vec![NodeDelta {
-                    node_id: format!("somatic:gpu:sample_{}", cycle % 16),
-                    stratum: Stratum::Somatic as i32,
-                    node_kind: "GpuDevice".to_string(),
-                    removed: false,
-                    feature_vec: vec![1.0, (cycle % 40) as f32 / 100.0, 0.25],
-                    attrs: HashMap::new(),
-                    timestamp_ms: ts_ms,
-                }],
-                edges: Vec::new(),
-            },
-            QNMD_TOKEN,
-        );
-        let som_summary = embrad
+        // 1. The machine's state, which the brain tells as it tells everything of this machine
+        let somatic_req = PushWorldDeltasRequest {
+            emitter_service: "embra-brain".to_string(),
+            nodes: vec![NodeDelta {
+                node_id: format!("somatic:gpu:sample_{}", cycle % 16),
+                stratum: Stratum::Somatic as i32,
+                node_kind: "GpuDevice".to_string(),
+                removed: false,
+                feature_vec: vec![1.0, (cycle % 40) as f32 / 100.0, 0.25],
+                attrs: HashMap::new(),
+                timestamp_ms: ts_ms,
+            }],
+            edges: Vec::new(),
+        };
+        let som_summary = brain
             .push_world_deltas(somatic_req)
             .await
             .unwrap()
@@ -501,7 +497,7 @@ async fn m5_appliance_24h_equivalent_soak_bounded_ring_and_corrupt_checkpoint_ro
     );
 
     // Verify bounded on-disk `replay.ring` footprint after 4x capacity churn (never exceeding
-    // `MAX_REPLAY_RING_BYTES` = 16 MiB on the 256 MiB STATE partition)
+    // `MAX_REPLAY_RING_BYTES` = 16 MiB)
     let final_ring_bytes = std::fs::metadata(qnm_state_dir.join("replay.ring"))
         .unwrap()
         .len();

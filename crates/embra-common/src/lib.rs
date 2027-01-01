@@ -213,10 +213,14 @@ mod qnm_wire_tests {
             epoch_id: 7,
             model_admitted: true,
             authored_inertia: true,
+            standby_reason: String::new(),
         };
         assert_eq!(
             HealthResponse::decode(health.encode_to_vec().as_slice()).unwrap(),
             health
         );
+        // A service that stands by says why, in a field an older reader passes over.
+        let standby = HealthResponse { ready: false, standby_reason: "the sealed soul is a flat document".to_string(), ..Default::default() };
+        assert_eq!(HealthResponse::decode(standby.encode_to_vec().as_slice()).unwrap(), standby);
     }
 }

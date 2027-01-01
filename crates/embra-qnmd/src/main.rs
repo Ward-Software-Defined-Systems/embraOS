@@ -25,7 +25,8 @@ async fn main() -> Result<()> {
     info!(
         grpc = %config.grpc,
         trust_addr = %config.trust_addr,
-        state_dir = %config.state_dir.display(),
+        store_dir = %config.store_dir.display(),
+        roll_back = config.roll_back,
         "embra-qnmd starting"
     );
 

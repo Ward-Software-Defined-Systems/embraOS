@@ -7,6 +7,10 @@ service TrustService {
   // Soul operations
   rpc VerifySoul(VerifySoulRequest) returns (VerifySoulResponse);
   rpc GetSoulStatus(GetSoulStatusRequest) returns (GetSoulStatusResponse);
+  // The sealed soul as it was verified, for a service of the OS that works
+  // from it and holds no key of the database's. The request carries that
+  // service's token; a service the soul is not handed to is refused.
+  rpc GetSealedSoul(GetSealedSoulRequest) returns (GetSealedSoulResponse);
 
   // PKI operations
   rpc GenerateCertificate(GenerateCertRequest) returns (GenerateCertResponse);
@@ -33,6 +37,25 @@ message GetSoulStatusRequest {}
 
 message GetSoulStatusResponse {
   embra.common.SoulStatus status = 1;
+}
+
+message GetSealedSoulRequest {
+  string service = 1;              // the caller's service, whose token the request carries
+}
+
+enum SoulStanding {
+  SOUL_STANDING_UNSPECIFIED = 0;
+  SOUL_STANDING_SEALED = 1;        // the soul verifies: hash and soul_json are set
+  SOUL_STANDING_NONE = 2;          // no soul is sealed on this machine
+  SOUL_STANDING_REFUSED = 3;       // a soul is there and does not verify: reason says how
+  SOUL_STANDING_UNREAD = 4;        // the database or STATE did not answer: reason says what
+}
+
+message GetSealedSoulResponse {
+  SoulStanding standing = 1;
+  string hash = 2;                 // the SHA-256 the soul was verified against
+  string soul_json = 3;            // the soul in the seal's own serialization: its SHA-256 is hash
+  string reason = 4;
 }
 
 message GenerateCertRequest {

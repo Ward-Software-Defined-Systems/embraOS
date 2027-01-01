@@ -1,12 +1,18 @@
-//! Non-blocking loopback mTLS delta streamer from `embra-swarmd` to `embra-qnmd` (`127.0.0.1:50004`).
+//! What the swarm service tells the QNM service (embraOS-QNM, experimental; `embra-qnmd`,
+//! `127.0.0.1:50004`) of the swarm: who is linked, the epoch and its phase, the frame, where
+//! the ledger stands.
 //!
-//! Converts `WatchEvent` protocol transitions (peer link up/lost/out, epoch charter & phase,
-//! ratified frames, and ledger stand/heads) into `STRATUM_COLLECTIVE` graph deltas
-//! (`QNM-BRIDGE-SPEC.md` §3.2 & §5). All pushes ride a bounded background queue (`try_send`) so
-//! swarm link and consensus ticks never stall if `embra-qnmd` is warming up, offline, or restarting.
+//! Each change the watchers are told of (`WatchEvent`) becomes nodes and links of the
+//! collective stratum and goes into a bounded queue (`try_send`), so nothing of the swarm
+//! waits for the QNM service. A task of its own sends what is queued, as this service, over
+//! TLS on loopback. It sends only while embrad's record says that the QNM service was started
+//! ([`embra_boot::qnm::STATUS_PATH`]): embraOS-QNM is off until its operator switches it on,
+//! and while it is off this service asks the trust service for no certificate, dials nothing,
+//! and keeps nothing for later.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -17,7 +23,7 @@ use embra_common::proto::trust::CertRole;
 use embra_common::tls;
 use embra_swarm::proto::watch_event::Change;
 use embra_swarm::proto::{LedgerStand, MemberLink, Phase, WatchEvent};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tonic::transport::Channel;
 
 use crate::trust;
@@ -30,6 +36,9 @@ const PUSH_TIMEOUT: Duration = Duration::from_millis(1500);
 #[derive(Clone)]
 pub struct QnmSender {
     tx: mpsc::Sender<PushWorldDeltasRequest>,
+    /// How many batches were let go because there was no QNM service to send them to.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the tests wait on it; the service itself reads no count of what it let go"))]
+    let_go: watch::Receiver<u64>,
 }
 
 impl QnmSender {
@@ -62,9 +71,18 @@ impl QnmSender {
     }
 }
 
-/// Spawns the background mTLS worker using `embra-swarmd`'s loopback `CertRole::Client` certificate.
-pub fn spawn(trust_link: trust::Link, qnm_addr: SocketAddr) -> QnmSender {
+/// Whether there is a QNM service to send to, by embrad's record of it at `record`: it was
+/// started, and runs or will answer. No record, one that does not read, and every other state
+/// (switched off, off on the kernel line, waiting for a soul, given up) are "not there".
+fn there(record: &Path) -> bool {
+    embra_boot::qnm::read_status(record).ok().flatten().is_some_and(|status| status.state.is_coming())
+}
+
+/// Starts the task that sends what is queued, with this service's own client certificate, to
+/// the QNM service at `qnm_addr` while embrad's record at `record` says that it is there.
+pub fn spawn(trust_link: trust::Link, qnm_addr: SocketAddr, record: PathBuf) -> QnmSender {
     let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
+    let (let_go_tx, let_go) = watch::channel(0);
     let tokens_dir = trust_link
         .token
         .parent()
@@ -74,14 +92,16 @@ pub fn spawn(trust_link: trust::Link, qnm_addr: SocketAddr) -> QnmSender {
         ca: trust_link.ca,
         tokens: tokens_dir,
     };
-    tokio::spawn(worker(trust_cfg, qnm_addr, rx));
-    QnmSender { tx }
+    tokio::spawn(worker(trust_cfg, qnm_addr, record, rx, let_go_tx));
+    QnmSender { tx, let_go }
 }
 
 async fn worker(
     trust_cfg: tls::Trust,
     qnm_addr: SocketAddr,
+    record: PathBuf,
     mut rx: mpsc::Receiver<PushWorldDeltasRequest>,
+    let_go: watch::Sender<u64>,
 ) {
     let mut client_tls: Option<Arc<tls::ClientTls>> = None;
     let mut client: Option<QnmServiceClient<Channel>> = None;
@@ -94,6 +114,14 @@ async fn worker(
             };
             batch.nodes.extend(more.nodes);
             batch.edges.extend(more.edges);
+        }
+
+        // One small file on `/run` a batch: without a QNM service the batch is let go, and a
+        // connection to one that went is given up, so that a later one is dialled anew.
+        if !there(&record) {
+            client = None;
+            let_go.send_modify(|count| *count += 1);
+            continue;
         }
 
         if client_tls.is_none() {
@@ -408,7 +436,8 @@ mod tests {
     #[derive(Clone)]
     struct CollectQnm {
         received: Arc<Mutex<ReceivedBatches>>,
-        notify: Arc<tokio::sync::Notify>,
+        /// How many batches it was sent.
+        count: Arc<watch::Sender<usize>>,
     }
 
     #[tonic::async_trait]
@@ -418,8 +447,12 @@ mod tests {
             request: Request<PushWorldDeltasRequest>,
         ) -> Result<Response<EpochStateSummary>, Status> {
             let caller = tls::Caller::of(&request).and_then(|c| c.service.clone());
-            self.received.lock().unwrap().push((caller, request.into_inner()));
-            self.notify.notify_waiters();
+            let held = {
+                let mut received = self.received.lock().unwrap();
+                received.push((caller, request.into_inner()));
+                received.len()
+            };
+            self.count.send_replace(held);
             Ok(Response::new(EpochStateSummary {
                 epoch_id: 1,
                 psi_residual: 0.0,
@@ -447,11 +480,18 @@ mod tests {
         }
     }
 
+    /// The swarm service tells the QNM service of the swarm under its own name, with a
+    /// certificate of its own, and only while embrad's record says that there is a QNM
+    /// service. While embraOS-QNM is off, as on every machine that never switched it on, it
+    /// asks the trust service for no certificate and dials nothing, and what it had to say is
+    /// let go and not sent later.
     #[tokio::test]
-    async fn swarmd_streams_collective_deltas_over_mtls_with_client_cert() {
+    async fn the_swarm_is_told_to_the_qnm_service_under_the_swarm_services_name_and_only_while_there_is_one() {
+        use embra_boot::qnm::{ServiceState, Status as QnmStatus};
         let dir = std::env::temp_dir().join(format!("swarmd-qnm-mtls-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let record = dir.join("qnm-status");
 
         let token = "abcdef0123456789abcdef0123456789";
         let trust = StandInTrust::start(TestCa::new(), &dir, &[(SERVICE_NAME, token)]).await;
@@ -468,11 +508,8 @@ mod tests {
         .unwrap();
 
         let received = Arc::new(Mutex::new(Vec::new()));
-        let notify = Arc::new(tokio::sync::Notify::new());
-        let svc = CollectQnm {
-            received: received.clone(),
-            notify: notify.clone(),
-        };
+        let count = Arc::new(watch::channel(0).0);
+        let svc = CollectQnm { received: received.clone(), count: count.clone() };
         let server_task = tokio::spawn(async move {
             let _ = tonic::transport::Server::builder()
                 .add_service(QnmServiceServer::new(svc))
@@ -485,28 +522,73 @@ mod tests {
             ca: trust.ca_file.clone(),
             token: dir.join("embra-swarmd.token"),
         };
-        let sender = spawn(link, qnm_addr);
-        let ev = WatchEvent {
-            seq: 1,
-            at_ms: 5000,
+        let sender = spawn(link, qnm_addr, record.clone());
+        let member = |seq: u64, name: &str| WatchEvent {
+            seq,
+            at_ms: 5000 + seq,
             change: Some(Change::Member(MemberRow {
-                member: 2,
-                name: "zephyr".into(),
+                member: seq as u32,
+                name: name.into(),
                 link: MemberLink::Up as i32,
                 ..Default::default()
             })),
         };
-        sender.observe_watch(Some("deadbeefcafe"), &ev);
+        let mut let_go = sender.let_go.clone();
+        let names_sent = |batches: &ReceivedBatches| -> Vec<String> {
+            batches.iter().flat_map(|(_, batch)| batch.nodes.iter()).filter_map(|node| node.attrs.get("name").cloned()).collect()
+        };
 
-        tokio::time::timeout(Duration::from_secs(10), notify.notified())
-            .await
-            .expect("delta received over mTLS");
+        // No record, as on a machine without embrad, and each state in which no QNM service was started.
+        let mut gone = 0;
+        let not_there = [
+            None,
+            Some(QnmStatus::of(ServiceState::Off)),
+            Some(QnmStatus::because(ServiceState::Disabled, "the kernel line")),
+            Some(QnmStatus::because(ServiceState::Waiting, "no soul is sealed yet")),
+            Some(QnmStatus::because(ServiceState::Halted, "it ended three times")),
+            Some(QnmStatus::because(ServiceState::Unavailable, "no program")),
+        ];
+        for status in &not_there {
+            if let Some(status) = status {
+                embra_boot::qnm::write_status(&record, status).unwrap();
+            }
+            gone += 1;
+            sender.observe_watch(Some("deadbeefcafe"), &member(gone, "boreas"));
+            // Let go, or sent after all: the second is the fault, and is not waited out.
+            let mut sent = count.subscribe();
+            tokio::select! {
+                let_go = let_go.wait_for(|count| *count >= gone) => drop(let_go.expect("the task runs")),
+                _ = sent.wait_for(|held| *held >= 1) => panic!("what the swarm said was sent while embrad's record names no QNM service: {status:?}"),
+            }
+        }
+        assert!(trust.asked().is_empty(), "no certificate is asked for while there is no QNM service: {:?}", trust.asked());
+        assert!(received.lock().unwrap().is_empty(), "and nothing is sent");
 
-        let batches = received.lock().unwrap();
-        assert_eq!(batches.len(), 1);
-        assert_eq!(batches[0].0.as_deref(), Some("embra-swarmd"));
-        assert_eq!(batches[0].1.emitter_service, "embra-swarmd");
-        assert!(batches[0].1.nodes.iter().any(|n| n.node_kind == "SwarmPeer"));
+        // embrad started the service: what the swarm says from here on is sent, and nothing from before.
+        embra_boot::qnm::write_status(&record, &QnmStatus::of(ServiceState::Starting)).unwrap();
+        sender.observe_watch(Some("deadbeefcafe"), &member(20, "zephyr"));
+        count.subscribe().wait_for(|held| *held >= 1).await.expect("the stand-in is there");
+        {
+            let batches = received.lock().unwrap();
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0].0.as_deref(), Some("embra-swarmd"), "the caller, by its certificate");
+            assert_eq!(batches[0].1.emitter_service, "embra-swarmd");
+            assert!(batches[0].1.nodes.iter().any(|n| n.node_kind == "SwarmPeer"));
+            assert_eq!(names_sent(&batches), ["zephyr"], "what was said while it was off is not sent later");
+        }
+        let asked = trust.asked();
+        assert_eq!(asked.len(), 1, "one certificate: {asked:?}");
+        assert_eq!((asked[0].service.as_str(), asked[0].role), (SERVICE_NAME, CertRole::Client));
+
+        // Switched off again: let go as before.
+        embra_boot::qnm::write_status(&record, &QnmStatus::of(ServiceState::Off)).unwrap();
+        sender.observe_watch(Some("deadbeefcafe"), &member(21, "notos"));
+        let mut sent = count.subscribe();
+        tokio::select! {
+            let_go = let_go.wait_for(|count| *count > gone) => drop(let_go.expect("the task runs")),
+            _ = sent.wait_for(|held| *held >= 2) => panic!("what the swarm said was sent after the feature was switched off again"),
+        }
+        assert_eq!(received.lock().unwrap().len(), 1);
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&dir);

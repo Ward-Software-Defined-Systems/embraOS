@@ -468,10 +468,12 @@ impl Cmdline {
         swarm
     }
 
-    /// `embra.qnm=0`: no `embra-qnmd` world-state co-processor is started in
-    /// this boot (`phase2-qnm`), leaving `embra-brain` on its Simplex fallback
-    /// envelope. The last `1` or `0` wins, any other value is ignored, and
-    /// without one the co-processor is started.
+    /// `embra.qnm=0`: no QNM service is started in this boot (embraOS-QNM,
+    /// experimental), whatever its operator's setting says, and none of its
+    /// parts changes a turn: the way out when the service or what it
+    /// learned stands in a boot's way. The last `1` or `0` wins, any other
+    /// value is ignored, and without one the setting decides
+    /// (`embra_boot::qnm`), which is off until the operator switches it on.
     pub fn qnm(&self) -> bool {
         let mut qnm = true;
         for t in &self.tokens {
@@ -659,11 +661,15 @@ mod tests {
 
     #[test]
     fn embra_qnm_0_starts_no_qnm_service_and_the_last_word_wins() {
-        assert!(Cmdline::parse("console=ttyS0 quiet").qnm(), "enabled by default");
+        assert!(Cmdline::parse("console=ttyS0 quiet").qnm(), "without the knob the setting decides");
         assert!(!Cmdline::parse("embra.qnm=0").qnm());
         assert!(Cmdline::parse("embra.qnm=0 embra.qnm=1").qnm());
         assert!(!Cmdline::parse("embra.qnm=1 quiet embra.qnm=0").qnm());
         assert!(Cmdline::parse("embra.qnm=no embra.qnm=").qnm(), "any other value is ignored");
+        // The boot menu's list of knobs names it, as the feature is called.
+        let menu = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../buildroot/board/embraos/grub.cfg.in")).unwrap();
+        let line = menu.lines().find(|l| l.contains("echo \"  embra.qnm=0 ")).expect("the boot menu's list of knobs has a line for embra.qnm=0");
+        assert!(line.contains("embraOS-QNM, experimental"), "{line}");
     }
 
     #[test]
