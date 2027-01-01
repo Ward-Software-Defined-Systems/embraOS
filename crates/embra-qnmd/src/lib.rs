@@ -147,6 +147,7 @@ pub async fn start_on_listener(config: Config, listener: TcpListener) -> Result<
             let (ingest_handle, ingest_rx) = IngestHandle::channel();
             let runtime = spawn_sealed_actor(
                 algebra.clone(),
+                soul_sha256,
                 Arc::new(active_model),
                 degraded_due_to_corruption,
                 shared_replay.clone(),
@@ -157,6 +158,7 @@ pub async fn start_on_listener(config: Config, listener: TcpListener) -> Result<
             let learner = spawn_shadow_learner(
                 algebra,
                 initial_dto,
+                config.replay_capacity,
                 shared_replay,
                 shared_store,
                 actor_tx.clone(),

@@ -20,8 +20,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use embra_common::proto::qnm::v1::qnm_service_client::QnmServiceClient;
 use embra_common::proto::qnm::v1::{
     CandidateAction, CognitiveFrameRequest, CognitiveFrameResponse, ConsolidationRequest,
-    ConsolidationResponse, EdgeDelta, NodeDelta, OutcomeRecord, PreFlightRequest,
-    PreFlightResponse, PushWorldDeltasRequest, Stratum,
+    ConsolidationResponse, EdgeDelta, HealthRequest, HealthResponse, NodeDelta, OutcomeRecord,
+    PreFlightRequest, PreFlightResponse, PushWorldDeltasRequest, Stratum,
 };
 use embra_common::proto::trust::CertRole;
 use embra_common::tls;
@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 use tokio::sync::{Mutex, mpsc};
 use tonic::transport::Channel;
-use tracing::{debug, info};
+use tracing::info;
 
 use crate::config::SystemConfig;
 use crate::db::WardsonDbClient;
@@ -40,7 +40,9 @@ const HOT_DIAL_TIMEOUT: Duration =
     Duration::from_millis(if cfg!(debug_assertions) { 8000 } else { 250 });
 const HOT_RPC_TIMEOUT: Duration =
     Duration::from_millis(if cfg!(debug_assertions) { 8000 } else { 40 });
-const CONSOLIDATION_TIMEOUT: Duration = Duration::from_millis(3000);
+const STATUS_PROBE_TIMEOUT: Duration =
+    Duration::from_millis(if cfg!(debug_assertions) { 4000 } else { 750 });
+const CONSOLIDATION_TIMEOUT: Duration = Duration::from_millis(4500);
 const BG_RPC_TIMEOUT: Duration =
     Duration::from_millis(if cfg!(debug_assertions) { 10000 } else { 1500 });
 /// Cool-off after a failed hot-path connection attempt so multi-tool turns pay zero latency while
@@ -85,6 +87,31 @@ enum TlsSource {
     Fixed(Arc<tls::ClientTls>),
 }
 
+/// Atomic lifetime pre-flight and epoch-hygiene counters exposed in `system_status` and turn logs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct QnmClientCountersSnapshot {
+    pub preflight_proceed: u64,
+    pub preflight_unadmitted_observe: u64,
+    pub preflight_escalate: u64,
+    pub preflight_hard_hold: u64,
+    pub preflight_prefer_alternative: u64,
+    pub preflight_unavailable: u64,
+    pub hygiene_promotions: u64,
+    pub hygiene_supersedes: u64,
+}
+
+#[derive(Default)]
+struct QnmClientCounters {
+    preflight_proceed: AtomicU64,
+    preflight_unadmitted_observe: AtomicU64,
+    preflight_escalate: AtomicU64,
+    preflight_hard_hold: AtomicU64,
+    preflight_prefer_alternative: AtomicU64,
+    preflight_unavailable: AtomicU64,
+    hygiene_promotions: AtomicU64,
+    hygiene_supersedes: AtomicU64,
+}
+
 /// Thread-safe non-blocking client to `embra-qnmd`.
 pub(crate) struct QnmClient {
     addr: SocketAddr,
@@ -94,6 +121,7 @@ pub(crate) struct QnmClient {
     started_at: Instant,
     cooloff_until_ms: AtomicU64,
     suggest_epoch_close: AtomicBool,
+    counters: QnmClientCounters,
     bg_tx: mpsc::Sender<BgItem>,
 }
 
@@ -120,6 +148,7 @@ impl QnmClient {
             started_at: Instant::now(),
             cooloff_until_ms: AtomicU64::new(0),
             suggest_epoch_close: AtomicBool::new(false),
+            counters: QnmClientCounters::default(),
             bg_tx,
         });
         let worker_client = client.clone();
@@ -149,6 +178,61 @@ impl QnmClient {
     /// Takes and clears any `suggest_epoch_close` signal returned by recent `PushWorldDeltas` calls.
     pub(crate) fn take_suggest_epoch_close(&self) -> bool {
         self.suggest_epoch_close.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn counters_snapshot(&self) -> QnmClientCountersSnapshot {
+        QnmClientCountersSnapshot {
+            preflight_proceed: self.counters.preflight_proceed.load(Ordering::Relaxed),
+            preflight_unadmitted_observe: self
+                .counters
+                .preflight_unadmitted_observe
+                .load(Ordering::Relaxed),
+            preflight_escalate: self.counters.preflight_escalate.load(Ordering::Relaxed),
+            preflight_hard_hold: self.counters.preflight_hard_hold.load(Ordering::Relaxed),
+            preflight_prefer_alternative: self
+                .counters
+                .preflight_prefer_alternative
+                .load(Ordering::Relaxed),
+            preflight_unavailable: self.counters.preflight_unavailable.load(Ordering::Relaxed),
+            hygiene_promotions: self.counters.hygiene_promotions.load(Ordering::Relaxed),
+            hygiene_supersedes: self.counters.hygiene_supersedes.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn note_preflight_proceed(&self) {
+        self.counters
+            .preflight_proceed
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_preflight_unadmitted_observe(&self) {
+        self.counters
+            .preflight_unadmitted_observe
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_preflight_escalate(&self) {
+        self.counters
+            .preflight_escalate
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_preflight_hard_hold(&self) {
+        self.counters
+            .preflight_hard_hold
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_preflight_prefer_alternative(&self) {
+        self.counters
+            .preflight_prefer_alternative
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_preflight_unavailable(&self) {
+        self.counters
+            .preflight_unavailable
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Enqueues a graph delta burst without awaiting or blocking.
@@ -284,6 +368,26 @@ impl QnmClient {
                 None
             }
         }
+    }
+
+    /// Queries `GetHealthAndInvariants` for `system_status` and epoch-hygiene diagnostics.
+    pub(crate) async fn get_health_and_invariants(&self) -> Option<HealthResponse> {
+        let tls_cfg = self.resolve_tls(STATUS_PROBE_TIMEOUT).await?;
+        let ch = tokio::time::timeout(
+            STATUS_PROBE_TIMEOUT,
+            tls::channel_now(tls_cfg, self.addr, tls::QNM_SERVICE),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let mut client = QnmServiceClient::new(ch).max_decoding_message_size(64 * 1024);
+        let mut req = tonic::Request::new(HealthRequest {});
+        req.set_timeout(STATUS_PROBE_TIMEOUT);
+        tokio::time::timeout(STATUS_PROBE_TIMEOUT, client.get_health_and_invariants(req))
+            .await
+            .ok()?
+            .ok()
+            .map(tonic::Response::into_inner)
     }
 
     /// Triggers bounded shadow-learner gradient consolidation during idle/away windows.
@@ -597,6 +701,7 @@ pub(crate) fn record_tool_outcome(
     guardian_blocked: bool,
     elapsed_ms: u64,
     swarm_turn: bool,
+    preflight_word: Option<&str>,
 ) {
     let Some(client) = current() else {
         return;
@@ -605,17 +710,22 @@ pub(crate) fn record_tool_outcome(
     let turn_id = format!("turn:{session}:{turn_index}");
     let tool_node_id = format!("tool:{session}:{action_id}");
 
+    let mut tool_attrs = HashMap::from([
+        ("tool".to_string(), tool_name.to_string()),
+        ("succeeded".to_string(), succeeded.to_string()),
+        ("blocked".to_string(), guardian_blocked.to_string()),
+    ]);
+    if let Some(pf) = preflight_word {
+        tool_attrs.insert("preflight".to_string(), pf.to_string());
+    }
+
     let mut nodes = vec![NodeDelta {
         node_id: tool_node_id.clone(),
         stratum: Stratum::Cognitive as i32,
         node_kind: "ToolCall".to_string(),
         removed: false,
         feature_vec: compact_text_features(tool_name, guardian_caps),
-        attrs: HashMap::from([
-            ("tool".to_string(), tool_name.to_string()),
-            ("succeeded".to_string(), succeeded.to_string()),
-            ("blocked".to_string(), guardian_blocked.to_string()),
-        ]),
+        attrs: tool_attrs,
         timestamp_ms: ts_ms,
     }];
     let mut edges = vec![EdgeDelta {
@@ -821,6 +931,15 @@ pub(crate) async fn run_quiescent_epoch_hygiene(
     use crate::knowledge::tools::write_link;
     use crate::knowledge::types::{EdgeType, SemanticCategory};
 
+    let qnm_client = current();
+    let (model_gen, epoch_id) = match &qnm_client {
+        Some(c) => c
+            .get_health_and_invariants()
+            .await
+            .map_or((0, 0), |h| (h.active_model_generation, h.epoch_id)),
+        None => (0, 0),
+    };
+
     let unpromoted_body = serde_json::json!({
         "filter": {
             "session": session_name,
@@ -851,9 +970,16 @@ pub(crate) async fn run_quiescent_epoch_hygiene(
         if let Ok(new_id) =
             promote_to_semantic(db, entry_id, SemanticCategory::Observation, config).await
         {
-            debug!(
+            if let Some(c) = &qnm_client {
+                c.counters
+                    .hygiene_promotions
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            info!(
                 target: "qnm::epoch",
                 session = %session_name,
+                generation = model_gen,
+                epoch_id,
                 entry_id,
                 semantic_id = %new_id,
                 "quiescent epoch boundary promoted episodic entry"
@@ -922,9 +1048,16 @@ pub(crate) async fn run_quiescent_epoch_hygiene(
                 .await
                 .is_ok()
                 {
-                    debug!(
+                    if let Some(c) = &qnm_client {
+                        c.counters
+                            .hygiene_supersedes
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    info!(
                         target: "qnm::epoch",
                         session = %session_name,
+                        generation = model_gen,
+                        epoch_id,
                         newer = %new_id,
                         older = %old_id,
                         "quiescent epoch boundary linked supersedes edge"

@@ -1222,9 +1222,18 @@ fn cognitive_frame_foresight_epoch_gate_and_preflight_governance() {
         horizon_steps: 2,
     };
 
-    // First frame establishes epoch baseline -> surprise == 0, no boundary crossed
+    // Seed single-writer epoch baseline on initial state -> first observation has surprise == 0
+    let enc_init = model.encoder.encode(&ego, &x_t, &device).unwrap();
+    let h_ego_init: Vec<f32> = enc_init
+        .ego_latent
+        .into_data()
+        .convert::<f32>()
+        .to_vec::<f32>()
+        .unwrap();
+    assert_eq!(epoch_state.observe_ego_latent(&h_ego_init), (0.0, false));
+
     let frame_1 =
-        query_cognitive_frame(&embra, &model, &ego, &x_t, &query, &mut epoch_state, &device)
+        query_cognitive_frame(&embra, &model, &ego, &x_t, &query, &epoch_state, &device)
             .unwrap();
     assert_eq!(frame_1.epoch_id, 1);
     assert!(!frame_1.epoch_boundary_crossed);
@@ -1239,7 +1248,8 @@ fn cognitive_frame_foresight_epoch_gate_and_preflight_governance() {
         assert!((1..=2).contains(&fn_res.predicted_step_offset));
     }
 
-    // Large arena + graph shift crosses epoch surprise gate and increments epoch_id
+    // Read-only `query_cognitive_frame` previews surprise without mutating `epoch_state`;
+    // `observe_ego_latent` (actor sole writer) advances `epoch_id` when threshold crosses!
     let x_shifted = synthetic_core_state(&embra, 999) * 3.0;
     let frame_2 = query_cognitive_frame(
         &embra,
@@ -1247,12 +1257,21 @@ fn cognitive_frame_foresight_epoch_gate_and_preflight_governance() {
         &ego,
         &x_shifted,
         &query,
-        &mut epoch_state,
+        &epoch_state,
         &device,
     )
     .unwrap();
     assert!(frame_2.world_surprise > 0.0);
-    if frame_2.epoch_boundary_crossed {
+    assert_eq!(epoch_state.epoch_id, 1, "query_cognitive_frame must be pure/read-only");
+    let enc_shifted = model.encoder.encode(&ego, &x_shifted, &device).unwrap();
+    let h_ego_shifted: Vec<f32> = enc_shifted
+        .ego_latent
+        .into_data()
+        .convert::<f32>()
+        .to_vec::<f32>()
+        .unwrap();
+    let (_, crossed_actor) = epoch_state.observe_ego_latent(&h_ego_shifted);
+    if crossed_actor {
         assert_eq!(epoch_state.epoch_id, 2);
     }
 
@@ -1392,4 +1411,234 @@ fn preflight_cpu_latency_stays_under_10ms() {
             "release CPU pre-flight latency exceeded 10 ms budget: p50={p50:.3} ms, p95={p95:.3} ms"
         );
     }
+}
+
+#[test]
+fn seat_scale_480_unweighted_gate_slim_dto_and_implicit_endpoint_typing() {
+    use embra_qnm::{
+        AnchorRolloutCase, AnchorValidationSet, DEFAULT_EMA_TAU, EdgeDeltaSpec, EmaTargetEncoder,
+        InvariantGate, InvariantGateConfig, NodeDeltaSpec, NodeKind, ObservedOutcomeSpec,
+        RawGraphEdge, RawGraphNode, RawIdentityGraph, ShadowLossConfig, ShadowTrainer, Stratum,
+        TransitionSample, evaluate_shadow_loss,
+    };
+
+    // Build a deterministic 480-generator / 1,569-edge unweighted soul matching live OP-0X13 scale
+    // (`rank_j0 = 480`, `authored_inertia = false`, `vertex_casimir_dim = 0`).
+    let n_gen = 480usize;
+    let nodes: Vec<RawGraphNode> = (0..n_gen)
+        .map(|i| RawGraphNode {
+            id: format!("anchor_{i:03}"),
+            node_type: if i == 0 { "self" } else { "concept" }.to_string(),
+            text: format!("Anchor {i}"),
+        })
+        .collect();
+
+    let mut edge_pairs = std::collections::BTreeSet::new();
+    // Perfect-matching spine (240 disjoint edges -> guarantees rank_j0 == 480)
+    for k in 0..(n_gen / 2) {
+        edge_pairs.insert((2 * k, 2 * k + 1));
+    }
+    // Ring + deterministic chordal fabric up to 1,569 edges
+    let mut stride = 1usize;
+    while edge_pairs.len() < 1_569 {
+        for u in 0..n_gen {
+            if edge_pairs.len() >= 1_569 {
+                break;
+            }
+            let v = (u + stride) % n_gen;
+            let pair = if u < v { (u, v) } else { (v, u) };
+            if pair.0 != pair.1 {
+                edge_pairs.insert(pair);
+            }
+        }
+        stride += 2;
+    }
+    let edges: Vec<RawGraphEdge> = edge_pairs
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (u, v))| RawGraphEdge {
+            src: format!("anchor_{u:03}"),
+            dst: format!("anchor_{v:03}"),
+            relation: if idx % 7 == 0 {
+                "contradicts"
+            } else {
+                "related_to"
+            }
+            .to_string(),
+            weight: 1.0,
+        })
+        .collect();
+
+    let raw = RawIdentityGraph {
+        name: Some("Seat480".to_string()),
+        format: Some("graph.v1".to_string()),
+        nodes,
+        edges,
+    };
+    let alg = GraphPoissonAlgebra::from_graph_unweighted(&raw).unwrap();
+    assert_eq!(alg.vertex_dim(), 480);
+    assert_eq!(alg.edge_dim(), 1_569);
+    assert_eq!(alg.rank_j0(), 480);
+    assert_eq!(alg.vertex_casimir_dim(), 0);
+    assert!(!alg.has_authored_inertia());
+
+    let cfg = CouplingConfig::for_algebra_dims(alg.vertex_dim(), alg.edge_dim());
+    let mut mg = TemporalMultigraph::from_sealed_algebra(
+        &alg,
+        MultigraphConfig {
+            memory_dim: cfg.d_model,
+            external_feature_dim: cfg.d_ext,
+            ..MultigraphConfig::default()
+        },
+    );
+
+    // 1. Verify §10 phantom-KgEntry fix: implicit `turn:*` and `tool:*` endpoints are NOT KgEntry!
+    mg.apply_deltas(
+        &[],
+        &[
+            EdgeDeltaSpec {
+                src_id: "turn:embraOS-QNM:7".to_string(),
+                dst_id: "tool:embraOS-QNM:act1".to_string(),
+                relation: "invokes_tool".to_string(),
+                removed: false,
+                weight: 1.0,
+                timestamp_ms: 1_000,
+            },
+            EdgeDeltaSpec {
+                src_id: "turn:embraOS-QNM:7".to_string(),
+                dst_id: "memory.entries:real_entry".to_string(),
+                relation: "cites_memory".to_string(),
+                removed: false,
+                weight: 1.0,
+                timestamp_ms: 1_000,
+            },
+        ],
+    );
+    let turn_node = mg.get_node("turn:embraOS-QNM:7").unwrap();
+    assert_eq!(turn_node.kind, NodeKind::SessionTurn);
+    assert!(!turn_node.kind.is_foresight_kg_kind());
+    let tool_node = mg.get_node("tool:embraOS-QNM:act1").unwrap();
+    assert_eq!(tool_node.kind, NodeKind::ToolCall);
+    assert!(!tool_node.kind.is_foresight_kg_kind());
+    let entry_node = mg.get_node("memory.entries:real_entry").unwrap();
+    assert_eq!(entry_node.kind, NodeKind::KgEntry);
+    assert!(entry_node.kind.is_foresight_kg_kind());
+
+    // Push dynamic nodes up to the 512 ego cap so `ego` exercises the full 480-anchor / 512-node ceiling
+    let dyn_nodes: Vec<NodeDeltaSpec> = (0..40)
+        .map(|k| NodeDeltaSpec {
+            node_id: format!("memory.semantic:s_{k:02}"),
+            stratum: Stratum::Cognitive,
+            node_kind: "KgSemantic".to_string(),
+            removed: false,
+            feature_vec: synthetic_feature_vec(384, 5_000 + k as u64),
+            attrs: BTreeMap::new(),
+            timestamp_ms: 2_000 + k as u64,
+        })
+        .collect();
+    mg.apply_deltas(&dyn_nodes, &[]);
+    let ego_512 = mg.extract_ego_subgraph(3_000, &["memory.semantic:s_00".to_string()]);
+    assert_eq!(ego_512.num_nodes(), 512);
+
+    // 2. Verify F3 `SlimTransitionSampleDto` lossless bit-exact roundtrip at 480 anchors / 512 nodes
+    let x0 = synthetic_core_state(&alg, 101);
+    let x1 = synthetic_core_state(&alg, 202);
+    let sample = TransitionSample {
+        ego_t: ego_512.clone(),
+        x_t: x0.clone(),
+        action: CandidateActionSpec {
+            action_id: "act_512".to_string(),
+            action_kind: "tool_call".to_string(),
+            target_name: "remember".to_string(),
+            arg_embedding: synthetic_feature_vec(384, 77),
+            touched_node_ids: vec!["memory.semantic:s_00".to_string()],
+            mutates_state: true,
+        },
+        ego_next: ego_512.clone(),
+        x_next: x1.clone(),
+        outcome: ObservedOutcomeSpec {
+            succeeded: true,
+            guardian_blocked: false,
+            observed_latency_ms: 12.0,
+            resource_delta: 0.04,
+            swarm_budget_delta: 0.0,
+        },
+    };
+    let slim = sample.to_slim_dto();
+    assert_eq!(slim.ego_t.topo_mode, 2, "expected 2-bit palette mode on 4-level topo_bias");
+    let approx_slim_bytes = slim.ego_t.node_memories_le.len()
+        + slim.ego_t.ext_prefix_le.len()
+        + slim.ego_t.topo_packed.len()
+        + slim.ego_next.node_memories_le.len()
+        + slim.ego_next.ext_prefix_le.len()
+        + slim.ego_next.topo_packed.len();
+    assert!(
+        approx_slim_bytes < 900 * 1024,
+        "480x512 slim tensor payload must stay well under 1 MiB, got {approx_slim_bytes} B"
+    );
+    let roundtripped = TransitionSample::from_slim_dto(slim).unwrap();
+    assert_eq!(roundtripped.ego_t, sample.ego_t);
+    assert_eq!(roundtripped.ego_next, sample.ego_next);
+    assert_eq!(roundtripped.x_t, sample.x_t);
+
+    // 3. Verify F1 zero-step baseline AND 1-step candidate on 480 unweighted generators at default k_max = 16
+    let device = NdArrayDevice::Cpu;
+    let mut train_model = QnmWorldModel::<TrainBackend>::init(cfg, 0x514e_4d31, &device);
+    let mut train_ema = EmaTargetEncoder::from_online(&train_model.encoder, DEFAULT_EMA_TAU);
+    let loss_cfg = ShadowLossConfig::default();
+
+    let anchors = AnchorValidationSet {
+        rollout_cases: vec![AnchorRolloutCase {
+            label: "genesis_anchor_0".to_string(),
+            ego: ego_512.clone(),
+            initial_state: x0,
+            candidate_charge: Some(alg.w_seal().to_vec()),
+            expected_vertex_casimir: None,
+        }],
+        holdout_transitions: vec![sample.clone()],
+    };
+
+    let model_0 = train_model.to_inner();
+    let ema_0 = train_ema.to_inner();
+    let base_loss = evaluate_shadow_loss(
+        &model_0,
+        &ema_0,
+        &anchors.holdout_transitions,
+        &loss_cfg,
+        &device,
+    )
+    .unwrap()
+    .holdout_jepa_cost_loss;
+
+    let gate = InvariantGate::new(InvariantGateConfig {
+        rollout_steps: if cfg!(debug_assertions) { 8 } else { 64 },
+        ..InvariantGateConfig::default()
+    });
+    let verdict_0 = gate
+        .validate_candidate(&alg, &model_0, &ema_0, base_loss, &anchors, &loss_cfg, &device)
+        .unwrap();
+    assert!(
+        verdict_0.accepted,
+        "zero-step 480-generator baseline must pass InvariantGate at k_max=16: {verdict_0:?}"
+    );
+    assert!(verdict_0.first_step_initial_residual > 0.0);
+    assert!(verdict_0.max_step_residual_observed <= 1e-12);
+
+    // One AdamW step on the 480-generator model must also converge without MidpointStiffness
+    let mut trainer = ShadowTrainer::<TrainBackend>::new(loss_cfg);
+    trainer
+        .train_step(&mut train_model, &mut train_ema, &[sample], &device)
+        .unwrap();
+    let model_1 = train_model.to_inner();
+    let ema_1 = train_ema.to_inner();
+    let verdict_1 = gate
+        .validate_candidate(&alg, &model_1, &ema_1, base_loss, &anchors, &loss_cfg, &device)
+        .unwrap();
+    assert!(
+        !matches!(
+            verdict_1.rejection,
+            Some(embra_qnm::GateRejection::MidpointStiffness { .. })
+        ),
+        "post-AdamW 480-generator candidate must not fail MidpointStiffness at k_max=16: {verdict_1:?}"
+    );
 }

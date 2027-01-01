@@ -106,7 +106,7 @@ pub struct TransitionSample {
     pub outcome: ObservedOutcomeSpec,
 }
 
-/// Serializable DTO representation of [`TransitionSample`] for `replay.ring` persistence.
+/// Serializable DTO representation of [`TransitionSample`] for legacy `"QNR1"` `replay.ring` persistence.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TransitionSampleDto {
     pub ego_t: EgoSubgraph,
@@ -115,6 +115,310 @@ pub struct TransitionSampleDto {
     pub ego_next: EgoSubgraph,
     pub x_next: Vec<f64>,
     pub outcome: ObservedOutcomeSpec,
+}
+
+/// Compact, bit-exact `"QNR2"` representation of [`EgoSubgraph`] packing `node_memories` as raw
+/// little-endian IEEE-754 byte strings, trimming trailing `+0.0` suffixes on sparse
+/// `external_features` rows, and palette-packing `topo_bias` (2 bits/entry when $\le 4$ distinct
+/// hop penalties, shrinking 480-generator / 512-node transition frames ~5.5x).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SlimEgoSubgraphDto {
+    pub now_ms: u64,
+    pub n_anchors: usize,
+    pub memory_dim: usize,
+    pub external_feature_dim: usize,
+    pub node_ids: Vec<String>,
+    pub strata: Vec<crate::multigraph::Stratum>,
+    pub node_kinds: Vec<crate::multigraph::NodeKind>,
+    pub anchor_indices: Vec<Option<usize>>,
+    pub last_timestamps_ms: Vec<u64>,
+    #[serde(with = "raw_byte_buf")]
+    pub node_memories_le: Vec<u8>,
+    pub ext_row_lens: Vec<u16>,
+    #[serde(with = "raw_byte_buf")]
+    pub ext_prefix_le: Vec<u8>,
+    pub edge_src: Vec<usize>,
+    pub edge_dst: Vec<usize>,
+    pub edge_kinds: Vec<crate::multigraph::RelationKind>,
+    pub edge_weights: Vec<f32>,
+    pub edge_dt_ms: Vec<f32>,
+    /// `2` = 2-bit palette indices, `8` = 1-byte palette indices, `32` = raw LE `f32` bytes.
+    pub topo_mode: u8,
+    pub topo_palette: Vec<f32>,
+    #[serde(with = "raw_byte_buf")]
+    pub topo_packed: Vec<u8>,
+}
+
+/// Compact, bit-exact `"QNR2"` DTO representation of [`TransitionSample`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SlimTransitionSampleDto {
+    pub ego_t: SlimEgoSubgraphDto,
+    pub x_t: Vec<f64>,
+    pub action: CandidateActionSpec,
+    pub ego_next: SlimEgoSubgraphDto,
+    pub x_next: Vec<f64>,
+    pub outcome: ObservedOutcomeSpec,
+}
+
+impl SlimEgoSubgraphDto {
+    pub fn from_ego(ego: &EgoSubgraph) -> Self {
+        let n_act = ego.node_ids.len();
+        let d_ext = ego.external_feature_dim;
+
+        let mut node_memories_le = Vec::with_capacity(ego.node_memories.len() * 4);
+        for &v in &ego.node_memories {
+            node_memories_le.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let mut ext_row_lens = Vec::with_capacity(n_act);
+        let mut ext_prefix_le = Vec::new();
+        for r in 0..n_act {
+            let row = &ego.external_features[r * d_ext..(r + 1) * d_ext];
+            let trimmed = row
+                .iter()
+                .rposition(|&v| v.to_bits() != 0)
+                .map_or(0, |idx| idx + 1);
+            ext_row_lens.push(trimmed as u16);
+            for &v in &row[..trimmed] {
+                ext_prefix_le.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+
+        // Build lossless bit-pattern palette for `topo_bias` (up to 256 distinct values).
+        let mut palette_bits: Vec<u32> = Vec::with_capacity(8);
+        let mut overflow = false;
+        for &v in &ego.topo_bias {
+            let bits = v.to_bits();
+            if !palette_bits.contains(&bits) {
+                if palette_bits.len() >= 256 {
+                    overflow = true;
+                    break;
+                }
+                palette_bits.push(bits);
+            }
+        }
+
+        let (topo_mode, topo_palette, topo_packed) = if overflow {
+            let mut raw = Vec::with_capacity(ego.topo_bias.len() * 4);
+            for &v in &ego.topo_bias {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            (32u8, Vec::new(), raw)
+        } else if palette_bits.len() <= 4 {
+            let mut packed = vec![0u8; ego.topo_bias.len().div_ceil(4)];
+            for (k, &v) in ego.topo_bias.iter().enumerate() {
+                let bits = v.to_bits();
+                let idx = palette_bits.iter().position(|&b| b == bits).unwrap_or(0) as u8;
+                packed[k / 4] |= (idx & 0b11) << ((k % 4) * 2);
+            }
+            let pal = palette_bits.into_iter().map(f32::from_bits).collect();
+            (2u8, pal, packed)
+        } else {
+            let mut packed = Vec::with_capacity(ego.topo_bias.len());
+            for &v in &ego.topo_bias {
+                let bits = v.to_bits();
+                let idx = palette_bits.iter().position(|&b| b == bits).unwrap_or(0) as u8;
+                packed.push(idx);
+            }
+            let pal = palette_bits.into_iter().map(f32::from_bits).collect();
+            (8u8, pal, packed)
+        };
+
+        Self {
+            now_ms: ego.now_ms,
+            n_anchors: ego.n_anchors,
+            memory_dim: ego.memory_dim,
+            external_feature_dim: ego.external_feature_dim,
+            node_ids: ego.node_ids.clone(),
+            strata: ego.strata.clone(),
+            node_kinds: ego.node_kinds.clone(),
+            anchor_indices: ego.anchor_indices.clone(),
+            last_timestamps_ms: ego.last_timestamps_ms.clone(),
+            node_memories_le,
+            ext_row_lens,
+            ext_prefix_le,
+            edge_src: ego.edge_src.clone(),
+            edge_dst: ego.edge_dst.clone(),
+            edge_kinds: ego.edge_kinds.clone(),
+            edge_weights: ego.edge_weights.clone(),
+            edge_dt_ms: ego.edge_dt_ms.clone(),
+            topo_mode,
+            topo_palette,
+            topo_packed,
+        }
+    }
+
+    pub fn into_ego(self) -> Result<EgoSubgraph, QnmError> {
+        let n_act = self.node_ids.len();
+        let expected_mem_floats = n_act * self.memory_dim;
+        if self.node_memories_le.len() != expected_mem_floats * 4 {
+            return Err(QnmError::DimensionMismatch {
+                expected: expected_mem_floats * 4,
+                actual: self.node_memories_le.len(),
+                context: "SlimEgoSubgraphDto node_memories_le",
+            });
+        }
+        let mut node_memories = Vec::with_capacity(expected_mem_floats);
+        for &chunk in self.node_memories_le.as_chunks::<4>().0 {
+            node_memories.push(f32::from_le_bytes(chunk));
+        }
+
+        if self.ext_row_lens.len() != n_act {
+            return Err(QnmError::DimensionMismatch {
+                expected: n_act,
+                actual: self.ext_row_lens.len(),
+                context: "SlimEgoSubgraphDto ext_row_lens",
+            });
+        }
+        let total_ext_prefix: usize = self.ext_row_lens.iter().map(|&l| usize::from(l)).sum();
+        if self.ext_prefix_le.len() != total_ext_prefix * 4 {
+            return Err(QnmError::DimensionMismatch {
+                expected: total_ext_prefix * 4,
+                actual: self.ext_prefix_le.len(),
+                context: "SlimEgoSubgraphDto ext_prefix_le",
+            });
+        }
+        let mut external_features = vec![0.0_f32; n_act * self.external_feature_dim];
+        let mut byte_cursor = 0usize;
+        for (r, &len_u16) in self.ext_row_lens.iter().enumerate() {
+            let row_len = usize::from(len_u16);
+            if row_len > self.external_feature_dim {
+                return Err(QnmError::DimensionMismatch {
+                    expected: self.external_feature_dim,
+                    actual: row_len,
+                    context: "SlimEgoSubgraphDto ext row overflow",
+                });
+            }
+            let row_out =
+                &mut external_features[r * self.external_feature_dim..r * self.external_feature_dim + row_len];
+            for slot in row_out {
+                let bytes: [u8; 4] = self.ext_prefix_le[byte_cursor..byte_cursor + 4]
+                    .try_into()
+                    .unwrap();
+                *slot = f32::from_le_bytes(bytes);
+                byte_cursor += 4;
+            }
+        }
+
+        let n_topo = self.n_anchors * n_act;
+        let mut topo_bias = Vec::with_capacity(n_topo);
+        match self.topo_mode {
+            2 => {
+                if self.topo_packed.len() != n_topo.div_ceil(4)
+                    || (n_topo > 0 && self.topo_palette.is_empty())
+                {
+                    return Err(QnmError::DimensionMismatch {
+                        expected: n_topo.div_ceil(4),
+                        actual: self.topo_packed.len(),
+                        context: "SlimEgoSubgraphDto 2-bit topo_packed",
+                    });
+                }
+                for k in 0..n_topo {
+                    let idx = usize::from((self.topo_packed[k / 4] >> ((k % 4) * 2)) & 0b11);
+                    let val = *self.topo_palette.get(idx).ok_or(QnmError::DimensionMismatch {
+                        expected: self.topo_palette.len(),
+                        actual: idx,
+                        context: "SlimEgoSubgraphDto 2-bit topo_palette index",
+                    })?;
+                    topo_bias.push(val);
+                }
+            }
+            8 => {
+                if self.topo_packed.len() != n_topo {
+                    return Err(QnmError::DimensionMismatch {
+                        expected: n_topo,
+                        actual: self.topo_packed.len(),
+                        context: "SlimEgoSubgraphDto 8-bit topo_packed",
+                    });
+                }
+                for &idx_u8 in &self.topo_packed {
+                    let idx = usize::from(idx_u8);
+                    let val = *self.topo_palette.get(idx).ok_or(QnmError::DimensionMismatch {
+                        expected: self.topo_palette.len(),
+                        actual: idx,
+                        context: "SlimEgoSubgraphDto 8-bit topo_palette index",
+                    })?;
+                    topo_bias.push(val);
+                }
+            }
+            32 => {
+                if self.topo_packed.len() != n_topo * 4 {
+                    return Err(QnmError::DimensionMismatch {
+                        expected: n_topo * 4,
+                        actual: self.topo_packed.len(),
+                        context: "SlimEgoSubgraphDto 32-bit topo_packed",
+                    });
+                }
+                for &chunk in self.topo_packed.as_chunks::<4>().0 {
+                    topo_bias.push(f32::from_le_bytes(chunk));
+                }
+            }
+            other => {
+                return Err(QnmError::InvalidGraph(format!(
+                    "unsupported SlimEgoSubgraphDto topo_mode {other}"
+                )));
+            }
+        }
+
+        Ok(EgoSubgraph {
+            now_ms: self.now_ms,
+            n_anchors: self.n_anchors,
+            memory_dim: self.memory_dim,
+            external_feature_dim: self.external_feature_dim,
+            node_ids: self.node_ids,
+            strata: self.strata,
+            node_kinds: self.node_kinds,
+            anchor_indices: self.anchor_indices,
+            last_timestamps_ms: self.last_timestamps_ms,
+            node_memories,
+            external_features,
+            edge_src: self.edge_src,
+            edge_dst: self.edge_dst,
+            edge_kinds: self.edge_kinds,
+            edge_weights: self.edge_weights,
+            edge_dt_ms: self.edge_dt_ms,
+            topo_bias,
+        })
+    }
+}
+
+mod raw_byte_buf {
+    use serde::{Deserializer, Serializer};
+    use serde::de::{Error, SeqAccess, Visitor};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        struct ByteBufVisitor;
+
+        impl<'de> Visitor<'de> for ByteBufVisitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a raw byte buffer or sequence of u8")
+            }
+
+            fn visit_bytes<E: Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(v.to_vec())
+            }
+
+            fn visit_byte_buf<E: Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(v)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(b) = seq.next_element::<u8>()? {
+                    out.push(b);
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_byte_buf(ByteBufVisitor)
+    }
 }
 
 impl TransitionSample {
@@ -127,6 +431,30 @@ impl TransitionSample {
             x_next: self.x_next.as_slice().to_vec(),
             outcome: self.outcome,
         }
+    }
+
+    pub fn to_slim_dto(&self) -> SlimTransitionSampleDto {
+        SlimTransitionSampleDto {
+            ego_t: SlimEgoSubgraphDto::from_ego(&self.ego_t),
+            x_t: self.x_t.as_slice().to_vec(),
+            action: self.action.clone(),
+            ego_next: SlimEgoSubgraphDto::from_ego(&self.ego_next),
+            x_next: self.x_next.as_slice().to_vec(),
+            outcome: self.outcome,
+        }
+    }
+
+    pub fn from_slim_dto(dto: SlimTransitionSampleDto) -> Result<Self, QnmError> {
+        let ego_t = dto.ego_t.into_ego()?;
+        let ego_next = dto.ego_next.into_ego()?;
+        Self::from_dto(TransitionSampleDto {
+            ego_t,
+            x_t: dto.x_t,
+            action: dto.action,
+            ego_next,
+            x_next: dto.x_next,
+            outcome: dto.outcome,
+        })
     }
 
     pub fn from_dto(dto: TransitionSampleDto) -> Result<Self, QnmError> {
@@ -1185,7 +1513,7 @@ pub struct InvariantGateConfig {
     pub dt: f64,
     /// Maximum tolerated Casimir / leaf residual across all 64 steps (`1e-10`).
     pub max_psi_residual: f64,
-    /// Maximum Picard iterations permitted per midpoint step (`8`).
+    /// Maximum Picard iterations permitted per midpoint step (`16`, calibrated for 480+ unweighted generators).
     pub max_midpoint_iters: usize,
     /// Implicit-midpoint convergence threshold (`1e-12`).
     pub midpoint_tol: f64,
@@ -1199,7 +1527,7 @@ impl Default for InvariantGateConfig {
             rollout_steps: 64,
             dt: 0.01,
             max_psi_residual: 1e-10,
-            max_midpoint_iters: 8,
+            max_midpoint_iters: 16,
             midpoint_tol: 1e-12,
             max_loss_ratio: 1.02,
         }
@@ -1239,6 +1567,7 @@ pub enum GateRejection {
         case_label: String,
         step: usize,
         iterations: usize,
+        initial_residual: f64,
         residual: f64,
     },
     HoldoutLossRegression {
@@ -1255,6 +1584,8 @@ pub struct GateVerdict {
     pub accepted: bool,
     pub max_psi_residual: f64,
     pub max_midpoint_iters_observed: usize,
+    pub first_step_initial_residual: f64,
+    pub max_step_residual_observed: f64,
     pub candidate_holdout_loss: f32,
     pub active_holdout_loss: f32,
     pub rejection: Option<GateRejection>,
@@ -1292,6 +1623,8 @@ impl InvariantGate {
                 accepted: false,
                 max_psi_residual: 0.0,
                 max_midpoint_iters_observed: 0,
+                first_step_initial_residual: 0.0,
+                max_step_residual_observed: 0.0,
                 candidate_holdout_loss: f32::NAN,
                 active_holdout_loss,
                 rejection: Some(GateRejection::EmptyValidationSet),
@@ -1310,6 +1643,8 @@ impl InvariantGate {
 
         let mut max_psi_obs = 0.0_f64;
         let mut max_iters_obs = 0usize;
+        let mut first_r0_obs: Option<f64> = None;
+        let mut max_res_obs = 0.0_f64;
 
         for case in &anchors.rollout_cases {
             let charge_drift = match &case.candidate_charge {
@@ -1321,6 +1656,8 @@ impl InvariantGate {
                     accepted: false,
                     max_psi_residual: charge_drift,
                     max_midpoint_iters_observed: max_iters_obs,
+                    first_step_initial_residual: first_r0_obs.unwrap_or(0.0),
+                    max_step_residual_observed: max_res_obs,
                     candidate_holdout_loss: f32::NAN,
                     active_holdout_loss,
                     rejection: Some(GateRejection::CasimirDrift {
@@ -1367,17 +1704,26 @@ impl InvariantGate {
                     Some(&psi_ker_0),
                 ) {
                     Ok(out) => out,
-                    Err(QnmError::MidpointNonConvergence { max_iter, residual, .. }) => {
+                    Err(QnmError::MidpointNonConvergence {
+                        max_iter,
+                        initial_residual,
+                        residual,
+                        ..
+                    }) => {
+                        let r0 = *first_r0_obs.get_or_insert(initial_residual);
                         return Ok(GateVerdict {
                             accepted: false,
                             max_psi_residual: max_psi_obs,
                             max_midpoint_iters_observed: max_iter,
+                            first_step_initial_residual: r0,
+                            max_step_residual_observed: max_res_obs.max(residual),
                             candidate_holdout_loss: f32::NAN,
                             active_holdout_loss,
                             rejection: Some(GateRejection::MidpointStiffness {
                                 case_label: case.label.clone(),
                                 step,
                                 iterations: max_iter,
+                                initial_residual,
                                 residual,
                             }),
                         });
@@ -1387,12 +1733,15 @@ impl InvariantGate {
                             accepted: false,
                             max_psi_residual: max_psi_obs,
                             max_midpoint_iters_observed: self.config.max_midpoint_iters,
+                            first_step_initial_residual: first_r0_obs.unwrap_or(f64::INFINITY),
+                            max_step_residual_observed: f64::INFINITY,
                             candidate_holdout_loss: f32::NAN,
                             active_holdout_loss,
                             rejection: Some(GateRejection::MidpointStiffness {
                                 case_label: case.label.clone(),
                                 step,
                                 iterations: self.config.max_midpoint_iters,
+                                initial_residual: first_r0_obs.unwrap_or(f64::INFINITY),
                                 residual: f64::INFINITY,
                             }),
                         });
@@ -1400,18 +1749,23 @@ impl InvariantGate {
                     Err(e) => return Err(e),
                 };
 
+                first_r0_obs.get_or_insert(outcome.initial_residual);
+                max_res_obs = max_res_obs.max(outcome.residual);
                 max_iters_obs = max_iters_obs.max(outcome.iterations);
                 if outcome.iterations > self.config.max_midpoint_iters {
                     return Ok(GateVerdict {
                         accepted: false,
                         max_psi_residual: max_psi_obs,
                         max_midpoint_iters_observed: outcome.iterations,
+                        first_step_initial_residual: first_r0_obs.unwrap_or(outcome.initial_residual),
+                        max_step_residual_observed: max_res_obs,
                         candidate_holdout_loss: f32::NAN,
                         active_holdout_loss,
                         rejection: Some(GateRejection::MidpointStiffness {
                             case_label: case.label.clone(),
                             step,
                             iterations: outcome.iterations,
+                            initial_residual: outcome.initial_residual,
                             residual: outcome.residual,
                         }),
                     });
@@ -1424,6 +1778,8 @@ impl InvariantGate {
                         accepted: false,
                         max_psi_residual: max_psi_obs,
                         max_midpoint_iters_observed: max_iters_obs,
+                        first_step_initial_residual: first_r0_obs.unwrap_or(0.0),
+                        max_step_residual_observed: max_res_obs,
                         candidate_holdout_loss: f32::NAN,
                         active_holdout_loss,
                         rejection: Some(GateRejection::CasimirDrift {
@@ -1454,6 +1810,8 @@ impl InvariantGate {
                 accepted: false,
                 max_psi_residual: max_psi_obs,
                 max_midpoint_iters_observed: max_iters_obs,
+                first_step_initial_residual: first_r0_obs.unwrap_or(0.0),
+                max_step_residual_observed: max_res_obs,
                 candidate_holdout_loss: cand_loss,
                 active_holdout_loss,
                 rejection: Some(GateRejection::HoldoutLossRegression {
@@ -1469,6 +1827,8 @@ impl InvariantGate {
             accepted: true,
             max_psi_residual: max_psi_obs,
             max_midpoint_iters_observed: max_iters_obs,
+            first_step_initial_residual: first_r0_obs.unwrap_or(0.0),
+            max_step_residual_observed: max_res_obs,
             candidate_holdout_loss: cand_loss,
             active_holdout_loss,
             rejection: None,

@@ -163,7 +163,10 @@ pub struct RetrievalStats {
     /// an empty graph, and every reader says so (#57).
     pub failed_reads: Vec<&'static str>,
     /// Multi-hop foresight candidates hydrated from `embra-qnmd` (`QueryCognitiveFrame`).
+    /// Candidates resolved from QNM foresight predictions (`QueryCognitiveFrame`).
     pub qnm_foresight: usize,
+    /// Foresight candidates newly hydrated into the candidate pool (not already fetched by steps 1–3).
+    pub qnm_foresight_added: usize,
     /// Active QNM epoch ID when `embra-qnmd` answered this retrieval.
     pub qnm_epoch_id: Option<u64>,
     /// Whether `embra-qnmd` reported an epoch boundary crossing on this frame.
@@ -514,12 +517,14 @@ pub async fn retrieve_relevant_knowledge(
                     if !fnode.activation_score.is_finite() || fnode.activation_score <= 0.05 {
                         continue;
                     }
-                    let discount = 1.0 + 0.25 * (fnode.predicted_step_offset as f64);
+                    let discount =
+                        1.0 + 0.10 * f64::from(fnode.predicted_step_offset.saturating_sub(1));
                     let discounted = ((fnode.activation_score as f64) / discount).clamp(0.0, 1.0);
                     if let Some((coll, id)) =
                         resolve_foresight_kg_node(&mut store, db, &fnode.kg_node_id, &mut collected, discounted).await
                     {
-                        stats.qnm_foresight += usize::from(coll.1);
+                        stats.qnm_foresight += 1;
+                        stats.qnm_foresight_added += usize::from(coll.1);
                         foresight_signals.push(((coll.0, id), discounted));
                     }
                 }
@@ -1019,33 +1024,65 @@ async fn resolve_foresight_kg_node(
     collected: &mut HashMap<(String, String), Collected>,
     discounted_activation: f64,
 ) -> Option<((String, bool), String)> {
-    let candidates: [(&str, &str); 2] = match raw_id.split_once(':') {
-        Some((coll @ ("memory.semantic" | "memory.procedural"), id)) if !id.is_empty() => {
-            [(coll, id), ("", "")]
+    let candidates: [(&str, &str); 3] = match raw_id.split_once(':') {
+        Some((coll @ ("memory.semantic" | "memory.procedural" | "memory.entries"), id))
+            if !id.is_empty() =>
+        {
+            [(coll, id), ("", ""), ("", "")]
         }
         Some(_) => return None,
         None if !raw_id.trim().is_empty() => [
             ("memory.semantic", raw_id.trim()),
             ("memory.procedural", raw_id.trim()),
+            ("memory.entries", raw_id.trim()),
         ],
         None => return None,
+    };
+
+    let strength = if discounted_activation >= FORESIGHT_RELEVANCE_FLOOR {
+        discounted_activation
+    } else {
+        0.0
     };
 
     for (coll, id) in candidates {
         if coll.is_empty() {
             continue;
         }
+        if coll == "memory.entries" {
+            let entry_key = ("memory.entries".to_string(), id.to_string());
+            if collected.contains_key(&entry_key) {
+                return Some((("memory.entries".to_string(), false), id.to_string()));
+            }
+            if let Some(doc) = store.get_or_fetch(db, "memory.entries", id).await {
+                if let Some((pdoc, target_coll)) =
+                    redirect_if_promoted(store, db, &doc, "memory.entries").await
+                    && let Some(target_id) =
+                        pdoc.get("_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+                {
+                    let target_key = (target_coll.clone(), target_id.to_string());
+                    if collected.contains_key(&target_key) {
+                        return Some(((target_coll, false), target_id.to_string()));
+                    }
+                    let before = collected.len();
+                    insert_collected(collected, &pdoc, &target_coll, "direct_query", strength);
+                    let added = collected.len() > before;
+                    return Some(((target_coll, added), target_id.to_string()));
+                }
+                let before = collected.len();
+                insert_collected(collected, &doc, "memory.entries", "direct_query", strength);
+                let added = collected.len() > before;
+                return Some((("memory.entries".to_string(), added), id.to_string()));
+            }
+            continue;
+        }
+
         let key = (coll.to_string(), id.to_string());
         if collected.contains_key(&key) {
             return Some(((coll.to_string(), false), id.to_string()));
         }
         if let Some(doc) = store.get_or_fetch(db, coll, id).await {
             let before = collected.len();
-            let strength = if discounted_activation >= FORESIGHT_RELEVANCE_FLOOR {
-                discounted_activation
-            } else {
-                0.0
-            };
             insert_collected(collected, &doc, coll, "direct_query", strength);
             let added = collected.len() > before;
             return Some(((coll.to_string(), added), id.to_string()));
@@ -2020,5 +2057,88 @@ mod redirect_tests {
         let unpromoted = json!({"_id": "e2", "content": "x", "promoted_to": null});
         assert!(redirect_if_promoted(&mut store, &db, &unpromoted, "memory.entries").await.is_none());
         assert!(redirect_if_promoted(&mut store, &db, &entry, "memory.semantic").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn foresight_entry_resolution_redirects_promoted_hydrates_unpromoted_and_counts_scored() {
+        use super::{Collected, FORESIGHT_RELEVANCE_FLOOR, resolve_foresight_kg_node};
+        use std::collections::HashMap;
+
+        let db = WardsonDbClient::from_url("http://127.0.0.1:9");
+        let mut store = NodeStore::new();
+        store.insert_docs(
+            "memory.semantic",
+            vec![json!({"_id": "sem1", "content": "promoted semantic target", "tags": ["qnm"]})],
+        );
+        store.insert_docs(
+            "memory.entries",
+            vec![
+                json!({
+                    "_id": "e_prom",
+                    "content": "raw entry promoted to sem1",
+                    "promoted_to": {"collection": "memory.semantic", "id": "sem1"},
+                }),
+                json!({
+                    "_id": "e_raw",
+                    "content": "unpromoted episodic observation",
+                    "promoted_to": null,
+                }),
+            ],
+        );
+
+        let mut collected: HashMap<(String, String), Collected> = HashMap::new();
+        // Gentler t+2 step discount: 0.519 / 1.10 = 0.4718 >= FORESIGHT_RELEVANCE_FLOOR (0.40)
+        let discounted_t2 = 0.519 / (1.0 + 0.10 * 1.0);
+        assert!(discounted_t2 >= FORESIGHT_RELEVANCE_FLOOR);
+
+        // 1. Promoted entry redirects to `("memory.semantic", "sem1")` and reports `added = true`
+        let ((coll1, added1), id1) = resolve_foresight_kg_node(
+            &mut store,
+            &db,
+            "memory.entries:e_prom",
+            &mut collected,
+            discounted_t2,
+        )
+        .await
+        .expect("resolved promoted entry");
+        assert_eq!((coll1.as_str(), id1.as_str(), added1), ("memory.semantic", "sem1", true));
+        assert!(collected[&("memory.semantic".into(), "sem1".into())].content_strength >= 0.47);
+
+        // 2. Re-resolving already-collected target still returns `Some` (`qnm_foresight` scored!) with `added = false`
+        let ((coll1b, added1b), id1b) = resolve_foresight_kg_node(
+            &mut store,
+            &db,
+            "memory.entries:e_prom",
+            &mut collected,
+            discounted_t2,
+        )
+        .await
+        .expect("resolved already-collected target");
+        assert_eq!((coll1b.as_str(), id1b.as_str(), added1b), ("memory.semantic", "sem1", false));
+
+        // 3. Unpromoted entry hydrates directly as `("memory.entries", "e_raw")`
+        let ((coll2, added2), id2) = resolve_foresight_kg_node(
+            &mut store,
+            &db,
+            "memory.entries:e_raw",
+            &mut collected,
+            discounted_t2,
+        )
+        .await
+        .expect("resolved unpromoted entry");
+        assert_eq!((coll2.as_str(), id2.as_str(), added2), ("memory.entries", "e_raw", true));
+
+        // 4. Non-KG turn/tool prefixes are rejected cleanly
+        assert!(
+            resolve_foresight_kg_node(
+                &mut store,
+                &db,
+                "turn:embraOS-QNM:7",
+                &mut collected,
+                discounted_t2,
+            )
+            .await
+            .is_none()
+        );
     }
 }

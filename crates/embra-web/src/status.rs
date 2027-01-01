@@ -49,6 +49,78 @@ async fn database_up(ca: &std::path::Path, address: std::net::SocketAddr) -> boo
     matches!(tokio::time::timeout(PROBE_TIMEOUT, tls::http_get(config, address, tls::DATABASE_SERVICE, "/_health", &[])).await, Ok(Ok((200, _))))
 }
 
+/// `embra-qnmd`'s health over verified loopback TLS (`embra-qnmd.localhost`
+/// against `ca`, nameless caller permitted by `RpcScope::Health`): returns
+/// its `HealthResponse` so the status pill can distinguish active/validated,
+/// unsealed Learning-Mode standby, degraded checkpoint rollback, and down.
+async fn qnm_probe(
+    ca: &std::path::Path,
+    address: std::net::SocketAddr,
+) -> Option<embra_common::proto::qnm::v1::HealthResponse> {
+    use embra_common::proto::qnm::v1::HealthRequest;
+    use embra_common::proto::qnm::v1::qnm_service_client::QnmServiceClient;
+    use embra_common::tls;
+    let config = tls::Authority::from_file(ca)
+        .and_then(|authority| tls::client_config(&authority, None, tls::ALPN_H2))
+        .ok()?;
+    let fut = async {
+        let channel = tls::channel_now(config, address, tls::QNM_SERVICE)
+            .await
+            .ok()?;
+        let mut client = QnmServiceClient::new(channel).max_decoding_message_size(64 * 1024);
+        client
+            .get_health_and_invariants(HealthRequest {})
+            .await
+            .ok()
+            .map(tonic::Response::into_inner)
+    };
+    tokio::time::timeout(PROBE_TIMEOUT, fut).await.ok().flatten()
+}
+
+/// `embra-qnmd`'s status pill (`phase2-qnm` experimental):
+/// - `up` while ready and not in degraded fallback (tooltip shows generation,
+///   `validated`/`unadmitted`, epoch, active graph nodes, replay ring, and `ψ` residual),
+/// - `off` while in unsealed first-boot standby (grey, never a false alarm in Learning Mode),
+/// - `fault` while running degraded `H₀` fallback after checkpoint corruption/rollback,
+/// - `down` when `:50004` does not answer over verified TLS.
+fn qnm_pill(
+    port: u16,
+    health: Option<&embra_common::proto::qnm::v1::HealthResponse>,
+) -> Value {
+    let svc_name = embra_common::tls::QNM_SERVICE;
+    match health {
+        Some(h) if h.ready && !h.degraded_baseline_only => {
+            let mode = if h.model_admitted || h.active_model_generation >= 1 {
+                "validated"
+            } else {
+                "unadmitted"
+            };
+            let detail = format!(
+                "gRPC :{port} · gen {} ({mode}) · epoch {} · {} nodes · {} ring · ψ_res {:.3e}",
+                h.active_model_generation,
+                h.epoch_id,
+                h.active_graph_nodes,
+                h.replay_ring_entries,
+                h.psi_residual
+            );
+            svc_state(svc_name, "up", &detail)
+        }
+        Some(h) if h.ready => {
+            let detail = format!(
+                "gRPC :{port} · degraded H₀ fallback (checkpoint rolled back) · {} nodes · {} ring",
+                h.active_graph_nodes, h.replay_ring_entries
+            );
+            svc_state(svc_name, "fault", &detail)
+        }
+        Some(_) => svc_state(
+            svc_name,
+            "off",
+            &format!("gRPC :{port} · standby (soul not yet sealed)"),
+        ),
+        None => svc_state(svc_name, "down", &format!("gRPC :{port}")),
+    }
+}
+
 /// How much of an answer is read. The one that is asked for here is a line.
 const ANSWER_MAX: u64 = 8 * 1024;
 
@@ -249,12 +321,13 @@ async fn from_the_gateway(gateway: &crate::gateway::Gateway) -> (Option<String>,
 pub async fn api_status(State(state): State<AppState>) -> Json<Value> {
     // Every probe at once, each bounded by PROBE_TIMEOUT: with apid down,
     // the whole call takes one timeout, not two in a row (#40).
-    let (wardson, trustd, apid_grpc, apid_http, brain, (version, brain_services)) = tokio::join!(
+    let (wardson, trustd, apid_grpc, apid_http, brain, qnm_health, (version, brain_services)) = tokio::join!(
         database_up(std::path::Path::new(embra_common::tls::CA_PATH), embra_common::tls::DATABASE_ADDRESS),
         tcp_ok("127.0.0.1:50001"),
         tcp_ok("127.0.0.1:50000"),
         http_get("127.0.0.1:8443", "/health"),
         tcp_ok("127.0.0.1:50002"),
+        qnm_probe(&state.qnm_ca, state.qnm_addr),
         from_the_gateway(&state.gateway),
     );
 
@@ -264,6 +337,7 @@ pub async fn api_status(State(state): State<AppState>) -> Json<Value> {
         svc("embra-trustd", trustd, "gRPC :50001"),
         svc("embra-apid", apid_up, "gRPC :50000 + REST :8443"),
         svc("embra-brain", brain, "gRPC :50002"),
+        qnm_pill(state.qnm_addr.port(), qnm_health.as_ref()),
         svc("embra-web", true, "HTTPS :3345 (self)"),
     ];
     if let Some(provider) = brain_services.as_ref().and_then(provider_pill) {
@@ -407,6 +481,118 @@ mod database_probe_tests {
         assert!(!database_up(&dir.join("ca.crt"), elsewhere.address).await, "another name");
         assert!(!database_up(&dir.join("other.crt"), database.address).await, "another CA");
         assert!(!database_up(&dir.join("absent.crt"), database.address).await, "no CA's copy");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `embra-qnmd`'s pill probes `GetHealthAndInvariants` over verified TLS
+    /// under `embra-qnmd.localhost`, reporting `up` (with generation, admission
+    /// mode, epoch, nodes, and ring count), `off` (Learning-Mode standby),
+    /// `fault` (degraded `H₀` checkpoint rollback), and `down` (unreachable or
+    /// wrong CA/CN).
+    #[tokio::test]
+    async fn qnm_pill_probes_over_verified_tls_and_maps_up_off_fault_and_down() {
+        use super::{qnm_pill, qnm_probe};
+        use embra_common::proto::qnm::v1::qnm_service_server::{QnmService, QnmServiceServer};
+        use embra_common::proto::qnm::v1::*;
+        use embra_common::tls::{self, Callers};
+        use embra_common::tls::test_support::Usage;
+        use serde_json::json;
+        use std::sync::{Arc, Mutex};
+        use tonic::{Request, Response, Status};
+
+        #[derive(Clone)]
+        struct StandInQnm(Arc<Mutex<HealthResponse>>);
+
+        #[tonic::async_trait]
+        impl QnmService for StandInQnm {
+            async fn push_world_deltas(&self, _: Request<PushWorldDeltasRequest>) -> Result<Response<EpochStateSummary>, Status> { Err(Status::unimplemented("")) }
+            async fn evaluate_pre_flight(&self, _: Request<PreFlightRequest>) -> Result<Response<PreFlightResponse>, Status> { Err(Status::unimplemented("")) }
+            async fn query_cognitive_frame(&self, _: Request<CognitiveFrameRequest>) -> Result<Response<CognitiveFrameResponse>, Status> { Err(Status::unimplemented("")) }
+            async fn record_outcome(&self, _: Request<OutcomeRecord>) -> Result<Response<RecordAck>, Status> { Err(Status::unimplemented("")) }
+            async fn get_health_and_invariants(&self, _: Request<HealthRequest>) -> Result<Response<HealthResponse>, Status> {
+                Ok(Response::new(*self.0.lock().unwrap()))
+            }
+            async fn trigger_consolidation(&self, _: Request<ConsolidationRequest>) -> Result<Response<ConsolidationResponse>, Status> { Err(Status::unimplemented("")) }
+            async fn health_check(&self, _: Request<embra_common::proto::common::HealthCheckRequest>) -> Result<Response<embra_common::proto::common::HealthCheckResponse>, Status> { Err(Status::unimplemented("")) }
+        }
+
+        let dir = std::env::temp_dir().join(format!("embra-web-qnm-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca = TestCa::new();
+        let ca_path = dir.join("ca.crt");
+        let other_ca_path = dir.join("other.crt");
+        std::fs::write(&ca_path, &ca.pem).unwrap();
+        std::fs::write(&other_ca_path, TestCa::new().pem).unwrap();
+
+        let shared = Arc::new(Mutex::new(HealthResponse {
+            ready: true,
+            degraded_baseline_only: false,
+            active_model_generation: 2,
+            psi_initial: 1.0,
+            psi_current: 1.0,
+            psi_residual: 0.0,
+            active_graph_nodes: 492,
+            replay_ring_entries: 16,
+            epoch_id: 9,
+            model_admitted: true,
+            authored_inertia: false,
+        }));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+        let incoming = tls::serving(
+            listener,
+            &ca.authority(),
+            &ca.service(tls::QNM_SERVICE, Usage::Server),
+            Callers::OneOfOrNone(vec!["embra-brain".into()]),
+        )
+        .unwrap();
+        let srv = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(QnmServiceServer::new(StandInQnm(shared.clone())))
+                .serve_with_incoming(incoming),
+        );
+
+        // 1. Validated active generation -> `up`
+        let h_up = qnm_probe(&ca_path, addr).await.expect("verified TLS probe");
+        let pill_up = qnm_pill(port, Some(&h_up));
+        assert_eq!(pill_up["name"], "embra-qnmd");
+        assert_eq!(pill_up["state"], "up");
+        assert!(pill_up["detail"].as_str().unwrap().contains("gen 2 (validated) · epoch 9 · 492 nodes · 16 ring"));
+
+        // 2. Unsealed Learning Mode standby (`ready = false`) -> `off` (grey, never red)
+        *shared.lock().unwrap() = HealthResponse { ready: false, degraded_baseline_only: true, ..Default::default() };
+        let h_standby = qnm_probe(&ca_path, addr).await.unwrap();
+        assert_eq!(qnm_pill(port, Some(&h_standby)), json!({
+            "name": "embra-qnmd",
+            "state": "off",
+            "detail": format!("gRPC :{port} · standby (soul not yet sealed)"),
+        }));
+
+        // 3. Degraded `H₀` rollback (`ready = true, degraded_baseline_only = true`) -> `fault`
+        *shared.lock().unwrap() = HealthResponse {
+            ready: true,
+            degraded_baseline_only: true,
+            active_graph_nodes: 480,
+            replay_ring_entries: 4,
+            ..Default::default()
+        };
+        let h_deg = qnm_probe(&ca_path, addr).await.unwrap();
+        let pill_fault = qnm_pill(port, Some(&h_deg));
+        assert_eq!(pill_fault["state"], "fault");
+        assert!(pill_fault["detail"].as_str().unwrap().contains("degraded H₀ fallback"));
+
+        // 4. Wrong CA or unreachable port -> `None` -> `down`
+        assert!(qnm_probe(&other_ca_path, addr).await.is_none());
+        assert_eq!(qnm_pill(port, None), json!({
+            "name": "embra-qnmd",
+            "state": "down",
+            "detail": format!("gRPC :{port}"),
+        }));
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

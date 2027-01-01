@@ -352,6 +352,58 @@ impl Default for EpochGateState {
     }
 }
 
+impl EpochGateState {
+    /// Computes read-only instantaneous `(world_surprise, would_cross_boundary)` against
+    /// `self.baseline_ego_latent` without mutating `self` (used by `query_cognitive_frame` so the
+    /// symplectic state actor remains the single writer of `EpochGateState`).
+    pub fn preview_surprise(&self, h_ego_now: &[f32]) -> (f32, bool) {
+        let d = h_ego_now.len().max(1);
+        let inv_sqrt_d = 1.0 / (d as f32).sqrt();
+        let surprise = match &self.baseline_ego_latent {
+            Some(base) if base.len() == h_ego_now.len() => {
+                l2_distance_f32(h_ego_now, base) * inv_sqrt_d
+            }
+            _ => 0.0,
+        };
+        let would_cross = self.baseline_ego_latent.is_some()
+            && (surprise >= self.step_surprise_threshold
+                || self.cumulative_surprise + surprise >= self.cumulative_surprise_threshold);
+        (surprise, would_cross)
+    }
+
+    /// Single-writer transition rule advancing `cumulative_surprise` and incrementing `epoch_id`
+    /// whenever step or cumulative surprise thresholds cross.
+    pub fn observe_ego_latent(&mut self, h_ego_now: &[f32]) -> (f32, bool) {
+        let d = h_ego_now.len().max(1);
+        let inv_sqrt_d = 1.0 / (d as f32).sqrt();
+        let surprise = match &self.baseline_ego_latent {
+            Some(base) if base.len() == h_ego_now.len() => {
+                l2_distance_f32(h_ego_now, base) * inv_sqrt_d
+            }
+            _ => {
+                self.baseline_ego_latent = Some(h_ego_now.to_vec());
+                return (0.0, false);
+            }
+        };
+        self.cumulative_surprise += surprise;
+        let crossed = surprise >= self.step_surprise_threshold
+            || self.cumulative_surprise >= self.cumulative_surprise_threshold;
+        if crossed {
+            self.epoch_id += 1;
+            self.cumulative_surprise = 0.0;
+            self.baseline_ego_latent = Some(h_ego_now.to_vec());
+        }
+        (surprise, crossed)
+    }
+
+    /// Clears the encoder-specific latent baseline and accumulated surprise after promoting a new
+    /// encoder generation (keeping `epoch_id` monotonic across generations).
+    pub fn reset_for_promoted_encoder(&mut self) {
+        self.baseline_ego_latent = None;
+        self.cumulative_surprise = 0.0;
+    }
+}
+
 /// Turn-preparation foresight & structured readout response mirroring `embra.qnm.v1.CognitiveFrameResponse`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CognitiveFrameOutput {
@@ -364,15 +416,15 @@ pub struct CognitiveFrameOutput {
     pub structured_readout_block: String,
 }
 
-/// Computes foresight KG node activations, updates epoch-boundary surprise state, and formats
-/// `structured_readout_block` (`QNM-BRIDGE-SPEC.md` §4 `QueryCognitiveFrame` & §5).
+/// Computes foresight KG node activations, previews epoch-boundary surprise against read-only
+/// `epoch_state`, and formats `structured_readout_block` (`QNM-BRIDGE-SPEC.md` §4 `QueryCognitiveFrame` & §5).
 pub fn query_cognitive_frame<B: Backend>(
     alg: &GraphPoissonAlgebra,
     model: &QnmWorldModel<B>,
     ego: &EgoSubgraph,
     x_t: &DVector<f64>,
     query: &CognitiveFrameQuery,
-    epoch_state: &mut EpochGateState,
+    epoch_state: &EpochGateState,
     device: &B::Device,
 ) -> Result<CognitiveFrameOutput, QnmError> {
     let encoded = model.encoder.encode(ego, x_t, device)?;
@@ -383,26 +435,9 @@ pub fn query_cognitive_frame<B: Backend>(
     let h_nodes_flat = tensor_to_f32_vec(&encoded.node_embeddings);
     let beta_flat = tensor_to_f32_vec(&encoded.attention_weights);
     let h_ego_now = tensor_to_f32_vec(&encoded.ego_latent);
-    let inv_sqrt_d = 1.0 / (d_model.max(1) as f32).sqrt();
 
-    let world_surprise = match &epoch_state.baseline_ego_latent {
-        Some(base) if base.len() == h_ego_now.len() => {
-            l2_distance_f32(&h_ego_now, base) * inv_sqrt_d
-        }
-        _ => {
-            epoch_state.baseline_ego_latent = Some(h_ego_now.clone());
-            0.0
-        }
-    };
-    epoch_state.cumulative_surprise += world_surprise;
-    let epoch_boundary_crossed = world_surprise >= epoch_state.step_surprise_threshold
-        || epoch_state.cumulative_surprise >= epoch_state.cumulative_surprise_threshold;
+    let (world_surprise, epoch_boundary_crossed) = epoch_state.preview_surprise(&h_ego_now);
     let reported_epoch_id = epoch_state.epoch_id;
-    if epoch_boundary_crossed {
-        epoch_state.epoch_id += 1;
-        epoch_state.cumulative_surprise = 0.0;
-        epoch_state.baseline_ego_latent = Some(h_ego_now.clone());
-    }
 
     // Synthetic read-only turn probe to roll out \hat{H}_{t+1..t+H}^{ego}
     let seed_positions: Vec<usize> = query

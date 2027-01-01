@@ -301,7 +301,7 @@ impl Hamiltonian for EffectiveHamiltonian<'_> {
 /// Solver parameters for [`MidpointIntegrator`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MidpointConfig {
-    /// Maximum fixed-point iterations (`64` for Python `golden_v1` parity, `8` for hot-path actor).
+    /// Maximum fixed-point iterations (`64` for Python `golden_v1` parity, `16` for hot-path actor).
     pub max_iter: usize,
     /// $\ell_\infty$ fixed-point residual tolerance $\|F(x^{(k)})\|_\infty \le \text{tol}$.
     pub tol: f64,
@@ -330,10 +330,12 @@ impl MidpointConfig {
     }
 
     /// Hot-path actor & Invariant Gate configuration (`QNM-BRIDGE-SPEC.md` §3.3.4 & §3.4):
-    /// `k_max = 8`, `tol = 1e-12`, and Newton-orthogonal leaf projection at `1e-9`.
+    /// `k_max = 16` (calibrated for 480+ unweighted generators where Picard contraction
+    /// $\rho \approx 0.10$ requires ~10–12 iterations to reach `1e-12`), `tol = 1e-12`, and
+    /// Newton-orthogonal leaf projection at `1e-9`.
     pub const fn hot_path() -> Self {
         Self {
-            max_iter: 8,
+            max_iter: 16,
             tol: 1e-12,
             damping: 1.0,
             newton_fallback: false,
@@ -345,7 +347,7 @@ impl MidpointConfig {
     /// Stiff-potential configuration enabling damped-Newton fallback after `max_iter` Picard steps.
     pub const fn hot_path_with_newton() -> Self {
         Self {
-            max_iter: 8,
+            max_iter: 16,
             tol: 1e-12,
             damping: 1.0,
             newton_fallback: true,
@@ -366,6 +368,7 @@ impl Default for MidpointConfig {
 pub struct StepOutcome {
     pub next_state: DVector<f64>,
     pub iterations: usize,
+    pub initial_residual: f64,
     pub residual: f64,
     pub used_newton_fallback: bool,
     pub projected_leaf: bool,
@@ -414,7 +417,8 @@ impl MidpointIntegrator {
             x_t + dt * manifold.poisson_apply(&mid, &g)
         };
 
-        let (mut next, iterations, residual, used_newton) = self.solve_fixed_point(x_t, &rhs)?;
+        let (mut next, iterations, initial_residual, residual, used_newton) =
+            self.solve_fixed_point(x_t, &rhs)?;
 
         let psi_0 = psi_target.unwrap_or_else(|| manifold.casimir(x_t));
         let mut psi_res = (manifold.casimir(&next) - psi_0).abs();
@@ -430,6 +434,7 @@ impl MidpointIntegrator {
         Ok(StepOutcome {
             next_state: next,
             iterations,
+            initial_residual,
             residual,
             used_newton_fallback: used_newton,
             projected_leaf: projected,
@@ -466,7 +471,8 @@ impl MidpointIntegrator {
             p_t + dt * alg.apply_j_seal_sparse(&g)
         };
 
-        let (mut next, iterations, residual, used_newton) = self.solve_fixed_point(p_t, &rhs)?;
+        let (mut next, iterations, initial_residual, residual, used_newton) =
+            self.solve_fixed_point(p_t, &rhs)?;
 
         let mut projected = false;
         let mut psi_res = 0.0;
@@ -493,6 +499,7 @@ impl MidpointIntegrator {
         Ok(StepOutcome {
             next_state: next,
             iterations,
+            initial_residual,
             residual,
             used_newton_fallback: used_newton,
             projected_leaf: projected,
@@ -504,12 +511,13 @@ impl MidpointIntegrator {
         &self,
         x_0: &DVector<f64>,
         rhs: &F,
-    ) -> Result<(DVector<f64>, usize, f64, bool), QnmError>
+    ) -> Result<(DVector<f64>, usize, f64, f64, bool), QnmError>
     where
         F: Fn(&DVector<f64>) -> DVector<f64>,
     {
         let mut x = x_0.clone();
         let alpha = self.config.damping.clamp(1e-3, 1.0);
+        let mut initial_res = 0.0_f64;
         let mut last_res = f64::INFINITY;
 
         for it in 1..=self.config.max_iter {
@@ -519,24 +527,28 @@ impl MidpointIntegrator {
             }
             // Measure true fixed-point residual ||rhs(x) - x||_inf before damping.
             let res = (&x_raw - &x).amax();
+            if it == 1 {
+                initial_res = res;
+            }
             let x_next = if (alpha - 1.0).abs() < f64::EPSILON {
                 x_raw
             } else {
                 (1.0 - alpha) * &x + alpha * x_raw
             };
             if res <= self.config.tol {
-                return Ok((x_next, it, res, false));
+                return Ok((x_next, it, initial_res, res, false));
             }
             x = x_next;
             last_res = res;
         }
 
         if self.config.newton_fallback && self.config.max_newton_iter > 0 {
-            return self.solve_damped_newton(x, rhs, last_res);
+            return self.solve_damped_newton(x, rhs, initial_res, last_res);
         }
 
         Err(QnmError::MidpointNonConvergence {
             max_iter: self.config.max_iter,
+            initial_residual: initial_res,
             residual: last_res,
             tol: self.config.tol,
         })
@@ -546,8 +558,9 @@ impl MidpointIntegrator {
         &self,
         mut x: DVector<f64>,
         rhs: &F,
+        initial_res: f64,
         mut last_res: f64,
-    ) -> Result<(DVector<f64>, usize, f64, bool), QnmError>
+    ) -> Result<(DVector<f64>, usize, f64, f64, bool), QnmError>
     where
         F: Fn(&DVector<f64>) -> DVector<f64>,
     {
@@ -558,7 +571,7 @@ impl MidpointIntegrator {
             let fx = &x - rhs(&x);
             let res = fx.amax();
             if res <= self.config.tol {
-                return Ok((x, self.config.max_iter + nit - 1, res, true));
+                return Ok((x, self.config.max_iter + nit - 1, initial_res, res, true));
             }
             let mut jac = DMatrix::identity(d, d);
             for col in 0..d {
@@ -591,7 +604,7 @@ impl MidpointIntegrator {
                     x = cand;
                     last_res = cand_res;
                     if cand_res <= self.config.tol {
-                        return Ok((x, self.config.max_iter + nit, cand_res, true));
+                        return Ok((x, self.config.max_iter + nit, initial_res, cand_res, true));
                     }
                 }
                 None => break,
@@ -600,6 +613,7 @@ impl MidpointIntegrator {
 
         Err(QnmError::MidpointNonConvergence {
             max_iter: self.config.max_iter + self.config.max_newton_iter,
+            initial_residual: initial_res,
             residual: last_res,
             tol: self.config.tol,
         })

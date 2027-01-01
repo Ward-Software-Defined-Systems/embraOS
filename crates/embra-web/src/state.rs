@@ -117,6 +117,10 @@ pub struct AppState {
     pub swarm: crate::swarm_feed::SwarmFeed,
     /// Held by the one request of the swarm page's that is carried out.
     pub swarm_control: Arc<tokio::sync::Mutex<()>>,
+    /// `embra-qnmd`'s loopback address and machine CA certificate path,
+    /// probed over verified TLS for the `embra-qnmd` status pill.
+    pub qnm_addr: std::net::SocketAddr,
+    pub qnm_ca: Arc<std::path::Path>,
 }
 
 impl AppState {
@@ -173,6 +177,8 @@ impl AppState {
             mdns_status: Arc::from(theme_file.with_file_name("mdns-status").as_path()),
             swarm: crate::swarm_feed::SwarmFeed::new(crate::swarm_bridge::Here::default),
             swarm_control: Arc::new(tokio::sync::Mutex::new(())),
+            qnm_addr: "127.0.0.1:1".parse().unwrap(),
+            qnm_ca: Arc::from(theme_file.with_file_name("qnm-ca.crt").as_path()),
         };
         (state, input_rx)
     }

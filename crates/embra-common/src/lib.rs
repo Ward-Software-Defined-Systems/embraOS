@@ -210,6 +210,9 @@ mod qnm_wire_tests {
             psi_residual: 1e-13,
             active_graph_nodes: 135,
             replay_ring_entries: 42,
+            epoch_id: 7,
+            model_admitted: true,
+            authored_inertia: true,
         };
         assert_eq!(
             HealthResponse::decode(health.encode_to_vec().as_slice()).unwrap(),

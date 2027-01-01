@@ -16,7 +16,7 @@ import os
 
 import cairo
 
-W, H = 1200, 630            # logical size; the PNG is rendered at 2x
+W, H = 1200, 804            # logical size; the PNG is rendered at 2x
 SCALE = 2
 OUT = os.path.dirname(os.path.abspath(__file__))
 
@@ -30,6 +30,7 @@ DIM = (0.42, 0.37, 0.31)
 ORANGE = (0.961, 0.620, 0.043)
 RED = (0.937, 0.267, 0.267)
 BURNT = (0.761, 0.255, 0.047)
+QNM_COPPER = (0.851, 0.467, 0.212)
 BLUE = (0.33, 0.69, 0.85)
 TEAL = (0.30, 0.75, 0.62)
 LAVENDER = (0.62, 0.56, 0.86)
@@ -202,7 +203,7 @@ def draw(ctx):
     rgba(ctx, BG)
     ctx.rectangle(0, 0, W, H)
     ctx.fill()
-    glow = cairo.RadialGradient(600, 300, 20, 600, 300, 520)
+    glow = cairo.RadialGradient(600, 380, 20, 600, 380, 600)
     glow.add_color_stop_rgba(0, 0.78, 0.39, 0.08, 0.08)
     glow.add_color_stop_rgba(1, 0.78, 0.39, 0.08, 0.0)
     ctx.set_source(glow)
@@ -212,10 +213,10 @@ def draw(ctx):
     # Title bar.
     gradient_text(ctx, 40, 52, "embraOS Knowledge Graph", 28, 1.4)
     text(ctx, 40, 73,
-         "One multigraph in WardSONDB: the sealed identity graph, episodic entries and promoted knowledge "
-         "— retrieval by tags, text, in-OS vectors and structure",
-         11.5, DIM)
-    badge = "PHASE 1 · STABLE · PHASE 2 · IN PROGRESS"
+         "One multigraph in WardSONDB — coupled on phase2-qnm to embra-qnmd (:50004), "
+         "the 3-stratum temporal multigraph & Lie–Poisson g(G)* co-processor",
+         11.0, DIM)
+    badge = "PHASE 2 · EMBRAOS-QNM PROTOTYPE"
     bw = text_width(ctx, badge, 9.5, True, 1.0) + 24
     rounded_rect(ctx, W - 40 - bw, 30, bw, 22, 11)
     ctx.set_source_rgba(*ORANGE, 0.10)
@@ -366,20 +367,109 @@ def draw(ctx):
         text(ctx, PX + 16, y, k, 8.5, GREY)
         text(ctx, PX + PW - 16, y, v, 8.5, TEXT, True, align="right")
 
+    # Phase 2 QNM co-processor lane (embra-qnmd :50004, phase2-qnm experimental).
+    QY, QH = 522, 152
+    rounded_rect(ctx, LX, QY, LW, QH, 12)
+    rgba(ctx, LANE)
+    ctx.fill_preserve()
+    ctx.set_source_rgba(*QNM_COPPER, 0.38)
+    ctx.set_line_width(1.1)
+    ctx.set_dash([5, 3])
+    ctx.stroke()
+    ctx.set_dash([])
+    text(ctx, LX + 16, QY + 20, "EMBRA-QNMD (:50004)  ·  3-STRATUM MULTIGRAPH", 9.5, QNM_COPPER, True, 1.15)
+
+    qy = QY + 34
+    q_lp = node(ctx, 46, qy, 184, 46, "LIE-POISSON g(G)*", "ṗ = J(w)∇Hθ · ẇ = 0", LAVENDER)
+    q_ego = node(ctx, 254, qy, 188, 46, "3-STRATUM EGO", "2-hop |V_act| ≤ 512", TEAL)
+    q_jepa = node(ctx, 466, qy, 178, 46, "GRAPH-JEPA", "Hθ + pre-flight gate", QNM_COPPER)
+    q_rrf = node(ctx, 668, qy, 176, 46, "FORESIGHT RRF", "k = 60 + readout v1", BLUE)
+
+    text(ctx, 46, qy + 59, "p ∈ ℝⁿ, charges w ∈ ℝᵐ sealed", 7.5, LAVENDER, False, 0.1)
+    text(ctx, 254, qy + 59, "Cognitive · Somatic · Collective", 7.5, TEAL, False, 0.1)
+    text(ctx, 466, qy + 59, "SCHED_IDLE · QNR2 replay.ring", 7.5, QNM_COPPER, False, 0.1)
+    text(ctx, 668, qy + 59, "semantic, procedural & entries", 7.5, BLUE, False, 0.1)
+
+    edge(ctx, q_lp["right"], q_ego["left"], LAVENDER, 1.4, None, True, bend=0, head=6)
+    edge(ctx, q_ego["right"], q_jepa["left"], TEAL, 1.4, None, True, bend=0, head=6)
+    edge(ctx, q_jepa["right"], q_rrf["left"], QNM_COPPER, 1.4, None, True, bend=0, head=6)
+
+    # Coupling bridges between WardSONDB's multigraph and embra-qnmd (:50004):
+    # 1) IDENTITY.GRAPH seals the Dani-Mainkar coalgebra along the clear x=37 channel.
+    ctx.new_path()
+    ctx.move_to(*i_self["left"])
+    ctx.line_to(37, i_self["left"][1])
+    ctx.line_to(37, q_lp["left"][1])
+    ctx.line_to(q_lp["left"][0] - 5, q_lp["left"][1])
+    ctx.set_source_rgba(*LAVENDER, 0.78)
+    ctx.set_line_width(1.3)
+    ctx.set_dash([4, 3])
+    ctx.stroke()
+    ctx.set_dash([])
+    arrow_head(ctx, q_lp["left"], (1, 0), 6, (*LAVENDER, 0.85))
+    text(ctx, 48, py + 30, "identity.graph → seals n generators & m charges w", 7.5, LAVENDER, False, 0.15)
+
+    # 2) KG + SessionTurn / ToolCall deltas stream down into the 3-stratum ego-subgraph.
+    edge(ctx, (424, 508), (424, qy), QNM_COPPER, 1.4, [4, 3], True, head=6)
+    text(ctx, 432, QY + 18, "KG + turn/tool deltas", 7.5, QNM_COPPER, False, 0.15)
+
+    # 3) QueryCognitiveFrame returns foresight nodes (incl. promoted_to) into RRF retrieval.
+    edge(ctx, (786, qy), (786, 508), QNM_COPPER, 1.4, [4, 3], True, head=6)
+    text(ctx, 778, QY + 18, "RRF foresight + readout", 7.5, QNM_COPPER, False, 0.15, align="right")
+
+    text(ctx, 46, QY + 114,
+         "Strata: Cognitive (WardSONDB KG, SessionTurn, ToolCall, GuardianCap) · "
+         "Somatic (embrad services, GPUs, NICs, slots) · Collective (swarmd peers, ledger)",
+         7.5, GREY, False, 0.1)
+    text(ctx, 46, QY + 127,
+         "Admission & safety: Gen 0 observe-only until ≥ 8 real transitions pass holdout & InvariantGate "
+         "(Picard k=16, |ΔC| < 1e-9) · rollback on ψ > 1e-7",
+         7.5, QNM_COPPER, False, 0.1)
+    text(ctx, 46, QY + 140,
+         "Epoch hygiene: quiescent variance gate suggests KG promotions & Supersedes · "
+         "phase2-qnm experimental · /embra/state/qnm",
+         7.5, DIM, False, 0.1)
+
+    # Right panel 2: live phase2-qnm seat telemetry & configured bounds.
+    QPY, QPH = 522, 152
+    rounded_rect(ctx, PX, QPY, PW, QPH, 12)
+    rgba(ctx, PANEL)
+    ctx.fill_preserve()
+    ctx.set_source_rgba(*QNM_COPPER, 0.38)
+    ctx.set_line_width(1.1)
+    ctx.set_dash([5, 3])
+    ctx.stroke()
+    ctx.set_dash([])
+    text(ctx, PX + 16, QPY + 20, "QNM CO-PROCESSOR · LIVE SEAT", 9.5, QNM_COPPER, True, 1.3)
+    text(ctx, PX + 16, QPY + 33, "seat OP-0X13 (phase2-qnm) · CPU-only VM", 8, DIM)
+    qnm_metrics = [
+        ("Dani–Mainkar g(G)*", "480 gen · 1,569 w"),
+        ("active ego cap |V_act|", "512 nodes (2-hop)"),
+        ("EvaluatePreFlight (CPU)", "6.4 – 9.3 ms"),
+        ("QNR2 slim ring frame", "~700 KiB · cap 64"),
+        ("idle consolidation", "1.5 s / window"),
+        ("Casimir drift ceiling", "ψ ≤ 1e-7"),
+    ]
+    for i, (k, v) in enumerate(qnm_metrics):
+        y = QPY + 54 + i * 15.5
+        text(ctx, PX + 16, y, k, 8.5, GREY)
+        text(ctx, PX + PW - 16, y, v, 8.5, TEXT, True, align="right")
+
     # Legend.
-    ly = 526
+    ly = 694
     items = [
         (AUTO, [3, 3], False, "same_session · temporal · tag_overlap"),
         (DERIVED, None, True, "derived_from"),
         (BRAIN, None, True, "enables · refines · depends_on · related_to · supersedes"),
         (CONTRA, [5, 4], True, "contradicts"),
         (IDENT, None, True, "identity relation"),
+        (QNM_COPPER, [4, 3], True, "QNM bridge"),
     ]
     x = 40
     for color, d, arr, label in items:
-        edge(ctx, (x, ly), (x + 26, ly), color, 1.6, d, arr, head=6)
-        x += 32
-        x += text(ctx, x, ly + 3.5, label, 8.5, GREY) + 18
+        edge(ctx, (x, ly), (x + 24, ly), color, 1.6, d, arr, head=6)
+        x += 30
+        x += text(ctx, x, ly + 3.5, label, 8.5, GREY) + 16
     text(ctx, x, ly + 3.5, "▮ 384-d", 8, TEAL, True, 0.3)
     x += text_width(ctx, "▮ 384-d", 8, True, 0.3) + 6
     text(ctx, x, ly + 3.5, "vector on the node", 8.5, GREY)
@@ -388,18 +478,22 @@ def draw(ctx):
          "(cosine ≥ 0.75) for the intelligence to link.",
          8.5, DIM)
     text(ctx, 40, ly + 32,
-         "Retrieval for every message of 15 characters or more: tag match, IDF-weighted text match, cosine over the vector index, session adjacency — "
-         "then relevance·0.6 + recency·0.2 + access·0.2, a relevance floor, and at most five nodes injected.",
+         "Retrieval (messages ≥ 15 chars): tag, IDF text, vector cosine, session adjacency + QNM foresight RRF "
+         "(k = 60, incl. promoted_to) — at most five nodes injected.",
+         8.5, DIM)
+    text(ctx, 40, ly + 45,
+         "QNM loop (:50004): PushWorldDeltas streams turn/tool/somatic/collective events; QueryCognitiveFrame injects "
+         "readout v1 + foresight; EvaluatePreFlight scores mutating tools.",
          8.5, DIM)
 
     # Bottom bar.
     ctx.set_source_rgba(1, 1, 1, 0.04)
     ctx.set_line_width(1)
-    ctx.move_to(0, 584)
-    ctx.line_to(W, 584)
+    ctx.move_to(0, 758)
+    ctx.line_to(W, 758)
     ctx.stroke()
-    text(ctx, 40, 610, "Ward Software Defined Systems LLC · wsds.io", 12, (0.23, 0.23, 0.29))
-    text(ctx, W - 40, 610, "WardSONDB · Rust · tract + bge-small-en-v1.5", 11,
+    text(ctx, 40, 784, "Ward Software Defined Systems LLC · wsds.io", 12, (0.23, 0.23, 0.29))
+    text(ctx, W - 40, 784, "WardSONDB · embra-qnm + embra-qnmd · Rust · tract + bge-small-en-v1.5", 11,
          (0.29, 0.23, 0.16), spacing=0.5, align="right")
 
 

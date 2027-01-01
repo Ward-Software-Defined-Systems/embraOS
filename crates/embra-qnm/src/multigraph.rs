@@ -1051,17 +1051,19 @@ impl TemporalMultigraph {
         if self.nodes.contains_key(node_id) {
             return;
         }
+        let (stratum, kind, raw_kind) = infer_implicit_endpoint_kind(node_id);
+        let pinned = kind.is_pinned_by_policy(stratum);
         let folded_mem = fold_feature_to_memory(&[], self.config.memory_dim, node_id);
         let adapted = vec![0.0_f32; self.config.external_feature_dim];
         self.nodes.insert(
             node_id.to_string(),
             MultigraphNode {
                 node_id: node_id.to_string(),
-                stratum: Stratum::Cognitive,
-                kind: NodeKind::KgEntry,
-                raw_kind: "KgEntry".to_string(),
+                stratum,
+                kind,
+                raw_kind: raw_kind.to_string(),
                 anchor_index: None,
-                pinned: false,
+                pinned,
                 last_timestamp_ms: timestamp_ms,
                 memory_vec: folded_mem,
                 adapted_features: adapted,
@@ -1166,6 +1168,43 @@ pub fn adapt_feature_slice(raw: &[f32], target_dim: usize) -> Vec<f32> {
         }
     }
     out
+}
+
+/// Infers `(Stratum, NodeKind, canonical_kind_name)` for an implicit edge endpoint created before
+/// (or without) an explicit `NodeDelta`, preventing non-KG IDs like `turn:*` or `tool:*` from
+/// polluting `QueryCognitiveFrame` foresight as phantom `KgEntry` vertices.
+fn infer_implicit_endpoint_kind(node_id: &str) -> (Stratum, NodeKind, &'static str) {
+    if node_id.starts_with("memory.semantic:") {
+        (Stratum::Cognitive, NodeKind::KgSemantic, "KgSemantic")
+    } else if node_id.starts_with("memory.procedural:") {
+        (Stratum::Cognitive, NodeKind::KgProcedural, "KgProcedural")
+    } else if node_id.starts_with("memory.entries:") {
+        (Stratum::Cognitive, NodeKind::KgEntry, "KgEntry")
+    } else if node_id.starts_with("turn:") {
+        (Stratum::Cognitive, NodeKind::SessionTurn, "SessionTurn")
+    } else if node_id.starts_with("tool:") {
+        (Stratum::Cognitive, NodeKind::ToolCall, "ToolCall")
+    } else if node_id.starts_with("cap:") {
+        (Stratum::Cognitive, NodeKind::GuardianCap, "GuardianCap")
+    } else if node_id.starts_with("swarm:charter:") {
+        (Stratum::Collective, NodeKind::SwarmCharter, "SwarmCharter")
+    } else if node_id.starts_with("swarm:peer:") || node_id.starts_with("col:peer:") {
+        (Stratum::Collective, NodeKind::SwarmPeer, "SwarmPeer")
+    } else if node_id.starts_with("swarm:frame:") || node_id.starts_with("col:frame:") {
+        (Stratum::Collective, NodeKind::SwarmFrame, "SwarmFrame")
+    } else if node_id.starts_with("swarm:clearance:") {
+        (
+            Stratum::Collective,
+            NodeKind::ClearanceGrant,
+            "ClearanceGrant",
+        )
+    } else if node_id.starts_with("swarm:budget:") {
+        (Stratum::Collective, NodeKind::SwarmBudget, "SwarmBudget")
+    } else if node_id.starts_with("swarm:ledger:") {
+        (Stratum::Collective, NodeKind::LedgerHead, "LedgerHead")
+    } else {
+        (Stratum::Cognitive, NodeKind::Other, "Other")
+    }
 }
 
 /// Deterministically folds an incoming `feature_vec` (or deterministic FNV-1a structural hash of

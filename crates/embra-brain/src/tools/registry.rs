@@ -327,6 +327,7 @@ async fn dispatch_with(
     } else {
         None
     };
+    let mut qnm_preflight_word: Option<&'static str> = None;
 
     if requires_preflight
         && let (Some(qnm_client), Some(action_id)) = (&qnm_active, qnm_action_id.as_deref())
@@ -347,6 +348,7 @@ async fn dispatch_with(
             let attributions = format_preflight_attributions(&ev.top_attributions);
             match GateDecision::try_from(ev.decision).unwrap_or(GateDecision::Unspecified) {
                 GateDecision::GateHardHold => {
+                    qnm_client.note_preflight_hard_hold();
                     let elapsed = dispatch_started.elapsed().as_millis() as u64;
                     crate::qnm::record_tool_outcome(
                         ctx.session_name,
@@ -358,6 +360,7 @@ async fn dispatch_with(
                         true,
                         elapsed,
                         ctx.swarm_turn.is_some(),
+                        Some("hard_hold"),
                     );
                     span.finish(true);
                     return Err(DispatchError::Handler(format!(
@@ -369,6 +372,8 @@ async fn dispatch_with(
                     )));
                 }
                 GateDecision::GateEscalateReplicant => {
+                    qnm_client.note_preflight_escalate();
+                    qnm_preflight_word = Some("escalate");
                     if let Err(refusal) = crate::guardian::check_qnm_escalated_tool_call(
                         ctx.db,
                         ctx.config,
@@ -390,12 +395,15 @@ async fn dispatch_with(
                             true,
                             elapsed,
                             ctx.swarm_turn.is_some(),
+                            Some("escalate"),
                         );
                         span.finish(true);
                         return Err(DispatchError::Handler(refusal));
                     }
                 }
                 GateDecision::GatePreferAlternative => {
+                    qnm_client.note_preflight_prefer_alternative();
+                    qnm_preflight_word = Some("prefer_alternative");
                     tracing::debug!(
                         target: "qnm::preflight",
                         tool = %name,
@@ -404,8 +412,19 @@ async fn dispatch_with(
                         "QNM pre-flight suggested lower-cost alternative; proceeding for single candidate"
                     );
                 }
-                GateDecision::GateProceed | GateDecision::Unspecified => {}
+                GateDecision::GateProceed | GateDecision::Unspecified => {
+                    if resp.model_generation == 0 {
+                        qnm_client.note_preflight_unadmitted_observe();
+                        qnm_preflight_word = Some("unadmitted_observe");
+                    } else {
+                        qnm_client.note_preflight_proceed();
+                        qnm_preflight_word = Some("proceed");
+                    }
+                }
             }
+        } else {
+            qnm_client.note_preflight_unavailable();
+            qnm_preflight_word = Some("unavailable");
         }
     }
 
@@ -428,6 +447,7 @@ async fn dispatch_with(
             false,
             elapsed,
             qnm_is_swarm,
+            qnm_preflight_word,
         );
     }
 

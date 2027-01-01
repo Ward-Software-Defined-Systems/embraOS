@@ -953,6 +953,7 @@ async fn run_request(
             }
 
             let mut qnm_epoch_crossed = false;
+            let qnm_counters_before = crate::qnm::current().map(|c| c.counters_snapshot());
             let enriched = if continuing {
                 // Never sent: the model gets the cut call's messages.
                 msg.content.clone()
@@ -2076,6 +2077,42 @@ async fn run_request(
                             swarm.note_shown(shows);
                         }
                         send_history_length(tx, &session_name, len).await;
+                        if let (Some(before), Some(after)) = (
+                            qnm_counters_before,
+                            crate::qnm::current().map(|c| c.counters_snapshot()),
+                        ) {
+                            let d_proceed =
+                                after.preflight_proceed.saturating_sub(before.preflight_proceed);
+                            let d_unadmitted = after
+                                .preflight_unadmitted_observe
+                                .saturating_sub(before.preflight_unadmitted_observe);
+                            let d_escalate =
+                                after.preflight_escalate.saturating_sub(before.preflight_escalate);
+                            let d_hold = after
+                                .preflight_hard_hold
+                                .saturating_sub(before.preflight_hard_hold);
+                            let d_prefer = after
+                                .preflight_prefer_alternative
+                                .saturating_sub(before.preflight_prefer_alternative);
+                            let d_unavail = after
+                                .preflight_unavailable
+                                .saturating_sub(before.preflight_unavailable);
+                            if d_proceed + d_unadmitted + d_escalate + d_hold + d_prefer + d_unavail
+                                > 0
+                            {
+                                info!(
+                                    target: "qnm::preflight",
+                                    session = %session_name,
+                                    proceed = d_proceed,
+                                    unadmitted_observe = d_unadmitted,
+                                    escalate = d_escalate,
+                                    hard_hold = d_hold,
+                                    prefer_alternative = d_prefer,
+                                    unavailable = d_unavail,
+                                    "QNM turn pre-flight summary"
+                                );
+                            }
+                        }
                         if !cut
                             && !stopped
                             && delete_exec.is_none()

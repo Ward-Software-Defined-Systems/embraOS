@@ -877,6 +877,9 @@ mod tests {
                 psi_residual: residual,
                 active_graph_nodes: 12,
                 replay_ring_entries: 4,
+                epoch_id: 3,
+                model_admitted: true,
+                authored_inertia: true,
             }))
         }
 

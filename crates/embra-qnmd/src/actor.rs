@@ -20,9 +20,10 @@ use embra_qnm::{
 };
 use nalgebra::DVector;
 use tokio::sync::{mpsc, oneshot};
+use tracing::{info, warn};
 
 use crate::ingest::{IngestItem, drain_coalesced_burst};
-use crate::storage::QnmStore;
+use crate::storage::{PersistedArenaStateDto, QNM_ARENA_STATE_FORMAT_VERSION, QnmStore};
 
 type CpuBackend = NdArray<f32>;
 
@@ -94,11 +95,6 @@ pub enum ActorCmd {
         record: OutcomeRecord,
         reply: oneshot::Sender<Result<RecordAck, String>>,
     },
-    ObserveEpochFrame {
-        updated_gate: embra_qnm::EpochGateState,
-        world_surprise: f32,
-        boundary_crossed: bool,
-    },
     PromoteModel {
         model: Arc<QnmWorldModel<CpuBackend>>,
         ack: oneshot::Sender<()>,
@@ -120,6 +116,7 @@ pub struct RuntimeShared {
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_sealed_actor(
     algebra: Arc<GraphPoissonAlgebra>,
+    soul_sha256: String,
     initial_model: Arc<QnmWorldModel<CpuBackend>>,
     degraded_baseline_only: bool,
     shared_replay: Arc<Mutex<VecDeque<TransitionSample>>>,
@@ -134,19 +131,48 @@ pub fn spawn_sealed_actor(
     let multigraph = TemporalMultigraph::from_sealed_algebra(&algebra, mg_cfg);
     let initial_ego = Arc::new(multigraph.extract_ego_subgraph(0, &[]));
 
-    // Energy-normalized deterministic genesis arena state x_0 on the sealed leaf (H_0(x_0) = 1.0)
-    let mut rng = DeterministicRng::new(0x656d_6272_615f_716e);
-    let mut x_t = DVector::from_iterator(
-        algebra.vertex_dim(),
-        (0..algebra.vertex_dim()).map(|_| f64::from(rng.uniform(1.0))),
-    );
-    let h0 = algebra.baseline_h0(&x_t);
-    if h0 > 1e-12 {
-        x_t *= (1.0 / h0).sqrt();
-    }
+    let restored_arena = if !degraded_baseline_only && initial_model.generation >= 1 {
+        let store = shared_store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        store.load_validated_arena_state(&algebra, &soul_sha256, initial_model.generation)
+    } else {
+        None
+    };
 
-    let psi_ker_0 = algebra.vertex_casimir_coords(&x_t);
+    let (x_t, psi_ker_0, epoch_gate) = match restored_arena {
+        Some((rx, rpsi, rgate)) => {
+            info!(
+                generation = initial_model.generation,
+                epoch_id = rgate.epoch_id,
+                "restored validated QNM arena state and epoch gate from state.cbor"
+            );
+            (rx, rpsi, rgate)
+        }
+        None => {
+            // Energy-normalized deterministic genesis arena state x_0 on the sealed leaf (H_0(x_0) = 1.0)
+            let mut rng = DeterministicRng::new(0x656d_6272_615f_716e);
+            let mut x0 = DVector::from_iterator(
+                algebra.vertex_dim(),
+                (0..algebra.vertex_dim()).map(|_| f64::from(rng.uniform(1.0))),
+            );
+            let h0 = algebra.baseline_h0(&x0);
+            if h0 > 1e-12 {
+                x0 *= (1.0 / h0).sqrt();
+            }
+            let pker = algebra.vertex_casimir_coords(&x0);
+            (x0, pker, embra_qnm::EpochGateState::default())
+        }
+    };
+
     let psi_initial = compute_total_psi_norm(&algebra, &psi_ker_0);
+    let psi_current_init =
+        compute_total_psi_norm(&algebra, &algebra.vertex_casimir_coords(&x_t));
+    let psi_residual_init = if algebra.vertex_casimir_dim() > 0 {
+        (algebra.vertex_casimir_coords(&x_t) - &psi_ker_0).amax()
+    } else {
+        0.0
+    };
 
     let initial_replay_len = {
         let g = shared_replay
@@ -156,7 +182,6 @@ pub fn spawn_sealed_actor(
     };
     let replay_entries = Arc::new(AtomicU64::new(initial_replay_len));
 
-    let epoch_gate = embra_qnm::EpochGateState::default();
     let initial_snap = PublishedSnapshot {
         ready: true,
         degraded_baseline_only,
@@ -167,8 +192,8 @@ pub fn spawn_sealed_actor(
         epoch_id: epoch_gate.epoch_id,
         epoch_gate: epoch_gate.clone(),
         psi_initial,
-        psi_current: psi_initial,
-        psi_residual: 0.0,
+        psi_current: psi_current_init,
+        psi_residual: psi_residual_init,
         latest_surprise: 0.0,
         suggest_epoch_close: false,
         active_graph_nodes: multigraph.num_nodes() as u32,
@@ -189,9 +214,8 @@ pub fn spawn_sealed_actor(
         let mut prev_x = curr_x.clone();
         let mut gate_state = epoch_gate;
         let mut latest_surprise = 0.0_f32;
-        let mut suggest_close = false;
-        let mut psi_current = psi_initial;
-        let mut psi_residual = 0.0_f64;
+        let mut psi_current = psi_current_init;
+        let mut psi_residual = psi_residual_init;
         let mut pending_actions: VecDeque<PendingActionContext> =
             VecDeque::with_capacity(MAX_PENDING_ACTIONS);
 
@@ -266,30 +290,20 @@ pub fn spawn_sealed_actor(
                             };
                             let _ = reply.send(res);
                         }
-                        ActorCmd::ObserveEpochFrame { updated_gate, world_surprise, boundary_crossed } => {
-                            gate_state = updated_gate;
-                            latest_surprise = world_surprise;
-                            suggest_close = boundary_crossed;
-                            pub_clone.store(Arc::new(PublishedSnapshot {
-                                ready: true,
-                                degraded_baseline_only: is_degraded,
-                                algebra: Some(algebra.clone()),
-                                model: Some(active_model.clone()),
-                                ego_subgraph: Some(curr_ego.clone()),
-                                core_state: curr_x.clone(),
-                                epoch_id: gate_state.epoch_id,
-                                epoch_gate: gate_state.clone(),
-                                psi_initial,
-                                psi_current,
-                                psi_residual,
-                                latest_surprise,
-                                suggest_epoch_close: suggest_close,
-                                active_graph_nodes: mg.num_nodes() as u32,
-                            }));
-                        }
                         ActorCmd::PromoteModel { model, ack } => {
                             active_model = model;
                             is_degraded = false;
+                            gate_state.reset_for_promoted_encoder();
+                            persist_arena_if_validated(
+                                &shared_store,
+                                &soul_sha256,
+                                &algebra,
+                                active_model.generation,
+                                is_degraded,
+                                &curr_x,
+                                &psi_ker_0,
+                                &gate_state,
+                            );
                             pub_clone.store(Arc::new(PublishedSnapshot {
                                 ready: true,
                                 degraded_baseline_only: false,
@@ -303,12 +317,22 @@ pub fn spawn_sealed_actor(
                                 psi_current,
                                 psi_residual,
                                 latest_surprise,
-                                suggest_epoch_close: suggest_close,
+                                suggest_epoch_close: false,
                                 active_graph_nodes: mg.num_nodes() as u32,
                             }));
                             let _ = ack.send(());
                         }
                         ActorCmd::Shutdown { ack } => {
+                            persist_arena_if_validated(
+                                &shared_store,
+                                &soul_sha256,
+                                &algebra,
+                                active_model.generation,
+                                is_degraded,
+                                &curr_x,
+                                &psi_ker_0,
+                                &gate_state,
+                            );
                             let store = shared_store
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -348,8 +372,20 @@ pub fn spawn_sealed_actor(
                             let psi_ker_now = algebra.vertex_casimir_coords(&curr_x);
                             psi_current = compute_total_psi_norm(&algebra, &psi_ker_now);
                             latest_surprise = surprise;
-                            suggest_close = crossed;
+                            let suggest_close = crossed;
                             curr_ego = Arc::new(ego);
+                            if crossed {
+                                persist_arena_if_validated(
+                                    &shared_store,
+                                    &soul_sha256,
+                                    &algebra,
+                                    active_model.generation,
+                                    is_degraded,
+                                    &curr_x,
+                                    &psi_ker_0,
+                                    &gate_state,
+                                );
+                            }
 
                             pub_clone.store(Arc::new(PublishedSnapshot {
                                 ready: true,
@@ -413,9 +449,27 @@ fn advance_symplectic_tick(
     if degraded_baseline_only {
         // Pure H_0 symplectic baseline flow when running without a learned checkpoint
         let h0 = EffectiveHamiltonian::new(algebra.m_seal_diag().clone(), model.eps0);
-        let step_out = integrator
-            .step_graph(algebra, &h0, curr_x, ACTOR_DT, Some(psi_ker_0))
-            .map_err(|e| format!("baseline midpoint step failed: {e}"))?;
+        let step_out = match integrator.step_graph(algebra, &h0, curr_x, ACTOR_DT, Some(psi_ker_0)) {
+            Ok(out) => out,
+            Err(embra_qnm::QnmError::MidpointNonConvergence {
+                max_iter,
+                initial_residual,
+                residual,
+                ..
+            }) => {
+                warn!(
+                    max_iter,
+                    initial_residual,
+                    residual,
+                    "baseline H_0 Picard ceiling reached; engaging damped-Newton fallback"
+                );
+                let fallback = MidpointIntegrator::new(MidpointConfig::hot_path_with_newton());
+                fallback
+                    .step_graph(algebra, &h0, curr_x, ACTOR_DT, Some(psi_ker_0))
+                    .map_err(|e| format!("baseline damped-Newton midpoint fallback failed: {e}"))?
+            }
+            Err(e) => return Err(format!("baseline midpoint step failed: {e}")),
+        };
         return Ok((step_out.next_state, step_out.psi_residual, 0.0, false));
     }
 
@@ -444,37 +498,26 @@ fn advance_symplectic_tick(
         .convert::<f32>()
         .to_vec::<f32>()
         .expect("f32 ego latent");
-    let inv_sqrt_d = 1.0 / (model.cfg.d_model.max(1) as f32).sqrt();
-    let surprise = match &gate_state.baseline_ego_latent {
-        Some(base) if base.len() == h_ego_vec.len() => {
-            h_ego_vec
-                .iter()
-                .zip(base.iter())
-                .map(|(&a, &b)| (a - b) * (a - b))
-                .sum::<f32>()
-                .sqrt()
-                * inv_sqrt_d
-        }
-        _ => {
-            gate_state.baseline_ego_latent = Some(h_ego_vec.clone());
-            0.0
-        }
-    };
-    gate_state.cumulative_surprise += surprise;
-    let crossed = surprise >= gate_state.step_surprise_threshold
-        || gate_state.cumulative_surprise >= gate_state.cumulative_surprise_threshold;
-    if crossed {
-        gate_state.epoch_id += 1;
-        gate_state.cumulative_surprise = 0.0;
-        gate_state.baseline_ego_latent = Some(h_ego_vec);
-    }
+    let (surprise, crossed) = gate_state.observe_ego_latent(&h_ego_vec);
 
     let h_eff = EffectiveHamiltonian::new(algebra.m_seal_diag().clone(), model.eps0)
         .with_potential(&frozen_u)
         .with_impulse_lift(xi);
     let step_out = match integrator.step_graph(algebra, &h_eff, curr_x, ACTOR_DT, Some(psi_ker_0)) {
         Ok(out) => out,
-        Err(embra_qnm::QnmError::MidpointNonConvergence { .. }) => {
+        Err(embra_qnm::QnmError::MidpointNonConvergence {
+            max_iter,
+            initial_residual,
+            residual,
+            ..
+        }) => {
+            warn!(
+                generation = model.generation,
+                max_iter,
+                initial_residual,
+                residual,
+                "active H_eff Picard ceiling reached; engaging damped-Newton fallback"
+            );
             let fallback = MidpointIntegrator::new(MidpointConfig::hot_path_with_newton());
             fallback
                 .step_graph(algebra, &h_eff, curr_x, ACTOR_DT, Some(psi_ker_0))
@@ -484,6 +527,38 @@ fn advance_symplectic_tick(
     };
 
     Ok((step_out.next_state, step_out.psi_residual, surprise, crossed))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_arena_if_validated(
+    shared_store: &Arc<Mutex<QnmStore>>,
+    soul_sha256: &str,
+    algebra: &GraphPoissonAlgebra,
+    model_generation: u64,
+    is_degraded: bool,
+    curr_x: &DVector<f64>,
+    psi_ker_0: &DVector<f64>,
+    gate_state: &embra_qnm::EpochGateState,
+) {
+    if is_degraded || model_generation == 0 {
+        return;
+    }
+    let dto = PersistedArenaStateDto {
+        format_version: QNM_ARENA_STATE_FORMAT_VERSION,
+        soul_sha256: soul_sha256.to_string(),
+        n_generators: algebra.vertex_dim(),
+        m_edges: algebra.edge_dim(),
+        model_generation,
+        x_t: curr_x.as_slice().to_vec(),
+        psi_ker_initial: psi_ker_0.as_slice().to_vec(),
+        epoch_gate: gate_state.clone(),
+    };
+    let store = shared_store
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Err(e) = store.save_arena_state(&dto) {
+        warn!(error = %e, "failed to persist state.cbor");
+    }
 }
 
 fn compute_total_psi_norm(alg: &GraphPoissonAlgebra, psi_ker: &DVector<f64>) -> f64 {

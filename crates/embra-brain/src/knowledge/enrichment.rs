@@ -234,6 +234,7 @@ async fn retrieved_block_with_qnm(
         candidates_other = stats.graph_expansion,
         candidates_embedding = stats.embedding,
         candidates_qnm_foresight = stats.qnm_foresight,
+        candidates_qnm_foresight_added = stats.qnm_foresight_added,
         query_expanded = stats.query_expanded,
         expansion_terms = %stats.expansion_terms.join(" "),
         top_cosine_raw = %cosine_field(stats.top_cosine_raw),

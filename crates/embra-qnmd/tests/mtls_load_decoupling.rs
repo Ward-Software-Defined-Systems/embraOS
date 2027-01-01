@@ -646,6 +646,28 @@ async fn persistence_replay_ring_recovery_and_corrupt_checkpoint_rollback() {
         assert_eq!(ack.replay_ring_len, k + 1);
     }
     d1.shutdown().await.unwrap();
+    assert!(
+        state_dir.join("state.cbor").exists() && state_dir.join("state.sha256").exists(),
+        "validated generation >= 1 shutdown must persist state.cbor + state.sha256"
+    );
+
+    // Boot #1b: clean restart with intact gen 2 checkpoint restores `state.cbor` arena & epoch_id!
+    let d1b = start_on_listener(
+        make_cfg(),
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+    )
+    .await
+    .unwrap();
+    let mut brain1b = qnm_client(&stand_in_trust.ca, Some("embra-brain"), d1b.listen_addr);
+    let h1b = brain1b
+        .get_health_and_invariants(HealthRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(h1b.model_admitted);
+    assert_eq!(h1b.active_model_generation, 2);
+    assert!(h1b.epoch_id >= 1);
+    d1b.shutdown().await.unwrap();
 
     // Simulate power-loss truncated tail frame on `replay.ring` + corrupt `checkpoints/active.cbor`!
     {
@@ -654,7 +676,7 @@ async fn persistence_replay_ring_recovery_and_corrupt_checkpoint_rollback() {
             .append(true)
             .open(state_dir.join("replay.ring"))
             .unwrap();
-        f.write_all(b"QNR1\x09\x00").unwrap();
+        f.write_all(b"QNR2\x09\x00").unwrap();
     }
     std::fs::write(
         state_dir.join("checkpoints/active.cbor"),
@@ -764,8 +786,8 @@ async fn multi_client_grpc_load_keeps_hot_path_p99_decoupled_during_sched_idle_c
     let addr = daemon.listen_addr;
     let mut seed_client = qnm_client(&ca, Some("embra-brain"), addr);
 
-    // Seed initial 3-stratum ego-graph + 4 closed outcomes in `replay.ring`
-    for i in 0..4_u64 {
+    // Seed initial 3-stratum ego-graph + 8 closed outcomes in `replay.ring` (clearing Gen-0 admission floor)
+    for i in 0..8_u64 {
         seed_client
             .push_world_deltas(PushWorldDeltasRequest {
                 emitter_service: "embra-brain".to_string(),

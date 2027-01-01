@@ -452,15 +452,27 @@ pub(crate) async fn maybe_consolidate_qnm_on_idle(
         return None;
     }
 
-    let resp = qnm_client.trigger_consolidation(16, 500).await?;
-    tracing::debug!(
-        target: "qnm::consolidation",
-        promoted = resp.promoted_new_generation,
-        generation = resp.active_model_generation,
-        val_loss = resp.validation_jepa_loss,
-        val_psi_residual = resp.validation_max_psi_residual,
-        "idle QNM consolidation pass finished"
-    );
+    let resp = qnm_client.trigger_consolidation(16, 1500).await?;
+    if resp.promoted_new_generation {
+        tracing::info!(
+            target: "qnm::consolidation",
+            generation = resp.active_model_generation,
+            steps_run = resp.steps_run,
+            val_loss = resp.validation_jepa_loss,
+            val_psi_residual = resp.validation_max_psi_residual,
+            "idle QNM consolidation promoted new active generation"
+        );
+    } else {
+        tracing::debug!(
+            target: "qnm::consolidation",
+            promoted = resp.promoted_new_generation,
+            generation = resp.active_model_generation,
+            steps_run = resp.steps_run,
+            val_loss = resp.validation_jepa_loss,
+            val_psi_residual = resp.validation_max_psi_residual,
+            "idle QNM consolidation pass finished"
+        );
+    }
     Some(resp)
 }
 

@@ -160,6 +160,9 @@ message HealthResponse {
   double psi_residual = 6;           // |psi_current - psi_initial|
   uint32 active_graph_nodes = 7;
   uint64 replay_ring_entries = 8;
+  uint64 epoch_id = 9;
+  bool model_admitted = 10;          // true once active_model_generation >= 1 && !degraded_baseline_only
+  bool authored_inertia = 11;        // true when sealed with an authored weight/inertia table
 }
 
 message ConsolidationRequest {
@@ -172,4 +175,5 @@ message ConsolidationResponse {
   uint64 active_model_generation = 2;
   float validation_jepa_loss = 3;
   double validation_max_psi_residual = 4;
+  uint32 steps_run = 5;
 }

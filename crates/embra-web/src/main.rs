@@ -160,6 +160,8 @@ async fn main() -> anyhow::Result<()> {
         // dials nothing while embrad's record says the swarm is off.
         swarm: swarm_feed::SwarmFeed::spawn(swarm_feed::SwarmdAt { addr: cfg.swarmd_addr, tls: web_tls }, Arc::from(std::path::Path::new(embra_boot::swarm::STATUS_PATH))),
         swarm_control: Arc::new(tokio::sync::Mutex::new(())),
+        qnm_addr: cfg.qnm_addr,
+        qnm_ca: Arc::from(std::path::Path::new(embra_common::tls::CA_PATH)),
     };
     tokio::spawn(login::keep(state.login.clone()));
 

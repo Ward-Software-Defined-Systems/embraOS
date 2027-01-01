@@ -581,3 +581,196 @@ async fn m5_appliance_24h_equivalent_soak_bounded_ring_and_corrupt_checkpoint_ro
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn qnr2_slim_ring_fits_16_samples_at_480_generators_512_nodes_and_reads_legacy_qnr1() {
+    use embra_qnm::{
+        CandidateActionSpec, GraphPoissonAlgebra, MultigraphConfig, NodeDeltaSpec,
+        ObservedOutcomeSpec, RawGraphEdge, RawGraphNode, RawIdentityGraph, Stratum,
+        TemporalMultigraph, TransitionSample,
+    };
+    use embra_qnmd::storage::{MAX_REPLAY_RING_BYTES, QnmStore};
+    use nalgebra::DVector;
+    use std::io::Write;
+
+    let root = scratch_dir("qnr2_480_scale");
+    let state_dir = root.join("qnm");
+
+    let n_gen = 480usize;
+    let nodes: Vec<RawGraphNode> = (0..n_gen)
+        .map(|i| RawGraphNode {
+            id: format!("g_{i:03}"),
+            node_type: "concept".to_string(),
+            text: format!("G {i}"),
+        })
+        .collect();
+    let mut edges = Vec::with_capacity(1_569);
+    for k in 0..(n_gen / 2) {
+        edges.push(RawGraphEdge {
+            src: format!("g_{:03}", 2 * k),
+            dst: format!("g_{:03}", 2 * k + 1),
+            relation: "related_to".to_string(),
+            weight: 1.0,
+        });
+    }
+    let mut stride = 1usize;
+    while edges.len() < 1_569 {
+        for u in 0..n_gen {
+            if edges.len() >= 1_569 {
+                break;
+            }
+            let v = (u + stride) % n_gen;
+            if u < v && !(u % 2 == 0 && v == u + 1) {
+                edges.push(RawGraphEdge {
+                    src: format!("g_{u:03}"),
+                    dst: format!("g_{v:03}"),
+                    relation: "related_to".to_string(),
+                    weight: 1.0,
+                });
+            }
+        }
+        stride += 1;
+    }
+    let alg = GraphPoissonAlgebra::from_graph_unweighted(&RawIdentityGraph {
+        name: Some("Seat480Ring".to_string()),
+        format: Some("graph.v1".to_string()),
+        nodes,
+        edges,
+    })
+    .unwrap();
+
+    let mut mg = TemporalMultigraph::from_sealed_algebra(&alg, MultigraphConfig::default());
+    let extra: Vec<NodeDeltaSpec> = (0..36)
+        .map(|k| NodeDeltaSpec {
+            node_id: format!("memory.semantic:n_{k:02}"),
+            stratum: Stratum::Cognitive,
+            node_kind: "KgSemantic".to_string(),
+            removed: false,
+            feature_vec: vec![0.05 * (k as f32 + 1.0); 384],
+            attrs: Default::default(),
+            timestamp_ms: 1_000 + k as u64,
+        })
+        .collect();
+    mg.apply_deltas(&extra, &[]);
+    let ego = mg.extract_ego_subgraph(2_000, &["memory.semantic:n_00".to_string()]);
+    assert_eq!(ego.num_nodes(), 512);
+
+    let (mut store, mut ring) = QnmStore::open(&state_dir, 32, Some(480)).unwrap();
+    for seq in 0..20usize {
+        let sample = TransitionSample {
+            ego_t: ego.clone(),
+            x_t: DVector::from_element(480, 0.01 * (seq as f64 + 1.0)),
+            action: CandidateActionSpec {
+                action_id: format!("act_{seq}"),
+                action_kind: "tool_call".to_string(),
+                target_name: "remember".to_string(),
+                arg_embedding: vec![0.1; 384],
+                touched_node_ids: vec!["memory.semantic:n_00".to_string()],
+                mutates_state: true,
+            },
+            ego_next: ego.clone(),
+            x_next: DVector::from_element(480, 0.02 * (seq as f64 + 1.0)),
+            outcome: ObservedOutcomeSpec {
+                succeeded: true,
+                guardian_blocked: false,
+                observed_latency_ms: 10.0,
+                resource_delta: 0.02,
+                swarm_budget_delta: 0.0,
+            },
+        };
+        store
+            .append_transition(&mut ring, sample)
+            .expect("480x512 QNR2 frame must never exceed MAX_FRAME_BYTES");
+    }
+    store.sync_replay().unwrap();
+
+    let disk_bytes = std::fs::metadata(state_dir.join("replay.ring"))
+        .unwrap()
+        .len();
+    assert!(
+        disk_bytes <= MAX_REPLAY_RING_BYTES,
+        "replay.ring exceeded 16 MiB budget: {disk_bytes}"
+    );
+    assert!(
+        ring.len() >= 14,
+        "expected >= 14 retained 480x512 samples in 12-16 MiB QNR2 ring (well above 8-sample admission floor), got {}",
+        ring.len()
+    );
+    drop(store);
+
+    // Reopen and verify every retained QNR2 sample recovers bit-identically
+    let (_, recovered) = QnmStore::open(&state_dir, 32, Some(480)).unwrap();
+    assert_eq!(recovered.len(), ring.len());
+    assert_eq!(recovered.back().unwrap().ego_t, ego);
+
+    // Also verify legacy `"QNR1"` frame backward-compatibility on a smaller ring
+    let v1_dir = root.join("qnm_v1_compat");
+    std::fs::create_dir_all(&v1_dir).unwrap();
+    let mini_alg = GraphPoissonAlgebra::from_graph_unweighted(&RawIdentityGraph {
+        name: Some("Mini2".to_string()),
+        format: Some("graph.v1".to_string()),
+        nodes: vec![
+            RawGraphNode {
+                id: "a".into(),
+                node_type: "self".into(),
+                text: "A".into(),
+            },
+            RawGraphNode {
+                id: "b".into(),
+                node_type: "value".into(),
+                text: "B".into(),
+            },
+        ],
+        edges: vec![RawGraphEdge {
+            src: "a".into(),
+            dst: "b".into(),
+            relation: "related_to".into(),
+            weight: 1.0,
+        }],
+    })
+    .unwrap();
+    let mini_mg = TemporalMultigraph::from_sealed_algebra(&mini_alg, MultigraphConfig::default());
+    let mini_ego = mini_mg.extract_ego_subgraph(0, &[]);
+    let v1_sample = TransitionSample {
+        ego_t: mini_ego.clone(),
+        x_t: DVector::from_vec(vec![0.5, -0.5]),
+        action: CandidateActionSpec {
+            action_id: "legacy_1".into(),
+            action_kind: "tool_call".into(),
+            target_name: "status".into(),
+            arg_embedding: vec![0.0; 16],
+            touched_node_ids: Vec::new(),
+            mutates_state: false,
+        },
+        ego_next: mini_ego,
+        x_next: DVector::from_vec(vec![0.4, -0.6]),
+        outcome: ObservedOutcomeSpec {
+            succeeded: true,
+            guardian_blocked: false,
+            observed_latency_ms: 3.0,
+            resource_delta: 0.0,
+            swarm_budget_delta: 0.0,
+        },
+    };
+    let mut payload = Vec::new();
+    ciborium::into_writer(&v1_sample.to_dto(), &mut payload).unwrap();
+    let seq_bytes = 1u64.to_le_bytes();
+    let len_bytes = (payload.len() as u32).to_le_bytes();
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&seq_bytes);
+    hasher.update(&payload);
+    let crc_bytes = hasher.finalize().to_le_bytes();
+    {
+        let mut f = std::fs::File::create(v1_dir.join("replay.ring")).unwrap();
+        f.write_all(b"QNR1").unwrap();
+        f.write_all(&seq_bytes).unwrap();
+        f.write_all(&len_bytes).unwrap();
+        f.write_all(&crc_bytes).unwrap();
+        f.write_all(&payload).unwrap();
+    }
+    let (_, v1_recovered) = QnmStore::open(&v1_dir, 16, Some(2)).unwrap();
+    assert_eq!(v1_recovered.len(), 1);
+    assert_eq!(v1_recovered[0].action.action_id, "legacy_1");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

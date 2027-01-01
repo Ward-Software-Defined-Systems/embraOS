@@ -15,7 +15,7 @@ import os
 import subprocess
 
 OUT = os.path.dirname(os.path.abspath(__file__))
-W, H = 1200, 1453
+W, H = 1200, 1574
 SCALE = 2
 
 # ---------------------------------------------------------------- palette --
@@ -25,7 +25,7 @@ BOX = "#14131a"
 TEXT, DETAIL, DIM = "#e6e4df", "#aaa8b3", "#6a6a7a"
 ARROW = "#8d8a96"
 UI, WEB, APID, BRAIN, GUARD = "#ff8c28", "#f59e0b", "#d4a056", "#ef4444", "#c2410c"
-DB, TRUST, SLAB, KERNEL, QEMU = "#b8860b", "#a06432", "#9a7a5a", "#6a6a7a", "#5a5a6a"
+DB, TRUST, QNM, SLAB, KERNEL, QEMU = "#b8860b", "#a06432", "#d97736", "#9a7a5a", "#6a6a7a", "#5a5a6a"
 SANS = "DejaVu Sans, sans-serif"
 MONO = "DejaVu Sans Mono, monospace"
 
@@ -77,7 +77,7 @@ def arrow(points, label=None, label_at=None, dash=None, anchor="start", label_dy
             text(lx, ly + label_dy + 11.5, label2, size=9.6, fill="#bdbac4", anchor=anchor)
 
 # ------------------------------------------------------------------ canvas --
-emit(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" aria-label="embraOS system architecture: the platforms it runs on, the UEFI firmware and GRUB with the two OS slots, the Linux kernel and embra-init, embrad as PID 1, the supervised services, the swarm service and its ledger database, and the web, display and serial consoles">')
+emit(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" aria-label="embraOS system architecture: the platforms it runs on, the UEFI firmware and GRUB with the two OS slots, the Linux kernel and embra-init, embrad as PID 1, the supervised services, the swarm service and its ledger database, the embra-qnmd world-state co-processor, and the web, display and serial consoles">')
 emit('<defs>'
      '<radialGradient id="glow" cx="50%" cy="0%" r="70%"><stop offset="0" stop-color="#2a1a10" stop-opacity="0.9"/><stop offset="1" stop-color="#0a0a0f" stop-opacity="0"/></radialGradient>'
      f'<marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="{ARROW}"/></marker>'
@@ -87,7 +87,7 @@ emit(f'<rect width="{W}" height="{H}" fill="url(#glow)"/>')
 
 # ------------------------------------------------------------------- title --
 text(40, 32, "embraOS — system architecture", size=15, fill="#d4a056", weight="bold", spacing=0.5)
-text(356, 32, "Phase 2 · one Buildroot tree builds x86_64 and aarch64", size=10.5, fill=DIM)
+text(356, 32, "Phase 2 (phase2-qnm) · Buildroot builds x86_64 and aarch64", size=10.5, fill=DIM)
 # legend
 lx = 714
 emit(f'<line x1="{lx}" y1="28" x2="{lx+26}" y2="28" stroke="{ARROW}" stroke-width="1.3" marker-end="url(#head)"/>')
@@ -112,13 +112,13 @@ text(884, 138, "the first visit sets a cookie · 401 without either", size=9.8, 
 
 # ------------------------------------------------------------ services band --
 # The services band: its bottom is where the slabs begin to stack.
-SERVICES_Y, SERVICES_H = 172, 698
+SERVICES_Y, SERVICES_H = 172, 806
 band(40, SERVICES_Y, 1120, SERVICES_H, "Services · one glibc binary each · supervised by embrad")
 # row A
 box(60, 200, 420, 72, "embra-web", [
     "web console server · TLS certificate minted by trustd at every start",
     "/ws/terminal PTY bridge · /ws/chat · /ws/activity · /ws/tools · /ws/swarm · /api/*",
-    "serves embra-web-ui at /embraOS · the token, then the console passphrase",
+    "serves embra-web-ui at /embraOS · token + passphrase · embra-qnmd pill",
 ], WEB, order=5, port="HTTPS :3345 · :3346")
 box(520, 200, 340, 72, "embra-console", [
     "conversational TUI (ratatui over crossterm)",
@@ -140,7 +140,7 @@ box(60, 294, 128, 90, "llama-server", [
     "embrad, no service",
 ], SLAB, dash="5 3", size=9.4, lead=11.0)
 # row C
-box(60, 400, 680, 124, "embra-brain", [
+box(60, 400, 680, 136, "embra-brain", [
     "headless AI runtime: providers (Anthropic, Gemini, OpenAI,",
     "Ollama, LM Studio, native) · 127 tools · sessions · Learning Mode",
     "knowledge graph + in-OS embeddings (tract · bge-small)",
@@ -148,14 +148,15 @@ box(60, 400, 680, 124, "embra-brain", [
     "tools write under /embra/workspace only · read everything",
     "but the operator's secrets · a stored secret never leaves",
     "SSH to private only · prompt and manifest fixed between turns",
-], BRAIN, order=4, port="gRPC TLS :50002", size=9.9, lead=12)
-box(420, 428, 308, 86, "embra-guardian · in-process", [
+    "QNM (:50004): world deltas, cognitive frame + RRF foresight, pre-flight gate, outcomes, idle consolidation",
+], BRAIN, order=4, port="gRPC TLS :50002", size=9.9, lead=12.4)
+box(420, 428, 308, 84, "embra-guardian · in-process", [
     "syn validator · wasmtime sandbox, a fresh instance per call",
     "broker: http_get, http_request, web_search, websocket —",
     "egress policy and secrets host-side · replicant check +",
     "operator approval · built by the in-OS Rust toolchain",
-], GUARD, size=9.6, lead=11.6)
-box(880, 400, 280, 195, "Outside the OS", [
+], GUARD, size=9.6, lead=11.5)
+box(880, 421, 280, 195, "Outside the OS", [
     "reached through any card, wired or Wi-Fi:",
     "AI providers · Anthropic, Gemini, OpenAI,",
     "Ollama, LM Studio (local or remote)",
@@ -172,13 +173,13 @@ box(880, 400, 280, 195, "Outside the OS", [
     "the swarm: other instances on the segment",
 ], DIM, dash="3 3", size=9.8, lead=11.6)
 # row D
-box(60, 560, 320, 98, "wardsondb", [
+box(60, 572, 320, 98, "wardsondb", [
     "JSON document database · a vendored fork",
     "engine fjall | rocksdb, fixed in DATA at first boot",
     "soul · memory · knowledge graph · sessions ·",
     "schedules · Guardian tool definitions",
 ], DB, order=2, port="HTTPS :8090")
-box(450, 560, 290, 98, "embra-trustd", [
+box(450, 572, 290, 98, "embra-trustd", [
     "soul SHA-256 verification against",
     "/embra/state/soul.sha256 · a mismatch halts",
     "PKI: root CA 10 y · web console, links 1 y;",
@@ -186,11 +187,13 @@ box(450, 560, 290, 98, "embra-trustd", [
     "1970 to 9999, minted for the token's holder",
 ], TRUST, order=1, port="gRPC TLS :50001")
 # right column
-box(880, 200, 280, 188, "Also in the workspace", [
+box(880, 200, 280, 209, "Also in the workspace", [
     "embra-web-ui · Leptos/WASM, built with Trunk,",
     "embedded in embra-web, runs in the browser",
     "embra-common · proto/ codegen · the services' TLS",
     "embra-tools-core · embra-tool-macro (the registry)",
+    "embra-qnm · Lie–Poisson g(G)*, GNN & Graph-JEPA",
+    "embra-qnmd · QNM co-processor daemon (:50004)",
     "embra-swarm · the swarm's protocol (experimental)",
     "embra-init · the initramfs /init (below)",
     "embra-boot · the boot contract: the kernel line,",
@@ -203,12 +206,13 @@ box(880, 200, 280, 188, "Also in the workspace", [
     "the installer, disk encryption, DATA's growth, models",
     "wardsondb · vendored fork, over HTTPS with a key",
 ], KERNEL, size=9.6, lead=10.2)
-box(880, 607, 280, 156, "Writable mounts on the disk", [
+box(880, 628, 280, 168, "Writable mounts on the disk", [
     "the root filesystem is a slot's read-only SquashFS",
     "/embra/state ← STATE: soul.sha256, keys (0600),",
     "pki/ (the CA and its key), CA drop-ins, timezone,",
     "imported-intelligence/, update-source, network/,",
-    "native-model/, swarm/, web-console/ (the token),",
+    "native-model/, swarm/, qnm/ (checkpoints,",
+    "state.cbor, QNR2 replay.ring), web-console/,",
     "console-login/ (the passphrase's hash), theme,",
     "font, last-known-time, license-acceptance",
     "/embra/data ← DATA: WardSONDB, backups, models,",
@@ -233,34 +237,42 @@ arrow([(300, 364), (300, 399)], "gRPC TLS :50002 · the consoles' brain RPCs", (
 # brain → the model server, on its socket
 arrow([(124, 399), (124, 385)], "HTTP, socket", (132, 396), label_dy=0)
 # apid → trustd, routed right of the brain
-arrow([(720, 336), (800, 336), (800, 609), (741, 609)], "gRPC TLS :50001", (794, 548), anchor="end", label_dy=0)
+arrow([(720, 336), (800, 336), (800, 621), (741, 621)], "gRPC TLS :50001", (794, 560), anchor="end", label_dy=0)
 # brain → wardsondb
-arrow([(230, 524), (230, 559)], "HTTPS :8090 · soul, memory, knowledge graph, sessions, schedules, tool definitions", (242, 545))
+arrow([(230, 536), (230, 571)], "HTTPS :8090 · soul, memory, knowledge graph, sessions, schedules, tool definitions", (242, 557))
 # trustd → wardsondb
-arrow([(450, 636), (381, 636)], "HTTPS :8090", (415, 630), anchor="middle")
-text(415, 649, "reads the soul", size=9.0, fill="#bdbac4", anchor="middle")
+arrow([(450, 648), (381, 648)], "HTTPS :8090", (415, 642), anchor="middle")
+text(415, 661, "reads the soul", size=9.0, fill="#bdbac4", anchor="middle")
 # web → trustd (certificate), along the left margin and under wardsondb
-arrow([(60, 250), (48, 250), (48, 675), (560, 675), (560, 659)], "GenerateCertificate :50001 at every start, again when a name, an address or the clock changes", (304, 671), anchor="middle", label_dy=-4)
+arrow([(60, 250), (48, 250), (48, 687), (560, 687), (560, 671)], "GenerateCertificate :50001 at every start, again when a name, an address or the clock changes", (304, 683), anchor="middle", label_dy=-4)
 # brain → outside
-arrow([(740, 450), (879, 450)], "HTTPS · WSS out", (810, 445), anchor="middle", dash="2 3")
-text(810, 462, "providers · tools · Guardian", size=9.0, fill="#bdbac4", anchor="middle")
+arrow([(740, 455), (879, 455)], "HTTPS · WSS out", (810, 450), anchor="middle", dash="2 3")
+text(810, 467, "providers · tools · Guardian", size=9.0, fill="#bdbac4", anchor="middle")
 
 # the swarm service: no service of the supervisor's, kept by embrad while the
 # swarm or mDNS is on (experimental); its callers are written in, not drawn
-box(60, 694, 580, 64, "embra-swarmd", [
+box(60, 706, 580, 64, "embra-swarmd", [
     "embraOS-Epoch-Swarm and mDNS (experimental) · kept by embrad while either is on",
     "bus UDP :3346 (239.255.33.46 · ff12::8000:3346) · links TLS :3347 · mDNS UDP :5353",
-    "its store on DATA · its own user · asked by the brain and by the swarm page's feed",
+    "its store on DATA · its own user · asked by brain and swarm feed · Collective deltas to :50004",
 ], SLAB, port="gRPC TLS :50003", dash="5 3", size=9.4, lead=11.0)
 # the ledger's database: a second wardsondb, no service of the supervisor's
 # either, kept by embrad while the swarm is on (not for mDNS alone); the swarm
 # service is its one client, and the members' databases read each other's
-box(60, 794, 580, 64, "wardsondb-ledger", [
+box(60, 806, 580, 64, "wardsondb-ledger", [
     "the epoch's ledger (experimental) · a second wardsondb, kept by embrad while the swarm is on",
     "on loopback, for embra-swarmd and embrad's check · replication TLS :3348 between the members' databases",
     "/embra/data/ledger · the swarm service's user · a key and two certificates from embrad at each start",
 ], DB, port="HTTPS :8092 · TLS :3348", dash="5 3", size=9.4, lead=11.0)
-arrow([(350, 758), (350, 793)], "HTTPS :8092 · the records, freeze, seal, the peers", (362, 779))
+arrow([(350, 770), (350, 805)], "HTTPS :8092 · the records, freeze, seal, the peers", (362, 791))
+# the QNM world-state co-processor: kept by embrad after VerifySoul on loopback
+# mTLS :50004 (experimental, phase2-qnm); its callers are written in, not drawn
+box(60, 890, 580, 76, "embra-qnmd", [
+    "embraOS-QNM world-state co-processor (experimental, phase2-qnm) · kept by embrad after VerifySoul",
+    "Dani–Mainkar g(G)* Lie–Poisson arena (ṗ = J(w)∇H, ẇ = 0) · 3-stratum multigraph (Cognitive, Somatic, Collective)",
+    "SCHED_IDLE Graph-JEPA shadow learner · /embra/state/qnm (checkpoints, state.cbor, QNR2 replay.ring)",
+    "reads identity.graph on :8090 · cert from :50001 · asked by brain, swarmd, embrad & web's status pill",
+], QNM, port="gRPC TLS :50004", dash="5 3", size=9.4, lead=11.0)
 
 # ------------------------------------------------------------------ slabs --
 def slab(y, h, title, color, lines, order_note=None):
@@ -271,7 +283,7 @@ def slab(y, h, title, color, lines, order_note=None):
 
 # The four slabs stack with a 24 px gap for the connector's label; a slab is
 # 35 px to its first line and 12.6 px a line after it.
-Y_EMBRAD, H_EMBRAD = SERVICES_Y + SERVICES_H + 28, 172
+Y_EMBRAD, H_EMBRAD = SERVICES_Y + SERVICES_H + 28, 185
 Y_KERNEL, H_KERNEL = Y_EMBRAD + H_EMBRAD + 24, 95
 Y_GRUB, H_GRUB = Y_KERNEL + H_KERNEL + 24, 82
 Y_HOST, H_HOST = Y_GRUB + H_GRUB + 24, 97
@@ -287,6 +299,7 @@ slab(Y_EMBRAD, H_EMBRAD, "embrad · PID 1 · init and service supervisor", SLAB,
     "GPUs: embrad loads a card's module (xe, vmwgfx, NVIDIA's, amdgpu on aarch64; embra.gpu=0: none) · the display console on the card's GL, a VM's too, or in software · a native model on a GPU or the processor",
     "native models (experimental): one llama-server on a socket of root's while a model is kept loaded, for one checked file on DATA · never awaited, started again when it ends, the first the kernel ends for memory",
     "the swarm service (experimental) under its own user, kept while the swarm or mDNS is on · while the swarm is on, the ledger's database too: a second wardsondb, started before it as the same user",
+    "the QNM co-processor (experimental, phase2-qnm): embra-qnmd (:50004) after VerifySoul · 5 s GetHealthAndInvariants + Somatic deltas · rolls active checkpoint back to previous (or pure H₀) on ψ drift",
     "before any service: a token for each, made at every boot · the database's and the backups' directories root's alone · the ledger's database ended if it answers a request without its key",
     "a stop — SIGTERM (/reboot now) or SIGINT (Ctrl+Alt+Del while no display console draws) restarts, SIGUSR2 (/reboot halt) powers off: services stopped in reverse order, the rest ended, the disk unmounted",
 ])
@@ -311,7 +324,7 @@ slab(Y_HOST, H_HOST, "Where it runs · one disk, converted or installed", QEMU, 
     "embraos.img · GPT aligned to 1 MiB: esp vfat 64 MiB (GRUB, grub.cfg, grubenv) · rootfs_a | rootfs_b 4 GiB each, an xz SquashFS · state ext4 256 MiB · data ext4 4 GiB, grown at boot · both LUKS2 when encrypted",
 ])
 # embrad → trustd (the soul gate)
-arrow([(660, Y_EMBRAD), (660, 659)], "VerifySoul at boot", (668, 690), label_dy=0)
+arrow([(660, Y_EMBRAD), (660, 671)], "VerifySoul at boot", (668, 702), label_dy=0)
 # slab connectors on the right
 arrow([(1120, Y_EMBRAD), (1120, SERVICES_Y + SERVICES_H + 1)], "starts ① → ⑦ · restarts any exit", (1108, Y_EMBRAD - 9), anchor="end", label_dy=0)
 arrow([(1120, Y_KERNEL), (1120, Y_EMBRAD + H_EMBRAD + 1)], "exec /sbin/embrad after chroot", (1108, Y_KERNEL - 7), anchor="end", label_dy=0)

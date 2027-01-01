@@ -15,14 +15,35 @@ use anyhow::{Context, Result, bail};
 use burn_ndarray::NdArrayDevice;
 use burn_tensor::backend::Backend;
 use embra_qnm::{
-    CouplingConfig, EmaTargetEncoder, QnmModelCheckpointDto, QnmWorldModel, TransitionSample,
-    TransitionSampleDto,
+    CouplingConfig, EmaTargetEncoder,EpochGateState, GraphPoissonAlgebra, QnmModelCheckpointDto,
+    QnmWorldModel, SlimTransitionSampleDto, TransitionSample, TransitionSampleDto,
 };
+use nalgebra::DVector;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
-/// 4-byte record magic for `replay.ring` frames (`"QNR1"`).
-const REPLAY_MAGIC: [u8; 4] = *b"QNR1";
+/// Legacy 4-byte record magic for `"QNR1"` `replay.ring` frames.
+const REPLAY_MAGIC_V1: [u8; 4] = *b"QNR1";
+
+/// Compact, bit-exact 4-byte record magic for `"QNR2"` `replay.ring` frames (`SlimTransitionSampleDto`).
+const REPLAY_MAGIC_V2: [u8; 4] = *b"QNR2";
+
+/// Schema format version for `/embra/state/qnm/state.cbor` arena & epoch-gate persistence (`F4`).
+pub const QNM_ARENA_STATE_FORMAT_VERSION: u32 = 1;
+
+/// Validated-bound arena trajectory & epoch-gate snapshot persisted at `/embra/state/qnm/state.cbor`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PersistedArenaStateDto {
+    pub format_version: u32,
+    pub soul_sha256: String,
+    pub n_generators: usize,
+    pub m_edges: usize,
+    pub model_generation: u64,
+    pub x_t: Vec<f64>,
+    pub psi_ker_initial: Vec<f64>,
+    pub epoch_gate: EpochGateState,
+}
 
 /// Maximum single serialized transition frame size (`4 MiB` guard against corrupt length headers).
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -125,7 +146,7 @@ impl QnmStore {
         let seq = self.next_seq;
         self.next_seq += 1;
 
-        let frame = encode_replay_frame(seq, &sample.to_dto())?;
+        let frame = encode_replay_frame(seq, &sample)?;
         let frame_bytes = frame.len() as u64;
 
         if in_memory_ring.len() >= self.replay_capacity {
@@ -157,6 +178,80 @@ impl QnmStore {
         self.append_file
             .sync_all()
             .context("failed to fsync replay.ring")
+    }
+
+    /// Atomically persists validated arena state `x_t` and `EpochGateState` to
+    /// `/embra/state/qnm/state.{cbor,sha256}` (`F4`).
+    pub fn save_arena_state(&self, dto: &PersistedArenaStateDto) -> Result<()> {
+        let mut cbor_bytes = Vec::new();
+        ciborium::into_writer(dto, &mut cbor_bytes)
+            .map_err(|e| anyhow::anyhow!("CBOR arena state encode failed: {e}"))?;
+        let digest_hex = hex::encode(Sha256::digest(&cbor_bytes));
+
+        let state_cbor = self.state_dir.join("state.cbor");
+        let state_sha = self.state_dir.join("state.sha256");
+        write_atomic_secure(&state_cbor, &cbor_bytes)?;
+        write_atomic_secure(&state_sha, format!("{digest_hex}\n").as_bytes())?;
+        sync_dir(&self.state_dir)?;
+        Ok(())
+    }
+
+    /// Restores `/embra/state/qnm/state.cbor` iff `active_model_generation >= 1` (`Validated`) and
+    /// the stored snapshot matches `(soul_sha256, n_generators, m_edges, active_model_generation)`
+    /// with finite coordinates within the Casimir tolerance (`F4`).
+    pub fn load_validated_arena_state(
+        &self,
+        alg: &GraphPoissonAlgebra,
+        soul_sha256: &str,
+        active_model_generation: u64,
+    ) -> Option<(DVector<f64>, DVector<f64>, EpochGateState)> {
+        if active_model_generation == 0 {
+            return None;
+        }
+        let state_cbor = self.state_dir.join("state.cbor");
+        let state_sha = self.state_dir.join("state.sha256");
+        if !state_cbor.exists() && !state_sha.exists() {
+            return None;
+        }
+        let (bytes, _) = match read_and_verify_blob(&state_cbor, &state_sha) {
+            Ok(ok) => ok,
+            Err(e) => {
+                warn!(error = %e, "ignoring invalid or corrupt state.cbor; reseeding arena from genesis");
+                return None;
+            }
+        };
+        let Ok(dto) = ciborium::from_reader::<PersistedArenaStateDto, _>(bytes.as_slice()) else {
+            warn!("failed to decode state.cbor CBOR; reseeding arena from genesis");
+            return None;
+        };
+        if dto.format_version != QNM_ARENA_STATE_FORMAT_VERSION
+            || dto.soul_sha256 != soul_sha256
+            || dto.n_generators != alg.vertex_dim()
+            || dto.m_edges != alg.edge_dim()
+            || dto.model_generation != active_model_generation
+            || dto.x_t.len() != alg.vertex_dim()
+            || dto.psi_ker_initial.len() != alg.vertex_casimir_dim()
+            || !dto.x_t.iter().all(|v| v.is_finite())
+            || !dto.psi_ker_initial.iter().all(|v| v.is_finite())
+        {
+            info!(
+                stored_gen = dto.model_generation,
+                active_gen = active_model_generation,
+                "state.cbor binding does not match active validated checkpoint; reseeding arena from genesis"
+            );
+            return None;
+        }
+
+        let x_t = DVector::from_vec(dto.x_t);
+        let psi_ker_0 = DVector::from_vec(dto.psi_ker_initial);
+        if alg.vertex_casimir_dim() > 0 {
+            let psi_now = alg.vertex_casimir_coords(&x_t);
+            if (&psi_now - &psi_ker_0).amax() > 1e-7 {
+                warn!("state.cbor vertex-Casimir drift exceeded 1e-7; reseeding arena from genesis");
+                return None;
+            }
+        }
+        Some((x_t, psi_ker_0, dto.epoch_gate))
     }
 
     /// Atomically writes `dto` to `shadow.{cbor,sha256}`, rotates a verified `active` to `previous`,
@@ -273,7 +368,7 @@ impl QnmStore {
         let mut approx_bytes = 0usize;
         for sample in ring.iter().rev() {
             let mut payload = Vec::new();
-            ciborium::into_writer(&sample.to_dto(), &mut payload)
+            ciborium::into_writer(&sample.to_slim_dto(), &mut payload)
                 .map_err(|e| anyhow::anyhow!("failed to encode replay transition CBOR: {e}"))?;
             let frame_len = 20 + payload.len();
             if newest_first_dtos.len() >= 4 && approx_bytes + frame_len > COMPACT_TARGET_RING_BYTES
@@ -301,7 +396,7 @@ impl QnmStore {
             hasher.update(&payload);
             let crc_bytes = hasher.finalize().to_le_bytes();
 
-            buf.extend_from_slice(&REPLAY_MAGIC);
+            buf.extend_from_slice(&REPLAY_MAGIC_V2);
             buf.extend_from_slice(&seq_bytes);
             buf.extend_from_slice(&len_bytes);
             buf.extend_from_slice(&crc_bytes);
@@ -362,9 +457,9 @@ fn read_and_verify_blob(cbor_path: &Path, sha_path: &Path) -> Result<(Vec<u8>, S
     Ok((bytes, actual_hex))
 }
 
-fn encode_replay_frame(seq: u64, dto: &TransitionSampleDto) -> Result<Vec<u8>> {
+fn encode_replay_frame(seq: u64, sample: &TransitionSample) -> Result<Vec<u8>> {
     let mut payload = Vec::new();
-    ciborium::into_writer(dto, &mut payload)
+    ciborium::into_writer(&sample.to_slim_dto(), &mut payload)
         .map_err(|e| anyhow::anyhow!("failed to encode replay transition CBOR: {e}"))?;
     if payload.len() > MAX_FRAME_BYTES {
         bail!(
@@ -381,7 +476,7 @@ fn encode_replay_frame(seq: u64, dto: &TransitionSampleDto) -> Result<Vec<u8>> {
     let crc_bytes = hasher.finalize().to_le_bytes();
 
     let mut frame = Vec::with_capacity(20 + payload.len());
-    frame.extend_from_slice(&REPLAY_MAGIC);
+    frame.extend_from_slice(&REPLAY_MAGIC_V2);
     frame.extend_from_slice(&seq_bytes);
     frame.extend_from_slice(&len_bytes);
     frame.extend_from_slice(&crc_bytes);
@@ -413,11 +508,15 @@ fn recover_replay_ring(
             Err(e) => return Err(e.into()),
         }
 
-        if header[0..4] != REPLAY_MAGIC {
+        let is_v2 = if header[0..4] == REPLAY_MAGIC_V2 {
+            true
+        } else if header[0..4] == REPLAY_MAGIC_V1 {
+            false
+        } else {
             warn!("replay.ring frame magic mismatch; truncating corrupt tail");
             had_corrupt_tail = true;
             break;
-        }
+        };
         let seq = u64::from_le_bytes(header[4..12].try_into().unwrap());
         let len = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
         let expected_crc = u32::from_le_bytes(header[16..20].try_into().unwrap());
@@ -443,24 +542,38 @@ fn recover_replay_ring(
             break;
         }
 
-        let Ok(dto) = ciborium::from_reader::<TransitionSampleDto, _>(payload.as_slice()) else {
-            warn!(seq, "replay.ring CBOR decode error; truncating corrupt tail");
-            had_corrupt_tail = true;
-            break;
+        let (sample_n_anchors, decoded_sample) = if is_v2 {
+            let Ok(dto) = ciborium::from_reader::<SlimTransitionSampleDto, _>(payload.as_slice())
+            else {
+                warn!(seq, "replay.ring QNR2 CBOR decode error; truncating corrupt tail");
+                had_corrupt_tail = true;
+                break;
+            };
+            let n_a = dto.ego_t.n_anchors;
+            (n_a, TransitionSample::from_slim_dto(dto))
+        } else {
+            let Ok(dto) = ciborium::from_reader::<TransitionSampleDto, _>(payload.as_slice()) else {
+                warn!(seq, "replay.ring QNR1 CBOR decode error; truncating corrupt tail");
+                had_corrupt_tail = true;
+                break;
+            };
+            let n_a = dto.ego_t.n_anchors;
+            (n_a, TransitionSample::from_dto(dto))
         };
+
         if let Some(n_exp) = expected_n_anchors
-            && dto.ego_t.n_anchors != n_exp
+            && sample_n_anchors != n_exp
         {
             warn!(
                 seq,
-                found = dto.ego_t.n_anchors,
+                found = sample_n_anchors,
                 expected = n_exp,
                 "skipping replay.ring sample from different soul dimension"
             );
             continue;
         }
-        let Ok(sample) = TransitionSample::from_dto(dto) else {
-            warn!(seq, "replay.ring non-finite sample; skipping");
+        let Ok(sample) = decoded_sample else {
+            warn!(seq, "replay.ring non-finite or malformed sample; truncating tail");
             had_corrupt_tail = true;
             break;
         };

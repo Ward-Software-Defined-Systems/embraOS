@@ -111,7 +111,14 @@ pub async fn verify_and_load_soul(config: &Config, trust: &tls::Trust) -> Result
         }
     };
 
-    let algebra = build_algebra_with_optional_weights(&raw_graph, config.weights_file.as_deref())?;
+    let staged_weights = config.state_dir.join("weights.table.json");
+    let effective_weights = config.weights_file.as_deref().or_else(|| {
+        std::fs::symlink_metadata(&staged_weights)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|_| staged_weights.as_path())
+    });
+    let algebra = build_algebra_with_optional_weights(&raw_graph, effective_weights)?;
     info!(
         n_generators = algebra.vertex_dim(),
         m_edges = algebra.edge_dim(),

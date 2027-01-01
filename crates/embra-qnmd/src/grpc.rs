@@ -215,27 +215,39 @@ impl QnmService for QnmGrpcService {
             let _ = actor_tx.try_send(ActorCmd::RegisterPreFlightCandidates { contexts });
         }
 
+        // Unadmitted (`generation == 0`) or degraded `H_0` models compute and report shadow scores
+        // without blocking or escalating live tool calls before a checkpoint passes InvariantGate.
+        let model_admitted =
+            !snap.degraded_baseline_only && batch_out.model_generation >= 1;
+
         let evaluations = batch_out
             .evaluations
             .into_iter()
-            .map(|ev| CandidateEvaluation {
-                action_id: ev.action_id,
-                decision: map_gate_decision(ev.decision) as i32,
-                boundary_stress: ev.boundary_stress,
-                hamiltonian_delta: ev.hamiltonian_delta,
-                epistemic_surprise: ev.epistemic_surprise,
-                predicted_failure_prob: ev.predicted_failure_prob,
-                predicted_latency_ms: ev.predicted_latency_ms,
-                predicted_resource_pressure: ev.predicted_resource_pressure,
-                top_attributions: ev
-                    .top_attributions
-                    .into_iter()
-                    .map(|a| WireAttribution {
-                        identity_anchor_id: a.identity_anchor_id,
-                        world_node_id: a.world_node_id,
-                        attention_weight: a.attention_weight,
-                    })
-                    .collect(),
+            .map(|ev| {
+                let wire_decision = if model_admitted {
+                    map_gate_decision(ev.decision) as i32
+                } else {
+                    WireGateDecision::GateProceed as i32
+                };
+                CandidateEvaluation {
+                    action_id: ev.action_id,
+                    decision: wire_decision,
+                    boundary_stress: ev.boundary_stress,
+                    hamiltonian_delta: ev.hamiltonian_delta,
+                    epistemic_surprise: ev.epistemic_surprise,
+                    predicted_failure_prob: ev.predicted_failure_prob,
+                    predicted_latency_ms: ev.predicted_latency_ms,
+                    predicted_resource_pressure: ev.predicted_resource_pressure,
+                    top_attributions: ev
+                        .top_attributions
+                        .into_iter()
+                        .map(|a| WireAttribution {
+                            identity_anchor_id: a.identity_anchor_id,
+                            world_node_id: a.world_node_id,
+                            attention_weight: a.attention_weight,
+                        })
+                        .collect(),
+                }
             })
             .collect();
 
@@ -276,30 +288,22 @@ impl QnmService for QnmGrpcService {
             horizon_steps: 2,
         };
         let x_t = snap.core_state.clone();
-        let mut gate_copy = snap.epoch_gate.clone();
-        let actor_tx = self.runtime.actor_tx.clone();
+        let gate_copy = snap.epoch_gate.clone();
 
-        let (frame, updated_gate) = tokio::task::spawn_blocking(move || {
-            let out = query_cognitive_frame(
+        let frame = tokio::task::spawn_blocking(move || {
+            query_cognitive_frame(
                 &alg,
                 &model,
                 &ego,
                 &x_t,
                 &query,
-                &mut gate_copy,
+                &gate_copy,
                 &NdArrayDevice::Cpu,
             )
-            .map_err(|e| Status::internal(format!("query_cognitive_frame failed: {e}")))?;
-            Ok::<_, Status>((out, gate_copy))
+            .map_err(|e| Status::internal(format!("query_cognitive_frame failed: {e}")))
         })
         .await
         .map_err(|e| Status::internal(format!("cognitive frame worker panicked: {e}")))??;
-
-        let _ = actor_tx.try_send(ActorCmd::ObserveEpochFrame {
-            updated_gate,
-            world_surprise: frame.world_surprise,
-            boundary_crossed: frame.epoch_boundary_crossed,
-        });
 
         Ok(Response::new(CognitiveFrameResponse {
             epoch_id: frame.epoch_id,
@@ -351,6 +355,11 @@ impl QnmService for QnmGrpcService {
         let snap = self.runtime.published.load();
         let active_gen = snap.model.as_ref().map_or(0, |m| m.generation);
         let replay_len = self.runtime.replay_entries.load(Ordering::Relaxed);
+        let model_admitted = snap.ready && !snap.degraded_baseline_only && active_gen >= 1;
+        let authored_inertia = snap
+            .algebra
+            .as_ref()
+            .is_some_and(|a| a.has_authored_inertia());
 
         Ok(Response::new(HealthResponse {
             ready: snap.ready,
@@ -361,6 +370,9 @@ impl QnmService for QnmGrpcService {
             psi_residual: snap.psi_residual,
             active_graph_nodes: snap.active_graph_nodes,
             replay_ring_entries: replay_len,
+            epoch_id: snap.epoch_id,
+            model_admitted,
+            authored_inertia,
         }))
     }
 
@@ -382,6 +394,7 @@ impl QnmService for QnmGrpcService {
             active_model_generation: res.active_model_generation,
             validation_jepa_loss: res.validation_jepa_loss,
             validation_max_psi_residual: res.validation_max_psi_residual,
+            steps_run: res.steps_run,
         }))
     }
 

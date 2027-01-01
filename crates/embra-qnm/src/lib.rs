@@ -54,8 +54,8 @@ pub use jepa::{
     DEFAULT_EMA_TAU, EmaTargetEncoder, GateRejection, GateVerdict, InvariantGate,
     InvariantGateConfig, LatentWorldPredictor, ObservedOutcomeSpec, OperationalCostHead,
     OperationalCostMetrics, QNM_CHECKPOINT_FORMAT_VERSION, QnmModelCheckpointDto, QnmWorldModel,
-    ShadowLossBreakdown, ShadowLossConfig, ShadowTrainer, TransitionSample, TransitionSampleDto,
-    evaluate_shadow_loss,
+    ShadowLossBreakdown, ShadowLossConfig, ShadowTrainer, SlimEgoSubgraphDto,
+    SlimTransitionSampleDto, TransitionSample, TransitionSampleDto, evaluate_shadow_loss,
 };
 pub use multigraph::{
     DeltaIngestStats, EdgeDeltaSpec, EgoSubgraph, MultigraphConfig, MultigraphEdge, MultigraphNode,
@@ -97,10 +97,11 @@ pub enum QnmError {
     },
 
     #[error(
-        "implicit midpoint solver did not converge in {max_iter} iterations (residual {residual:.3e} > tol {tol:.3e})"
+        "implicit midpoint solver did not converge in {max_iter} iterations (initial {initial_residual:.3e}, residual {residual:.3e} > tol {tol:.3e})"
     )]
     MidpointNonConvergence {
         max_iter: usize,
+        initial_residual: f64,
         residual: f64,
         tol: f64,
     },
