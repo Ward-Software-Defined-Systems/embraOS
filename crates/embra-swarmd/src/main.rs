@@ -964,57 +964,130 @@ mod tests {
         }
     }
 
-    /// A ledger's directory that was lost is filled again from the members,
-    /// and with it the records of this machine's own entries, in the stream it
-    /// had. The stream that is begun then holds none of them: they were handed
-    /// over again at the service's start, and every one was a record twice. So
-    /// they wait until a member's database has told what it holds.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_entry_is_one_record_after_the_ledgers_directory_was_lost() {
-        let net = crate::ledger::fake::Net::default();
-        let (cas, mut machines) = formed_with_ledgers("ledger-lost", &net).await;
+    /// A version of the epoch's frame with one more kind, ratified by whoever
+    /// leads: on a machine under load the lead can have passed while a service
+    /// started again.
+    async fn ratified(machines: &mut [&mut Machine], kind: &str) {
+        let waited = tokio::time::timeout(WITHIN, async {
+            loop {
+                for machine in machines.iter_mut() {
+                    let Some(mut next) = machine.snapshot().await.frame else { continue };
+                    next.kinds.push(embra_swarm::proto::KindDecl { name: kind.to_string(), may_send: embra_swarm::proto::Sender::Any as i32, expects_answer: false, max_bytes: 2048, meaning: "A kind the members agreed on.".to_string(), ordinal: 0, by: 0 });
+                    if machine.control(Control::Ratify(embra_swarm::proto::RatifyFrame { proposal: None, frame: Some(next) })).await.is_ok() {
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        waited.await.expect("a leader takes the version");
+    }
+
+    /// The documents of a kind in the epoch's ledger, as one machine's
+    /// database holds them.
+    fn kept(net: &crate::ledger::fake::Net, der: &[u8], collection: &str, kind: &str) -> Vec<serde_json::Value> {
+        net.of(der, |db| db.collections.get(collection).map(|held| held.documents().into_iter().filter(|document| document["kind"] == kind).collect()).unwrap_or_default())
+    }
+
+    /// The entries of the members' logs that are records there: whose, and
+    /// their place in it.
+    fn logged(net: &crate::ledger::fake::Net, der: &[u8], collection: &str) -> Vec<(u64, u64)> {
+        let mut found: Vec<(u64, u64)> = kept(net, der, collection, crate::ledger::KIND_LOG).iter().map(|document| (document["member"].as_u64().unwrap(), document["seq"].as_u64().unwrap())).collect();
+        found.sort_unstable();
+        found
+    }
+
+    /// Three machines in an epoch whose leader lost its ledger's directory
+    /// behind a version of the frame, which every database has the record of,
+    /// while no member's database reaches the leader's. Its service started
+    /// twice since: the stream it begun anew holds its binding. The leader
+    /// first.
+    async fn with_a_lost_ledger(tag: &str, net: &crate::ledger::fake::Net) -> (Vec<Vec<u8>>, String, Vec<Machine>) {
+        let (cas, mut machines) = formed_with_ledgers(tag, net).await;
         let epoch = machines[0].snapshot().await.epoch.unwrap();
         let collection = crate::ledger::collection_of(&epoch.id);
         let ders: Vec<Vec<u8>> = cas.iter().map(Ca::der).collect();
-        let records = |der: &Vec<u8>, kind: &str| -> Vec<serde_json::Value> { net.of(der, |db| db.collections.get(&collection).map(|held| held.documents().into_iter().filter(|document| document["kind"] == kind).collect()).unwrap_or_default()) };
-        let logged = |der: &Vec<u8>| -> Vec<u64> { records(der, crate::ledger::KIND_LOG).iter().filter_map(|document| document["seq"].as_u64()).collect() };
-        let ratify = |frame: Option<embra_swarm::proto::Frame>, kind: &str| {
-            let mut next = frame.expect("the epoch's frame");
-            next.kinds.push(embra_swarm::proto::KindDecl { name: kind.to_string(), may_send: embra_swarm::proto::Sender::Any as i32, expects_answer: false, max_bytes: 2048, meaning: "A kind the members agreed on.".to_string(), ordinal: 0, by: 0 });
-            Control::Ratify(embra_swarm::proto::RatifyFrame { proposal: None, frame: Some(next) })
-        };
-        let before = machines[0].snapshot().await.frame;
-        machines[0].control(ratify(before, "challenge")).await.unwrap();
+        ratified(&mut [&mut machines[0]], "challenge").await;
         for der in &ders {
-            eventually("the version is a record of every database", || logged(der).len() == 1).await;
+            eventually("the version is a record of every database", || logged(net, der, &collection).len() == 1).await;
         }
-
         let former = machines.remove(0);
-        let (port, dir) = (former.link_port, former.stop().await);
+        let (mut port, mut dir) = (former.link_port, former.stop().await);
         net.of(&ders[0], crate::ledger::fake::State::lose_everything);
         for other in &ders[1..] {
             net.cut(&ders[0], other, true);
         }
-        let mut back = Machine::start_with_ledger(dir, "Embra", &cas[0], port, &net).await;
-        back.until("the machine is in its epoch again", |s| s.epoch.as_ref().is_some_and(|held| held.id == epoch.id) && s.members.iter().filter(|row| row.link == MemberLink::Up as i32).count() == 2).await;
-        eventually("its new stream is bound", || records(&ders[0], crate::ledger::KIND_BINDING).len() == 1).await;
-        tokio::time::sleep(crate::ledger::LOOK_EVERY * 6).await;
-        assert!(logged(&ders[0]).is_empty(), "no member's database has told what it holds: {:?}", records(&ders[0], crate::ledger::KIND_LOG));
-        for other in &ders[1..] {
-            net.cut(&ders[0], other, false);
+        for start in ["the first", "a further"] {
+            let mut back = Machine::start_with_ledger(dir, "Embra", &cas[0], port, net).await;
+            back.until("the machine is in its epoch again", |s| s.epoch.as_ref().is_some_and(|held| held.id == epoch.id) && s.members.iter().filter(|row| row.link == MemberLink::Up as i32).count() == 2).await;
+            eventually("its new stream is bound", || kept(net, &ders[0], &collection, crate::ledger::KIND_BINDING).len() == 1).await;
+            tokio::time::sleep(crate::ledger::LOOK_EVERY * 6).await;
+            assert_eq!(logged(net, &ders[0], &collection), [], "no member's database has told what it holds ({start} start)");
+            if start == "a further" {
+                machines.insert(0, back);
+                return (ders, collection, machines);
+            }
+            (port, dir) = (back.link_port, back.stop().await);
         }
-        eventually("its new stream stands beside the one it had", || records(&ders[0], crate::ledger::KIND_BINDING).len() == 4).await;
-        back.until("its ledger is open", |s| ledger_of(s).stand() == LedgerStand::Open).await;
-        // What it has to record from here on it does, in the stream it has now.
-        let before = back.until("the epoch's frame", |s| s.frame.is_some()).await.frame;
-        back.control(ratify(before, "rejoinder")).await.unwrap();
-        for der in &ders {
-            eventually("the next version is a record of every database", || logged(der).len() >= 2).await;
-            let mut seqs = logged(der);
-            seqs.sort_unstable();
-            seqs.dedup();
-            assert_eq!((seqs.len(), logged(der).len()), (2, 2), "each entry once: {:?}", records(der, crate::ledger::KIND_LOG));
+        unreachable!("the further start returns");
+    }
+
+    /// A ledger's directory that was lost is filled again from the members,
+    /// and with it the records of this machine's own entries, in the stream it
+    /// had. The stream that is begun then holds none of them: they were handed
+    /// over again at the service's start, and every one was a record twice. So
+    /// they wait until a member's database has told what it holds, over a
+    /// further start of the service too, which finds the new stream there. Where
+    /// the old stream's binding does not read here, its records say whose it is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_entry_is_one_record_after_the_ledgers_directory_was_lost() {
+        let comes_back = async |tag: &str, unread: bool| {
+            let net = crate::ledger::fake::Net::default();
+            let (ders, collection, mut machines) = with_a_lost_ledger(tag, &net).await;
+            if unread {
+                let was = kept(&net, &ders[1], &collection, crate::ledger::KIND_LOG)[0]["_origin"].as_str().unwrap().to_string();
+                net.of(&ders[0], |db| db.keeps_back = Some(format!("{was}.binding")));
+            }
+            for other in &ders[1..] {
+                net.cut(&ders[0], other, false);
+            }
+            eventually("its new stream stands beside the one it had", || kept(&net, &ders[0], &collection, crate::ledger::KIND_BINDING).len() == 4).await;
+            if !unread {
+                machines[0].until("its ledger is open", |s| ledger_of(s).stand() == LedgerStand::Open).await;
+            }
+            // What is to be recorded from here on is.
+            ratified(&mut machines.iter_mut().collect::<Vec<_>>(), "rejoinder").await;
+            for der in &ders {
+                eventually("the next version is a record of every database", || logged(&net, der, &collection).len() >= 2).await;
+                let mut once = logged(&net, der, &collection);
+                once.dedup();
+                assert_eq!((once.len(), logged(&net, der, &collection).len()), (2, 2), "each entry once ({tag}): {:?}", kept(&net, der, &collection, crate::ledger::KIND_LOG));
+            }
+        };
+        tokio::join!(comes_back("ledger-lost", false), comes_back("ledger-lost-unread", true));
+    }
+
+    /// What waits for a member's word is written before the ledger is frozen
+    /// all the same. An end begins with a pause like any other, and behind it
+    /// the ledger takes nothing more: a record twice, where the stream that was
+    /// lost comes back, and not none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_waits_for_a_members_word_is_a_record_before_the_ledger_is_frozen() {
+        let net = crate::ledger::fake::Net::default();
+        let (ders, collection, mut machines) = with_a_lost_ledger("ledger-lost-paused", &net).await;
+        let mut paused = false;
+        for _ in 0..600 {
+            for machine in machines.iter_mut() {
+                paused = paused || machine.control(Control::Pause(true)).await.is_ok();
+            }
+            if paused {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        assert!(paused, "whoever leads pauses the epoch");
+        eventually("its database is frozen", || net.of(&ders[0], |db| db.collections[&collection].frozen.is_some())).await;
+        assert_eq!(logged(&net, &ders[0], &collection).len(), 1);
     }
 
     /// What settled while the epoch was paused is in the ledger once it goes

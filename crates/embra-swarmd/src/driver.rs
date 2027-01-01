@@ -586,11 +586,49 @@ struct Driver {
     /// How far this machine's own log was read back, and not written in
     /// this service's life.
     read_back_to: u64,
-    /// What waits until the epoch that began is on the disk
-    /// ([`Driver::may_go_out`]); none where no epoch is on its way there.
-    behind_the_seal: Option<Vec<Do>>,
+    /// None where no epoch that began is on its way to the disk.
+    behind_the_seal: Option<BehindTheSeal>,
     /// Why sealed ledgers' statements were refused: each reason is said once.
     ledger_refused: Vec<String>,
+}
+
+/// What waits until the epoch that began is on this machine's own disk. It is
+/// there before another machine is handed the sealed charter: with the power
+/// gone between the two every member was in the epoch, and the machine that had
+/// begun it in none. So until its seal is written a sealed charter waits, and
+/// whatever goes to the same link behind it.
+///
+/// So does a call to a member that is to be handed it. The node makes one
+/// every few seconds, and each that was answered was one more copy of the
+/// charter here, for as long as the disk took no write.
+#[derive(Default)]
+struct BehindTheSeal(Vec<Do>);
+
+impl BehindTheSeal {
+    fn link_of(done: &Do) -> Option<u64> {
+        match done {
+            Do::LinkSend { link, .. } | Do::LinkClose { link, .. } => Some(*link),
+            _ => None,
+        }
+    }
+
+    /// `done` where it may be done at once; kept here where it waits.
+    fn lets_through(&mut self, done: Do) -> Option<Do> {
+        let waits = match &done {
+            Do::LinkSend { frame, .. } => matches!(frame.frame, Some(link_frame::Frame::SealedCharter(_))),
+            Do::Dial { to, .. } => matches!(to, DialTo::Candidate(_)),
+            _ => false,
+        };
+        if waits || Self::link_of(&done).is_some_and(|to| self.0.iter().any(|held| Self::link_of(held) == Some(to))) {
+            self.0.push(done);
+            return None;
+        }
+        Some(done)
+    }
+
+    fn link_is_down(&mut self, link: u64) {
+        self.0.retain(|held| Self::link_of(held) != Some(link));
+    }
 }
 
 /// How often the ledger's keeper is told the epoch anew when it changed.
@@ -826,33 +864,17 @@ impl Driver {
         }
     }
 
-    /// What may be done at once of what the node asked for. The machine that
-    /// begins an epoch holds it on its own disk before it hands another one
-    /// the sealed charter: with the power gone between the two every member
-    /// was in the epoch, and the machine that had begun it in none. So until
-    /// its seal is written a sealed charter waits, and whatever goes to the
-    /// same link behind it.
-    fn may_go_out(&mut self, done: Do) -> Option<Do> {
-        let Some(waits) = &mut self.behind_the_seal else { return Some(done) };
-        let link = |done: &Do| match done {
-            Do::LinkSend { link, .. } | Do::LinkClose { link, .. } => Some(*link),
-            _ => None,
-        };
-        let a_charter = matches!(&done, Do::LinkSend { frame, .. } if matches!(frame.frame, Some(link_frame::Frame::SealedCharter(_))));
-        if a_charter || link(&done).is_some_and(|to| waits.iter().any(|held| link(held) == Some(to))) {
-            waits.push(done);
-            return None;
-        }
-        Some(done)
-    }
-
     /// Carries out what the node asked for.
     fn act(&mut self, outs: Vec<Do>) {
         if outs.iter().any(|done| matches!(done, Do::Seal(_))) {
             self.behind_the_seal.get_or_insert_default();
         }
         for done in outs {
-            let Some(done) = self.may_go_out(done) else { continue };
+            let done = match &mut self.behind_the_seal {
+                Some(seal) => seal.lets_through(done),
+                None => Some(done),
+            };
+            let Some(done) = done else { continue };
             match done {
                 Do::Datagram(bytes) => {
                     let _ = self.bus.try_send(bytes);
@@ -895,7 +917,7 @@ impl Driver {
                 Do::Closed => {
                     self.another_epoch();
                     // It never was on the disk: nobody is handed it.
-                    let closes = self.behind_the_seal.take().into_iter().flatten().filter(|held| matches!(held, Do::LinkClose { .. })).collect();
+                    let closes = self.behind_the_seal.take().into_iter().flat_map(|waits| waits.0).filter(|held| matches!(held, Do::LinkClose { .. })).collect();
                     self.act(closes);
                     self.store(StoreCmd::Close);
                 }
@@ -1498,7 +1520,7 @@ impl Driver {
             }
             Input::Sealed => {
                 if let Some(waits) = self.behind_the_seal.take() {
-                    self.act(waits);
+                    self.act(waits.0);
                 }
             }
             Input::Leaf(leaf, ends) => {
@@ -1522,6 +1544,9 @@ impl Driver {
             }
             LinkEvent::Down(link) => {
                 self.links.remove(&link);
+                if let Some(waits) = &mut self.behind_the_seal {
+                    waits.link_is_down(link);
+                }
                 self.with_node(|node, now, wall, outs| node.link_down(now, wall, link, outs));
             }
         }
@@ -2059,6 +2084,32 @@ mod tests {
         let taken = from(&spread[..CALLERS_AT_ONCE - CALLERS_KEPT]);
         assert!(strangers(&taken[1..], 200) && !strangers(&taken, 200) && room(&taken, 200));
         assert!(!strangers(&from(&[1; CALLERS_OF_ONE_ADDRESS]), 1) && strangers(&[], 1));
+    }
+
+    /// While an epoch's seal is on its way to the disk a sealed charter waits,
+    /// one a link, with what goes to that link behind it. The link's end takes
+    /// both away, and no member is called for a further one.
+    #[test]
+    fn what_waits_behind_the_seal_is_one_charter_a_link_and_no_further_call() {
+        use embra_swarm::proto::{LinkFrame, PairHello};
+        let send = |link, frame| Do::LinkSend { link, frame: LinkFrame { frame: Some(frame) } };
+        let charter = |link| send(link, link_frame::Frame::SealedCharter(SealedCharter::default()));
+        let hello = |link| send(link, link_frame::Frame::PairHello(PairHello::default()));
+        let close = |link| Do::LinkClose { link, reason: String::new() };
+        let call = |to| Do::Dial { to, reach: Vec::new() };
+        let mut seal = BehindTheSeal::default();
+        let mut waits = |done| seal.lets_through(done).is_none();
+        assert!(!waits(hello(1)) && waits(charter(1)) && waits(close(1)), "the charter, and the close behind it");
+        assert!(!waits(hello(2)) && !waits(close(2)) && !waits(call(DialTo::Member(1))), "what has nothing to do with a charter");
+        assert!(waits(charter(3)) && waits(call(DialTo::Candidate(4))));
+        seal.link_is_down(3);
+        let left: Vec<&str> = seal.0.iter().map(|held| match held {
+            Do::LinkSend { link: 1, .. } => "the charter",
+            Do::LinkClose { link: 1, .. } => "its close",
+            Do::Dial { to: DialTo::Candidate(4), .. } => "the call",
+            _ => "another",
+        }).collect();
+        assert_eq!(left, ["the charter", "its close", "the call"], "in their order, once the epoch is on the disk");
     }
 
     /// Silent callers hold no more places of the handshakes than the ones
