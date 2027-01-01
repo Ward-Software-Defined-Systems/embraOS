@@ -390,11 +390,16 @@ async fn run_provider_probe(
     previous: Option<ProviderProbe>,
     tx: &mpsc::Sender<Notification>,
 ) -> Option<ProviderProbe> {
-    // A pre-wizard boot has no config yet → nothing to probe.
-    let target = config::load_config(db)
-        .await
-        .ok()
-        .and_then(|cfg| crate::grpc_service::provider_probe_target(&cfg, boot_key));
+    // A pre-wizard boot has no config yet → nothing to probe. One that could
+    // not be read says nothing of the provider: the last reading stands, and
+    // nobody is told that the provider is not configured.
+    let target = match config::config_if_set_up(db).await {
+        Ok(cfg) => cfg.and_then(|cfg| crate::grpc_service::provider_probe_target(&cfg, boot_key)),
+        Err(e) => {
+            tracing::warn!("the provider is not probed this time: the stored configuration could not be read ({e})");
+            return previous;
+        }
+    };
     let mut probe = health::probe(target.as_ref()).await;
     health::carry_context_window(previous.as_ref(), &mut probe);
     if probe.configured {
@@ -819,6 +824,29 @@ mod tests {
         let (tx, _rx) = mpsc::channel(64);
         assert_eq!(reserve_slots(&tx, REMINDER_BATCH_MAX).unwrap().len(), REMINDER_BATCH_MAX);
         assert!(reserve_slots(&tx, 0).is_none());
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    /// A configuration that could not be read says nothing of the provider.
+    /// The last reading stands, and the operator is not told that nothing is
+    /// configured.
+    #[tokio::test]
+    async fn a_configuration_that_could_not_be_read_is_no_provider_that_is_not_configured() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let before = health::probe(None).await;
+        let mut reached = before.clone();
+        (reached.configured, reached.reachable, reached.model) = (true, true, "opus".to_string());
+        mem.fail("config.system", true);
+        let (tx, mut told) = mpsc::channel(8);
+
+        let now = run_provider_probe(&db, "", Some(reached), &tx).await.expect("the reading stands");
+
+        assert!(now.configured && now.model == "opus", "{now:?}");
+        assert!(told.try_recv().is_err(), "nothing is said");
     }
 }
 

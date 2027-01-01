@@ -1394,6 +1394,145 @@ async fn a_console_that_set_learning_mode_aside_refuses_its_own_message_alone() 
     assert_eq!(rig.asked().await.len(), 1, "no model was asked for it");
 }
 
+/// `/sessions delete` asks for the reason in a turn of its own, and the
+/// operator's next message is the reason once that turn ran to its end and
+/// is saved. Where it did not, whether it was cut, refused by the model or
+/// refused before any model was asked, the operator is told so, and what is
+/// said next is a message: a yes in it deletes nothing. Nor is it one where
+/// the consoles moved to another session before the question was asked.
+#[tokio::test]
+async fn a_deletion_waits_for_its_reason_once_the_operator_was_asked_for_it() {
+    let waits = async |rig: &Rig| rig.ctx.pending_session_delete.lock().await.as_ref().map(|flow| flow.name.clone());
+    let declined = json!({"choices": [{"index": 0, "delta": {"content": "I would rather not."}, "finish_reason": "content_filter"}]});
+    for (how, answer) in [
+        ("cut", Some(breaks_after("It holds ", "the slot was lost"))),
+        ("refused", Some(stream(format!("data: {declined}\n\ndata: [DONE]\n\n")))),
+        ("no model to ask", None),
+    ] {
+        let rig = Rig::new().await;
+        match answer {
+            Some(answer) => {
+                rig.then(answer);
+            }
+            None => {
+                rig.config.0.lock().unwrap()["openai_compat"] = json!(null);
+            }
+        }
+        let frames = rig.command("/sessions", &format!("delete {SESSION}")).await;
+        assert!(said(&frames).contains(&format!("Nothing waits for a reason: the turn that was to ask why session '{SESSION}' is deleted did not run to its end. /sessions delete {SESSION} begins the deletion again.").as_str()), "{how}: {frames:?}");
+        assert_eq!(waits(&rig).await, None, "{how}");
+        if how == "no model to ask" {
+            assert!(rig.asked().await.is_empty());
+            continue;
+        }
+        rig.then(says("Hello again. [SESSION_DELETE_READY]"));
+        rig.say("yes, and good morning").await;
+        assert!(rig.meta.now()["deleted_at"].is_null(), "{how}: the session stands");
+        let read = rig.asked().await.pop().unwrap()["messages"].to_string();
+        assert!(read.contains("yes, and good morning") && !read.contains("The operator replied to your deletion question"), "{how}: it is a message: {read}");
+    }
+
+    // Asked: the next message is the reason.
+    let rig = Rig::new().await;
+    rig.then(says("It holds a plan. Why is it to go?"));
+    let frames = rig.command("/sessions", &format!("delete {SESSION}")).await;
+    assert!(!said(&frames).iter().any(|m| m.contains("Nothing waits for a reason")), "{frames:?}");
+    assert_eq!(waits(&rig).await.as_deref(), Some(SESSION));
+    rig.then(says("Kept what matters. [SESSION_DELETE_READY]"));
+    rig.say("it is finished").await;
+    assert!(!rig.meta.now()["deleted_at"].is_null(), "it is deleted");
+    assert_eq!(waits(&rig).await, None);
+
+    // The consoles are in another session by the time the question's turn comes: it is asked in neither.
+    let rig = Rig::new().await;
+    let gate = rig.ctx.turns.gate.clone();
+    let turn_of_another = gate.enter(super::turn_gate::Holder::Turn).await;
+    let moved = async {
+        while gate.waiting() == 0 {
+            tokio::task::yield_now().await;
+        }
+        rig.ctx.session_mgr.write().await.active_session = Some("research".to_string());
+        drop(turn_of_another);
+    };
+    let command = format!("delete {SESSION}");
+    let (frames, ()) = tokio::join!(rig.command("/sessions", &command), moved);
+    assert!(said(&frames).contains(&format!("Session delete flow for '{SESSION}' cancelled: the consoles moved to session 'research'.").as_str()), "{frames:?}");
+    assert!(rig.asked().await.is_empty() && waits(&rig).await.is_none(), "no model was asked");
+}
+
+/// What `/attach` staged goes with the message the operator writes next. A
+/// command's own words to the model are none, `/feedback-loop`'s and those
+/// that ask for a deletion's reason.
+#[tokio::test]
+async fn a_commands_own_turn_leaves_what_is_staged_for_the_operators_message() {
+    for (command, args) in [("/feedback-loop", String::new()), ("/sessions", format!("delete {SESSION}"))] {
+        let rig = Rig::new().await;
+        let dir = std::env::temp_dir().join(format!("embra-turn-command-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("notes.txt");
+        std::fs::write(&file, "what the operator staged").unwrap();
+        let (upload, _) = media::text::read_text_file(&file).await.unwrap();
+        rig.ctx.session_mgr.write().await.stage_file(SESSION, upload);
+        rig.then(says("Done."));
+        rig.command(command, &args).await;
+        assert_eq!(rig.asked().await.len(), 1, "{command}");
+        assert!(!rig.asked().await[0].to_string().contains("what the operator staged"), "{command}");
+        assert_eq!(rig.ctx.session_mgr.read().await.staged_files(SESSION).len(), 1, "{command}: it is staged still");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// A turn is saved, and DATA synced, with nobody waiting for the session
+/// manager: its lock prefers writers, so one console's save held up every
+/// other one's attach, switch and message for as long as the disk took.
+#[tokio::test]
+async fn a_turn_is_saved_without_the_managers_lock() {
+    struct Looks(Arc<RwLock<SessionManager>>, Stored, Arc<StdMutex<Vec<bool>>>);
+    impl Respond for Looks {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            self.2.lock().unwrap().push(self.0.try_write().is_ok());
+            self.1.respond(request)
+        }
+    }
+    let rig = Rig::new().await;
+    let free = Arc::new(StdMutex::new(Vec::new()));
+    Mock::given(method("PUT"))
+        .and(path(format!("/sessions.{SESSION}.history/docs/h1")))
+        .respond_with(Looks(rig.ctx.session_mgr.clone(), rig.history.clone(), free.clone()))
+        .with_priority(1)
+        .mount(&rig.server)
+        .await;
+    rig.then(says("Hello."));
+    rig.say("hello").await;
+    assert_eq!(rig.saved(), rows(&[("user", "hello"), ("assistant", "Hello.")]));
+    assert_eq!(*free.lock().unwrap(), [true], "the manager was free while the history was written");
+}
+
+/// At the tool iteration cap the model is asked for a summary, and that is
+/// the turn's reply. One that was cut at its length, or that the server ended
+/// early, was shown and saved as whole: the turn's end was read from the last
+/// call before it. It is said as what it is; one that ended says nothing.
+#[tokio::test]
+async fn the_summary_at_the_iteration_cap_ends_the_turn_as_it_ended_itself() {
+    let ends = |reason: &str| {
+        let chunk = json!({"choices": [{"index": 0, "delta": {"content": "What I found is"}, "finish_reason": reason}]});
+        stream(format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+    };
+    for (reason, part) in [("stop", None), ("length", Some("length")), ("abort", Some("Provider stopped this response early (Other: abort)"))] {
+        let rig = Rig::new().await;
+        rig.config.0.lock().unwrap()["max_tool_iterations"] = json!(1);
+        rig.then(calculates("", "1 + 1")).then(calculates("", "2 + 2")).then(ends(reason));
+        let frames = rig.say("work it out").await;
+        assert_eq!(rig.asked().await.len(), 3, "{reason}: two calls and the summary");
+        assert_eq!(dones(&frames).last().copied(), Some("What I found is"), "{reason}: {frames:?}");
+        let told: Vec<_> = complaints(&frames).into_iter().filter(|m| !m.contains("iteration cap")).collect();
+        match part {
+            None => assert!(told.is_empty(), "{told:?}"),
+            Some(part) => assert!(told.len() == 1 && told[0].contains(part), "{reason}: {told:?}"),
+        }
+    }
+}
+
 /// The memorize turn of a guided delete, cut after the model wrote the
 /// marker that executes the deletion. A reply that was cut decides nothing.
 #[tokio::test]
@@ -1402,7 +1541,6 @@ async fn a_cut_reply_that_carries_the_delete_marker_deletes_nothing() {
     rig.then(breaks_after("Kept what matters. [SESSION_DELETE_READY]", "the slot was lost"));
     *rig.ctx.pending_session_delete.lock().await = Some(PendingSessionDelete {
         name: SESSION.to_string(),
-        phase: DeleteFlowPhase::AwaitingReason,
     });
 
     let frames = rig.say("it is finished").await;
@@ -1426,7 +1564,7 @@ async fn a_deletion_is_not_executed_on_a_session_of_the_epoch_this_instance_is_i
         paused.phase = wire::Phase::Paused as i32;
         rig.ctx.swarm.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(paused)) });
         rig.then(says("Kept what matters. [SESSION_DELETE_READY]"));
-        *rig.ctx.pending_session_delete.lock().await = Some(PendingSessionDelete { name: name.to_string(), phase: DeleteFlowPhase::AwaitingReason });
+        *rig.ctx.pending_session_delete.lock().await = Some(PendingSessionDelete { name: name.to_string() });
 
         let frames = rig.say("it is finished").await;
 
@@ -1443,8 +1581,8 @@ async fn deleting_the_session_in_use_ends_the_deletion_that_waits_at_another_con
     let rig = Rig::new().await;
     let (second, mut events) = rig.another_console();
     rig.then(says("Kept what matters. [SESSION_DELETE_READY]"));
-    *rig.ctx.pending_session_delete.lock().await = Some(PendingSessionDelete { name: SESSION.to_string(), phase: DeleteFlowPhase::AwaitingReason });
-    *second.pending_session_delete.lock().await = Some(PendingSessionDelete { name: "notes".to_string(), phase: DeleteFlowPhase::AwaitingReason });
+    *rig.ctx.pending_session_delete.lock().await = Some(PendingSessionDelete { name: SESSION.to_string() });
+    *second.pending_session_delete.lock().await = Some(PendingSessionDelete { name: "notes".to_string() });
 
     rig.say("it is finished").await;
 
@@ -3009,7 +3147,7 @@ async fn what_was_typed_for_a_secret_reaches_no_model_once_its_question_is_over(
 
     // A deletion that waits for its reason is not given the key for one.
     *rig.ctx.pending_session_delete.lock().await =
-        Some(super::attach::PendingSessionDelete { name: "notes".to_string(), phase: super::attach::DeleteFlowPhase::AwaitingReason });
+        Some(super::attach::PendingSessionDelete { name: "notes".to_string() });
     refused(&rig.send(secret()).await);
     assert!(rig.ctx.pending_session_delete.lock().await.take().is_some(), "it waits on");
 

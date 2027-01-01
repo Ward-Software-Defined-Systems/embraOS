@@ -396,8 +396,13 @@ impl BrainService for BrainGrpcService {
 
             // Stage 2: Learning Mode (if soul not sealed)
             let mut learned = true;
+            let mut out_of_learning = false;
             let soul_sealed = learning::is_soul_sealed(&db).await.unwrap_or(false);
             if !soul_sealed {
+                if !settle_the_license(&mut incoming, &setup_commands, ctx.license.license(), &onboarding_stage).await {
+                    info!("The console left at the licence's question; its conversation ends there");
+                    return;
+                }
                 info!("Soul not sealed — entering Learning Mode");
                 // Learning Mode runs on the configuration the setup wrote,
                 // or not at all (`config::stored_config`).
@@ -432,19 +437,10 @@ impl BrainService for BrainGrpcService {
                             api_key = cfg.api_key;
                             config_tz = cfg.timezone;
                         }
-                        // Ensure default session exists and is active
-                        {
-                            let store = session_mgr.read().await.store();
-                            match ensure_main_session(&store).await {
-                                MainSession::Existed | MainSession::Created => {}
-                                MainSession::Unchecked(e) => {
-                                    error!("Session 'main' could not be checked: {e}; activating it as it is");
-                                }
-                                MainSession::NotCreated(e) => error!("Session 'main' not created: {e}"),
-                            }
-                            session_mgr.write().await.active_session = Some("main".to_string());
-                            info!("Session 'main' activated for Operational mode");
-                        }
+                        // The session comes with the attach below, as every
+                        // session does: the one another console made or is in
+                        // already, or `main`, which it makes on a new machine.
+                        out_of_learning = true;
                     }
                     // The provider refuses, as a rule. The commands are
                     // answered here, the one that set it aside first, and
@@ -474,7 +470,8 @@ impl BrainService for BrainGrpcService {
             // Without a soul there is no session to attach to.
             ctx.learning_aside = !learned;
             if learned {
-                answer_the_attach_passed_by(&setup_commands, &tx, &ctx, &config_tz, &api_key, &stop_rx).await;
+                let attach = setup_commands.attach_passed_by().or_else(|| out_of_learning.then(Default::default));
+                answer_the_attach(attach, &tx, &ctx, &config_tz, &api_key, &stop_rx).await;
             }
 
             let incoming = tokio_stream::iter(setup_commands.set_aside().map(Ok)).chain(incoming);
@@ -793,16 +790,13 @@ impl BrainService for BrainGrpcService {
         // Cross-provider guard — same rule as SessionAttach. The check
         // runs before any state mutation so a rejected switch leaves
         // the existing active session intact.
-        if let Err((session_provider, active_provider)) =
-            check_session_provider(&self.db, &name).await
-        {
+        if let Err(why) = check_session_provider(&self.db, &name).await {
             let active_session = self.session_manager.read().await.active_session.clone();
-            return Err(Status::failed_precondition(cross_provider_block_message(
-                &name,
-                &session_provider,
-                &active_provider,
-                active_session.as_deref(),
-            )));
+            let told = why.told(&name, active_session.as_deref());
+            return Err(match why {
+                NotItsProvider::Another { .. } => Status::failed_precondition(told),
+                NotItsProvider::Unread(_) => Status::internal(told),
+            });
         }
 
         // The consoles change session together, never under a turn that
@@ -1105,7 +1099,17 @@ async fn console_request(
 ) -> std::ops::ControlFlow<()> {
     use std::ops::ControlFlow::{Break, Continue};
     let attach = matches!(req.request_type, Some(conversation_request::RequestType::SessionAttach(_)));
-    let Some(req) = ctx.license.hold(req, tx).await else { return Continue(()) };
+    // `/backup restore` is answered while the licence is open, and what it
+    // asks is asked of this console last: the message that answers it is no
+    // answer to the licence's question. It reaches no model, whatever it says
+    // (`update::handle_restore_answer`).
+    let answers_a_restore = matches!(req.request_type, Some(conversation_request::RequestType::UserMessage(_))) && ctx.pending_backup_restore.lock().await.is_some();
+    let req = if answers_a_restore {
+        req
+    } else {
+        let Some(req) = ctx.license.hold(req, tx).await else { return Continue(()) };
+        req
+    };
     if ctx.login.take(&req, tx).await {
         return Continue(());
     }
@@ -1163,16 +1167,22 @@ fn learning_failed_notice(why: &anyhow::Error) -> String {
 /// when its stream reaches the session, as at any attach: a console that did
 /// not finish the first boot's setup (another console did) shows the session
 /// and its status line, and no question of the setup is left that its next
-/// message would answer.
-async fn answer_the_attach_passed_by(
-    setup_commands: &SetupCommands,
+/// message would answer. A console that comes out of Learning Mode and sent
+/// none is given one: it goes on in a session.
+///
+/// Every console that was in Learning Mode when the soul was sealed comes
+/// here in the same moment (the web console's and the display console's are
+/// two on any machine with a display). The attach that makes `main` holds
+/// the gate, and the next one finds the consoles in it.
+async fn answer_the_attach(
+    attach: Option<SessionAttach>,
     tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
     ctx: &ServiceCtx,
     config_tz: &str,
     api_key: &str,
     stop_rx: &watch::Receiver<u64>,
 ) {
-    if let Some(attach) = setup_commands.attach_passed_by() {
+    if let Some(attach) = attach {
         let attach = ConversationRequest { request_type: Some(conversation_request::RequestType::SessionAttach(attach)) };
         let _ = console_request(attach, tx, ctx, config_tz, api_key, stop_rx).await;
     }
@@ -1198,18 +1208,34 @@ fn operational_status_line(name: &str, session: &str, tz: &str, model: &str) -> 
     format!("Operational — Name: {} — Session: {} — TZ: {} — Brain: {}", name, session, tz, model)
 }
 
+/// The same line from the configuration that was read for it. Without one the
+/// line has neither a name nor a model, and a console goes on showing what it
+/// shows of both: another instance's name and another provider's model are no
+/// stand-in for a read that failed.
+fn operational_status(cfg: Option<&config::SystemConfig>, session: &str, config_tz: &str) -> String {
+    match cfg {
+        Some(cfg) => operational_status_line(&cfg.name, session, &cfg.timezone, &display_model_for(&cfg.api_provider, cfg)),
+        None => format!("Operational — Session: {session} — TZ: {config_tz}"),
+    }
+}
+
+/// The stored configuration for a command that works on it, or why there is
+/// none, as its console is told. One that could not be read is no machine
+/// that was never set up.
+async fn config_for(command: &str, db: &WardsonDbClient) -> Result<config::SystemConfig, String> {
+    match config::config_if_set_up(db).await {
+        Ok(Some(cfg)) => Ok(cfg),
+        Ok(None) => Err(format!("Not run: {command}. No configuration is stored yet: the first-run setup writes it.")),
+        Err(e) => Err(format!("Not run: {command}. The stored configuration could not be read ({e}). Nothing was changed; try again.")),
+    }
+}
+
 /// The status line an attach sends for `session` (`<none>` while the
 /// consoles are in none), from the stored configuration as it is now;
 /// `config_tz` where it cannot be read.
 async fn status_line_now(db: &WardsonDbClient, config_tz: &str, session: Option<&str>) -> String {
     let cfg = config::load_config(db).await.ok();
-    let name = cfg.as_ref().map_or("Embra", |cfg| cfg.name.as_str());
-    let tz = cfg.as_ref().map_or(config_tz, |cfg| cfg.timezone.as_str());
-    let model = match cfg.as_ref() {
-        Some(cfg) => display_model_for(&cfg.api_provider, cfg),
-        None => crate::provider::anthropic::DEFAULT_DISPLAY_NAME.to_string(),
-    };
-    operational_status_line(name, session.unwrap_or("<none>"), tz, &model)
+    operational_status(cfg.as_ref(), session.unwrap_or("<none>"), config_tz)
 }
 
 /// The brain has one active session, and every console shows it: the
@@ -1253,41 +1279,6 @@ async fn send_system(
 
 // Bearer helpers live with the provider now (the health probe needs them
 // too); imported here for the setup flows and their tests.
-/// What became of session `main` when a console came out of Learning Mode.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum MainSession {
-    /// It was there: an earlier boot's, or another console's of this one.
-    Existed,
-    Created,
-    /// Whether it exists could not be read.
-    Unchecked(String),
-    NotCreated(String),
-}
-
-/// Make session `main` unless it is there, one console at a time.
-///
-/// Every console that is attached when the soul is sealed comes out of
-/// Learning Mode in the same moment (the web console and the display
-/// console's are two on any machine with a display), and each looked for
-/// `main` and made it. Looking and making are several round trips, so both
-/// looked before either had made it: the second was answered 409 for the
-/// collection, which the brain logged as an error though the session was
-/// there, and one that came between the first one's collections and its
-/// documents wrote a second pair of documents, which stayed until the next
-/// boot's `dedupe_session_docs`. The two steps are one under this lock.
-pub(super) async fn ensure_main_session(store: &crate::sessions::SessionStore) -> MainSession {
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::const_new(());
-    let _one = ONE_AT_A_TIME.lock().await;
-    match store.session_exists("main").await {
-        Ok(true) => MainSession::Existed,
-        Ok(false) => match store.create("main").await {
-            Ok(_) => MainSession::Created,
-            Err(e) => MainSession::NotCreated(e.to_string()),
-        },
-        Err(e) => MainSession::Unchecked(e.to_string()),
-    }
-}
-
 /// How the first-run wizard's stage ended for one console.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum WizardEnd {
@@ -1414,4 +1405,45 @@ where
     }
 }
 
-use crate::provider::openai_compat::{bearer_env_var, bearer_state_path};
+/// The licence before Learning Mode. A machine that is set up and has no
+/// soul yet can carry another text than the one that was accepted on it: an
+/// update brought it between the two. No model is asked there before the
+/// operator answered. (A first boot's wizard asks as its first question, and
+/// a console of a sealed machine is asked behind its attach.) The question is
+/// the stage's, as the wizard's are: one of a command's takes its place and
+/// it is asked again after that. `false` where the console left.
+pub(super) async fn settle_the_license<S>(incoming: &mut S, setup_commands: &SetupCommands, the_license: &crate::license::License, onboarding_stage: &Arc<watch::Sender<i32>>) -> bool
+where
+    S: Stream<Item = Result<ConversationRequest, Status>> + Unpin,
+{
+    use license::{Surface, Taken};
+    if !the_license.open() {
+        return true;
+    }
+    let relay = setup_commands.question().relay();
+    let mut settled = !license::ask(&relay.sink, the_license).await;
+    // Another console can settle it first, and go through Learning Mode.
+    let mut stage_rx = onboarding_stage.subscribe();
+    while !settled {
+        let said = tokio::select! {
+            said = incoming.next() => said,
+            _ = stage_rx.changed() => {
+                settled = !the_license.open();
+                continue;
+            }
+        };
+        let Some(Ok(req)) = said else { return false };
+        let secret = is_a_secret(&req);
+        let Some(answer) = setup_commands.take(req).await else { continue };
+        if secret {
+            refuse_a_secret(setup_commands.stream()).await;
+            continue;
+        }
+        settled = license::take_answer(&answer, &relay.sink, the_license, Surface::FirstBoot).await == Taken::Accepted;
+    }
+    relay.flush().await;
+    setup_commands.stage_is_left().await;
+    true
+}
+
+use crate::provider::openai_compat::bearer_state_path;

@@ -84,9 +84,37 @@ pub const STREAM_FAILED_MARKER: &str = "(turn ended by a provider error; see the
 pub const STREAM_FAILED_NOTE: &str =
     "[Your reply to the message above was cut by a provider error before you had written anything. Tool calls of that turn may have run; turn_trace shows them.]";
 
+/// The assistant text of a turn the provider declined before any text: a
+/// refusal, or a prompt it blocked. `final_assistant_text` writes it, as it
+/// does the next.
+pub const REFUSED_MARKER: &str = "(request declined by provider: refusal)";
+
+/// What the model reads in the operator's next message in place of
+/// [`REFUSED_MARKER`].
+pub const REFUSED_NOTE: &str = "[Your reply to the message above was declined by the provider before you had written anything.]";
+
+/// The assistant text of a turn that ended without a word and without a
+/// tool call.
+pub const NO_RESPONSE_MARKER: &str = "(no response)";
+
+/// What the model reads in the operator's next message in place of
+/// [`NO_RESPONSE_MARKER`].
+pub const NO_RESPONSE_NOTE: &str = "[You ended your reply to the message above without a word.]";
+
+/// The assistant text of an answer of Learning Mode's that was the phase's
+/// marker alone (`learning_turn_outcome`).
+pub const PHASE_COMPLETE_MARKER: &str = "(phase complete)";
+
+/// What the model reads in the next message in place of
+/// [`PHASE_COMPLETE_MARKER`].
+pub const PHASE_COMPLETE_NOTE: &str = "[You completed that phase in reply to the message above, without a word beside it.]";
+
 /// Every marker that can stand alone in the assistant's slot, with the
 /// note the model reads in its place.
 const BARE_MARKERS: &[(&str, &str)] = &[
+    (REFUSED_MARKER, REFUSED_NOTE),
+    (NO_RESPONSE_MARKER, NO_RESPONSE_NOTE),
+    (PHASE_COMPLETE_MARKER, PHASE_COMPLETE_NOTE),
     (OPERATOR_STOP_MARKER, OPERATOR_STOP_NOTE),
     (CALL_FAILED_MARKER, CALL_FAILED_NOTE),
     (RESTART_MARKER, RESTART_NOTE),
@@ -206,6 +234,27 @@ mod tests {
         assert!(matches!(out[0], ApiMessage::User { .. }));
         let expected = format!("Run a slow tool\n\n{OPERATOR_STOP_NOTE}\n\nOk, try again");
         assert_eq!(texts(&out[0]), vec![expected.as_str()]);
+    }
+
+    /// A model that reads a marker in its own place answers with it. Each
+    /// that stands there alone is told in the next message instead: what a
+    /// turn was declined with, what an empty one was saved as, and a phase of
+    /// Learning Mode's that ended with its marker alone.
+    #[test]
+    fn no_marker_that_stands_alone_is_read_as_a_reply() {
+        use crate::provider::ir::{EarlyStopReason, TurnOutcome};
+        let of_the_turn = |outcome| crate::grpc_service::final_assistant_text("", &[], outcome);
+        for (marker, note) in [
+            (of_the_turn(TurnOutcome::EarlyStop(EarlyStopReason::Refusal)), REFUSED_NOTE),
+            (of_the_turn(TurnOutcome::EarlyStop(EarlyStopReason::PromptBlocked)), REFUSED_NOTE),
+            (of_the_turn(TurnOutcome::EndTurn), NO_RESPONSE_NOTE),
+            (PHASE_COMPLETE_MARKER.to_string(), PHASE_COMPLETE_NOTE),
+        ] {
+            let out = fold_stopped_turns(vec![user("A"), assistant(&marker), user("B")]);
+            assert_eq!(out.len(), 1, "{marker}");
+            assert_eq!(texts(&out[0]), [format!("A\n\n{note}\n\nB")]);
+            assert!(!note.contains(marker.trim_matches(['(', ')'])), "the note does not repeat it: {note}");
+        }
     }
 
     #[test]

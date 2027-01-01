@@ -224,6 +224,18 @@ where
                 continue;
             };
             let event_type = event.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            // An error ends the call, by the type the API gives it or by an
+            // `error` at the frame's top without one, as what stands in front
+            // of the API may write it. Passed over, it left a reply that read
+            // as cut for no reason.
+            let error = crate::provider::sse::in_stream_error(&event);
+            if event_type == "error" || error.is_some() {
+                let msg = error.unwrap_or_else(|| "Unknown stream error".to_string());
+                // The one kind of send whose result is not read: the
+                // pump returns on the next line, receiver or no receiver.
+                let _ = tx.send(AnthropicStreamEvent::Error(msg)).await;
+                return Ok(());
+            }
 
             match event_type {
                 "content_block_start" => {
@@ -370,17 +382,6 @@ where
                 }
                 "message_stop" => {
                     emit_complete(&tx, &mut blocks, stop_reason, stop_details).await;
-                    return Ok(());
-                }
-                "error" => {
-                    let msg = event
-                        .get("error")
-                        .and_then(|e| e.get("message"))
-                        .and_then(|m| m.as_str())
-                        .unwrap_or("Unknown stream error");
-                    // The one kind of send whose result is not read: the
-                    // pump returns on the next line, receiver or no receiver.
-                    let _ = tx.send(AnthropicStreamEvent::Error(msg.to_string())).await;
                     return Ok(());
                 }
                 _ => {}
@@ -960,6 +961,14 @@ mod tests {
         );
         // No Complete: a turn that ended in an error is not a finished turn.
         assert!(complete(&out).is_none());
+        // One without the type is an error as well: what stands between this machine and the API may write it so.
+        for (bare, said) in [(r#"{"error":{"message":"upstream closed"}}"#, "upstream closed"), (r#"{"error":"no route"}"#, "no route"), (r#"{"type":"error"}"#, "Unknown stream error")] {
+            let out = run_stream(&[events[0], events[1], bare, events[4]]).await;
+            assert!(matches!(out.last(), Some(AnthropicStreamEvent::Error(m)) if m == said), "{bare}: {out:?}");
+        }
+        // A field of that name that says nothing is none.
+        let out = run_stream(&[r#"{"type":"ping","error":null}"#, events[0], events[1], r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#, events[4]]).await;
+        assert!(complete(&out).is_some(), "{out:?}");
     }
 
     /// A body that just ends, with no `message_delta` to say why the model

@@ -47,6 +47,14 @@ pub(super) enum Handed<'a> {
     Briefing(crate::sessions::ResumeBriefing),
     /// The turn a reminder or a job asked for (`act: true`), the same way.
     Trigger(crate::sessions::TriggerTurn),
+    /// A command's own words to the model (`/feedback-loop`): the operator's
+    /// turn, in all but what `/attach` staged. That waits for the message the
+    /// operator writes.
+    Command,
+    /// `/sessions delete`'s first turn, a command's as well: it asks the
+    /// operator for the reason, and at its end that question waits for its
+    /// answer.
+    DeletionAsks(super::attach::DeletionAsks),
 }
 
 /// A swarm turn, saved under `row`: the brain's own, like the turn
@@ -263,8 +271,8 @@ impl Landing {
         // Cross-provider session-resume hard-block (locked decision #3): a
         // session whose record names another provider than the active one is
         // refused rather than corrupted on its first turn.
-        if let Err((of_the_session, active)) = check_session_provider(db, session).await {
-            return Err(cross_provider_block_message(session, &of_the_session, &active, self.before.as_deref()));
+        if let Err(why) = check_session_provider(db, session).await {
+            return Err(why.told(session, self.before.as_deref()));
         }
         Ok(false)
     }
@@ -312,13 +320,15 @@ async fn run_request(
             // A turn of `/continue`'s: its message is the brain's own row,
             // never an answer to a setup step, a restore's confirmation or
             // a delete flow's reason.
-            let typed = matches!(handed, Handed::Nothing);
-            let (continuing, job, briefing, trigger) = match handed {
-                Handed::Nothing => (false, None, None, None),
-                Handed::Continue => (true, None, None, None),
-                Handed::Swarm(job) => (false, Some(job), None, None),
-                Handed::Briefing(briefing) => (false, None, Some(briefing), None),
-                Handed::Trigger(trigger) => (false, None, None, Some(trigger)),
+            let commanded = matches!(handed, Handed::Command | Handed::DeletionAsks(_));
+            let typed = commanded || matches!(handed, Handed::Nothing);
+            let (continuing, job, briefing, trigger, deletion_asks) = match handed {
+                Handed::Nothing | Handed::Command => (false, None, None, None, None),
+                Handed::Continue => (true, None, None, None, None),
+                Handed::Swarm(job) => (false, Some(job), None, None, None),
+                Handed::Briefing(briefing) => (false, None, Some(briefing), None, None),
+                Handed::Trigger(trigger) => (false, None, None, Some(trigger), None),
+                Handed::DeletionAsks(asks) => (false, None, None, None, Some(asks)),
             };
             // And so is a swarm turn's row: a row the brain wrote is no
             // answer to anything a console was asked, and takes no marker
@@ -424,21 +434,14 @@ async fn run_request(
                 }
             };
 
-            // Guided /sessions delete flow. AwaitingKickoff: this message
-            // IS the kickoff synthetic the slash arm just dispatched —
-            // advance in place and let it run as a normal turn (consuming
-            // it here would eat the kickoff as the operator's reason).
-            // AwaitingReason: this message is the operator's reason — take
-            // the state; the enrichment step below swaps in the memorize
-            // prompt and the post-persistence step executes the deletion
-            // on the model's READY marker. Not an early-return intercept:
-            // the reason must reach the model.
-            let delete_exec: Option<PendingSessionDelete> = if own {
-                None
-            } else {
-                let mut guard = pending_session_delete.lock().await;
-                advance_delete_flow(&mut guard)
-            };
+            // Guided /sessions delete flow: this console was asked for the
+            // reason, and this message is it — take the state; the
+            // enrichment step below swaps in the memorize prompt and the
+            // post-persistence step executes the deletion on the model's
+            // READY marker. Not an early-return intercept: the reason must
+            // reach the model. A command's own words are no answer; the
+            // command took the question away before them.
+            let delete_exec: Option<PendingSessionDelete> = if own || commanded { None } else { pending_session_delete.lock().await.take() };
 
             // No-session guard (session-ux-fixes). The historical fallback
             // ran the turn against a literal "default" session: normally
@@ -483,6 +486,15 @@ async fn run_request(
                     }
                 }
             };
+
+            // A deletion's question is asked in the session the command was
+            // given in. Another console moved them all while it waited for
+            // the gate: the deletion ends, as one that waits for its reason
+            // does (`end_the_deletions`).
+            if let Some(asks) = deletion_asks.as_ref().filter(|asks| asks.asked_in != session_name) {
+                send_system(tx, format!("Session delete flow for '{}' cancelled: {}", asks.name, super::questions::moved_to(Some(&session_name))), SystemMessageType::Info).await;
+                return Ok(());
+            }
 
             // The turn's sink from here on: this stream's own, or a tee
             // while another console asked to be shown every turn
@@ -799,12 +811,12 @@ async fn run_request(
             // cache of the conversation holds across turns.
             // Media on this turn: the client's explicit `attachment_ids` ∪
             // whatever `/attach` staged for the session. Synthetic turns
-            // (resume briefing, delete-flow memorize) never consume the
-            // staging. An unknown id aborts the turn with an Error frame
+            // (resume briefing, a command's own words, the delete flow's two)
+            // never consume the staging. An unknown id aborts the turn with an Error frame
             // and persists nothing; the staging is drained only on success.
             let media_store = media::MediaStore::default_store();
             let synthetic_turn =
-                pending_briefing.is_some() || delete_exec.is_some() || pending_trigger.is_some() || own;
+                pending_briefing.is_some() || delete_exec.is_some() || pending_trigger.is_some() || own || commanded;
             // A briefing is a turn of the brain's own making: cut by a
             // failed call it saves nothing (the attach's cooldown counts on
             // a failed briefing leaving the session as it was).
@@ -1207,6 +1219,12 @@ async fn run_request(
                 .clamp(1, 1000);
             // A continued turn goes on counting where the cut turn stood.
             let mut tool_iter: usize = resumed_iter;
+            // The earliest moment of this turn, its tool calls' among them: a
+            // clock that is set back on the way gives a call an earlier time
+            // than the turn's start, and the turn after a cut one looks for
+            // the cut one's calls from the moment kept here
+            // (`sessions::interrupted`).
+            let mut earliest = turn_started;
             // Assigned from the first response below, before any read.
             // The text of the LAST iteration only, and kept apart from the
             // accumulator below on purpose: the operator-stop `Done` frame,
@@ -1468,6 +1486,15 @@ async fn run_request(
                             }
                             let final_text = turn_text(&final_turn);
                             summary = Some((final_turn.outcome, final_turn.stop_details.as_ref().and_then(|details| details.category.clone())));
+                            // The summary is the turn's reply, and its end
+                            // the turn's: refused, blocked or at its length
+                            // it is said and saved as what it is. One that
+                            // ended, or that asks for tools again, leaves the
+                            // turn ended at the cap.
+                            if matches!(final_turn.outcome, TurnOutcome::MaxTokens | TurnOutcome::EarlyStop(_)) {
+                                current_turn.outcome = final_turn.outcome;
+                                current_turn.stop_details = final_turn.stop_details.clone();
+                            }
                             let stopped_in_stream = final_turn.outcome
                                 == TurnOutcome::EarlyStop(EarlyStopReason::OperatorStop);
                             reasoning_segments.push(&turn_reasoning(&final_turn));
@@ -1541,6 +1568,7 @@ async fn run_request(
                             let seq = tool_calls::next_seq();
                             let started = std::time::Instant::now();
                             let started_at = chrono::Utc::now();
+                            earliest = earliest.min(started_at);
                             let started_at_rfc = started_at.to_rfc3339();
                             info!(
                                 target: "dispatch",
@@ -2010,7 +2038,6 @@ async fn run_request(
                     "the resume briefing was cut by a failed model call; nothing was saved"
                 );
             } else {
-                let mgr = session_mgr.read().await;
                 let final_text = final_assistant_text(
                     &persisted_segments.joined(),
                     &tool_names_in_turn,
@@ -2052,14 +2079,17 @@ async fn run_request(
                 ];
                 // A swarm turn was shown no events, and moves no watermark:
                 // the operator's next turn in this session carries them.
-                let events_seen_at = if job.is_some() { None } else { first_call_completed.then_some(turn_started) };
+                let events_seen_at = if job.is_some() { None } else { first_call_completed.then_some(earliest) };
                 // The meta write that follows the history write removes the
                 // turn's record: open, or saved, never both.
                 // The same write keeps the last request the turn's model
                 // read in it, which the next one's window is measured by.
                 let leads = leading_model_id(&loaded_config);
                 let led_by = leads.as_deref().map(|model| (model, run_began));
-                match mgr.append_turn(&session_name, &turn, events_seen_at, open_turn.as_deref(), led_by).await {
+                // On the store's own handle: the manager's lock is not held
+                // over the write and DATA's sync, which every other console
+                // would wait for.
+                match store.append_turn(&session_name, &turn, events_seen_at, open_turn.as_deref(), led_by).await {
                     // The consoles shown the turn hold the history with it
                     // now: a page that reconnects later is replayed only
                     // the rows past this count (`send_history_length`).
@@ -2139,6 +2169,16 @@ async fn run_request(
                     sent: swarm.sent_in_turn(),
                     unknown_ids,
                 });
+            }
+
+            // The reason is waited for once the operator was asked for it,
+            // in a turn that ran to its end and is on record: the next
+            // message at this console is the answer from here on.
+            if let Some(asks) = deletion_asks
+                && ran_to_its_end(&current_turn)
+                && on_the_hub.was_saved()
+            {
+                *pending_session_delete.lock().await = Some(PendingSessionDelete { name: asks.name });
             }
 
             // Guided-delete execution — AFTER persistence, deliberately:
@@ -2307,14 +2347,27 @@ async fn run_request(
             // A slash command cancels a pending backup restore as well: the
             // confirmation is a plain message, and a command is not it.
             super::update::cancel_pending_restore(pending_backup_restore, tx).await;
-            if let Some(mut turn) = handle_slash_command(
+            if let Some(SlashTurn { content, handed }) = handle_slash_command(
                 &cmd.command, &cmd.args, tx, ctx, config_tz, api_key, stop_rx
             ).await {
                 // Slash command requested a synthetic user turn — feed it
                 // through the Brain. `/continue` says with it that it is
                 // its own, and `/switch` hands over its briefing.
-                let handed = turn.handed();
-                Box::pin(handle_turn(synthetic_message(turn.content), handed, tx, ctx, config_tz, api_key, stop_rx)).await?;
+                let deletion = match &handed {
+                    Handed::DeletionAsks(asks) => Some(asks.clone()),
+                    _ => None,
+                };
+                Box::pin(handle_turn(synthetic_message(content), handed, tx, ctx, config_tz, api_key, stop_rx)).await?;
+                // However that turn ended without its question asked, a
+                // refusal before its first call among them: the operator is
+                // told that nothing waits for a reason. Where the consoles
+                // moved, that was said.
+                if let Some(asks) = deletion
+                    && pending_session_delete.lock().await.is_none()
+                    && session_mgr.read().await.active_session.as_deref() == Some(asks.asked_in.as_str())
+                {
+                    send_system(tx, deletion_not_begun(&asks.name), SystemMessageType::Info).await;
+                }
             }
             Ok(())
         }
@@ -2438,22 +2491,17 @@ async fn run_request(
             let is_sealed = learning::is_soul_sealed(db).await.unwrap_or(false);
             let mode = if is_sealed { OperatingMode::Operational } else { OperatingMode::Learning };
             let cfg = config::load_config(db).await.ok();
-            let tz = cfg.as_ref().map(|c| c.timezone.clone()).unwrap_or_else(|| config_tz.to_string());
-            let name = cfg.as_ref().map(|c| c.name.clone()).unwrap_or_else(|| "Embra".to_string());
-            let active_provider = cfg.as_ref().map(|c| c.api_provider.clone()).unwrap_or_else(|| "anthropic".to_string());
-            let model = match cfg.as_ref() {
-                Some(c) => display_model_for(&active_provider, c),
-                None => crate::provider::anthropic::DEFAULT_DISPLAY_NAME.to_string(),
-            };
             let _ = tx.send(Ok(ConversationResponse {
                 response_type: Some(conversation_response::ResponseType::ModeChange(
                     ModeTransition {
                         from_mode: OperatingMode::Unspecified as i32,
                         to_mode: mode as i32,
-                        message: if is_sealed {
-                            operational_status_line(&name, &session_name, &tz, &model)
-                        } else {
-                            format!("Learning Mode — Name: {} — TZ: {} — Brain: {}", name, tz, model)
+                        message: match &cfg {
+                            Some(cfg) if !is_sealed => {
+                                format!("Learning Mode — Name: {} — TZ: {} — Brain: {}", cfg.name, cfg.timezone, display_model_for(&cfg.api_provider, cfg))
+                            }
+                            None if !is_sealed => format!("Learning Mode — TZ: {config_tz}"),
+                            cfg => operational_status(cfg.as_ref(), &session_name, config_tz),
                         },
                     }
                 )),
@@ -2504,7 +2552,7 @@ async fn run_request(
                     .send(Ok(ConversationResponse {
                         response_type: Some(conversation_response::ResponseType::Thinking(ThinkingState {
                             is_thinking: true,
-                            name: name.clone(),
+                            name: cfg.as_ref().map(|cfg| cfg.name.clone()).unwrap_or_default(),
                             current_tool: String::new(),
                         })),
                     }))
@@ -3277,7 +3325,7 @@ pub(super) fn closing_frames(
 /// the refusal frame and `turn_trace` carry the tool detail); refused
 /// partials carry an interruption suffix so both the operator on session
 /// reload and the model on the next turn see that the reply was cut.
-pub(super) fn final_assistant_text(
+pub(crate) fn final_assistant_text(
     transcript_text: &str,
     tool_names: &[String],
     outcome: TurnOutcome,
@@ -3307,7 +3355,7 @@ pub(super) fn final_assistant_text(
             transcript_text.to_string()
         }
     } else if refused {
-        "(request declined by provider: refusal)".to_string()
+        crate::sessions::model_view::REFUSED_MARKER.to_string()
     } else if stopped {
         // Takes precedence over the tool placeholder for the same reason
         // the refusal marker does: the stop frame + turn_trace carry the
@@ -3320,7 +3368,7 @@ pub(super) fn final_assistant_text(
     } else if !tool_names.is_empty() {
         render_tool_only_placeholder(tool_names)
     } else {
-        "(no response)".to_string()
+        crate::sessions::model_view::NO_RESPONSE_MARKER.to_string()
     }
 }
 

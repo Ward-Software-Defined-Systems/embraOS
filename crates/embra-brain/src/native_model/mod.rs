@@ -689,6 +689,12 @@ pub(crate) fn stale_model(why: &str) -> Option<&str> {
     why.strip_suffix(contract::NOT_A_MODEL)?.strip_suffix(": ")?.strip_prefix("model=")
 }
 
+/// What is said of a stored model this release's catalogue does not have
+/// (`OpenAiCompatConfig::native_model_of_another_release`).
+pub(crate) fn not_of_this_release(model: &str) -> String {
+    format!("{model}, the native model that is stored, is not in this release's catalogue, and none is loaded. /native use <model> loads one the catalogue has (experimental).")
+}
+
 /// Whether the model server is the one a request for `model` is meant for.
 pub(crate) fn gate(wanted: &Result<Option<Wanted>, String>, status: Option<&Status>, model: &str) -> Gate {
     let Some(status) = status else { return Gate::Go };

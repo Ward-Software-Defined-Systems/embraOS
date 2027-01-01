@@ -170,8 +170,8 @@ pub(crate) fn token_answer(answer: &str) -> Result<Option<String>, String> {
     Ok(Some(token.to_string()))
 }
 
-/// Bearer step: a set/skip Selector first ("Bearer token for X? (current: none)"),
-/// then the question for the token when the operator picks Set. `again`: the
+/// Bearer step: a skip/set Selector first ("Bearer token for X? (current: none)"),
+/// whose first option, Enter's, goes on without one, then the question for the token when the operator picks Set. `again`: the
 /// server has just refused one, and another is asked for at once.
 async fn prompt_bearer(
     preset: OpenAiCompatPreset,
@@ -187,7 +187,7 @@ async fn prompt_bearer(
         ask(SetupPrompt {
             field_type: SetupFieldType::Selector as i32,
             prompt: format!("Bearer token for {}? (current: none)", preset.label()),
-            options: vec!["Set".to_string(), "Skip".to_string()],
+            options: vec!["Skip".to_string(), "Set".to_string()],
             default_value: "Skip".to_string(),
         })
         .await;

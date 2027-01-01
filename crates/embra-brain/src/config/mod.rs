@@ -386,6 +386,14 @@ impl OpenAiCompatConfig {
         embra_boot::native_model::by_id(&self.native_model)
     }
 
+    /// The stored native model where this release's catalogue does not have
+    /// it: the release that stored it had, one before this or the one in the
+    /// other slot. Nothing is loaded for it, and nothing is said of it but
+    /// that (`native_model::not_of_this_release`).
+    pub fn native_model_of_another_release(&self) -> Option<&str> {
+        (!self.native_model.is_empty() && self.chosen_native_model().is_none()).then_some(self.native_model.as_str())
+    }
+
     /// The context window a native model is loaded with: the operator's
     /// for it (`/native context`), else the model's default. A stored one
     /// the model cannot be given is its default too.
@@ -1644,6 +1652,25 @@ pub(crate) async fn run_config_wizard_with(
     if let Err(why) = crate::native_model::follow(native_env, &config.openai_compat) {
         tracing::warn!("Config wizard: {why}");
     }
+    // A server preset's bearer, before the probe is asked for: the calls of
+    // this run read it, Learning Mode's first among them.
+    if let Some(setup) = &openai_compat_setup {
+        let token = setup.bearer.as_deref();
+        match keep_bearer(setup.preset, token) {
+            Ok(()) => info!("Config wizard: the bearer token of {} is {}", setup.preset.label(), if token.is_some() { "stored" } else { "none" }),
+            Err(e) => {
+                tracing::warn!("Config wizard: the bearer token's file on STATE is as it was: {e}");
+                let _ = tx
+                    .send(Ok(ConversationResponse {
+                        response_type: Some(conversation_response::ResponseType::System(SystemMessage {
+                            content: bearer_not_kept(setup.preset, token.is_some(), &e),
+                            msg_type: SystemMessageType::Error as i32,
+                        })),
+                    }))
+                    .await;
+            }
+        }
+    }
     // The probe found nothing to look at until now.
     crate::provider::health::request_probe();
 
@@ -1657,7 +1684,7 @@ pub(crate) async fn run_config_wizard_with(
 
     // Also write the legacy key file on the STATE partition, which embrad
     // and older releases read — for a keyed provider only (OpenAI-compat
-    // bearer is written separately below at /embra/state/bearer_<preset>).
+    // bearer has a file of its own, `keep_bearer`'s).
     // It holds what the legacy field holds: empty while OpenAI leads.
     // Mode 0600 per Locked Decision #8 (Sprint 5 retroactive fix to
     // existing api_key writes that previously used default umask).
@@ -1677,28 +1704,6 @@ pub(crate) async fn run_config_wizard_with(
         tracing::warn!("Could not write api_provider to STATE: {}", e);
     } else {
         info!("Provider written to {} ({})", provider_path, &config.api_provider);
-    }
-
-    // OpenAI-compat bearer write: STATE file at /embra/state/bearer_<preset>
-    // with mode 0600 per Locked Decision #8. Empty bearer → no file
-    // written; existing file removed if present.
-    if let Some(setup) = &openai_compat_setup
-        && let Some(path) = crate::provider::openai_compat::bearer_state_path(setup.preset)
-    {
-        match &setup.bearer {
-            Some(token) if !token.is_empty() => {
-                if let Err(e) = write_credential_state(path, token) {
-                    tracing::warn!("Could not write bearer to STATE: {}", e);
-                } else {
-                    info!("Bearer written to {} (mode 0600)", path);
-                }
-            }
-            _ => {
-                // Empty / None bearer — remove any existing file so a
-                // re-run wizard with no auth doesn't leave stale creds.
-                let _ = std::fs::remove_file(path);
-            }
-        }
     }
 
     // D2 schema v10: also write the per-provider key STATE file so
@@ -3179,6 +3184,48 @@ mod wizard_channel_tests {
         let (_, frames) = run(vec!["Embra"]).await;
         assert_eq!(setup_prompts(&frames)[0].prompt, "What would you like to name your intelligence?");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A bearer token is in effect once it is stored, for the calls of this
+    /// run and not from the next start on: with the file on STATE alone,
+    /// every call of Learning Mode was refused until a restart, and the token
+    /// was in no set of stored secrets. A file that cannot be written or
+    /// removed is said, and the environment follows all the same.
+    #[test]
+    fn a_bearer_token_is_in_effect_once_it_is_stored() {
+        use super::{bearer_not_kept, keep_credential};
+        let root = std::env::temp_dir().join(format!("embra-bearer-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (file, name) = (root.join("bearer_stand_in"), "EMBRA_A_BEARER_OF_THIS_TEST");
+        let path = file.to_str().unwrap();
+        keep_credential(path, name, Some("a-made-up-token")).unwrap();
+        assert_eq!((std::fs::read_to_string(&file).unwrap().as_str(), std::env::var(name).as_deref()), ("a-made-up-token", Ok("a-made-up-token")));
+        for none in [None, Some("")] {
+            keep_credential(path, name, none).unwrap();
+            assert!(!file.exists() && std::env::var(name).is_err(), "and none is stored twice without a complaint");
+        }
+        // STATE does not take it: a directory of its name.
+        std::fs::create_dir(&file).unwrap();
+        std::fs::write(file.join("something"), "x").unwrap();
+        assert!(keep_credential(path, name, Some("a-made-up-token")).is_err());
+        assert_eq!(std::env::var(name).as_deref(), Ok("a-made-up-token"), "this run uses it");
+        assert!(keep_credential(path, name, None).is_err());
+        assert!(std::env::var(name).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let (ollama, e) = (crate::provider::openai_compat::OpenAiCompatPreset::Ollama, std::io::Error::other("it is full"));
+        assert_eq!(bearer_not_kept(ollama, true, &e), "The bearer token could not be written to STATE (it is full). It is used until the next restart; /provider --setup ollama stores it again.");
+        assert_eq!(
+            bearer_not_kept(ollama, false, &e),
+            "The stored bearer token could not be removed from STATE (it is full). It is not used until the next restart, which reads it again; /provider --setup ollama removes it."
+        );
+
+        // The wizard stores it before it asks for the probe, and both ways
+        // to set one go through the one function.
+        let wizard = include_str!("mod.rs").split("#[cfg(test)]").next().unwrap();
+        let at = |what: &str| wizard.find(what).unwrap_or_else(|| panic!("{what}"));
+        assert!(at("match keep_bearer(setup.preset, token) {") < at("    // The probe found nothing to look at until now.\n"));
+        assert!(include_str!("../grpc_service/provider_setup.rs").contains("config::keep_bearer(state.preset, bearer.as_deref())"));
     }
 
     /// The native answer (experimental) asks neither a provider nor a key:

@@ -123,6 +123,31 @@ async fn a_passphrase_set_at_another_console_is_not_replaced_by_a_late_answer() 
     assert!(here.take(&message("first console's one"), &tx).await);
     assert_eq!(drain(&mut rx), [Seen::Said(KEPT.to_string())]);
     assert_eq!(login.check(PASS).await, crate::login::Checked::Right);
+    // "No login" is such an answer too, where nothing was settled when this
+    // console was asked: at the question, and at `/login set`.
+    for by_command in [false, true] {
+        let (login, _root) = scratch("late-off");
+        let flow = Flow::of(login.clone());
+        if by_command {
+            flow.command("/login", "set", &tx).await;
+        } else {
+            flow.after_attach(&tx, false).await;
+            assert!(flow.take(&message(SET_ONE), &tx).await);
+        }
+        assert!(flow.take(&message("first console's one"), &tx).await);
+        login.turn_off().unwrap();
+        let _ = drain(&mut rx);
+        assert!(flow.take(&message("first console's one"), &tx).await);
+        assert_eq!(drain(&mut rx), [Seen::Said(KEPT.to_string())], "by the command: {by_command}");
+        assert!(matches!(login.standing(), Standing::Off { .. }));
+        // Asked where there is none, `/login set` sets one.
+        flow.command("/login", "set", &tx).await;
+        for _ in 0..2 {
+            assert!(flow.take(&message(PASS), &tx).await);
+        }
+        assert_eq!(login.check(PASS).await, crate::login::Checked::Right);
+        let _ = drain(&mut rx);
+    }
     // So does the choice of a question asked before the record was there.
     let (login, _root) = scratch("late-choice");
     let flow = Flow::of(login.clone());

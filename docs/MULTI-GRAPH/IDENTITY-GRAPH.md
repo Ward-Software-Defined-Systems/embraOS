@@ -138,7 +138,9 @@ what it completes is stored, and sealed if it is the soul. The phases that had
 completed are stored, and the next console takes up after them; the phase that
 was in progress starts again, since its conversation is kept in memory alone. A
 model call that fails ends no phase: the phase stays open and the operator's
-next message is one more turn of it. Nor does a phase end that the model calls
+next message is one more turn of it. An answer that was not finished (declined
+by the provider, cut at a limit of its length) ends no phase either, whatever
+stands in it. Nor does a phase end that the model calls
 complete without having written the phase's own document in it (the operator's
 profile, the identity, the soul): a document from an earlier phase does not
 stand in for it. The console says what is missing, nothing is stored, and the

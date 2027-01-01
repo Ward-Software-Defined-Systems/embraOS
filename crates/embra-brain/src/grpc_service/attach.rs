@@ -126,43 +126,33 @@ pub(super) async fn no_session_before_the_seal(db: &WardsonDbClient) -> Option<&
     matches!(learning::is_soul_sealed(db).await, Ok(false)).then_some("No soul is sealed yet, so no session is made here. Send any message, and Learning Mode goes on.")
 }
 
-/// Guided `/sessions delete <name>` flow state (the pending_key_setup
-/// family). Armed by the `/sessions` slash arm right before it returns the
-/// kickoff synthetic prompt; the UserMessage intercept advances/consumes
-/// it; ANY slash command mid-flow cancels it, where a key setup's step
-/// stands through a `/provider` command (`key_setup_after_slash`).
+/// A guided `/sessions delete <name>` that waits for the operator's reason
+/// (the pending_key_setup family). The turn that asks for it puts it into its
+/// console's slot at its end, once it ran to it and is saved, and not before
+/// (`Handed::DeletionAsks`): a turn that was refused, stopped or cut asked
+/// nothing, and the operator's next message is a message. That console's next
+/// message takes it out as the reason: the turn swaps in the memorize prompt
+/// and executes the deletion on the model's READY marker. ANY slash command
+/// meanwhile cancels it, where a key setup's step stands through a
+/// `/provider` command (`key_setup_after_slash`).
 #[derive(Debug, Clone)]
 pub struct PendingSessionDelete {
     pub name: String,
-    pub phase: DeleteFlowPhase,
 }
 
-/// Two-phase intercept discriminator. `AwaitingKickoff`: the NEXT
-/// UserMessage is the kickoff synthetic the slash arm itself dispatched —
-/// advance in place and let it run as a normal turn (consuming it would
-/// eat the kickoff as the operator's reason). `AwaitingReason`: the next
-/// UserMessage is the operator's reason — take the state, swap in the
-/// memorize prompt, and execute the deletion post-turn on the model's
-/// READY marker.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum DeleteFlowPhase {
-    AwaitingKickoff,
-    AwaitingReason,
+/// The first turn of a deletion, as the command hands it over.
+#[derive(Debug, Clone)]
+pub(super) struct DeletionAsks {
+    /// The session that is to be deleted.
+    pub(super) name: String,
+    /// The session the consoles were in at the command: the question is asked
+    /// there or nowhere.
+    pub(super) asked_in: String,
 }
 
-/// One user message against the delete flow. The first after the command is
-/// the kickoff the command itself dispatched: it moves the flow on and is
-/// not the reason. The second is the operator's reason: it takes the flow
-/// out of the slot, for the turn to act on.
-pub(super) fn advance_delete_flow(slot: &mut Option<PendingSessionDelete>) -> Option<PendingSessionDelete> {
-    match slot.as_mut() {
-        Some(state) if state.phase == DeleteFlowPhase::AwaitingKickoff => {
-            state.phase = DeleteFlowPhase::AwaitingReason;
-            None
-        }
-        Some(_) => slot.take(),
-        None => None,
-    }
+/// What a console is told of a deletion whose question it was not asked.
+pub(super) fn deletion_not_begun(name: &str) -> String {
+    format!("Nothing waits for a reason: the turn that was to ask why session '{name}' is deleted did not run to its end. /sessions delete {name} begins the deletion again.")
 }
 
 /// Markers the memorize turn must end with — the learning-loop
@@ -291,13 +281,31 @@ pub(super) fn format_local_timestamp(utc: chrono::DateTime<chrono::Utc>, config_
 // OpenAI-compat post-wizard reconfigure (Sprint 5 follow-up)
 // ============================================================
 
+/// Why a session is not gone on in.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum NotItsProvider {
+    /// It was recorded under another provider than the active one: the
+    /// operator has to act.
+    Another { of_the_session: String, active: String },
+    /// Whose it is, or which provider is active, could not be read. No
+    /// provider is taken for either: the session would go on under one that
+    /// is not its own, or be refused for one that nobody chose.
+    Unread(String),
+}
+
+impl NotItsProvider {
+    /// As a console is told at an attach or a switch.
+    pub(super) fn told(&self, session: &str, attached: Option<&str>) -> String {
+        match self {
+            NotItsProvider::Another { of_the_session, active } => cross_provider_block_message(session, of_the_session, active, attached),
+            NotItsProvider::Unread(why) => format!("Could not check which provider session '{session}' belongs to: {why}. Nothing was changed; try again."),
+        }
+    }
+}
+
 /// Check that `session_name`'s recorded provider matches the
-/// currently-active provider. Returns `Ok(())` when compatible (or
-/// when the active provider can't be loaded — fail-open on config
-/// errors so the existing user-facing errors elsewhere surface them).
-/// Returns `Err((session_provider, active_provider))` when the user
-/// must take action — caller formats the error message to include
-/// the session name and any UX-specific context.
+/// currently-active provider. A read that failed is no match and no
+/// mismatch ([`NotItsProvider::Unread`]).
 ///
 /// Every session-activation path must call this before setting
 /// `active_session`: `SessionAttach` handler, `/switch` slash command,
@@ -307,26 +315,23 @@ pub(super) fn format_local_timestamp(utc: chrono::DateTime<chrono::Utc>, config_
 pub(super) async fn check_session_provider(
     db: &Arc<WardsonDbClient>,
     session_name: &str,
-) -> Result<(), (String, String)> {
-    let session_provider = read_session_provider(db, session_name).await;
-    let active_provider = config::load_config(db)
-        .await
-        .map(|c| c.api_provider)
-        .unwrap_or_else(|_| "anthropic".to_string());
-    if providers_compatible(&session_provider, &active_provider) {
+) -> Result<(), NotItsProvider> {
+    let of_the_session = read_session_provider(db, session_name).await.map_err(|e| NotItsProvider::Unread(format!("its record could not be read ({e})")))?;
+    let active = config::load_config(db).await.map_err(|e| NotItsProvider::Unread(format!("the stored configuration could not be read ({e})")))?.api_provider;
+    if providers_compatible(&of_the_session, &active) {
         Ok(())
     } else {
-        Err((session_provider, active_provider))
+        Err(NotItsProvider::Another { of_the_session, active })
     }
 }
 
 /// Read `meta.provider` for a session. Defaults to `"anthropic"`
-/// when the field is absent — pre-Sprint-4 sessions are by definition
+/// when the field, or the document, is absent — pre-Sprint-4 sessions are by definition
 /// anthropic (no other provider existed). The v9 migration backfills
 /// legacy docs and `SessionManager::create` stamps new sessions at
 /// create time, so the default only applies to the rare edge case
 /// where a meta doc exists with no provider field at all.
-pub(super) async fn read_session_provider(db: &Arc<WardsonDbClient>, session_name: &str) -> String {
+pub(super) async fn read_session_provider(db: &Arc<WardsonDbClient>, session_name: &str) -> anyhow::Result<String> {
     // Session-meta docs are written via `db.write` with no explicit
     // `_id`, so WardSONDB auto-generates one — `db.read(collection, name)`
     // would 404. Every other reader of `sessions.<name>.meta`
@@ -335,18 +340,13 @@ pub(super) async fn read_session_provider(db: &Arc<WardsonDbClient>, session_nam
     // to `"anthropic"` if the doc lacks a provider field (legacy pre-Sprint-4
     // session that v9 migration also missed for the same _id reason).
     let collection = format!("sessions.{}.meta", session_name);
-    match db.query(&collection, &crate::sessions::history_query_body()).await {
-        Ok(results) => results
-            .into_iter()
-            .next()
-            .and_then(|doc| {
-                doc.get("provider")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-            })
-            .unwrap_or_else(|| crate::sessions::LEGACY_SESSION_PROVIDER.to_string()),
-        Err(_) => crate::sessions::LEGACY_SESSION_PROVIDER.to_string(),
-    }
+    let found = match db.query(&collection, &crate::sessions::history_query_body()).await {
+        Ok(found) => found,
+        Err(e) if crate::db::error::is_not_found(&e) => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    let named = found.first().and_then(|doc| doc["provider"].as_str());
+    Ok(named.unwrap_or(crate::sessions::LEGACY_SESSION_PROVIDER).to_string())
 }
 
 /// Strict equality. The caller (`read_session_provider`) is

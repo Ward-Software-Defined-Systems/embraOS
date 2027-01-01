@@ -3,31 +3,13 @@
 use super::*;
 
 /// A turn a slash command asks the stream to run: the text it is saved
-/// under as the operator's row, and whether it is `/continue`'s. That is
+/// under as the operator's row, and what the turn is handed with it. That is
 /// said with the request, never through a "next message" slot of the
 /// brain's: another console's message would take such a slot, and an armed
 /// key step would read the row as a key.
 pub(super) struct SlashTurn {
     pub(super) content: String,
-    pub(super) continues: bool,
-    /// `/switch`'s resume briefing, handed to the turn that runs it.
-    pub(super) briefing: Option<crate::sessions::ResumeBriefing>,
-}
-
-impl SlashTurn {
-    fn message(content: String) -> Self {
-        Self { content, continues: false, briefing: None }
-    }
-
-    /// What the turn is handed: that it is `/continue`'s, or the briefing
-    /// `/switch` asked for.
-    pub(super) fn handed(&mut self) -> Handed<'static> {
-        match self.briefing.take() {
-            _ if self.continues => Handed::Continue,
-            Some(briefing) => Handed::Briefing(briefing),
-            None => Handed::Nothing,
-        }
-    }
+    pub(super) handed: Handed<'static>,
 }
 
 /// The row a continued turn is saved under, in place of a message of the
@@ -147,7 +129,7 @@ pub(super) async fn handle_slash_command(
     _api_key: &str,
     stop_rx: &watch::Receiver<u64>,
 ) -> Option<SlashTurn> {
-    let ServiceCtx { db, session_mgr, pending_openai_compat_setup, pending_session_delete, in_turn, .. } = ctx;
+    let ServiceCtx { db, session_mgr, pending_openai_compat_setup, in_turn, .. } = ctx;
     // Helper to send a system message
     let send_msg = |tx: &mpsc::Sender<Result<ConversationResponse, Status>>, content: String| {
         let tx = tx.clone();
@@ -173,25 +155,13 @@ pub(super) async fn handle_slash_command(
                 // The configuration is read here, on `/new` and `/switch`
                 // alone, the two commands that send this frame; every other
                 // command used to pay the read for nothing (#38).
-                let cfg_loaded = config::load_config(db).await.ok();
-                let config_name = cfg_loaded
-                    .as_ref()
-                    .map(|c| c.name.clone())
-                    .unwrap_or_else(|| "Embra".to_string());
-                let active_provider = cfg_loaded
-                    .as_ref()
-                    .map(|c| c.api_provider.clone())
-                    .unwrap_or_else(|| "anthropic".to_string());
-                let model = match cfg_loaded.as_ref() {
-                    Some(c) => display_model_for(&active_provider, c),
-                    None => crate::provider::anthropic::DEFAULT_DISPLAY_NAME.to_string(),
-                };
+                let message = status_line_now(db, &tz, Some(&session)).await;
                 let _ = tx.send(Ok(ConversationResponse {
                     response_type: Some(conversation_response::ResponseType::ModeChange(
                         ModeTransition {
                             from_mode: OperatingMode::Operational as i32,
                             to_mode: OperatingMode::Operational as i32,
-                            message: operational_status_line(&config_name, &session, &tz, &model),
+                            message,
                         }
                     )),
                 })).await;
@@ -212,7 +182,7 @@ pub(super) async fn handle_slash_command(
         }
         "/feedback-loop" => {
             send_msg(tx, "\u{26A0} EXPERIMENTAL: Phase 2 Continuity Engine preview (manual trigger)\nInitiating feedback loop per feedback-loop-spec-v2.md.\nThe Brain will now begin Step 1.1 (Gather \u{2192} Introspect).\nThis is a multi-turn protocol \u{2014} expect 5+ tool invocations.".to_string()).await;
-            return Some(SlashTurn::message(build_feedback_loop_prompt()));
+            return Some(SlashTurn { content: build_feedback_loop_prompt(), handed: Handed::Command });
         }
         "/provider" => {
             handle_provider_command(args, tx, ctx).await;
@@ -324,16 +294,16 @@ pub(super) async fn handle_slash_command(
             // more, with everything the turn held. Looked at here so that a
             // refusal is said at once, with nothing taken: the turn waits
             // for the one that runs, and decides again after it.
-            let cfg = config::load_config(db).await.ok();
-            let provider = cfg.as_ref().map(|c| c.api_provider.clone()).unwrap_or_default();
-            let model = cfg.as_ref().map(|c| display_model_for(&provider, c)).unwrap_or_default();
-            let refused = {
-                let mgr = session_mgr.read().await;
-                continue_refusal(&what_continues(&mgr, &provider, &model))
+            let refused = match config_for("/continue", db).await {
+                Ok(cfg) => {
+                    let mgr = session_mgr.read().await;
+                    continue_refusal(&what_continues(&mgr, &cfg.api_provider, &display_model_for(&cfg.api_provider, &cfg)))
+                }
+                Err(why) => Some(why),
             };
             match refused {
                 Some(why) => send_msg(tx, why).await,
-                None => return Some(SlashTurn { content: CONTINUE_ROW.to_string(), continues: true, briefing: None }),
+                None => return Some(SlashTurn { content: CONTINUE_ROW.to_string(), handed: Handed::Continue }),
             }
         }
         "/stop" => {
@@ -420,10 +390,7 @@ pub(super) async fn handle_slash_command(
                         send_msg(tx, "The learning session is the sealed identity record and cannot be deleted.".to_string()).await;
                         return None;
                     }
-                    let (store, attached) = {
-                        let mgr = session_mgr.read().await;
-                        (mgr.store(), mgr.active_session.is_some())
-                    };
+                    let store = session_mgr.read().await.store();
                     let meta = match record_to_change(&store, rest, "").await {
                         Ok(meta) => meta,
                         Err(why) => {
@@ -452,24 +419,18 @@ pub(super) async fn handle_slash_command(
                             return None;
                         }
                     }
-                    if !attached {
+                    let Some(asked_in) = session_mgr.read().await.active_session.clone() else {
                         send_msg(tx, "The delete flow runs as a conversation — attach a session first (/switch <name> or /new <name>).".to_string()).await;
                         return None;
-                    }
-                    // Arm the flow, announce, and dispatch the kickoff
-                    // synthetic turn via the Some(prompt) convention. The
-                    // UserMessage intercept advances AwaitingKickoff →
-                    // AwaitingReason when that synthetic arrives, so the
-                    // kickoff itself is never mistaken for the reason.
-                    *pending_session_delete.lock().await = Some(PendingSessionDelete {
-                        name: rest.to_string(),
-                        phase: DeleteFlowPhase::AwaitingKickoff,
-                    });
+                    };
+                    // The turn that asks for the reason. The operator's
+                    // reason is waited for once it did, and not from here on.
                     send_msg(tx, format!(
                         "Starting guided deletion of session '{}' — summarizing it first. (Any slash command cancels.)",
                         rest
                     )).await;
-                    return Some(SlashTurn::message(build_delete_kickoff_prompt(rest)));
+                    let asks = super::attach::DeletionAsks { name: rest.to_string(), asked_in };
+                    return Some(SlashTurn { content: build_delete_kickoff_prompt(rest), handed: Handed::DeletionAsks(asks) });
                 }
                 "restore" => {
                     if rest.is_empty() {
@@ -593,20 +554,9 @@ pub(super) async fn handle_slash_command(
                         return None;
                     }
                     // Cross-provider guard — same rule as SessionAttach.
-                    if let Err((session_provider, active_provider)) =
-                        check_session_provider(db, args).await
-                    {
+                    if let Err(why) = check_session_provider(db, args).await {
                         let active_session = session_mgr.read().await.active_session.clone();
-                        send_msg(
-                            tx,
-                            cross_provider_block_message(
-                                args,
-                                &session_provider,
-                                &active_provider,
-                                active_session.as_deref(),
-                            ),
-                        )
-                        .await;
+                        send_msg(tx, why.told(args, active_session.as_deref())).await;
                         return None;
                     }
                     // One load: `reattach` marks the session active in the
@@ -665,7 +615,7 @@ pub(super) async fn handle_slash_command(
                     let is_sealed = learning::is_soul_sealed(db).await.unwrap_or(false);
                     if is_sealed && history_len > 0 {
                         session_mgr.write().await.record_briefing_attempt(args);
-                        return Some(SlashTurn { content: BRIEFING_ROW.to_string(), continues: false, briefing: Some(crate::sessions::ResumeBriefing { away_since }) });
+                        return Some(SlashTurn { content: BRIEFING_ROW.to_string(), handed: Handed::Briefing(crate::sessions::ResumeBriefing { away_since }) });
                     }
                 } else {
                     send_msg(tx, format!("Session '{}' does not exist", args)).await;
@@ -1700,7 +1650,10 @@ pub(super) fn image_note(cfg: &config::SystemConfig, env: &crate::native_model::
                 "\nNote: the active provider is a native model (experimental) that stands without its image file and reads text alone — the image is not sent; the model is told that one was attached. /native install {} brings the file.",
                 model.id
             ),
-            None => "\nNote: the active provider is a native model (experimental), and none is chosen: /native use <model> loads one.".to_string(),
+            None => match cfg.openai_compat.native_model_of_another_release() {
+                Some(stored) => format!("\nNote: the active provider is a native model (experimental), and the one that is stored, {stored}, is not in this release's catalogue: /native use <model> loads one it has."),
+                None => "\nNote: the active provider is a native model (experimental), and none is chosen: /native use <model> loads one.".to_string(),
+            },
         },
         None => String::new(),
     }
@@ -1987,7 +1940,7 @@ pub(super) async fn handle_image_provider_command(
 /// Why a git host's token was not stored.
 fn token_not_stored(why: config::UpdateError) -> String {
     match why {
-        config::UpdateError::Read(_) => "No system config found. Run config wizard first.".to_string(),
+        config::UpdateError::Read(e) => format!("Nothing was stored: the stored configuration could not be read ({e}); try again."),
         config::UpdateError::Write(e) => format!("Failed to save token: {e}"),
     }
 }

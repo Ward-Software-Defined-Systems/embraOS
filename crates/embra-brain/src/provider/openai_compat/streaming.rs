@@ -74,7 +74,7 @@ use futures::Stream;
 use serde_json::Value as JsonValue;
 use tokio::sync::mpsc;
 
-use crate::provider::ir::{AssistantTurn, Block, EarlyStopReason, TurnOutcome};
+use crate::provider::ir::{AssistantTurn, Block, EarlyStopReason, StopDetails, TurnOutcome, reason_shown};
 use crate::provider::openai_compat::conv::reasoning_block;
 use crate::provider::openai_compat::sanitize::sanitize_harmony_tokens;
 use crate::provider::openai_compat::spill;
@@ -671,7 +671,10 @@ impl ParserState {
             StreamEvent::Complete(AssistantTurn {
                 content,
                 outcome,
-                stop_details: None,
+                stop_details: (outcome == TurnOutcome::EarlyStop(EarlyStopReason::Other))
+                    .then(|| self.finish_reason.as_deref().and_then(reason_shown))
+                    .flatten()
+                    .map(|said| StopDetails { category: Some(said), explanation: None }),
             }),
         )
         .await;
@@ -684,7 +687,8 @@ impl ParserState {
 fn map_finish_reason(reason: Option<&str>, content: &[Block], saw_done: bool) -> TurnOutcome {
     let has_tool_calls = content.iter().any(|b| matches!(b, Block::ToolCall { .. }));
     match reason {
-        Some("tool_calls") => TurnOutcome::ToolUse,
+        // `function_call` is the same under the name it had before.
+        Some("tool_calls" | "function_call") => TurnOutcome::ToolUse,
         Some("stop") => {
             if has_tool_calls {
                 // Some servers emit "stop" with tool_calls present.
@@ -695,13 +699,17 @@ fn map_finish_reason(reason: Option<&str>, content: &[Block], saw_done: bool) ->
         }
         Some("length") => TurnOutcome::MaxTokens,
         Some("content_filter") => TurnOutcome::EarlyStop(EarlyStopReason::Other),
+        // A reason this build does not know says that the model did not end
+        // of its own accord: the reply is whole as far as it came, and the
+        // operator is told the server's word for it (`stop_details`), as on
+        // the other wires.
         Some(other) => {
             tracing::warn!(
                 target: "provider::openai_compat::streaming",
                 finish_reason = %other,
-                "unrecognized finish_reason; treating as EndTurn"
+                "a finish_reason this build does not know"
             );
-            TurnOutcome::EndTurn
+            TurnOutcome::EarlyStop(EarlyStopReason::Other)
         }
         None if saw_done => {
             tracing::warn!(
@@ -1379,6 +1387,25 @@ mod tests {
             turn.outcome,
             TurnOutcome::EarlyStop(EarlyStopReason::Other)
         ));
+        assert_eq!(turn.stop_details.as_ref().and_then(|d| d.category.as_deref()), Some("content_filter"));
+    }
+
+    /// A reason this build does not know is the server's word that the model
+    /// did not end of its own accord. It was read as a reply that is whole;
+    /// the operator is told the word now, as on the other wires. The old name
+    /// of `tool_calls` is known.
+    #[tokio::test]
+    async fn a_finish_reason_this_build_does_not_know_is_no_whole_reply() {
+        let ended = async |reason: &str| {
+            let sse = format!("{}data: [DONE]\n\n", data_frame(assistant_chunk_with_text("Up to here", Some(reason))));
+            let events = drive_fake(&sse, "test-model").await;
+            let turn = complete_event(&events);
+            (turn.outcome, turn.stop_details.as_ref().and_then(|d| d.category.clone()))
+        };
+        assert_eq!(ended("abort").await, (TurnOutcome::EarlyStop(EarlyStopReason::Other), Some("abort".to_string())));
+        assert_eq!(ended("stop").await, (TurnOutcome::EndTurn, None));
+        assert_eq!(ended("length").await, (TurnOutcome::MaxTokens, None));
+        assert_eq!(ended("function_call").await, (TurnOutcome::ToolUse, None));
     }
 
     #[tokio::test]

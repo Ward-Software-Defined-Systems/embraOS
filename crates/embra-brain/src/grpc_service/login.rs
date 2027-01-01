@@ -100,13 +100,25 @@ enum Step {
     Idle,
     /// Set one, none on this machine, or (a configured machine's) later.
     Choice { first_boot: bool },
-    /// A new passphrase; `change` is the idle time a change keeps.
-    New { first_boot: bool, change: Option<Idle> },
+    /// A new passphrase, and what it is set over.
+    New { first_boot: bool, over: Over },
     /// The same again.
-    Again { first_boot: bool, change: Option<Idle>, first: String },
+    Again { first_boot: bool, over: Over, first: String },
     /// The current passphrase, before a change, a longer idle time or
     /// turning the login off.
     Current { then: Then },
+}
+
+/// How the login stood when a new passphrase was asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Over {
+    /// Nothing was settled. What is settled by the time the passphrase is
+    /// typed, "no login" too, is another console's answer, and is kept.
+    Unset,
+    /// No login on this machine, which `/login set` is there to change.
+    Off,
+    /// The passphrase that was typed first; its idle time stays.
+    Passphrase(Idle),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -139,7 +151,7 @@ async fn answer(step: Step, text: &str, login: &Login, tx: &Tx) -> Step {
             match text.trim() {
                 SET_ONE => {
                     ask_secret(tx, NEW_PROMPT).await;
-                    Step::New { first_boot, change: None }
+                    Step::New { first_boot, over: Over::Unset }
                 }
                 NO_LOGIN => {
                     match login.turn_off() {
@@ -158,9 +170,9 @@ async fn answer(step: Step, text: &str, login: &Login, tx: &Tx) -> Step {
                 }
             }
         }
-        Step::New { first_boot, change } => {
+        Step::New { first_boot, over } => {
             if text.trim().is_empty() || text.trim().eq_ignore_ascii_case(BACK) {
-                if change.is_none() && login.standing() == Standing::Unset {
+                if over == Over::Unset && login.standing() == Standing::Unset {
                     ask_choice(tx, first_boot).await;
                     return Step::Choice { first_boot };
                 }
@@ -170,20 +182,25 @@ async fn answer(step: Step, text: &str, login: &Login, tx: &Tx) -> Step {
             if let Some(why) = passphrase::refusal(text) {
                 say(tx, format!("Not set: {why}."), SystemMessageType::Error).await;
                 ask_secret(tx, NEW_PROMPT).await;
-                return Step::New { first_boot, change };
+                return Step::New { first_boot, over };
             }
             ask_secret(tx, AGAIN_PROMPT).await;
-            Step::Again { first_boot, change, first: text.to_string() }
+            Step::Again { first_boot, over, first: text.to_string() }
         }
-        Step::Again { first_boot, change, first } => {
+        Step::Again { first_boot, over, first } => {
             if passphrase::trimmed(text) != passphrase::trimmed(&first) {
                 say(tx, DIFFER.to_string(), SystemMessageType::Error).await;
                 ask_secret(tx, NEW_PROMPT).await;
-                return Step::New { first_boot, change };
+                return Step::New { first_boot, over };
             }
-            match change {
-                None => {
-                    if matches!(login.standing(), Standing::Set { .. } | Standing::Unreadable(_)) {
+            match over {
+                Over::Unset | Over::Off => {
+                    let as_it_was = match login.standing() {
+                        Standing::Unset => true,
+                        Standing::Off { .. } => over == Over::Off,
+                        Standing::Set { .. } | Standing::Unreadable(_) => false,
+                    };
+                    if !as_it_was {
                         say(tx, KEPT.to_string(), SystemMessageType::Info).await;
                         return Step::Idle;
                     }
@@ -203,7 +220,7 @@ async fn answer(step: Step, text: &str, login: &Login, tx: &Tx) -> Step {
                         Err(why) => say(tx, format!("Not set: {why}."), SystemMessageType::Error).await,
                     }
                 }
-                Some(idle) => match login.set(&first, idle).await {
+                Over::Passphrase(idle) => match login.set(&first, idle).await {
                     Ok(()) => say(tx, "The console passphrase is changed: every console asks for the new one.".to_string(), SystemMessageType::Info).await,
                     Err(why) => say(tx, format!("Not changed: {why}."), SystemMessageType::Error).await,
                 },
@@ -215,7 +232,7 @@ async fn answer(step: Step, text: &str, login: &Login, tx: &Tx) -> Step {
                 Then::Change => {
                     let idle = login.standing().idle().unwrap_or(Idle::After(DEFAULT_IDLE_MINUTES));
                     ask_secret(tx, NEW_PROMPT).await;
-                    Step::New { first_boot: false, change: Some(idle) }
+                    Step::New { first_boot: false, over: Over::Passphrase(idle) }
                 }
                 Then::Longer(idle) => {
                     set_idle(login, idle, tx).await;
@@ -358,7 +375,8 @@ impl Flow {
                     say(tx, format!("Not set: {}.", summary(&standing)), SystemMessageType::Error).await;
                 } else {
                     ask_secret(tx, NEW_PROMPT).await;
-                    *self.step.lock().await = Step::New { first_boot: false, change: None };
+                    let over = if standing == Standing::Unset { Over::Unset } else { Over::Off };
+                    *self.step.lock().await = Step::New { first_boot: false, over };
                 }
             }
             ("/login", "passphrase") | ("/login", "off") => {

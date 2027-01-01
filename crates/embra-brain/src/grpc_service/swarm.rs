@@ -24,7 +24,7 @@ use embra_common::proto::brain::{conversation_request, conversation_response, Co
 use super::mirror::{MirrorBus, Moved};
 use super::slash::SlashTurn;
 use super::turn_gate::{Holder, TurnGate};
-use super::{check_session_provider, leading_model_id, ServiceCtx};
+use super::{check_session_provider, leading_model_id, NotItsProvider, ServiceCtx};
 use crate::brain::Message;
 use crate::db::WardsonDbClient;
 use crate::network::Reply;
@@ -71,7 +71,14 @@ impl Desk<'_> {
     /// One action, planned where the swarm stands and carried out.
     pub(super) async fn run(&self, action: &Action, sealed: bool) -> Reply {
         let Desk { hub, db, paths, .. } = self;
-        let settings = crate::config::load_config(db).await.ok().and_then(|cfg| cfg.swarm).unwrap_or_default();
+        // `/swarm form` needs the bound the operator set. Where the
+        // configuration could not be read, none is known, which is not none
+        // set; every other action goes on without the settings.
+        let stored = crate::config::config_if_set_up(db).await;
+        if let (Err(e), Action::Form { .. }) = (&stored, action) {
+            return Reply::refusal(format!("Not run: /swarm form. The stored configuration, which holds the bound on an epoch's turns, could not be read ({e}). Try again."));
+        }
+        let settings = stored.ok().flatten().and_then(|cfg| cfg.swarm).unwrap_or_default();
         let standing = hub.standing();
         let invites = hub.invites();
         let kept = match (&standing, action) {
@@ -234,8 +241,12 @@ impl Desk<'_> {
         }
         match store.session_exists(&session).await {
             Ok(true) => {
-                if let Err((of_session, active)) = check_session_provider(self.db, &session).await {
-                    return Reply::refusal(format!("Not run: /swarm resume. {}", texts::other_provider(&session, &of_session, &active)));
+                match check_session_provider(self.db, &session).await {
+                    Ok(()) => {}
+                    Err(NotItsProvider::Another { of_the_session, active }) => {
+                        return Reply::refusal(format!("Not run: /swarm resume. {}", texts::other_provider(&session, &of_the_session, &active)));
+                    }
+                    Err(unread) => return Reply::refusal(format!("Not run: /swarm resume. {}", unread.told(&session, None))),
                 }
                 if let Err(why) = store.retag_epoch(&session, |tag| tag.paused = false).await {
                     return Reply::refusal(format!("Not run: /swarm resume. The epoch's session '{session}' could not be written ({why}); try again."));
@@ -590,14 +601,7 @@ impl Mover {
 
     /// The status line a console's status bar reads, with `session`.
     async fn status_line(&self, session: Option<&str>) -> String {
-        let cfg = crate::config::load_config(&self.db).await.ok();
-        let name = cfg.as_ref().map_or("Embra", |cfg| cfg.name.as_str());
-        let tz = cfg.as_ref().map_or(self.config_tz.as_str(), |cfg| cfg.timezone.as_str());
-        let model = match cfg.as_ref() {
-            Some(cfg) => super::display_model_for(&cfg.api_provider, cfg),
-            None => crate::provider::anthropic::DEFAULT_DISPLAY_NAME.to_string(),
-        };
-        super::operational_status_line(name, session.unwrap_or("<none>"), tz, &model)
+        super::status_line_now(&self.db, &self.config_tz, session).await
     }
 
     /// The epoch's work goes on here: the consoles go into its session,
@@ -644,13 +648,21 @@ impl Mover {
         // The session is extended by the provider it began under, and by
         // no other: this instance stands back until its operator is on
         // that provider again.
-        if exists && let Err((of_session, of_brain)) = check_session_provider(&self.db, &session).await {
-            self.hub.set_paused_here(true);
-            let _ = store.retag_epoch(&session, |tag| tag.paused = true).await;
-            let why = texts::other_provider(&session, &of_session, &of_brain);
-            warn!("swarm: the work of epoch {} is not taken up: {why}", place.epoch);
-            self.bus.notice(SystemMessageType::Warning, format!("The work of epoch {} goes on, and this instance does not take it up: its swarm turns are paused. {why}", place.epoch));
-            return Ok(());
+        // Where that cannot be read, nothing is decided, and it is looked at
+        // again (`follow`): a pause would hold until the operator's word.
+        if exists {
+            match check_session_provider(&self.db, &session).await {
+                Ok(()) => {}
+                Err(NotItsProvider::Another { of_the_session, active }) => {
+                    self.hub.set_paused_here(true);
+                    let _ = store.retag_epoch(&session, |tag| tag.paused = true).await;
+                    let why = texts::other_provider(&session, &of_the_session, &active);
+                    warn!("swarm: the work of epoch {} is not taken up: {why}", place.epoch);
+                    self.bus.notice(SystemMessageType::Warning, format!("The work of epoch {} goes on, and this instance does not take it up: its swarm turns are paused. {why}", place.epoch));
+                    return Ok(());
+                }
+                Err(NotItsProvider::Unread(why)) => return Err(why),
+            }
         }
         // A deletion that waits for its reason, at any console, was begun
         // in the session the consoles leave: its turn would run in this one.
@@ -792,6 +804,9 @@ impl Mover {
     /// into one.
     async fn back(&self, from: &str, came_from: Option<String>, why: String) {
         let store = self.sessions.read().await.store();
+        // A deletion that waits for its reason was begun in the session they
+        // leave, or in one the epoch was paused over: its turn would run in
+        // the one they come to. It ends behind the move, as at any other.
         let mut returned: Option<(String, Vec<Message>)> = None;
         if let Some(name) = came_from
             && store.session_exists(&name).await.unwrap_or(false)
@@ -806,13 +821,15 @@ impl Mover {
                 crate::activity::emit(crate::activity::Event::SessionAttached { name: name.clone() });
                 info!(target: "sessions", session = %name, left = %from, "the consoles are back in the session they came from");
                 let status = self.status_line(Some(&name)).await;
-                self.bus.moved(Moved { why: format!("{why} Its consoles are back in session '{name}'."), session: Some(name), history, status, told: None });
+                self.bus.moved(Moved { why: format!("{why} Its consoles are back in session '{name}'."), session: Some(name.clone()), history, status, told: None });
+                self.asked.end_the_deletions(&self.bus, &super::questions::moved_to(Some(&name))).await;
             }
             None => {
                 self.sessions.write().await.clear_active(from);
                 info!(target: "sessions", left = %from, "the consoles are in no session");
                 let status = self.status_line(None).await;
                 self.bus.moved(Moved { why: format!("{why} No session is attached now: /switch <name> or /new <name>."), session: None, history: Vec::new(), status, told: None });
+                self.asked.end_the_deletions(&self.bus, &super::questions::moved_to(None)).await;
             }
         }
     }
@@ -3056,6 +3073,9 @@ mod tests {
         assert!(brain.on_the_bus().is_empty(), "the consoles are where the epoch has them");
 
         // The operator's own pause: every console is back where it came from.
+        // A deletion that waits for its reason ends with the move: its turn would run in the session they come to.
+        let asked = brain.ctx();
+        *asked.pending_session_delete.lock().await = Some(PendingSessionDelete { name: "notes".to_string() });
         let paused = brain.swarm("pause").await;
         assert_eq!(paused.text, format!("This instance's swarm turns are paused: it stays a member of epoch {EPOCH} and takes no work until /swarm resume. The others are told."));
         assert!(brain.hub.paused_here() && brain.tag().await.unwrap().paused);
@@ -3069,7 +3089,9 @@ mod tests {
             assert!(told[4].starts_with(&status_of("main")), "{}", told[4]);
             assert_eq!(told[5], format!("info:This instance's swarm turns are paused by its operator; it stays a member of epoch {EPOCH}. Its consoles are back in session 'main'."));
             assert_eq!(told.len(), 6);
+            assert_eq!(console.through("info:").await, ["info:Session delete flow for 'notes' cancelled: the consoles moved to session 'main'."]);
         }
+        assert!(asked.pending_session_delete.lock().await.is_none());
 
         // And its resume: into the epoch's session again.
         assert_eq!(brain.swarm("resume").await.text, format!("This instance takes up the work of epoch {EPOCH} again."));
@@ -3093,7 +3115,7 @@ mod tests {
         let brain = Brain::in_epoch(0).await;
         let mut console = brain.console();
         let asked = brain.ctx();
-        *asked.pending_session_delete.lock().await = Some(PendingSessionDelete { name: "notes".to_string(), phase: super::super::DeleteFlowPhase::AwaitingReason });
+        *asked.pending_session_delete.lock().await = Some(PendingSessionDelete { name: "notes".to_string() });
         brain.settle().await;
         assert_eq!(brain.tag().await.map(|tag| tag.role), Some(Role::Leader));
         assert!(asked.pending_session_delete.lock().await.is_none(), "the deletion that waited at a console");
@@ -3376,7 +3398,7 @@ mod tests {
         *other.pending_key_setup.lock().await = Some(KeySetupStep::Key(ProviderKind::Gemini));
         assert_eq!(trigger_refusal(&holder, &mut ActBudget::new()).await.as_deref(), Some("a provider setup is waiting for your answer"));
         *other.pending_key_setup.lock().await = None;
-        *other.pending_session_delete.lock().await = Some(PendingSessionDelete { name: "notes".to_string(), phase: super::super::DeleteFlowPhase::AwaitingReason });
+        *other.pending_session_delete.lock().await = Some(PendingSessionDelete { name: "notes".to_string() });
         assert_eq!(trigger_refusal(&holder, &mut ActBudget::new()).await.as_deref(), Some("a session delete is waiting for your answer"));
         *other.pending_session_delete.lock().await = None;
         *other.pending_backup_restore.lock().await = Some(super::super::update::PendingBackupRestore { name: "nightly".to_string() });
@@ -5020,7 +5042,7 @@ mod tests {
         let (brain, model) = Brain::scripted(1).await;
         let ctx = brain.ctx();
         *ctx.pending_backup_restore.lock().await = Some(super::super::update::PendingBackupRestore { name: "nightly".to_string() });
-        *ctx.pending_session_delete.lock().await = Some(PendingSessionDelete { name: "notes".to_string(), phase: super::super::DeleteFlowPhase::AwaitingReason });
+        *ctx.pending_session_delete.lock().await = Some(PendingSessionDelete { name: "notes".to_string() });
         model.script.then(says("Done."));
         let job = Job::new("<swarm_work>the block</swarm_work>".to_string(), SwarmTurn { read_only: false, closing: false }, true);
         let (tx, _frames) = mpsc::channel(256);
@@ -7067,6 +7089,28 @@ mod tests {
 
     const KICKOFF: &str = "[Swarm epoch being formed: survey]\nThe operator is forming an epoch with this instance as its leader. Goal: Map the three archives.\n1 machine is invited next";
 
+    /// What could not be read is not "none": the bound the operator set, for
+    /// `/swarm form`, which would have said that none is set, and the machines
+    /// paired before, which `/swarm peers` left out without a word.
+    #[tokio::test]
+    async fn what_could_not_be_read_is_not_told_as_none_by_the_swarms_commands() {
+        let (brain, _model) = idle_scripted().await;
+        assert!(!brain.swarm("bound 20").await.refused);
+        brain.mem.fail("config.system", true);
+        let said = brain.swarm("form survey Map the three archives.").await;
+        assert!(said.refused && said.text.starts_with("Not run: /swarm form. The stored configuration, which holds the bound on an epoch's turns, could not be read"), "{}", said.text);
+        brain.mem.fail("config.system", false);
+        assert!(!brain.swarm("form survey Map the three archives.").await.text.contains("could not be read"));
+
+        std::fs::create_dir_all(brain.paths.known.parent().unwrap()).unwrap();
+        let _ = std::fs::remove_file(&brain.paths.known);
+        std::fs::create_dir(&brain.paths.known).unwrap();
+        let said = brain.swarm("peers").await.text;
+        assert!(said.contains("\nThe machines paired with this instance before are not listed: ") && said.contains("could not be read"), "{said}");
+        std::fs::remove_dir(&brain.paths.known).unwrap();
+        assert!(!brain.swarm("peers").await.text.contains("are not listed"));
+    }
+
     /// An epoch is formed in two steps on the operator's one word. The
     /// intelligence drafts the frame first: one turn, saved in the session
     /// the operator is in under the kickoff's row, which is also what the
@@ -7480,7 +7524,7 @@ mod tests {
         brain.hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(paused)) });
         brain.settle().await;
         assert_eq!((brain.active().await.as_deref(), brain.hub.seat()), (Some(SESSION), None), "the consoles stay in the epoch's session");
-        *ctx.pending_session_delete.lock().await = Some(super::super::attach::PendingSessionDelete { name: "main".to_string(), phase: super::super::attach::DeleteFlowPhase::AwaitingReason });
+        *ctx.pending_session_delete.lock().await = Some(super::super::attach::PendingSessionDelete { name: "main".to_string() });
         brain.on_the_bus();
 
         brain.hub.told(wire::BrainDown { down: Some(wire::brain_down::Down::Snapshot(running(1))) });

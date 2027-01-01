@@ -297,11 +297,10 @@ pub(super) fn moved_to(session: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::grpc_service::attach::DeleteFlowPhase;
     use crate::provider::ProviderKind;
 
     fn deletion(name: &str) -> PendingSessionDelete {
-        PendingSessionDelete { name: name.to_string(), phase: DeleteFlowPhase::AwaitingReason }
+        PendingSessionDelete { name: name.to_string() }
     }
 
     fn endpoint_step() -> OpenAiCompatSetupState {

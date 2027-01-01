@@ -60,6 +60,20 @@ impl Brain {
         Brain { _server: server, mem, db, sessions: Arc::new(RwLock::new(manager)), bus: MirrorBus::new(), turns: Turns::for_a_test(), asked: questions::Asked::default() }
     }
 
+    /// A brain whose soul was sealed a moment ago: a configuration, a soul,
+    /// and no session.
+    async fn just_sealed() -> Brain {
+        let brain = Brain::new().await;
+        for name in ["main", "research"] {
+            for of in ["meta", "history"] {
+                brain.mem.drop_collection(&format!("sessions.{name}.{of}"));
+            }
+        }
+        brain.sessions.write().await.active_session = None;
+        brain.mem.put("soul.invariant", serde_json::json!({"_id": "soul", "purpose": "to be there"}));
+        brain
+    }
+
     /// A console attached to this brain: its stream reads the bus from its
     /// start, as `converse` has it do.
     pub(super) fn console(&self) -> Console {
@@ -779,7 +793,7 @@ async fn a_move_ends_the_deletion_that_waits_at_another_console_and_says_so() {
     let brain = Brain::new().await;
     let first = brain.console();
     let mut second = brain.console();
-    *second.ctx.pending_session_delete.lock().await = Some(PendingSessionDelete { name: "notes".to_string(), phase: DeleteFlowPhase::AwaitingReason });
+    *second.ctx.pending_session_delete.lock().await = Some(PendingSessionDelete { name: "notes".to_string() });
     *second.ctx.pending_backup_restore.lock().await = Some(update::PendingBackupRestore { name: "nightly".to_string() });
 
     answered(&first.ctx, typed("/switch", "research")).await;
@@ -804,8 +818,8 @@ async fn an_attach_the_setup_passed_by_is_answered_when_the_stream_reaches_the_s
     let door = update::SetupCommands::new(&tx, &ctx.pending_backup_restore, &ctx.login, &ctx.mirror);
     assert_eq!(door.take(ConversationRequest { request_type: Some(attach("")) }).await, None, "the setup answers it with nothing");
     let stop = ctx.turns.stop.subscribe();
-    answer_the_attach_passed_by(&door, &tx, ctx, "UTC", "", &stop).await;
-    answer_the_attach_passed_by(&door, &tx, ctx, "UTC", "", &stop).await;
+    answer_the_attach(door.attach_passed_by(), &tx, ctx, "UTC", "", &stop).await;
+    answer_the_attach(door.attach_passed_by(), &tx, ctx, "UTC", "", &stop).await;
     drop((tx, door));
     let mut words = Vec::new();
     while let Some(frame) = frames.recv().await {
@@ -817,6 +831,132 @@ async fn an_attach_the_setup_passed_by_is_answered_when_the_stream_reaches_the_s
         ["reset:main", "row:[user] hello", "row:[assistant] hi", "length:2 main", "row:Session 'main' attached (2 messages restored)", "status:Learning Mode — Name: Embra — TZ: Etc/UTC — Brain: opus-5"],
         "once"
     );
+}
+
+/// Whose session it is could not be read, or which provider is active: that
+/// is no word of Anthropic's. The console is told that the look failed, and
+/// stays where it is.
+#[tokio::test]
+async fn a_provider_that_could_not_be_read_is_no_other_provider() {
+    let brain = Brain::new().await;
+    let console = brain.console();
+    for (unread, what) in [("config.system", "the stored configuration could not be read"), ("sessions.research.meta", "")] {
+        brain.mem.fail(unread, true);
+        for asked in [typed("/switch", "research"), attach("research")] {
+            let told = answered(&console.ctx, asked).await;
+            assert!(told.iter().any(|word| word.contains("Could not") && word.contains("try again") && word.contains(what)), "{unread}: {told:?}");
+            assert!(!told.iter().any(|word| word.contains("was recorded under")), "{unread}: {told:?}");
+        }
+        assert_eq!(brain.active().await.as_deref(), Some("main"), "{unread}");
+        brain.mem.fail(unread, false);
+    }
+    let unread = {
+        brain.mem.fail("sessions.research.meta", true);
+        check_session_provider(&brain.db, "research").await
+    };
+    assert!(matches!(&unread, Err(NotItsProvider::Unread(why)) if why.contains("its record could not be read")), "{unread:?}");
+    // One that is there and names none is of the time before sessions named one.
+    assert_eq!(check_session_provider(&brain.db, "never-made").await, Ok(()));
+}
+
+/// A configuration that could not be read is no machine that was never set
+/// up, and no instance called Embra on Anthropic's model. The commands that
+/// work on it say so and change nothing, and a status line leaves out what it
+/// does not know, so that a console goes on showing what it shows.
+#[tokio::test]
+async fn a_configuration_that_could_not_be_read_is_said_and_not_made_up() {
+    let brain = Brain::new().await;
+    let console = brain.console();
+    assert!(status_line_now(&brain.db, "UTC", Some("research")).await.starts_with("Operational — Name: Embra — Session: research — TZ: "));
+    brain.mem.fail("config.system", true);
+
+    assert_eq!(status_line_now(&brain.db, "UTC", Some("research")).await, "Operational — Session: research — TZ: UTC");
+    for (command, args) in [("/provider", ""), ("/provider", "gemini"), ("/provider", "--setup"), ("/provider", "--setup ollama"), ("/continue", ""), ("/github-token", "made-up-value"), ("/git-token", "git.example.org made-up-value")] {
+        let told = answered(&console.ctx, typed(command, args)).await;
+        assert!(told.iter().any(|word| word.starts_with("error:") || word.starts_with("info:")) && told.iter().any(|word| word.contains("could not be read") && word.contains("try again")), "{command} {args}: {told:?}");
+        assert!(!told.iter().any(|word| word.contains("setup wizard") || word.contains("anthropic") || word.contains("Embra")), "{command} {args}: {told:?}");
+    }
+    assert!(console.ctx.pending_openai_compat_setup.lock().await.is_none() && console.ctx.pending_key_setup.lock().await.is_none(), "nothing is asked");
+
+    brain.mem.fail("config.system", false);
+    brain.mem.drop_collection("config.system");
+    let told = answered(&console.ctx, typed("/provider", "")).await;
+    assert!(told.iter().any(|word| word.contains("No configuration is stored yet")), "{told:?}");
+}
+
+/// The web console and the display console are two on any machine with a
+/// display, and both come out of Learning Mode in the moment the soul is
+/// sealed. One attach makes `main`, once, and the other finds it.
+#[tokio::test]
+async fn consoles_that_come_out_of_learning_mode_together_are_in_one_main() {
+    let brain = Brain::just_sealed().await;
+    let (one, other) = (brain.console(), brain.console());
+
+    let (first, second) = tokio::join!(answered(&one.ctx, attach("")), answered(&other.ctx, attach("")));
+
+    for told in [first, second] {
+        assert!(told.contains(&"row:Session 'main' attached (0 messages restored)".to_string()), "{told:?}");
+        assert!(!told.iter().any(|word| word.starts_with("error:")), "{told:?}");
+    }
+    assert_eq!(brain.active().await.as_deref(), Some("main"));
+    assert_eq!((brain.mem.docs("sessions.main.meta").len(), brain.mem.docs("sessions.main.history").len()), (1, 1), "no second pair of documents");
+}
+
+/// A console that comes out of Learning Mode is in a session as after any
+/// attach, over the service itself: in the one another console made
+/// meanwhile, in `main` where there is none, and in none where `main` was
+/// deleted before the soul was sealed again.
+#[tokio::test]
+async fn a_console_that_comes_out_of_learning_mode_lands_where_an_attach_does() {
+    use embra_common::proto::brain::{UserMessage, brain_service_client::BrainServiceClient, brain_service_server::BrainServiceServer};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+    let model = MockServer::start().await;
+    let frame = serde_json::json!({"id": "x", "object": "chat.completion.chunk", "created": 1, "model": "m", "choices": [{"index": 0, "delta": {"content": "Who are you?"}, "finish_reason": "stop"}]});
+    Mock::given(any()).respond_with(ResponseTemplate::new(200).set_body_raw(format!("data: {frame}\n\ndata: [DONE]\n\n"), "text/event-stream")).mount(&model).await;
+    for (before, told, active) in [
+        ("another console made work", "Session 'work' attached", "work"),
+        ("no session is there", "Session 'main' attached", "main"),
+        ("main is deleted", "Session 'main' is deleted", ""),
+    ] {
+        let brain = Brain::just_sealed().await;
+        brain.mem.drop_collection("soul.invariant");
+        let mut config = brain.mem.docs("config.system").remove(0);
+        config["api_provider"] = serde_json::json!("lm_studio");
+        config["openai_compat"] = serde_json::json!({"lm_studio_endpoint": model.uri(), "lm_studio_model": "scripted"});
+        brain.mem.put("config.system", config);
+        if before == "main is deleted" {
+            let store = brain.sessions.read().await.store();
+            store.create("main").await.unwrap();
+            store.soft_delete("main", "to begin again").await.unwrap();
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let service = BrainGrpcService::new((*brain.db).clone(), "UTC".to_string(), String::new(), mpsc::channel(1).1);
+        let sessions = service.session_manager.clone();
+        let serving = tokio::spawn(tonic::transport::Server::builder().add_service(BrainServiceServer::new(service)).serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener)));
+        let mut client = BrainServiceClient::connect(format!("http://127.0.0.1:{port}")).await.unwrap();
+        let (sends, requests) = mpsc::channel(8);
+        let mut shown = client.converse(tokio_stream::wrappers::ReceiverStream::new(requests)).await.unwrap().into_inner();
+        let mut until = async |part: &str| {
+            let mut seen = Vec::new();
+            while !seen.last().is_some_and(|one: &String| one.contains(part)) {
+                seen.push(word(within(shown.message()).await.unwrap().unwrap_or_else(|| panic!("{before}: the conversation ended before {part:?}: {seen:?}"))));
+            }
+        };
+        until("Who are you?").await;
+
+        brain.mem.put("soul.invariant", serde_json::json!({"_id": "soul", "purpose": "to be there"}));
+        if before == "another console made work" {
+            client.create_session(tonic::Request::new(CreateSessionRequest { name: "work".into() })).await.unwrap();
+        }
+        let answer = UserMessage { content: "My name is Wren".into(), ..Default::default() };
+        sends.send(ConversationRequest { request_type: Some(conversation_request::RequestType::UserMessage(answer)) }).await.unwrap();
+        until(told).await;
+
+        assert_eq!(sessions.read().await.active_session.as_deref().unwrap_or_default(), active, "{before}");
+        assert_eq!(brain.mem.docs("sessions.main.meta").len(), usize::from(before != "another console made work"), "{before}");
+        serving.abort();
+    }
 }
 
 /// Learning Mode's session takes no turn. Whichever way it is asked for,
@@ -902,7 +1042,7 @@ async fn the_apis_calls_move_every_console() {
     let mut console = brain.console();
 
     // A deletion that waits at the console ends with the move.
-    *console.ctx.pending_session_delete.lock().await = Some(PendingSessionDelete { name: "notes".to_string(), phase: DeleteFlowPhase::AwaitingReason });
+    *console.ctx.pending_session_delete.lock().await = Some(PendingSessionDelete { name: "notes".to_string() });
     service.switch_session(to("research")).await.expect("switched");
     let moved = console.through("info:").await;
     assert_eq!(moved[..4], ["reset:research", "row:[user] the plan?", "row:[assistant] Three steps.", "length:2 research"]);

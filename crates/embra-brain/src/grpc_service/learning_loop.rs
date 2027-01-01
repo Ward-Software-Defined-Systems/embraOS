@@ -102,9 +102,7 @@ where
     // the request body omits `tools` / `tool_choice` (the provider
     // handles that gating). Provider selection comes from the
     // persisted config (or its anthropic default for first-run).
-    let provider_kind = ProviderKind::from_str(&config.api_provider)
-        .unwrap_or(ProviderKind::Anthropic);
-    if provider_kind == ProviderKind::Gemini {
+    if kind_of(&config) == ProviderKind::Gemini {
         let model_id = resolve_gemini_model_id(&config);
         info!(
             target: "gemini::diag",
@@ -120,12 +118,15 @@ where
         build_provider_from_config(&config, api_key)
             .map_err(|msg| anyhow::anyhow!(msg))?;
 
-    // Resume support: load any previously persisted documents
-    if let Ok(profile) = db.read("memory.user", "user").await {
+    // Resume support: load any previously persisted documents. A read that
+    // failed is no phase that was not done: that phase would be held again,
+    // and the document that is there would stand at its end, with the new
+    // answers in no place at all.
+    if let Some(profile) = learned_before(db, "memory.user", "user").await? {
         state.user_profile = Some(profile);
         state.phase = learning::LearningPhase::IdentityFormation;
     }
-    if let Ok(identity) = db.read("memory.identity", "identity").await {
+    if let Some(identity) = learned_before(db, "memory.identity", "identity").await? {
         state.identity = Some(identity);
         state.phase = learning::LearningPhase::SoulDefinition;
     }
@@ -255,6 +256,7 @@ where
                         }
                         Wait::Disconnected => {
                             debug!("Client disconnected during learning");
+                            left(&state, db, tx, &config, onboarding_stage).await;
                             return Ok(LearningEnd::ConsoleLeft);
                         }
                     }
@@ -314,6 +316,7 @@ where
         let (pass, in_turn_guard, mut stop_check) = stop.begin("learning").await;
         let answer = learning_answer(
             provider.as_ref(),
+            kind_of(&config),
             &messages,
             &system_bundle,
             &provider.build_tool_manifest(&[]),
@@ -321,7 +324,6 @@ where
                 include_reasoning: config.show_reasoning(),
             },
             tx,
-            &config.name,
             &mut stop_check,
         )
         .await;
@@ -357,18 +359,31 @@ where
             // console that completed onboarding: this one announces
             // Operational on its own stream and hands off (the converse
             // handler runs its post-learning setup on `Ok`).
-            let content = match wait_for_user_line(incoming, &mut stage_rx, db, commands).await? {
-                Wait::Line(content) => content,
-                Wait::Aside => return Ok(aside(&state, db, tx, &config, onboarding_stage).await),
-                Wait::Sealed => {
+            let content = match wait_for_user_line(incoming, &mut stage_rx, db, commands).await {
+                Ok(Wait::Line(content)) => content,
+                Ok(Wait::Aside) => return Ok(aside(&state, db, tx, &config, onboarding_stage).await),
+                Ok(Wait::Sealed) => {
                     let _ = tx.send(Ok(soul_sealed_mode_change(&config))).await;
                     return Ok(LearningEnd::Sealed);
                 }
-                Wait::Disconnected => {
+                Ok(Wait::Disconnected) => {
                     debug!("Client disconnected during learning");
+                    left(&state, db, tx, &config, onboarding_stage).await;
                     return Ok(LearningEnd::ConsoleLeft);
                 }
+                Err(e) => {
+                    left(&state, db, tx, &config, onboarding_stage).await;
+                    return Err(e);
+                }
             };
+            // Another console may have sealed the soul while this one waited,
+            // and have gone before it woke this one. The message is none of
+            // Learning Mode's then, and no model reads it under its prompt.
+            if before_the_seal(&state.phase) && learning::a_seal_stands(db).await.unwrap_or(false) {
+                let _ = tx.send(Ok(soul_sealed_mode_change(&config))).await;
+                send_system(tx, SealedMeanwhile.to_string(), SystemMessageType::Warning).await;
+                return Ok(LearningEnd::Sealed);
+            }
             state.operator_says(&content);
 
             take_the_stored_model(db, api_key, &mut provider, &mut config, &state.phase, tx).await;
@@ -392,6 +407,7 @@ where
             let (pass, in_turn_guard, mut stop_check) = stop.begin("learning").await;
             let answer = learning_answer(
                 provider.as_ref(),
+                kind_of(&config),
                 &messages,
                 &system_bundle,
                 &provider.build_tool_manifest(&[]),
@@ -399,7 +415,6 @@ where
                     include_reasoning: config.show_reasoning(),
                 },
                 tx,
-                &config.name,
                 &mut stop_check,
             )
             .await;
@@ -423,6 +438,11 @@ where
         if state.phase == learning::LearningPhase::Complete {
             learning_ends(&state, db, tx, &config, onboarding_stage).await;
             break;
+        }
+        // The conversation that led to the seal stands nowhere but here: it
+        // is kept behind it, and once more at the end.
+        if !before_the_seal(&state.phase) {
+            let _ = save_learning_history(db, &state.conversation_history).await;
         }
         // Notify phase change
         let _ = tx.send(Ok(ConversationResponse {
@@ -451,6 +471,33 @@ async fn learning_ends(
     let _ = save_learning_history(db, &state.conversation_history).await;
     let _ = tx.send(Ok(soul_sealed_mode_change(config))).await;
     let _ = onboarding_stage.send_replace(OperatingMode::Operational as i32);
+}
+
+/// The console went. Behind its seal nothing is left of Learning Mode but
+/// the model's last words: it ends there, as it does for a command (`aside`).
+/// The conversation is kept, which stands nowhere else, and a console that
+/// waits in a loop of its own is woken. Before the seal a console that comes
+/// back goes on with the phase.
+async fn left(
+    state: &learning::LearningState,
+    db: &Arc<WardsonDbClient>,
+    tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
+    config: &config::SystemConfig,
+    onboarding_stage: &watch::Sender<i32>,
+) {
+    if !before_the_seal(&state.phase) {
+        learning_ends(state, db, tx, config, onboarding_stage).await;
+    }
+}
+
+/// What an earlier conversation of Learning Mode's left in `collection`; none
+/// where that phase was not done.
+async fn learned_before(db: &WardsonDbClient, collection: &str, id: &str) -> anyhow::Result<Option<serde_json::Value>> {
+    match db.read(collection, id).await {
+        Ok(document) => Ok(Some(document)),
+        Err(e) if crate::db::error::is_not_found(&e) => Ok(None),
+        Err(e) => Err(anyhow::anyhow!("what was learned before could not be read ({e}), and no phase is begun without it")),
+    }
 }
 
 /// The operator set Learning Mode aside. Behind the seal nothing is left of
@@ -604,14 +651,29 @@ async fn complete_phase(
 
 /// What one model turn of the learning loop produced.
 pub(super) struct LearningAnswer {
-    /// The concatenation of all `TextDelta`s.
+    /// The concatenation of all `TextDelta`s: all that had arrived when the
+    /// answer ended.
     pub(super) text: String,
-    /// The operator stopped the turn; `text` is what had arrived by then.
-    pub(super) stopped: bool,
-    /// The model call failed: the request was refused or lost, or its
-    /// stream ended without a result; `text` is what had arrived by then.
-    pub(super) failed: bool,
+    /// How it ended: as the provider said, by the operator's stop, or with a
+    /// call that failed (the request was refused or lost, or its stream ended
+    /// without a result).
+    pub(super) ended: TurnOutcome,
 }
+
+/// An end that an answer of the learning loop is whole behind. Every other,
+/// the length limit among them, leaves the phase where it was: a marker in a
+/// text that was refused or cut is not the model's last word.
+fn answered_whole(ended: TurnOutcome) -> bool {
+    matches!(ended, TurnOutcome::EndTurn | TurnOutcome::ToolUse | TurnOutcome::EarlyStop(EarlyStopReason::StopSequence))
+}
+
+/// The provider a configuration names.
+fn kind_of(config: &config::SystemConfig) -> ProviderKind {
+    ProviderKind::from_str(&config.api_provider).unwrap_or(ProviderKind::Anthropic)
+}
+
+/// What follows the notice of an answer that was not whole.
+const PHASE_STAYS: &str = "The phase is where it was: write again to go on.";
 
 /// One model call of a learning turn, and its answer however the call
 /// ended. A request that was refused or lost before its stream was an
@@ -621,25 +683,25 @@ pub(super) struct LearningAnswer {
 #[expect(clippy::too_many_arguments, reason = "the call's eight inputs, each used once; a struct would name them twice")]
 async fn learning_answer(
     provider: &dyn LlmProvider,
+    kind: ProviderKind,
     messages: &[ApiMessage],
     system: &SystemPromptBundle,
     tools: &ToolManifest,
     options: LlmRequestOptions,
     tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
-    name: &str,
     stop: &mut StopCheck,
 ) -> LearningAnswer {
     match open_model_stream(provider, messages, system, tools, options, stop).await {
-        Opened::Stream(mut brain_rx) => stream_brain_to_grpc(&mut brain_rx, tx, name, Some(stop)).await,
+        Opened::Stream(mut brain_rx) => stream_brain_to_grpc(&mut brain_rx, tx, kind, Some(stop)).await,
         Opened::Stopped => {
             close_stopped_answer(tx, String::new()).await;
-            LearningAnswer { text: String::new(), stopped: true, failed: false }
+            LearningAnswer { text: String::new(), ended: TurnOutcome::EarlyStop(EarlyStopReason::OperatorStop) }
         }
         Opened::Failed(e) => {
             error!("Brain call failed in learning: {e}");
             send_system(tx, format!("Brain error: {e}"), SystemMessageType::Error).await;
             close_cut_answer(tx, String::new()).await;
-            LearningAnswer { text: String::new(), stopped: false, failed: true }
+            LearningAnswer { text: String::new(), ended: TurnOutcome::EarlyStop(EarlyStopReason::CallFailed) }
         }
     }
 }
@@ -681,40 +743,35 @@ async fn close_cut_answer(tx: &mpsc::Sender<Result<ConversationResponse, Status>
 /// What a learning turn leaves in the conversation history, and whether it
 /// ends the phase.
 ///
-/// The marker `[PHASE_COMPLETE]` never goes into the history. An answer
-/// without text is written as `(phase complete)`: an empty assistant message
-/// is rejected by the API, and a model may send the marker alone. A turn the
-/// operator stopped ends no phase, whatever had arrived of it, and is marked
-/// as the operational loop marks one. So is a turn whose model call failed:
-/// a marker that arrived in a partial was not the model's last word.
+/// The marker `[PHASE_COMPLETE]` never goes into the history. A model may
+/// send it alone, and an empty assistant message is rejected by the API: such
+/// an answer is written as [`PHASE_COMPLETE_MARKER`]. One that ended
+/// otherwise than of the model's own accord ends no phase, whatever had
+/// arrived of it, and is marked as the operational loop marks one; so is one
+/// without a word and without the marker.
+///
+/// [`PHASE_COMPLETE_MARKER`]: crate::sessions::model_view::PHASE_COMPLETE_MARKER
 pub(super) fn learning_turn_outcome(answer: &LearningAnswer) -> (String, bool) {
     let clean = answer.text.replace("[PHASE_COMPLETE]", "").trim().to_string();
-    if answer.stopped || answer.failed {
-        let reason = if answer.stopped { EarlyStopReason::OperatorStop } else { EarlyStopReason::CallFailed };
-        let entry = final_assistant_text(&clean, &[], TurnOutcome::EarlyStop(reason));
-        return (entry, false);
+    let phase_complete = answered_whole(answer.ended) && answer.text.contains("[PHASE_COMPLETE]");
+    if phase_complete && clean.is_empty() {
+        return (crate::sessions::model_view::PHASE_COMPLETE_MARKER.to_string(), true);
     }
-    let phase_complete = answer.text.contains("[PHASE_COMPLETE]");
-    let entry = if clean.is_empty() {
-        "(phase complete)".to_string()
-    } else {
-        clean
-    };
-    (entry, phase_complete)
+    (final_assistant_text(&clean, &[], answer.ended), phase_complete)
 }
 
 /// Stream a provider response to gRPC for the learning loop, return
-/// the full response text (concatenation of all `TextDelta`s) and whether
-/// the operator stopped it or the stream ended without its result.
+/// the full response text (concatenation of all `TextDelta`s) and how it
+/// ended. An end that leaves the answer less than whole is said to the
+/// operator, as the operational loop says it.
 pub(super) async fn stream_brain_to_grpc(
     brain_rx: &mut BoxStream<'static, StreamEvent>,
     tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
-    _name: &str,
+    provider: crate::provider::ProviderKind,
     mut stop: Option<&mut StopCheck>,
 ) -> LearningAnswer {
     let mut full_response = String::new();
     let mut first_token = true;
-    let mut completed = false;
 
     loop {
         // Same stop-aware receive as collect_response: on operator stop,
@@ -728,7 +785,7 @@ pub(super) async fn stream_brain_to_grpc(
                     ev = brain_rx.next() => ev,
                     _ = check.triggered() => {
                         close_stopped_answer(tx, full_response.clone()).await;
-                        return LearningAnswer { text: full_response, stopped: true, failed: false };
+                        return LearningAnswer { text: full_response, ended: TurnOutcome::EarlyStop(EarlyStopReason::OperatorStop) };
                     }
                 }
             }
@@ -791,7 +848,7 @@ pub(super) async fn stream_brain_to_grpc(
                         SystemMessageType::Warning,
                     )
                     .await;
-                    return LearningAnswer { text: full_response, stopped: false, failed: true };
+                    return LearningAnswer { text: full_response, ended: turn.outcome };
                 }
                 // A reply whose visible text was the rest of the model's
                 // reasoning is no answer either: its `Done` showed the
@@ -804,13 +861,23 @@ pub(super) async fn stream_brain_to_grpc(
                         SystemMessageType::Warning,
                     )
                     .await;
-                    return LearningAnswer { text: String::new(), stopped: false, failed: true };
+                    return LearningAnswer { text: String::new(), ended: turn.outcome };
                 }
-                // A provider's last event: the answer is whole. Reading on
-                // waited for the stream to close with the stop still armed,
-                // and a stop in that window sent a second `Done`.
-                completed = true;
-                break;
+                // Refused, blocked, at the length limit, at the end of the
+                // context window: said as at any turn, and the phase stays.
+                // An answer without a word is said too, or the operator
+                // waits for one that came.
+                if !answered_whole(turn.outcome) {
+                    let (kind, said) = terminal_outcome_notice(turn.outcome, turn.stop_details.as_ref(), provider)
+                        .unwrap_or((SystemMessageType::Warning, "The answer was not finished.".to_string()));
+                    send_system(tx, format!("{said} {PHASE_STAYS}"), kind).await;
+                } else if full_response.trim().is_empty() {
+                    send_system(tx, format!("The model answered without a word. {PHASE_STAYS}"), SystemMessageType::Warning).await;
+                }
+                // A provider's last event. Reading on waited for the stream
+                // to close with the stop still armed, and a stop in that
+                // window sent a second `Done`.
+                return LearningAnswer { text: full_response, ended: turn.outcome };
             }
             StreamEvent::BlockComplete => {}
             StreamEvent::ReasoningDelta(text) => {
@@ -833,15 +900,12 @@ pub(super) async fn stream_brain_to_grpc(
         }
     }
 
-    if !completed {
-        // The stream ended without its result (the error was shown as it
-        // arrived): no `Done` went out, and the client waited on. The
-        // partial is closed as a row, without the phase's marker.
-        let partial = full_response.replace("[PHASE_COMPLETE]", "").trim().to_string();
-        close_cut_answer(tx, partial).await;
-        return LearningAnswer { text: full_response, stopped: false, failed: true };
-    }
-    LearningAnswer { text: full_response, stopped: false, failed: false }
+    // The stream ended without its result (the error was shown as it
+    // arrived): no `Done` went out, and the client waited on. The partial is
+    // closed as a row, without the phase's marker.
+    let partial = full_response.replace("[PHASE_COMPLETE]", "").trim().to_string();
+    close_cut_answer(tx, partial).await;
+    LearningAnswer { text: full_response, ended: TurnOutcome::EarlyStop(EarlyStopReason::CallFailed) }
 }
 
 /// Save learning conversation history to WardSONDB
@@ -925,6 +989,8 @@ mod loop_tests {
         say: mpsc::Sender<Result<ConversationRequest, Status>>,
         frames: mpsc::Receiver<Result<ConversationResponse, Status>>,
         task: tokio::task::JoinHandle<anyhow::Result<LearningEnd>>,
+        /// The machine's stage, which wakes every console that waits in a loop of its own.
+        stage: Arc<watch::Sender<i32>>,
     }
 
     /// The configuration of a machine whose provider is `provider`.
@@ -945,12 +1011,13 @@ mod loop_tests {
             let db = Arc::new(WardsonDbClient::from_url(&db.uri()));
             let (say, said) = mpsc::channel(8);
             let (tx, frames) = mpsc::channel(256);
+            let machines = Arc::new(watch::channel(OperatingMode::Learning as i32).0);
+            let stage = machines.clone();
             let task = tokio::spawn(async move {
                 let mut incoming = ReceiverStream::new(said);
                 let in_turn = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let (stop_tx, stop_rx) = watch::channel(0u64);
                 let commands = SetupCommands::for_a_test(&tx);
-                let stage = Arc::new(watch::channel(OperatingMode::Learning as i32).0);
                 let ended = run_learning_loop(
                     &mut incoming,
                     &db,
@@ -964,7 +1031,7 @@ mod loop_tests {
                 drop(stop_tx);
                 ended
             });
-            Console { say, frames, task }
+            Console { say, frames, task, stage: machines }
         }
 
         async fn message(&self, text: &str) {
@@ -1510,6 +1577,56 @@ mod loop_tests {
         db.verify().await;
     }
 
+    /// Another console sealed the soul and went, and nobody woke this one.
+    /// What its operator writes next is none of Learning Mode's: the seal is
+    /// looked for before the message, which goes to no model, and the console
+    /// is told so and hands off.
+    #[tokio::test]
+    async fn a_message_behind_another_ones_seal_goes_to_no_model() {
+        let (server, mem, _db) = crate::db::mem::MemDb::start().await;
+        let provider = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/v1/chat/completions")).respond_with(answer("Who are you?")).mount(&provider).await;
+        let mut console = Console::attach(&provider, &server);
+        console.until("the first question", |f| matches!(f, ResponseType::Done(d) if d.full_response.contains("Who"))).await;
+
+        mem.put("soul.invariant", json!({"_id": "soul", "purpose": "to be there"}));
+        console.message("My name is Wren").await;
+
+        console.until("the hand-off", |f| matches!(f, ResponseType::ModeChange(m) if m.to_mode == OperatingMode::Operational as i32)).await;
+        console.until("the word on the message", |f| system(f, SystemMessageType::Warning, "This message was sent to no model")).await;
+        let ended = tokio::time::timeout(Duration::from_secs(10), console.task).await.expect("the loop ends").unwrap().unwrap();
+        assert_eq!(ended, LearningEnd::Sealed);
+        assert_eq!(asked(&provider).await.len(), 1);
+    }
+
+    /// What a phase left is read before a phase begins. Where that read
+    /// fails, no phase was "not done": it would be held again, and at its end
+    /// the stored document stands and the new answers are nowhere. The
+    /// console is told, and the next try goes on where the last one stopped.
+    #[tokio::test]
+    async fn a_phase_that_was_done_is_not_begun_again_for_a_read_that_failed() {
+        for (unread, phase) in [("memory.user", "Identity Formation"), ("memory.identity", "Soul Definition")] {
+            let (server, mem, _db) = crate::db::mem::MemDb::start().await;
+            mem.put("memory.user", json!({"_id": "user", "name": "Operator"}));
+            if unread == "memory.identity" {
+                mem.put("memory.identity", json!({"_id": "identity", "name": "Embra", "traits": ["curious"]}));
+            }
+            mem.fail(unread, true);
+            let provider = MockServer::start().await;
+            Mock::given(method("POST")).and(path("/v1/chat/completions")).respond_with(answer("Go on.")).mount(&provider).await;
+
+            let refused = Console::attach(&provider, &server).detach().await.unwrap_err();
+            assert!(refused.to_string().starts_with("what was learned before could not be read ("), "{refused}");
+            assert!(asked(&provider).await.is_empty(), "{unread}: no phase was begun");
+
+            mem.fail(unread, false);
+            let mut console = Console::attach(&provider, &server);
+            let frames = console.until("the phase", |f| matches!(f, ResponseType::ModeChange(_))).await;
+            assert!(matches!(frames.last(), Some(ResponseType::ModeChange(m)) if m.message.contains(phase)), "{unread}: {frames:?}");
+            console.detach().await.unwrap();
+        }
+    }
+
     /// The database does not say whether it took the soul. The console waits
     /// for that without being asked or left alone: it is told once, a command
     /// and a message are answered, and no model hears of either. The steps
@@ -1543,6 +1660,7 @@ mod loop_tests {
                 .mount(&provider)
                 .await;
             let mut console = Console::attach(&provider, &server);
+            let stage = console.stage.clone();
 
             console.until("the word on the seal", |f| system(f, SystemMessageType::Warning, "The seal is not finished yet")).await;
             console.message("Is it done?").await;
@@ -1584,6 +1702,12 @@ mod loop_tests {
             let of_the_soul = |doc: &&serde_json::Value| soul.edges.iter().any(|e| doc["source_id"] == e.src.as_str() && doc["target_id"] == e.dst.as_str() && doc["edge_type"] == e.relation.as_str());
             assert_eq!(edges.iter().filter(of_the_soul).count(), soul.edges.len(), "each edge once, leaves: {leaves}");
             assert_eq!(mem.docs("memory.user")[0]["format"], "graph.v1", "the profile is a graph now, leaves: {leaves}");
+            // The console went between the seal and the last phase's end: what
+            // led to the soul is kept, and another console is told of the end.
+            let kept = mem.docs("sessions.learning.history");
+            assert_eq!(kept.len(), 1, "leaves: {leaves}");
+            assert!(kept[0]["turns"].to_string().contains("To keep the light on."), "{kept:?}");
+            assert_eq!(*stage.borrow(), OperatingMode::Operational as i32, "leaves: {leaves}");
         }
     }
 
