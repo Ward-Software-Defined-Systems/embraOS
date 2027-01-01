@@ -264,7 +264,7 @@ backfilled (see `docs/BUILD/QUICK-START.md`).
 
 > **Backup & restore:** macOS can't loop-mount the image natively, so
 > `embraos-backup-mac.sh` runs the Linux backup script inside a privileged Docker
-> container. Stop the VM first (`Ctrl-A X`).
+> container. Stop the VM first (`/reboot halt` in a session).
 > ```bash
 > ./scripts/embraos-backup-mac.sh backup --label pre-rebuild
 > ./scripts/embraos-backup-mac.sh restore            # latest; restore <name> for a specific one (asks y/N, then replaces STATE + DATA)
@@ -534,7 +534,7 @@ interchangeable.
 #### Workflow
 
 ```bash
-# 1. Stop the VM (Ctrl-A X in QEMU console)
+# 1. Stop the VM (/reboot halt in a session)
 
 # 2. Backup
 ./scripts/embraos-backup-mac.sh backup --label pre-rebuild

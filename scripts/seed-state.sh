@@ -95,7 +95,9 @@ Wiping DATA alone also removes STATE/soul.sha256: a sealed hash with no soul
 document halts the next boot. A soul without its hash does as well: wiping
 STATE alone on an image whose soul is sealed is refused unless --soul-hash
 gives the hash again, and so it is where that cannot be seen: a STATE that
-does not mount, or one whose VM was ended and not stopped.
+does not mount, or one whose VM was ended and not stopped. A STATE that holds
+no filesystem shows nothing of a soul: it is wiped once you confirm it, with a
+warning, since a soul on DATA would be without its hash.
 
 Environment:
   EMBRAOS_IMAGE   Disk image path (overridden by the argument/--image)
@@ -261,17 +263,21 @@ wipe_partition() {   # wipe_partition <gpt name> <label>
 # output: `no`, `yes <the hash>`, `half` (the mark of a seal that a start of the
 # machine finishes, crates/embra-boot/src/seal.rs), `unclean` where it shows
 # none and its journal was not read, `blank` where no ext4 filesystem is, or
-# `unread <why>` where one does not mount or its hash is none. It is looked at
+# `unread <why>` where the image is not read, or one does not mount, or its
+# hash is none. It is looked at
 # and not written: read-only, and without the journal of a VM that was ended
 # and not stopped, which a read-only device does not replay.
 sealed_on_state() {
-    local parent point how said hash why=""
+    local parent point how said hash magic why=""
     get_partition_geometry "$STATE_PART"
-    # ext4's two bytes, 0x38 into the superblock that begins at 1024.
-    if [ "$(dd if="$IMAGE" bs=1 skip="$((PART_OFFSET + 1080))" count=2 2>/dev/null | od -An -tx1 | tr -d ' \n')" != 53ef ]; then
-        echo blank
-        return 0
-    fi
+    # ext4's two bytes, 0x38 into the superblock that begins at 1024. Two
+    # that were not read are no empty partition.
+    magic=$({ dd if="$IMAGE" bs=1 skip="$((PART_OFFSET + 1080))" count=2 2>/dev/null || true; } | od -An -tx1 | tr -d ' \n')
+    case "$magic" in
+        53ef) ;;
+        ????) echo blank; return 0 ;;
+        *) echo "unread its first blocks could not be read from the image"; return 0 ;;
+    esac
     parent=$(mktemp -d)
     point=$(image_mount_point "$parent" look)
     said=""
@@ -500,6 +506,9 @@ else
     echo "No Phase 0 data specified (--phase0-data). Skipping WardSONDB seed."
     if [ -d "$MOUNT_DATA/wardsondb" ]; then
         echo "DATA keeps the database it has."
+    elif [ -n "$SOUL_HASH" ] || $SUDO test -e "$MOUNT_STATE/soul.sha256"; then
+        echo "WARNING: DATA has no database, and so no soul, and STATE has a soul's hash: the next boot halts." >&2
+        echo "         Seed the database that holds the soul (--phase0-data), or begin anew: --wipe state,data" >&2
     else
         echo "DATA has no database: the first boot makes one and enters Learning Mode."
     fi
@@ -510,8 +519,10 @@ if [ -n "$SOUL_HASH" ]; then
     echo "Writing soul hash to STATE..."
     echo "$SOUL_HASH" | $SUDO tee "$MOUNT_STATE/soul.sha256" > /dev/null
     echo "Done."
-else
+elif $SUDO test -e "$MOUNT_STATE/soul.sha256"; then
     echo "No soul hash specified (--soul-hash). STATE's stays as it is."
+else
+    echo "No soul hash specified (--soul-hash), and STATE has none."
 fi
 
 # Seed importable intelligence graphs (kg-native-identity)

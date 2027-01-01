@@ -1285,6 +1285,19 @@ mod tests {
         disks::Disk { name: name.into(), bytes: gib << 30, model: format!("{name} model"), bus: "ata".into(), removable: false, excluded: excluded.map(str::to_string), too_small: false }
     }
 
+    /// An upgrade is refused for a DATA that is known to lack the room, and the
+    /// room that the disk's growth brings is what it gives to files. Judged by
+    /// the plain look an upgrade was refused for what the look could not tell,
+    /// and counted with the whole gain it was offered and halted.
+    #[test]
+    fn an_upgrade_is_held_to_the_room_that_is_known() {
+        let code = include_str!("install.rs").split("#[cfg(test)]").next().unwrap();
+        let of = |name: &str| code.split(&format!("\nfn {name}(")).nth(1).unwrap().split("\n}\n").next().unwrap();
+        assert!(of("probe").contains("growth.for_files()") && !of("probe").contains("gain_"), "what the growth gives to files");
+        assert!(of("look_at_state_and_data").contains("snapshot::known_to_lack_room(&roots, grows_by)"));
+        assert_eq!(code.matches("lack_room").count() + code.matches("lacks_room").count(), 1, "and by nothing else");
+    }
+
     /// Records the phases; fails the one it is told to.
     struct Recording {
         phases: Vec<String>,

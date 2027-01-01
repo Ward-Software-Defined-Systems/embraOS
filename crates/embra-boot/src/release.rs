@@ -2295,7 +2295,10 @@ mod tests {
             refused(&[&line], "is running with this image");
             clear(&[&line.replace("output/images/embraos.img", "other.img")]);
         }
-        refused(&[&format!("qemu-nbd -c /dev/nbd0 {}", image.display())], "could not be determined");
+        // A bare argument is no drive that can be told from one line.
+        for line in [format!("qemu-nbd -c /dev/nbd0 {}", image.display()), format!("kvm {} -m 4G", image.display()), format!("/usr/bin/kvm {}", image.display())] {
+            refused(&[&line], "could not be determined");
+        }
         clear(&["sh /srv/kvm/start.sh -image embraos.img"]);
         // Drives that cannot be told: an overlay whose chain is not had, no file= at all.
         refused(&[&format!("qemu-system-x86_64 {firmware} -drive file={},format=qcow2", unread.display())], "could not be determined");
@@ -2430,7 +2433,7 @@ mod tests {
         assert_eq!(check(root.join("another-name.img").to_str().unwrap(), QEMU, &["-m", "4G"], &root), RUNS, "by what it is and not by its name");
         opens.borrow_mut().clear();
         // Proxmox's name for QEMU, and QEMU's two programs that serve an image to others.
-        for (program, args) in [("kvm", vec!["-drive".to_string(), drive(&image)]), ("qemu-nbd", vec!["-c".into(), "/dev/nbd0".into(), image.clone()]), ("qemu-nbd", vec![image.clone()]), ("qemu-storage-daemon", vec!["--blockdev".into(), format!("driver=file,node-name=disk,filename={image}")])] {
+        for (program, args) in [("kvm", vec!["-drive".to_string(), drive(&image)]), ("kvm", vec![image.clone(), "-m".into(), "4G".into()]), ("qemu-nbd", vec!["-c".into(), "/dev/nbd0".into(), image.clone()]), ("qemu-nbd", vec![image.clone()]), ("qemu-storage-daemon", vec!["--blockdev".into(), format!("driver=file,node-name=disk,filename={image}")])] {
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             assert_eq!(check(&image, program, &args, &root), RUNS, "{program} {args:?}");
             assert_eq!(check(&other, program, &args, &root), "clear", "{program} {args:?}");

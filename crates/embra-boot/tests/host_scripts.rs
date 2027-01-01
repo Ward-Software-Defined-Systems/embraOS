@@ -49,6 +49,10 @@ impl Host {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    fn without_program(&self, name: &str) {
+        std::fs::remove_file(self.root.join("bin").join(name)).unwrap();
+    }
+
     fn write(&self, path: &str, bytes: &[u8]) -> String {
         let file = self.root.join(path);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -796,7 +800,7 @@ fn a_backup_that_does_not_fit_is_restored_over_nothing() {
     let (ok, said, asked) = host.backup("embraos-backup.sh", "restore");
     assert!(!ok && said.contains("The backup's DATA does not fit") && said.contains("has 2 MiB for it") && said.contains("Nothing was changed"), "{said}");
     assert!(!asked.contains("rsync") && !asked.contains("rm -rf"), "{asked}");
-    // Many small files take their places and hardly a byte: STATE's three here (its directory, the hash).
+    // Many small files take their places and hardly a byte: STATE's two here (its directory, the hash).
     host.program("df", &has(4096, 17));
     let (ok, said, asked) = host.backup("embraos-backup.sh", "restore");
     assert!(!ok && said.contains("The backup's STATE does not fit: it has 2 files and directories") && said.contains("has places for 1 ") && said.contains("Nothing was changed"), "{said}");
@@ -831,6 +835,13 @@ fn a_backup_that_does_not_fit_is_restored_over_nothing() {
     host.program("rsync", "kill -TERM $PPID; sleep 0.2");
     let (ok, said, _) = host.backup("embraos-backup.sh", "restore");
     assert!(!ok && said.matches("The restore did not finish").count() == 1 && !said.contains("Restore complete"), "{said}");
+    // And one whose partitions are not let go: both are tried, and it is said all the same.
+    host.program("mountpoint", "exit 0");
+    host.program("umount", &format!("{}\necho 'umount: target is busy' >&2; exit 32", host.logged("umount", "\"$@\"")));
+    host.program("rsync", "echo 'rsync: write failed' >&2; exit 11");
+    let (ok, said, asked) = host.backup("embraos-backup.sh", "restore");
+    assert!(!ok && said.contains("The restore did not finish"), "{said}");
+    assert!(asked.lines().filter(|l| l.starts_with("umount ")).count() >= 2 && said.matches("it is still mounted").count() >= 2, "{said} {asked}");
 }
 
 /// A wipe of STATE alone takes the hash of a sealed soul and leaves the soul
@@ -858,6 +869,8 @@ fn state_is_not_wiped_away_from_under_a_sealed_soul() {
     let (ok, said, asked) = host.seed(&["--wipe", "state", "--soul-hash", &hash.to_uppercase(), "--yes"]);
     assert!(ok && wiped(&asked), "{said}");
     assert!(host.copied().contains(&"soul.sha256".to_string()), "{:?}", host.copied());
+    // With the hash, and no database to hold the soul, no boot passes either.
+    assert!(said.contains("WARNING: DATA has no database, and so no soul, and STATE has a soul's hash: the next boot halts") && !said.contains("enters Learning Mode"), "{said}");
     host.empty_tmp();
     // Another one than STATE's halts the next boot as none does, and so does a text that is no hash.
     let (ok, said, asked) = host.seed(&["--wipe", "state", "--soul-hash", &"f0".repeat(32), "--yes"]);
@@ -886,6 +899,7 @@ fn state_is_not_wiped_away_from_under_a_sealed_soul() {
     let (ok, said, asked) = host.seed(&["--wipe", "state", "--yes"]);
     assert!(ok && wiped(&asked), "{said}");
     assert!(said.contains("DATA stays, and with it the configuration: the provider's key"), "{said}");
+    assert!(said.contains("STATE has none") && !said.contains("stays as it is") && said.contains("enters Learning Mode"), "{said}");
     host.empty_tmp();
 
     // A run that ends behind its wipe says what is missing: the hash that was to be given back above all.
@@ -917,8 +931,19 @@ fn state_is_not_wiped_away_from_under_a_sealed_soul() {
     assert!(!ok && said.contains(&format!("--wipe state --soul-hash {hash}\n")), "{said}");
     host.empty_tmp();
 
+    // One whose first bytes are not read is no empty one: the disk does not give them, or the image ends before them.
+    for unread in ["by the disk", "past the end"] {
+        if unread == "by the disk" {
+            host.program("dd", "echo 'dd: error reading' >&2; exit 1");
+        } else {
+            host.without_program("dd");
+            host.write("disk.img", &vec![0u8; 64 * 1024]);
+        }
+        let (ok, said, asked) = host.seed(&["--wipe", "state", "--yes"]);
+        assert!(!ok && !wiped(&asked) && said.contains("could not be read from the image"), "{unread}: {said}");
+    }
     // A STATE with no filesystem on it is what a wipe is for: it is said, and the operator decides.
-    host.write("disk.img", &vec![0u8; 64 * 1024]);
+    host.write("disk.img", &vec![0u8; 12288 * 512 + 4096]);
     let (ok, said, asked) = host.seed(&["--wipe", "state", "--yes"]);
     assert!(ok && wiped(&asked), "{said}");
     assert!(said.contains("WARNING: STATE holds no filesystem") && said.find("WARNING").unwrap() < said.find("cannot be undone").unwrap(), "{said}");

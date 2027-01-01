@@ -495,21 +495,29 @@ make_mount_points() {
     MOUNT_DATA=$(image_mount_point "$MOUNT_ROOT" data)
 }
 
+# Each of the two is tried, and a failure is the function's.
 cleanup_mounts() {
-    local mount_point
+    local mount_point stays=0
     for mount_point in "${MOUNT_STATE:-}" "${MOUNT_DATA:-}"; do
         if [ -n "$mount_point" ] && mountpoint -q "$mount_point" 2>/dev/null; then
-            umount "$mount_point"
+            if ! umount "$mount_point"; then
+                log_error "$mount_point could not be unmounted: it is still mounted"
+                stays=1
+                continue
+            fi
             log_info "Unmounted $mount_point"
         fi
     done
+    return "$stays"
 }
 
 RESTORING=""
 
+# Under `set -e` a command that fails ends this as well: what the operator has
+# to know stands first, and nothing behind it may fail.
 cleanup() {
-    cleanup_mounts
     if [ -n "$RESTORING" ]; then log_error "$RESTORE_CUT"; fi
+    cleanup_mounts || true
     # Remove temp mount points
     rmdir "${MOUNT_STATE:-/nonexistent}" 2>/dev/null || true
     rmdir "${MOUNT_DATA:-/nonexistent}" 2>/dev/null || true

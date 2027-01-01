@@ -160,14 +160,15 @@ check_no_vm_using_image() {
 
     for pid in $(pgrep -f 'qemu|kvm' 2>/dev/null || true); do
         arguments=$(embraos_arguments "$pid" || true)
-        # What stands before the first option is the program: the pattern
-        # matches any command line that holds the word, a shell that runs a
-        # launcher and the seed script on an image in a directory called
-        # qemu among them. Proxmox calls its QEMU kvm, and two more programs
-        # of QEMU's serve an image to others.
+        # What stands before the first option is the program, and the image
+        # where it is given without one: the pattern matches any command line
+        # that holds the word, a shell that runs a launcher and the seed
+        # script on an image in a directory called qemu among them. Proxmox
+        # calls its QEMU kvm, and two more programs of QEMU's serve an image
+        # to others.
         program="${arguments%%[[:space:]]-*}"
         case "$program" in
-            *qemu-system*|*qemu-kvm*|*qemu-nbd*|*qemu-storage-daemon*|kvm|kvm\ *|*/kvm|*/kvm\ *) ;;
+            *qemu-system*|*qemu-kvm*|*qemu-nbd*|*qemu-storage-daemon*|kvm|kvm[[:space:]]*|*/kvm|*/kvm[[:space:]]*) ;;
             *) continue ;;
         esac
         held=0
