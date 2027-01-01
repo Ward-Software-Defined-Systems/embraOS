@@ -1453,11 +1453,14 @@ async fn approve(
         Ok(None) => return format!("guardian: no sealed soul to check '{name}' against. Not built."),
         Err(e) => return format!("guardian: {e}. '{name}' not built — try again."),
     };
+    if let Err(why) = as_it_was_judged(db, &doc).await {
+        return format!("{why}. Nothing was built.");
+    }
     let mut d = doc.clone();
     d.status = ToolStatus::Building;
     d.replicant = record;
     d.updated_at = now;
-    if let Err(e) = upsert(db, &d).await {
+    if let Err(e) = write_over(db, &d).await {
         return format!("guardian: could not start build for '{name}' — {e}");
     }
     let caps = if module.caps.is_empty() {
@@ -1473,6 +1476,26 @@ async fn approve(
     )
 }
 
+/// The record behind a replicant check, which can have taken minutes: the
+/// one that was judged, or why it is not. What another console or a tool made
+/// of it meanwhile stands: a record was written back as it had been read, and
+/// a tool that was rejected, deleted or defined anew came back.
+async fn as_it_was_judged(db: &WardsonDbClient, judged: &ToolDoc) -> Result<(), String> {
+    match load_doc(db, &judged.name).await? {
+        Some(now) if now.source_sha256 == judged.source_sha256 && now.status == judged.status => Ok(()),
+        Some(_) => Err(format!("guardian: '{}' was changed while the replicant check ran, and stays as it is now", judged.name)),
+        None => Err(format!("guardian: '{}' was removed while the replicant check ran, and stays removed", judged.name)),
+    }
+}
+
+/// Writes a record that is there. One that was deleted in the meantime stays
+/// deleted, where [`upsert`] would make it again.
+async fn write_over(db: &WardsonDbClient, doc: &ToolDoc) -> Result<(), String> {
+    db.update(COLLECTION, &doc.name, &doc.to_value()).await.map_err(|e| {
+        if crate::db::error::is_not_found(&e) { "it was removed in the meantime".to_string() } else { e.to_string() }
+    })
+}
+
 /// `/guardian reject <name>` — discard a pending proposal. Refuses on a
 /// built tool (those go through `/guardian delete`).
 async fn reject(db: &Arc<WardsonDbClient>, name: &str) -> String {
@@ -1481,10 +1504,12 @@ async fn reject(db: &Arc<WardsonDbClient>, name: &str) -> String {
     }
     match load_doc(db, name).await {
         Err(why) => why,
-        Ok(Some(d)) if d.status == ToolStatus::Proposed => {
-            let _ = db.delete(COLLECTION, name).await;
-            format!("guardian: proposal '{name}' rejected and removed.")
-        }
+        Ok(Some(d)) if d.status == ToolStatus::Proposed => match db.delete(COLLECTION, name).await {
+            Err(e) if !crate::db::error::is_not_found(&e) => {
+                format!("guardian: proposal '{name}' could not be removed ({e}) and still waits. Run the command again.")
+            }
+            _ => format!("guardian: proposal '{name}' rejected and removed."),
+        },
         Ok(Some(d)) => format!(
             "guardian: '{name}' is not a pending proposal (status: {}). Use /guardian delete to \
              remove a built tool.",
@@ -1626,13 +1651,14 @@ async fn begin_rebuild(
     doc: &ToolDoc,
     record: Option<ReplicantRecord>,
 ) -> Result<(), String> {
+    as_it_was_judged(db, doc).await?;
     let mut d = doc.clone();
     d.status = ToolStatus::Building;
     d.updated_at = chrono::Utc::now().to_rfc3339();
     if record.is_some() {
         d.replicant = record;
     }
-    upsert(db, &d).await
+    write_over(db, &d).await
 }
 
 /// A gate stopped the rebuild: say so on the record, where
@@ -1641,10 +1667,14 @@ async fn begin_rebuild(
 /// that stops a proposal from taking its name.
 async fn record_rebuild_stopped(db: &WardsonDbClient, doc: &ToolDoc, why: &str) {
     warn!("guardian: '{}' not rebuilt: {why}", doc.name);
+    if let Err(other) = as_it_was_judged(db, doc).await {
+        warn!("{other}: the reason is not on its record");
+        return;
+    }
     let mut d = doc.clone();
     d.build_log_tail = format!("not rebuilt: {why}").chars().take(8 * 1024).collect();
     d.updated_at = chrono::Utc::now().to_rfc3339();
-    if let Err(e) = upsert(db, &d).await {
+    if let Err(e) = write_over(db, &d).await {
         error!("guardian: failed to persist rebuild outcome for '{}': {e}", doc.name);
     }
 }
@@ -1795,6 +1825,25 @@ async fn rebuild_in_batch(db: &Arc<WardsonDbClient>, name: &str) {
     }
 }
 
+/// Takes a deleted tool out of the running brain and off the disk, its
+/// connections with it; whether there was anything to take.
+fn take_away(name: &str) -> bool {
+    let loaded = embra_guardian::runtime().is_some_and(|rt| {
+        let loaded = rt.get(name).is_some();
+        rt.remove(name);
+        loaded
+    });
+    ws::registry().close_tool(name, "the tool was deleted");
+    let project = std::fs::remove_dir_all(base().join("tools").join(name));
+    let artifact = std::fs::remove_file(artifact_path(name));
+    for (what, gone) in [("project", &project), ("artifact", &artifact)] {
+        if let Err(e) = gone && e.kind() != std::io::ErrorKind::NotFound {
+            warn!("guardian: the {what} of '{name}' could not be removed: {e}");
+        }
+    }
+    loaded || project.is_ok() || artifact.is_ok()
+}
+
 async fn delete(db: &Arc<WardsonDbClient>, name: &str) -> String {
     if name.is_empty() {
         return "Usage: /guardian delete <name>".to_string();
@@ -1804,14 +1853,16 @@ async fn delete(db: &Arc<WardsonDbClient>, name: &str) -> String {
     if embra_guardian::scaffold::safe_tool_dir(base(), name).is_err() {
         return format!("guardian: '{name}' is not a tool name ([a-z][a-z0-9_]{{2,39}}); nothing deleted.");
     }
-    if let Some(rt) = embra_guardian::runtime() {
-        rt.remove(name);
+    // The record first: a tool whose record stays is loaded again at the
+    // next start, and its removal was called done.
+    let on_record = match db.delete(COLLECTION, name).await {
+        Ok(()) => true,
+        Err(e) if crate::db::error::is_not_found(&e) => false,
+        Err(e) => return format!("guardian: '{name}' could not be deleted ({e}), and stands as it was. Run the command again."),
+    };
+    if !take_away(name) && !on_record && !is_shipped_name(name) {
+        return format!("guardian: no such tool '{name}'.");
     }
-    // A deleted tool takes its connections with it.
-    ws::registry().close_tool(name, "the tool was deleted");
-    let _ = db.delete(COLLECTION, name).await;
-    let _ = std::fs::remove_dir_all(base().join("tools").join(name));
-    let _ = std::fs::remove_file(artifact_path(name));
     if !is_shipped_name(name) {
         return format!("guardian: '{name}' deleted (manifest, overlay, project, artifact).");
     }
@@ -1858,7 +1909,8 @@ enum ShippedDecision {
     Adopt,
     /// A shipped record the operator edited: theirs now.
     LeaveEdited,
-    /// An operator-defined record with a source of its own.
+    /// An operator-defined record with a source of its own, or a proposal,
+    /// which waits for the operator whatever its source is.
     LeaveOperator,
 }
 
@@ -1876,6 +1928,12 @@ fn shipped_decision(
             ShippedDecision::Install
         };
     };
+    // A proposal is built by the operator's word alone, whatever its text:
+    // one that repeats a shipped module's (that the operator had deleted) is
+    // no record to adopt.
+    if doc.status == ToolStatus::Proposed {
+        return ShippedDecision::LeaveOperator;
+    }
     match &doc.shipped {
         Some(rec) if doc.source_sha256 != rec.sha256 => ShippedDecision::LeaveEdited,
         Some(rec) => {
@@ -2199,7 +2257,7 @@ async fn mark(
     let now = chrono::Utc::now().to_rfc3339();
     // Load-merge so fields not derivable from the module — the replicant
     // verdict and the original created_at — survive proposed→building→
-    // ready/failed. Falls back to a fresh doc if none is persisted yet.
+    // ready/failed.
     // A read that fails is tried again and never taken for no record: that
     // would write the verdict and the mark of a shipped tool away.
     let mut tries = 0;
@@ -2216,23 +2274,26 @@ async fn mark(
             }
         }
     };
-    let mut d = earlier.unwrap_or_else(|| {
-        ToolDoc::building(
-            &m.name,
-            &m.description,
-            m.input_schema.clone(),
-            &m.source,
-            m.caps.clone(),
-            tv,
-            &now,
-        )
-    });
+    // Deleted while it was built: what the build left goes as well. A
+    // record made anew for it had no verdict and no mark of a shipped tool,
+    // and the deleted tool was listed, and loaded, again.
+    let Some(mut d) = earlier else {
+        info!("guardian: '{}' was deleted while it was built, and stays deleted", m.name);
+        take_away(&m.name);
+        return;
+    };
+    // Defined anew meanwhile: the record is the other module's, and that
+    // one's build says how it ended.
+    if !d.source_matches(&m.source) {
+        info!("guardian: '{}' was defined anew while an earlier module of it was built; that build's outcome is not recorded", m.name);
+        return;
+    }
     d.status = status;
     d.toolchain_version = tv.to_string();
     d.build_log_tail = log_tail.chars().take(8 * 1024).collect();
     d.artifact_sha256 = artifact_sha256;
     d.updated_at = now;
-    if let Err(e) = upsert(db, &d).await {
+    if let Err(e) = write_over(db, &d).await {
         error!("guardian: failed to persist status for '{}': {e}", m.name);
     }
 }
@@ -2729,6 +2790,20 @@ mod shipped_tests {
     }
 
     const KNOWN: &[&str] = &["old", "cur"];
+
+    /// A proposal waits for the operator, a shipped module's own text in it
+    /// or not: the intelligence proposed one that the operator had deleted,
+    /// and the next boot took it for the image's and built it.
+    #[test]
+    fn a_proposal_that_repeats_a_shipped_module_still_waits_for_the_operator() {
+        for known in ["old", "cur", "theirs"] {
+            for declined in [true, false] {
+                let mut proposed = operator_doc(known);
+                proposed.status = ToolStatus::Proposed;
+                assert_eq!(shipped_decision(Some(&proposed), "cur", KNOWN, declined, false), ShippedDecision::LeaveOperator, "{known}");
+            }
+        }
+    }
 
     #[test]
     fn a_missing_shipped_tool_is_installed_unless_declined() {
@@ -3251,6 +3326,95 @@ mod replicant_gate_tests {
             requests.iter().map(|r| format!("{} {}", r.method, r.url.path())).collect::<Vec<_>>()
         );
         assert!(requests.len() >= 2, "the record was read and the gates had begun");
+    }
+
+    fn on_record(name: &str, source: &str, status: ToolStatus) -> ToolDoc {
+        let mut doc = ToolDoc::building(name, "A tool.", serde_json::json!({"type": "object"}), source, Vec::new(), "1.94.1", "2026-11-19T00:00:00Z");
+        doc.status = status;
+        doc
+    }
+
+    fn stored(doc: &ToolDoc) -> serde_json::Value {
+        let mut value = doc.to_value();
+        value["_id"] = serde_json::json!(doc.name);
+        value
+    }
+
+    /// A check can take minutes, and the record it was read for is another by
+    /// then, or gone. Written back as it had been read, a tool that was
+    /// rejected, deleted or defined anew came back.
+    #[tokio::test]
+    async fn what_became_of_a_tool_while_it_was_judged_stands() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let judged = on_record("tides", "the source that was judged", ToolStatus::Failed);
+        mem.put(COLLECTION, stored(&judged));
+        assert_eq!(as_it_was_judged(&db, &judged).await, Ok(()));
+
+        // Defined anew: neither the rebuild nor its refusal is written over it.
+        let anew = on_record("tides", "another source", ToolStatus::Building);
+        mem.put(COLLECTION, stored(&anew));
+        let why = begin_rebuild(&db, &judged, None).await.unwrap_err();
+        assert!(why.contains("was changed while the replicant check ran, and stays as it is now"), "{why}");
+        record_rebuild_stopped(&db, &judged, "it did not pass").await;
+        assert_eq!(mem.docs(COLLECTION), [stored(&anew)]);
+
+        // Removed: it is not made again, by the look or by the write behind it.
+        mem.clear(COLLECTION);
+        let why = begin_rebuild(&db, &judged, None).await.unwrap_err();
+        assert!(why.contains("was removed while the replicant check ran, and stays removed"), "{why}");
+        record_rebuild_stopped(&db, &judged, "it did not pass").await;
+        assert_eq!(write_over(&db, &judged).await, Err("it was removed in the meantime".to_string()));
+        assert!(mem.docs(COLLECTION).is_empty());
+        // The approval looks behind its check as well.
+        let approve = include_str!("mod.rs").split("async fn approve(").nth(1).unwrap().split("\n}").next().unwrap();
+        assert!(approve.find("run_replicant_check(").unwrap() < approve.find("as_it_was_judged(db, &doc)").unwrap() && !approve.contains("upsert("));
+    }
+
+    /// The end of a build belongs to the record it was begun for. A tool that
+    /// was deleted meanwhile got a new one, without its verdict or its mark,
+    /// and was there again.
+    #[tokio::test]
+    async fn the_end_of_a_build_makes_no_deleted_tool_again() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        mem.make(COLLECTION);
+        let module = embra_guardian::validate(embra_guardian::shipped::HTTP_REQUEST.source, &reserved_names()).expect("the shipped source validates");
+        mark(&db, &module, "1.98.1", ToolStatus::Ready, "", Some("ab".into())).await;
+        mark_failed(&db, &module, "1.98.1", "no room").await;
+        assert!(mem.docs(COLLECTION).is_empty());
+
+        // Another module of that name has the record by now: its own build says how it ended.
+        let anew = on_record(&module.name, "another source", ToolStatus::Building);
+        mem.put(COLLECTION, stored(&anew));
+        mark(&db, &module, "1.98.1", ToolStatus::Ready, "", Some("ab".into())).await;
+        assert_eq!(mem.docs(COLLECTION), [stored(&anew)]);
+
+        let its_own = on_record(&module.name, &module.source, ToolStatus::Building);
+        mem.put(COLLECTION, stored(&its_own));
+        mark(&db, &module, "1.98.1", ToolStatus::Ready, "built", Some("ab".into())).await;
+        let held = &mem.docs(COLLECTION)[0];
+        assert_eq!((held["status"].as_str(), held["build_log_tail"].as_str()), (Some("ready"), Some("built")), "{held}");
+    }
+
+    /// A removal that the database refused was told as done.
+    #[tokio::test]
+    async fn a_removal_that_failed_is_said() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let db = Arc::new(db);
+        mem.put(COLLECTION, stored(&on_record("tides", "s", ToolStatus::Proposed)));
+        // The record is read, and then not removed.
+        mem.fail_calls(COLLECTION, 1, 1);
+        let said = reject(&db, "tides").await;
+        assert!(said.starts_with("guardian: proposal 'tides' could not be removed (") && said.ends_with(" and still waits. Run the command again."), "{said}");
+        mem.fail_calls(COLLECTION, 0, 1);
+        let said = delete(&db, "tides").await;
+        assert!(said.starts_with("guardian: 'tides' could not be deleted (") && said.ends_with(", and stands as it was. Run the command again."), "{said}");
+        assert_eq!(mem.docs(COLLECTION).len(), 1);
+
+        assert_eq!(reject(&db, "tides").await, "guardian: proposal 'tides' rejected and removed.");
+        mem.put(COLLECTION, stored(&on_record("tides", "s", ToolStatus::Failed)));
+        assert_eq!(delete(&db, "tides").await, "guardian: 'tides' deleted (manifest, overlay, project, artifact).");
+        assert!(mem.docs(COLLECTION).is_empty());
+        assert_eq!(delete(&db, "tides").await, "guardian: no such tool 'tides'.");
     }
 
     #[test]

@@ -463,9 +463,9 @@ impl<'ast> Visit<'ast> for Deny {
         syn::visit::visit_macro(self, m);
     }
     fn visit_item_use(&mut self, u: &'ast syn::ItemUse) {
-        if let Some(r) = use_root(&u.tree)
-            && !USE_ROOTS_OK.contains(&r.as_str())
-        {
+        let mut roots = vec![];
+        use_roots(&u.tree, &mut roots);
+        for r in roots.iter().filter(|r| !USE_ROOTS_OK.contains(&r.as_str())) {
             self.flag(err_at(
                 "use",
                 format!("`use {r}::…` is not allowed (v1 permits no extra crates; \
@@ -674,13 +674,16 @@ impl Deny {
     }
 }
 
-fn use_root(tree: &syn::UseTree) -> Option<String> {
+/// Where a `use` begins, and each member of a group by itself: `use
+/// {core::fmt, serde::Serialize};` names two crates. Judged by its first
+/// alone, it failed in the build, after the operator had approved it.
+fn use_roots(tree: &syn::UseTree, out: &mut Vec<String>) {
     match tree {
-        syn::UseTree::Path(p) => Some(ident_name(&p.ident)),
-        syn::UseTree::Name(n) => Some(ident_name(&n.ident)),
-        syn::UseTree::Rename(r) => Some(ident_name(&r.ident)),
-        syn::UseTree::Group(g) => g.items.iter().find_map(use_root),
-        syn::UseTree::Glob(_) => None,
+        syn::UseTree::Path(p) => out.push(ident_name(&p.ident)),
+        syn::UseTree::Name(n) => out.push(ident_name(&n.ident)),
+        syn::UseTree::Rename(r) => out.push(ident_name(&r.ident)),
+        syn::UseTree::Group(g) => g.items.iter().for_each(|item| use_roots(item, out)),
+        syn::UseTree::Glob(_) => {}
     }
 }
 
@@ -793,6 +796,22 @@ fn run(input: &str) -> String { String::new() }
     fn unknown_capability() {
         let src = GOOD.replace(r#"&["http_get"]"#, r#"&["spawn_proc"]"#);
         assert_eq!(reject(&src).rule, "capability");
+    }
+
+    /// Every member of a group begins at a crate of its own. Judged by the
+    /// first, the others failed in the build, after the approval.
+    #[test]
+    fn every_root_of_a_group_is_judged() {
+        let with = |line: &str| GOOD.replacen("fn run(", &format!("{line}\nfn run("), 1);
+        for (line, root) in [
+            ("use {core::fmt, serde::Serialize};", "serde"),
+            ("use {core::fmt, {alloc::vec::Vec, regex as r}};", "regex"),
+            ("use {tokio, core::fmt};", "tokio"),
+        ] {
+            let why = reject(&with(line));
+            assert!(why.rule == "use" && why.to_string().contains(&format!("`use {root}::…`")), "{line}: {why}");
+        }
+        validate(&with("use {core::fmt::Write, alloc::{vec::Vec, string::String}};"), &[]).expect("core and alloc in a group pass");
     }
 
     #[test]

@@ -276,6 +276,30 @@ pub(crate) fn carries_secret(caps: &Capabilities, texts: &[&str]) -> Result<(), 
     Ok(())
 }
 
+/// Every text of a call's JSON as it reads once it is decoded, the names of
+/// its fields included: an escape (`\u0067hp_…`) hides a stored secret from a
+/// search of the JSON as it was sent, and it is decoded before it goes out.
+fn decoded_texts(input: &str) -> Vec<String> {
+    fn walk(value: serde_json::Value, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(text) => out.push(text),
+            serde_json::Value::Array(items) => items.into_iter().for_each(|item| walk(item, out)),
+            serde_json::Value::Object(fields) => {
+                for (name, value) in fields {
+                    out.push(name);
+                    walk(value, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if let Ok(value) = serde_json::from_str(input) {
+        walk(value, &mut out);
+    }
+    out
+}
+
 /// What an address is, for the egress guard. `Public` is the only class
 /// a request reaches by default; `Private` when the operator put the host
 /// on the egress allowlist (`EgressPolicy::private_hosts`, `/guardian
@@ -882,10 +906,13 @@ pub fn guarded_http_request(caps: &Capabilities, input: &str) -> String {
         Err(e) => return err_json(&e),
     };
     // A stored secret anywhere in the request is refused here: the input
-    // as the guest sent it, then the URL with its query, every header
-    // value and the body, so an encoding the parser applied is seen too.
+    // as the guest sent it and as it reads decoded, a header's name with it,
+    // then the URL with its query, every header value and the body, so an
+    // encoding the parser applied is seen too.
     let body_text = req.body.as_deref().map(String::from_utf8_lossy);
+    let decoded = decoded_texts(input);
     let mut texts: Vec<&str> = vec![input, req.url.as_str()];
+    texts.extend(decoded.iter().map(String::as_str));
     texts.extend(req.headers.iter().map(|(_, v)| v.as_str()));
     texts.extend(body_text.as_deref());
     if let Err(e) = carries_secret(caps, &texts) {
@@ -1186,7 +1213,9 @@ pub fn guarded_web_search(caps: &Capabilities, input: &str) -> String {
     let Some(provider) = caps.search.as_ref() else {
         return err_json("search capability not configured (no Brave API key set)");
     };
-    if let Err(e) = carries_secret(caps, &[input]) {
+    let decoded = decoded_texts(input);
+    let texts: Vec<&str> = std::iter::once(input).chain(decoded.iter().map(String::as_str)).collect();
+    if let Err(e) = carries_secret(caps, &texts) {
         return err_json(&e);
     }
     let req = parse_request(input);
@@ -2136,6 +2165,34 @@ mod request_tests {
         let v = parse(&guarded_http_get(&caps, "https://no-such-host.invalid/ghp_0123456789abcdefghij"));
         assert!(v["error"].as_str().unwrap().contains("the GitHub token"), "{v}");
         assert!(rec.seen().is_empty());
+    }
+
+    /// An escape in the JSON hides a secret from a search of its text, and is
+    /// decoded on the way out: in a header's name, and in what is searched
+    /// for on the web.
+    #[test]
+    fn a_secret_that_is_written_with_escapes_is_found() {
+        let rec = Recorder::new(vec![]);
+        let mut caps = caps_knowing(&rec);
+        for input in [
+            r#"{"url":"https://1.1.1.1/x","headers":{"\u0067hp_0123456789abcdefghij":"1"}}"#,
+            r#"{"url":"https://1.1.1.1/x","method":"POST","json":{"a":[{"\u0067hp_0123456789abcdefghij":true}]}}"#,
+        ] {
+            let v = parse(&guarded_http_request(&caps, input));
+            assert!(v["error"].as_str().is_some_and(|e| e.contains("the GitHub token")), "{input}: {v}");
+        }
+        assert!(rec.seen().is_empty());
+        struct Nobody;
+        impl SearchProvider for Nobody {
+            fn search(&self, _req: &SearchRequest, _timeout: Duration) -> Result<SearchResponse, String> {
+                panic!("the search went out")
+            }
+        }
+        caps.search = Some(std::sync::Arc::new(Nobody));
+        for input in [r#"{"q":"who has \u0067hp_0123456789abcdefghij"}"#, r#"{"q":"tides","exclude":["\u0067hp_0123456789abcdefghij"]}"#] {
+            let v = parse(&guarded_web_search(&caps, input));
+            assert!(v["error"].as_str().is_some_and(|e| e.contains("the GitHub token")), "{input}: {v}");
+        }
     }
 
     #[test]
