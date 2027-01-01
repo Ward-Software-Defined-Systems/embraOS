@@ -158,12 +158,14 @@ pub(crate) const ERROR_MESSAGE_MAX: usize = 1024;
 /// chunk: the parsers read it before their typed parse and fail the call
 /// with the message. The message is `error.message` when that is a
 /// string, `error` itself when it is one, otherwise the `error` value as
-/// JSON; a null `error` is no error. Cut at [`ERROR_MESSAGE_MAX`].
+/// JSON; a null `error` is no error, and neither is an object without a
+/// field. Cut at [`ERROR_MESSAGE_MAX`].
 pub(crate) fn in_stream_error(frame: &serde_json::Value) -> Option<String> {
     use serde_json::Value;
     let error = frame.as_object()?.get("error")?;
     let message = match error {
         Value::Null => return None,
+        Value::Object(fields) if fields.is_empty() => return None,
         Value::String(s) => s.clone(),
         Value::Object(fields) => match fields.get("message") {
             Some(Value::String(s)) => s.clone(),
@@ -200,6 +202,7 @@ mod tests {
         );
         // A null error is no error; a chunk of either wire has no `error`.
         assert_eq!(in_stream_error(&json!({"error": null})), None);
+        assert_eq!(in_stream_error(&json!({"error": {}})), None);
         assert_eq!(in_stream_error(&json!({"choices": [], "usage": {"total_tokens": 9}})), None);
         assert_eq!(in_stream_error(&json!({"candidates": [{"content": {"parts": []}}]})), None);
         assert_eq!(in_stream_error(&json!("error")), None);

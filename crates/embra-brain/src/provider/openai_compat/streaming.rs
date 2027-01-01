@@ -689,7 +689,10 @@ fn map_finish_reason(reason: Option<&str>, content: &[Block], saw_done: bool) ->
     match reason {
         // `function_call` is the same under the name it had before.
         Some("tool_calls" | "function_call") => TurnOutcome::ToolUse,
-        Some("stop") => {
+        // Beside `stop`, a model that ended by itself is `eos` at Together,
+        // and `eos_token` or, by a stop string, `stop_sequence` at a Text
+        // Generation Inference server.
+        Some("stop" | "eos" | "eos_token" | "stop_sequence") => {
             if has_tool_calls {
                 // Some servers emit "stop" with tool_calls present.
                 TurnOutcome::ToolUse
@@ -1403,6 +1406,10 @@ mod tests {
             (turn.outcome, turn.stop_details.as_ref().and_then(|d| d.category.clone()))
         };
         assert_eq!(ended("abort").await, (TurnOutcome::EarlyStop(EarlyStopReason::Other), Some("abort".to_string())));
+        // The words that servers have for a reply that ended by itself.
+        for word in ["stop", "eos", "eos_token", "stop_sequence"] {
+            assert_eq!(ended(word).await, (TurnOutcome::EndTurn, None), "{word}");
+        }
         assert_eq!(ended("stop").await, (TurnOutcome::EndTurn, None));
         assert_eq!(ended("length").await, (TurnOutcome::MaxTokens, None));
         assert_eq!(ended("function_call").await, (TurnOutcome::ToolUse, None));

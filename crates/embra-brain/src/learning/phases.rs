@@ -444,8 +444,40 @@ async fn persist_or_adopt(
 
 /// The document of the newest of the model's `messages` that has one which
 /// is `wanted`. The operator's own are never read.
+///
+/// A newer reply with a document that does not read ends the look with
+/// none: cut in its middle and gone on with in the reply after it, or no
+/// JSON. What the operator agreed to is that one, and the one before it
+/// would have been sealed in its place.
 fn last_document(messages: &[crate::brain::Message], wanted: impl Fn(&serde_json::Value) -> bool) -> Option<serde_json::Value> {
-    messages.iter().rev().filter(|message| message.role == "assistant").filter_map(|message| extract_json_from_text(&message.content)).find(wanted)
+    for message in messages.iter().rev().filter(|message| message.role == "assistant") {
+        match extract_json_from_text(&message.content) {
+            Some(document) if wanted(&document) => return Some(document),
+            _ if holds_an_unread_document(&message.content) => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether `text` holds the beginning of a JSON document that does not
+/// read: a fence of JSON that holds none or is not closed, or an object that
+/// opens with a key and is left open or is no JSON. A brace in a sentence
+/// opens none.
+fn holds_an_unread_document(text: &str) -> bool {
+    let reads = |json: &str| serde_json::from_str::<serde_json::Value>(json.trim()).is_ok();
+    let mut fences = text.split("```json").skip(1);
+    if fences.any(|behind| behind.split_once("```").is_none_or(|(json, _)| !reads(json))) {
+        return true;
+    }
+    let opens_with_a_key = |at: usize| text[at + 1..].trim_start().starts_with('"');
+    let spans = object_spans(text);
+    if spans.iter().any(|&(start, end)| opens_with_a_key(start) && !reads(&text[start..end])) {
+        return true;
+    }
+    // Left open: what stands behind the last whole object.
+    let behind = spans.last().map_or(0, |&(_, end)| end);
+    text[behind..].match_indices('{').any(|(at, _)| opens_with_a_key(behind + at))
 }
 
 /// The JSON document in a model turn: the last fenced ```json block that
@@ -831,6 +863,28 @@ mod completion_tests {
         assert_eq!(mem.docs("memory.identity")[0]["voice"], "plain");
 
         use crate::identity_graph::transform::{holds_a_soul, holds_an_identity};
+        // The newest document is the one that was agreed to. Cut in its
+        // middle and gone on with, or no JSON, it is not replaced by the one
+        // before it; written whole again it is the document.
+        let newer = SOUL.replace("candor", "patience");
+        let (one, other) = newer.split_at(newer.find("patience").unwrap());
+        let whole = |document: &str| fenced(document);
+        for (how, tried) in [
+            ("cut and gone on with", vec![Message::assistant(format!("With patience, then.\n```json\n{one}")), Message::assistant(format!("{other}\n```\nDoes that hold?"))]),
+            ("without a fence", vec![Message::assistant(format!("With patience, then.\n{one}")), Message::assistant(other)]),
+            ("no JSON", vec![whole(&newer.replace("]}", ",]}"))]),
+        ] {
+            let mut messages = vec![whole(SOUL)];
+            messages.extend(tried);
+            messages.push(Message::assistant("Then it is settled."));
+            assert_eq!(last_document(&messages, holds_a_soul), None, "{how}");
+            messages.push(whole(&newer));
+            assert_eq!(last_document(&messages, holds_a_soul), Some(serde_json::from_str(&newer).unwrap()), "{how}");
+        }
+        // A brace or an object of another kind in a later reply takes nothing away.
+        let messages = [whole(SOUL), Message::assistant("As in {this way}, or {\"a\": 1}. Settled.")];
+        assert!(last_document(&messages, holds_a_soul).is_some());
+
         let doc = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
         assert!(holds_a_soul(&doc(SOUL)) && !holds_a_soul(&doc(IDENTITY)) && !holds_a_soul(&doc(r#"{"purpose": " ", "values": []}"#)));
         assert!(holds_an_identity(&doc(IDENTITY)) && !holds_an_identity(&doc(PROFILE)) && !holds_an_identity(&doc(SOUL)));

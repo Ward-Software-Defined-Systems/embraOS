@@ -314,6 +314,11 @@ pub(super) async fn handle_provider_command(
                             target.as_str()
                         )
                     }),
+                // A native model that is stored and not in this release's
+                // catalogue would refuse the first turn.
+                Wire::OpenAiCompat(crate::provider::openai_compat::OpenAiCompatPreset::Native) if cfg.openai_compat.native_model_of_another_release().is_some() => {
+                    cfg.openai_compat.native_model_of_another_release().map(|model| format!("Not switched: {}", crate::native_model::not_of_this_release(model)))
+                }
                 Wire::OpenAiCompat(preset) => {
                     cfg.openai_compat
                         .for_preset_routed(preset, cfg.provider_gateway.as_ref())
@@ -504,14 +509,10 @@ pub(super) async fn perform_provider_swap(
         let mgr = session_mgr.read().await;
         (mgr.store(), mgr.active_session.clone())
     };
-    if let Some(name) = &active_session {
-        let model = match config::load_config(db).await {
-            Ok(c) => display_model_for(target.as_str(), &c),
-            Err(_) => target.as_str().to_string(),
-        };
-        if let Err(e) = store.led_by(name, target.as_str(), &model).await {
-            warn!("the record of session '{name}' does not name the provider it is led by now: {e}");
-        }
+    if let Some(name) = &active_session
+        && let Err(e) = store.led_by(name, target.as_str(), &display_model_for(target.as_str(), &cfg)).await
+    {
+        warn!("the record of session '{name}' does not name the provider it is led by now: {e}");
     }
 
     // 3. Persist to STATE so embrad picks the right provider on the
@@ -521,11 +522,7 @@ pub(super) async fn perform_provider_swap(
     // 5-minute tick.
     crate::provider::health::request_probe();
 
-    let cfg_after = config::load_config(db).await.ok();
-    let model_for_swap_msg = match cfg_after.as_ref() {
-        Some(c) => display_model_for(target.as_str(), c),
-        None => target.as_str().to_string(),
-    };
+    let model_for_swap_msg = display_model_for(target.as_str(), &cfg);
     let _ = tx
         .send(Ok(ConversationResponse {
             response_type: Some(conversation_response::ResponseType::System(
@@ -553,16 +550,7 @@ pub(super) async fn perform_provider_swap(
     //    extracts Name / Session / TZ / Brain tokens regardless of
     //    other prose; we use the same delimited format the rest of
     //    the codebase emits.
-    let name = cfg_after
-        .as_ref()
-        .map(|c| c.name.clone())
-        .unwrap_or_else(|| "Embra".to_string());
-    let tz = cfg_after
-        .as_ref()
-        .map(|c| c.timezone.clone())
-        .unwrap_or_else(|| "Etc/UTC".to_string());
-    let model = model_for_swap_msg.clone();
-    let _ = tx.send(Ok(status_after_a_change(db, &name, active_session.as_deref(), &tz, &model).await)).await;
+    let _ = tx.send(Ok(status_after_a_change(db, &cfg.name, active_session.as_deref(), &cfg.timezone, &model_for_swap_msg).await)).await;
 }
 
 /// What a switch away from a native model adds: the model stays loaded,

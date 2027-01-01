@@ -118,6 +118,12 @@ where
         build_provider_from_config(&config, api_key)
             .map_err(|msg| anyhow::anyhow!(msg))?;
 
+    // A soul that another console sealed meanwhile: nothing is learned here,
+    // whatever else of it reads.
+    if learning::a_seal_stands(db).await.unwrap_or(false) {
+        return Ok(LearningEnd::Sealed);
+    }
+
     // Resume support: load any previously persisted documents. A read that
     // failed is no phase that was not done: that phase would be held again,
     // and the document that is there would stand at its end, with the new
@@ -129,10 +135,6 @@ where
     if let Some(identity) = learned_before(db, "memory.identity", "identity").await? {
         state.identity = Some(identity);
         state.phase = learning::LearningPhase::SoulDefinition;
-    }
-    // If soul is sealed, we shouldn't be here — but check anyway
-    if learning::a_seal_stands(db).await.unwrap_or(false) {
-        return Ok(LearningEnd::Sealed);
     }
 
     // Send mode transition. Sprint 4: include Brain: <model> so the
@@ -161,8 +163,8 @@ where
         }
 
         // Another console may have sealed the soul while this one was in a
-        // turn or at the import offer. A phase before the seal has nothing
-        // left to do then: its model turn is not run and nothing is written.
+        // turn. A phase before the seal has nothing left to do then: its
+        // model turn is not run and nothing is written.
         if before_the_seal(&state.phase) && learning::a_seal_stands(db).await.unwrap_or(false) {
             let _ = tx.send(Ok(soul_sealed_mode_change(&config))).await;
             return Ok(LearningEnd::Sealed);
@@ -173,13 +175,18 @@ where
             use crate::identity_graph::import_flow::{offer_import, ImportOutcome};
             match offer_import(tx, incoming, &mut stage_rx, db, &config, &mut state, commands).await? {
                 ImportOutcome::NoCandidates | ImportOutcome::Conversational => {
-                    // Fall through to the normal Phase-2 kickoff below.
+                    // On to the phase's first turn, unless another console
+                    // sealed the soul while the offer stood here.
+                    if learning::a_seal_stands(db).await.unwrap_or(false) {
+                        let _ = tx.send(Ok(soul_sealed_mode_change(&config))).await;
+                        return Ok(LearningEnd::Sealed);
+                    }
                 }
                 ImportOutcome::SealedByOtherStream => {
                     // Mirror the wait-block handling: announce Operational
                     // on OUR stream and hand off.
                     let _ = tx.send(Ok(soul_sealed_mode_change(&config))).await;
-                    return Ok(LearningEnd::Sealed);
+                    return Ok(LearningEnd::SealedElsewhere(NOT_SEALED_HERE));
                 }
                 ImportOutcome::Aside => return Ok(LearningEnd::Aside),
                 ImportOutcome::Disconnected => {
@@ -247,7 +254,14 @@ where
                     // conversation to wait in. It is tried again when the
                     // operator says so: a database that is down would
                     // otherwise be written to as fast as this loop turns.
-                    match wait_for_user_line(incoming, &mut stage_rx, db, commands).await? {
+                    let waited = match wait_for_user_line(incoming, &mut stage_rx, db, commands).await {
+                        Ok(waited) => waited,
+                        Err(e) => {
+                            left(&state, db, tx, &config, onboarding_stage).await;
+                            return Err(e);
+                        }
+                    };
+                    match waited {
                         Wait::Line(_) => continue,
                         Wait::Aside => return Ok(aside(&state, db, tx, &config, onboarding_stage).await),
                         Wait::Sealed => {
@@ -381,8 +395,7 @@ where
             // Learning Mode's then, and no model reads it under its prompt.
             if before_the_seal(&state.phase) && learning::a_seal_stands(db).await.unwrap_or(false) {
                 let _ = tx.send(Ok(soul_sealed_mode_change(&config))).await;
-                send_system(tx, SealedMeanwhile.to_string(), SystemMessageType::Warning).await;
-                return Ok(LearningEnd::Sealed);
+                return Ok(LearningEnd::SealedElsewhere(SENT_TO_NO_MODEL));
             }
             state.operator_says(&content);
 
@@ -432,7 +445,7 @@ where
 
         if matches!(ended, PhaseEnd::SealedElsewhere) {
             let _ = tx.send(Ok(soul_sealed_mode_change(&config))).await;
-            return Ok(LearningEnd::Sealed);
+            return Ok(LearningEnd::SealedElsewhere(NOT_SEALED_HERE));
         }
 
         if state.phase == learning::LearningPhase::Complete {
@@ -523,6 +536,11 @@ pub(super) enum LearningEnd {
     /// The soul is sealed, by this console or by another while this one
     /// waited: the console goes on into its session.
     Sealed,
+    /// The same, by another console, and the last word of this one's operator
+    /// came to nothing: what they are told of it, once the console is in its
+    /// session. Said before that it was gone with the transcript, which the
+    /// attach begins anew.
+    SealedElsewhere(&'static str),
     /// The operator set it aside for a command, and no soul is sealed: the
     /// commands are answered, and its next message takes it up again.
     Aside,
@@ -530,6 +548,12 @@ pub(super) enum LearningEnd {
     /// loop is its due, also where its soul was sealed before it left.
     ConsoleLeft,
 }
+
+/// What is said of a message behind another console's seal.
+const SENT_TO_NO_MODEL: &str = "The soul was sealed at another console meanwhile, and Learning Mode is over. Your message was sent to no model: this console goes on in the session.";
+
+/// And of a phase, or of an imported identity, that was agreed on behind it.
+const NOT_SEALED_HERE: &str = "The soul was sealed at another console first. What was agreed on here is not stored: this console goes on with that soul.";
 
 /// The phases a console runs before the soul is sealed. A console that
 /// finds the soul sealed while it is in one of them is behind another
@@ -660,10 +684,10 @@ pub(super) struct LearningAnswer {
     pub(super) ended: TurnOutcome,
 }
 
-/// An end that an answer of the learning loop is whole behind. Every other,
-/// the length limit among them, leaves the phase where it was: a marker in a
-/// text that was refused or cut is not the model's last word.
-fn answered_whole(ended: TurnOutcome) -> bool {
+/// An end that an answer is whole behind. Every other, the length limit among
+/// them, decides nothing: a marker in a text that was refused or cut is not
+/// the model's last word, and ends no phase here and deletes no session.
+pub(super) fn answered_whole(ended: TurnOutcome) -> bool {
     matches!(ended, TurnOutcome::EndTurn | TurnOutcome::ToolUse | TurnOutcome::EarlyStop(EarlyStopReason::StopSequence))
 }
 
@@ -674,6 +698,28 @@ fn kind_of(config: &config::SystemConfig) -> ProviderKind {
 
 /// What follows the notice of an answer that was not whole.
 const PHASE_STAYS: &str = "The phase is where it was: write again to go on.";
+
+/// The way on where writing again meets the same end: what the phase holds
+/// so far goes with every message of it.
+const PHASE_ANEW: &str = "/provider sets Learning Mode aside, and your next message after it begins the phase anew, without what was said in it.";
+
+/// What the operator is told of an answer that was not whole, by how it
+/// ended. A turn's own notices name `/new` and `/native context`, which are
+/// not run before a session.
+fn not_finished_words(ended: TurnOutcome, details: Option<&crate::provider::ir::StopDetails>, provider: ProviderKind) -> (SystemMessageType, String) {
+    match ended {
+        TurnOutcome::MaxTokens => (SystemMessageType::Warning, format!("The answer was cut at a limit of its length. {PHASE_STAYS} Where it is cut again, {PHASE_ANEW}")),
+        TurnOutcome::EarlyStop(EarlyStopReason::ContextWindow) => (SystemMessageType::Warning, format!("The answer was cut: the phase's conversation no longer fits the model's context window. {PHASE_ANEW}")),
+        TurnOutcome::EarlyStop(EarlyStopReason::PromptBlocked) => {
+            let reason = details.and_then(|d| d.category.as_deref()).unwrap_or("no reason given");
+            (SystemMessageType::Warning, format!("Gemini blocked this message and generated nothing (block reason: {reason}). It stays in the phase's conversation, and can be blocked with your next one. {PHASE_ANEW}"))
+        }
+        _ => {
+            let (kind, said) = terminal_outcome_notice(ended, details, provider).unwrap_or((SystemMessageType::Warning, "The answer was not finished.".to_string()));
+            (kind, format!("{said} {PHASE_STAYS}"))
+        }
+    }
+}
 
 /// One model call of a learning turn, and its answer however the call
 /// ended. A request that was refused or lost before its stream was an
@@ -864,13 +910,12 @@ pub(super) async fn stream_brain_to_grpc(
                     return LearningAnswer { text: String::new(), ended: turn.outcome };
                 }
                 // Refused, blocked, at the length limit, at the end of the
-                // context window: said as at any turn, and the phase stays.
-                // An answer without a word is said too, or the operator
-                // waits for one that came.
+                // context window: said, and the phase stays. An answer
+                // without a word is said too, or the operator waits for one
+                // that came.
                 if !answered_whole(turn.outcome) {
-                    let (kind, said) = terminal_outcome_notice(turn.outcome, turn.stop_details.as_ref(), provider)
-                        .unwrap_or((SystemMessageType::Warning, "The answer was not finished.".to_string()));
-                    send_system(tx, format!("{said} {PHASE_STAYS}"), kind).await;
+                    let (kind, said) = not_finished_words(turn.outcome, turn.stop_details.as_ref(), provider);
+                    send_system(tx, said, kind).await;
                 } else if full_response.trim().is_empty() {
                     send_system(tx, format!("The model answered without a word. {PHASE_STAYS}"), SystemMessageType::Warning).await;
                 }
@@ -1572,7 +1617,7 @@ mod loop_tests {
             "{frames:?}"
         );
         let ended = tokio::time::timeout(Duration::from_secs(10), console.task).await.expect("the loop ends").unwrap().unwrap();
-        assert_eq!(ended, LearningEnd::Sealed, "a seal made elsewhere is a seal: this console goes on into its session");
+        assert_eq!(ended, LearningEnd::SealedElsewhere(NOT_SEALED_HERE), "a seal made elsewhere is a seal: this console goes on into its session");
         assert_eq!(asked(&provider).await.len(), 1);
         db.verify().await;
     }
@@ -1593,9 +1638,8 @@ mod loop_tests {
         console.message("My name is Wren").await;
 
         console.until("the hand-off", |f| matches!(f, ResponseType::ModeChange(m) if m.to_mode == OperatingMode::Operational as i32)).await;
-        console.until("the word on the message", |f| system(f, SystemMessageType::Warning, "This message was sent to no model")).await;
         let ended = tokio::time::timeout(Duration::from_secs(10), console.task).await.expect("the loop ends").unwrap().unwrap();
-        assert_eq!(ended, LearningEnd::Sealed);
+        assert_eq!(ended, LearningEnd::SealedElsewhere(SENT_TO_NO_MODEL));
         assert_eq!(asked(&provider).await.len(), 1);
     }
 

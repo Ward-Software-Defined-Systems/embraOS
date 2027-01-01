@@ -4529,9 +4529,11 @@ mod operator_stop_tests {
         assert_eq!(learning_turn_outcome(&LearningAnswer { text: "Done.[PHASE_COMPLETE]".into(), ended: TurnOutcome::EarlyStop(StopSequence) }), ("Done.".to_string(), true));
     }
 
-    /// What the operator is told under such an answer: how it ended, in the
-    /// words of any turn, and that the phase goes on. A whole one says
-    /// nothing; one without a word says that.
+    /// What the operator is told under such an answer: how it ended, and what
+    /// there is to do about it in Learning Mode. A turn's own notices name
+    /// commands that are not run there, and a message that is blocked stays in
+    /// the phase's conversation however the next one is worded. A whole answer
+    /// says nothing; one without a word says that.
     #[tokio::test]
     async fn an_answer_that_is_not_whole_is_said_to_the_operator() {
         use crate::provider::StreamEvent;
@@ -4553,13 +4555,24 @@ mod operator_stop_tests {
         };
         assert_eq!(said("Hello.", TurnOutcome::EndTurn).await, Vec::<String>::new());
         assert_eq!(said("", TurnOutcome::EndTurn).await, ["The model answered without a word. The phase is where it was: write again to go on."]);
-        for (outcome, part) in [
-            (TurnOutcome::EarlyStop(EarlyStopReason::Refusal), "declined to complete this response (refusal, category: bio)"),
-            (TurnOutcome::MaxTokens, "max"),
-            (TurnOutcome::EarlyStop(EarlyStopReason::ContextWindow), "no longer fits"),
+        const GOES_ON: &str = "The phase is where it was: write again to go on.";
+        const ANEW: &str = "/provider sets Learning Mode aside, and your next message after it begins the phase anew, without what was said in it.";
+        use EarlyStopReason::*;
+        for (outcome, part, then) in [
+            (TurnOutcome::EarlyStop(Refusal), "declined to complete this response (refusal, category: bio)", GOES_ON),
+            (TurnOutcome::MaxTokens, "cut at a limit of its length. The phase is where it was: write again to go on. Where it is cut again, ", ANEW),
+            (TurnOutcome::EarlyStop(ContextWindow), "no longer fits the model's context window. ", ANEW),
+            (TurnOutcome::EarlyStop(PromptBlocked), "(block reason: bio). It stays in the phase's conversation", ANEW),
+            (TurnOutcome::EarlyStop(Safety), "", GOES_ON),
+            (TurnOutcome::EarlyStop(Recitation), "", GOES_ON),
+            (TurnOutcome::EarlyStop(Malformed), "", GOES_ON),
+            (TurnOutcome::EarlyStop(Other), "", GOES_ON),
         ] {
             let lines = said("I have what I need. [PHASE_COMPLETE]", outcome).await;
-            assert!(lines.len() == 1 && lines[0].contains(part) && lines[0].ends_with(" The phase is where it was: write again to go on."), "{outcome:?}: {lines:?}");
+            assert!(lines.len() == 1 && lines[0].contains(part) && lines[0].ends_with(then), "{outcome:?}: {lines:?}");
+            for not_here in ["/new", "/native", "/continue", "rephrase"] {
+                assert!(!lines[0].contains(not_here), "{outcome:?}: {lines:?}");
+            }
         }
     }
 }

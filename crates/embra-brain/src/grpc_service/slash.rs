@@ -708,11 +708,11 @@ pub(super) async fn handle_slash_command(
                     Err(why) => why,
                 };
                 send_msg(tx, line).await;
-            } else if args.trim() == "remove" {
+            } else if args.trim().eq_ignore_ascii_case("remove") {
                 let stored = match config::update(db, |cfg| cfg.github_token.take().is_some()).await {
                     Ok((_, stored)) => stored,
                     Err(why) => {
-                        send_msg(tx, token_not_stored(why)).await;
+                        send_msg(tx, token_not_removed(why)).await;
                         return None;
                     }
                 };
@@ -781,7 +781,7 @@ pub(super) async fn handle_slash_command(
                         send_msg(tx, "Use /github-token for github.com (it uses GitHub's x-access-token convention).".to_string()).await;
                         return None;
                     }
-                    let remove = *token_or_remove == "remove";
+                    let remove = token_or_remove.eq_ignore_ascii_case("remove");
                     let stored = config::update(db, |cfg| {
                         let mut tokens = cfg.git_tokens.take().unwrap_or_default();
                         let msg = if remove {
@@ -798,7 +798,7 @@ pub(super) async fn handle_slash_command(
                         msg
                     })
                     .await;
-                    send_msg(tx, stored.map_or_else(token_not_stored, |(_, msg)| msg)).await;
+                    send_msg(tx, stored.map_or_else(if remove { token_not_removed } else { token_not_stored }, |(_, msg)| msg)).await;
                 }
                 _ => {
                     send_msg(tx, "Usage: /git-token <host> <token>  or  /git-token <host> remove".to_string()).await;
@@ -1945,6 +1945,15 @@ fn token_not_stored(why: config::UpdateError) -> String {
     }
 }
 
+/// Why a stored token was not removed: what uses it has it still.
+fn token_not_removed(why: config::UpdateError) -> String {
+    let why = match why {
+        config::UpdateError::Read(e) => format!("the stored configuration could not be read ({e})"),
+        config::UpdateError::Write(e) => format!("the configuration could not be stored ({e})"),
+    };
+    format!("The token was not removed and is still in use: {why}. Send the command again.")
+}
+
 /// What `image_provider_step` reads of the keys, given by the caller.
 pub(super) struct ImageKeyFacts<'a> {
     /// Where the provider's key would come from now: `env`, `state`,
@@ -2067,7 +2076,7 @@ pub(super) fn image_provider_step(cfg: &mut config::SystemConfig, args: &str, ke
                 ImageProviderKind::Higgsfield => "",
             }
         )),
-        ["key", "remove"] => ImageProviderStep::RemoveKey { kind: selected },
+        ["key", word] if word.eq_ignore_ascii_case("remove") => ImageProviderStep::RemoveKey { kind: selected },
         ["key", token] => {
             let token = token.trim();
             if key_shape_ok(selected, token) {

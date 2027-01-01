@@ -884,6 +884,48 @@ async fn a_configuration_that_could_not_be_read_is_said_and_not_made_up() {
     assert!(told.iter().any(|word| word.contains("No configuration is stored yet")), "{told:?}");
 }
 
+/// A removal that was not stored leaves the token in use, and says that; and
+/// the word is the word in any case of its letters: "Remove" became the
+/// token, in the place of the one that worked.
+#[tokio::test]
+async fn a_token_that_was_not_removed_is_said_to_be_in_use() {
+    let brain = Brain::new().await;
+    let console = brain.console();
+    let mut config = brain.mem.docs("config.system").remove(0);
+    config["github_token"] = serde_json::json!("made-up-one");
+    config["git_tokens"] = serde_json::json!({"git.example.org": "made-up-two"});
+    brain.mem.put("config.system", config);
+    for (reads, why) in [(false, "the stored configuration could not be read ("), (true, "the configuration could not be stored (")] {
+        brain.mem.fail("config.system", !reads);
+        brain.mem.fail_writes("config.system", reads);
+        for (command, args) in [("/github-token", "Remove"), ("/git-token", "git.example.org REMOVE")] {
+            let told = answered(&console.ctx, typed(command, args)).await;
+            assert!(told.iter().any(|word| word.contains(&format!("The token was not removed and is still in use: {why}"))), "{command} {args}: {told:?}");
+        }
+        brain.mem.fail("config.system", false);
+        brain.mem.fail_writes("config.system", false);
+    }
+    let stored = |field: &str| brain.mem.docs("config.system")[0][field].clone();
+    assert_eq!((stored("github_token"), stored("git_tokens")), (serde_json::json!("made-up-one"), serde_json::json!({"git.example.org": "made-up-two"})));
+    let told = answered(&console.ctx, typed("/git-token", "git.example.org Remove")).await;
+    assert!(told.iter().any(|word| word.contains("Git token for git.example.org removed.")), "{told:?}");
+    assert!(stored("git_tokens").is_null());
+}
+
+/// A native model that another release stored is none this one can load:
+/// a switch to it says so, where the first turn was refused.
+#[tokio::test]
+async fn a_switch_to_a_native_model_of_another_release_says_so() {
+    let brain = Brain::new().await;
+    let console = brain.console();
+    let mut config = brain.mem.docs("config.system").remove(0);
+    config["openai_compat"] = serde_json::json!({"native_model": "a-model-of-another-release"});
+    brain.mem.put("config.system", config);
+    let told = answered(&console.ctx, typed("/provider", "native")).await;
+    assert!(told.iter().any(|word| word.starts_with("error:Not switched: a-model-of-another-release, ") && word.contains("not in this release's catalogue")), "{told:?}");
+    assert_ne!(brain.mem.docs("config.system")[0]["api_provider"], "native");
+}
+
 /// The web console and the display console are two on any machine with a
 /// display, and both come out of Learning Mode in the moment the soul is
 /// sealed. One attach makes `main`, once, and the other finds it.
@@ -952,6 +994,8 @@ async fn a_console_that_comes_out_of_learning_mode_lands_where_an_attach_does() 
         let answer = UserMessage { content: "My name is Wren".into(), ..Default::default() };
         sends.send(ConversationRequest { request_type: Some(conversation_request::RequestType::UserMessage(answer)) }).await.unwrap();
         until(told).await;
+        // Behind the attach, which begins a console's transcript anew.
+        until("Your message was sent to no model").await;
 
         assert_eq!(sessions.read().await.active_session.as_deref().unwrap_or_default(), active, "{before}");
         assert_eq!(brain.mem.docs("sessions.main.meta").len(), usize::from(before != "another console made work"), "{before}");

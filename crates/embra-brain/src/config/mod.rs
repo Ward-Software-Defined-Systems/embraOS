@@ -659,8 +659,11 @@ pub(crate) fn keep_github_token(token: Option<&str>) -> std::io::Result<()> {
 fn keep_credential(path: &str, name: &str, token: Option<&str>) -> std::io::Result<()> {
     match token.filter(|token| !token.is_empty()) {
         Some(token) => {
-            // SAFETY: as at the other commands that store a credential. A
-            // token is one word (`one_word`), so no NUL is in it.
+            // SAFETY: other threads run by now. Rust's readers of the
+            // environment take the lock this call holds. The C library's own
+            // (the resolver's) reads beside it, and glibc frees no string and
+            // no array of an environment once it was there. A token is one
+            // word (`one_word`), so no NUL is in it.
             unsafe { std::env::set_var(name, token) };
             write_credential_state(path, token)
         }
@@ -679,7 +682,7 @@ fn keep_credential(path: &str, name: &str, token: Option<&str>) -> std::io::Resu
 pub(crate) fn bearer_not_kept(preset: crate::provider::openai_compat::OpenAiCompatPreset, set: bool, e: &std::io::Error) -> String {
     let again = format!("/provider --setup {}", preset.as_kind().as_str());
     if set {
-        format!("The bearer token could not be written to STATE ({e}). It is used until the next restart; {again} stores it again.")
+        format!("The bearer token could not be written to STATE ({e}). It is used until the next restart, which goes by what STATE holds then; {again} stores it again.")
     } else {
         format!("The stored bearer token could not be removed from STATE ({e}). It is not used until the next restart, which reads it again; {again} removes it.")
     }
@@ -1511,7 +1514,7 @@ pub(crate) async fn run_config_wizard_with(
                     })).await;
                     if from_env {
                         // Stop trusting the env var; fall through to prompting next iteration.
-                        // SAFETY: single-threaded access to env at wizard time.
+                        // SAFETY: as in `keep_credential`.
                         unsafe { std::env::remove_var(env_var_name); }
                     }
                     continue;
@@ -3214,7 +3217,7 @@ mod wizard_channel_tests {
         std::fs::remove_dir_all(&root).unwrap();
 
         let (ollama, e) = (crate::provider::openai_compat::OpenAiCompatPreset::Ollama, std::io::Error::other("it is full"));
-        assert_eq!(bearer_not_kept(ollama, true, &e), "The bearer token could not be written to STATE (it is full). It is used until the next restart; /provider --setup ollama stores it again.");
+        assert_eq!(bearer_not_kept(ollama, true, &e), "The bearer token could not be written to STATE (it is full). It is used until the next restart, which goes by what STATE holds then; /provider --setup ollama stores it again.");
         assert_eq!(
             bearer_not_kept(ollama, false, &e),
             "The stored bearer token could not be removed from STATE (it is full). It is not used until the next restart, which reads it again; /provider --setup ollama removes it."

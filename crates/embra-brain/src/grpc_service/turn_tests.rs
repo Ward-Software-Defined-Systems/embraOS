@@ -49,6 +49,11 @@ pub(super) fn says(text: &str) -> ResponseTemplate {
     ))
 }
 
+/// The model answers `text`, and the server says why it ended.
+pub(super) fn ends(text: &str, reason: &str) -> ResponseTemplate {
+    stream(format!("{}{}data: [DONE]\n\n", chunk(json!({"content": text}), None), chunk(json!({}), Some(reason))))
+}
+
 /// The model answers `text` and ends its turn, and the server says how
 /// large the request was, as Ollama and LM Studio do when asked: one more
 /// chunk after the finish reason, with no choice and a `usage`.
@@ -1395,11 +1400,12 @@ async fn a_console_that_set_learning_mode_aside_refuses_its_own_message_alone() 
 }
 
 /// `/sessions delete` asks for the reason in a turn of its own, and the
-/// operator's next message is the reason once that turn ran to its end and
-/// is saved. Where it did not, whether it was cut, refused by the model or
-/// refused before any model was asked, the operator is told so, and what is
-/// said next is a message: a yes in it deletes nothing. Nor is it one where
-/// the consoles moved to another session before the question was asked.
+/// operator's next message is the reason once the model asked, in words it
+/// ended itself. Where it did not, whether the turn was cut, ended by its
+/// length or without a word, refused by the model or refused before any model
+/// was asked, the operator is told so, and what is said next is a message: a
+/// yes in it deletes nothing. Nor is it one where the consoles moved to
+/// another session before the question was asked.
 #[tokio::test]
 async fn a_deletion_waits_for_its_reason_once_the_operator_was_asked_for_it() {
     let waits = async |rig: &Rig| rig.ctx.pending_session_delete.lock().await.as_ref().map(|flow| flow.name.clone());
@@ -1407,6 +1413,8 @@ async fn a_deletion_waits_for_its_reason_once_the_operator_was_asked_for_it() {
     for (how, answer) in [
         ("cut", Some(breaks_after("It holds ", "the slot was lost"))),
         ("refused", Some(stream(format!("data: {declined}\n\ndata: [DONE]\n\n")))),
+        ("ended by its length", Some(ends("It holds a plan of", "length"))),
+        ("without a word", Some(ends("", "stop"))),
         ("no model to ask", None),
     ] {
         let rig = Rig::new().await;
@@ -1419,7 +1427,8 @@ async fn a_deletion_waits_for_its_reason_once_the_operator_was_asked_for_it() {
             }
         }
         let frames = rig.command("/sessions", &format!("delete {SESSION}")).await;
-        assert!(said(&frames).contains(&format!("Nothing waits for a reason: the turn that was to ask why session '{SESSION}' is deleted did not run to its end. /sessions delete {SESSION} begins the deletion again.").as_str()), "{how}: {frames:?}");
+        assert!(said(&frames).contains(&format!("Nothing waits for a reason: the turn that was to ask why session '{SESSION}' is deleted ended before it asked. /sessions delete {SESSION} begins the deletion again.").as_str()), "{how}: {frames:?}");
+        assert!(!said(&frames).iter().any(|m| m.contains("/continue")), "{how}: nothing of it is gone on with: {frames:?}");
         assert_eq!(waits(&rig).await, None, "{how}");
         if how == "no model to ask" {
             assert!(rig.asked().await.is_empty());
@@ -1438,6 +1447,15 @@ async fn a_deletion_waits_for_its_reason_once_the_operator_was_asked_for_it() {
     let frames = rig.command("/sessions", &format!("delete {SESSION}")).await;
     assert!(!said(&frames).iter().any(|m| m.contains("Nothing waits for a reason")), "{frames:?}");
     assert_eq!(waits(&rig).await.as_deref(), Some(SESSION));
+    // A message that reaches no model is sent again, and is the reason then.
+    let compat = std::mem::take(&mut rig.config.0.lock().unwrap()["openai_compat"]);
+    rig.say("it is finished").await;
+    assert_eq!(waits(&rig).await.as_deref(), Some(SESSION), "the question stands");
+    rig.config.0.lock().unwrap()["openai_compat"] = compat;
+    // What the brain starts by itself meanwhile is no answer of the operator's, whatever its turn says.
+    rig.then(says("Welcome back. [SESSION_DELETE_READY]"));
+    rig.brief().await;
+    assert!(waits(&rig).await.as_deref() == Some(SESSION) && rig.meta.now()["deleted_at"].is_null(), "a briefing is no reason");
     rig.then(says("Kept what matters. [SESSION_DELETE_READY]"));
     rig.say("it is finished").await;
     assert!(!rig.meta.now()["deleted_at"].is_null(), "it is deleted");
@@ -1537,18 +1555,21 @@ async fn the_summary_at_the_iteration_cap_ends_the_turn_as_it_ended_itself() {
 /// marker that executes the deletion. A reply that was cut decides nothing.
 #[tokio::test]
 async fn a_cut_reply_that_carries_the_delete_marker_deletes_nothing() {
-    let rig = Rig::new().await;
-    rig.then(breaks_after("Kept what matters. [SESSION_DELETE_READY]", "the slot was lost"));
-    *rig.ctx.pending_session_delete.lock().await = Some(PendingSessionDelete {
-        name: SESSION.to_string(),
-    });
+    let ready = "Kept what matters. [SESSION_DELETE_READY]";
+    for (how, answer) in [("cut", breaks_after(ready, "the slot was lost")), ("at its length", ends(ready, "length")), ("for a reason nobody knows", ends(ready, "abort"))] {
+        let rig = Rig::new().await;
+        rig.then(answer);
+        *rig.ctx.pending_session_delete.lock().await = Some(PendingSessionDelete {
+            name: SESSION.to_string(),
+        });
 
-    let frames = rig.say("it is finished").await;
+        let frames = rig.say("it is finished").await;
 
-    let meta = rig.meta.now();
-    assert!(meta["deleted_at"].is_null(), "the session stands: {meta}");
-    let said = complaints(&frames);
-    assert!(said.iter().any(|m| m.contains("not executed")), "{said:?}");
+        let meta = rig.meta.now();
+        assert!(meta["deleted_at"].is_null(), "{how}: the session stands: {meta}");
+        let said = complaints(&frames);
+        assert!(said.iter().any(|m| m.contains("not executed")), "{how}: {said:?}");
+    }
 }
 
 /// A deletion is looked at again before it is executed: begun while the

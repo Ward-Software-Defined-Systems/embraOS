@@ -397,6 +397,8 @@ impl BrainService for BrainGrpcService {
             // Stage 2: Learning Mode (if soul not sealed)
             let mut learned = true;
             let mut out_of_learning = false;
+            // What its operator is told once the console is in a session.
+            let mut told_behind = None;
             let soul_sealed = learning::is_soul_sealed(&db).await.unwrap_or(false);
             if !soul_sealed {
                 if !settle_the_license(&mut incoming, &setup_commands, ctx.license.license(), &onboarding_stage).await {
@@ -429,7 +431,10 @@ impl BrainService for BrainGrpcService {
                         info!("The console left during Learning Mode; its conversation ends there");
                         return;
                     }
-                    Ok(LearningEnd::Sealed) => {
+                    Ok(end @ (LearningEnd::Sealed | LearningEnd::SealedElsewhere(_))) => {
+                        if let LearningEnd::SealedElsewhere(said) = end {
+                            told_behind = Some(said);
+                        }
                         info!("Learning Mode complete — transitioning to Operational");
                         setup_commands.stage_is_over().await;
                         // Reload config in case it was updated
@@ -472,6 +477,9 @@ impl BrainService for BrainGrpcService {
             if learned {
                 let attach = setup_commands.attach_passed_by().or_else(|| out_of_learning.then(Default::default));
                 answer_the_attach(attach, &tx, &ctx, &config_tz, &api_key, &stop_rx).await;
+                if let Some(said) = told_behind {
+                    send_system(&tx, said.to_string(), SystemMessageType::Warning).await;
+                }
             }
 
             let incoming = tokio_stream::iter(setup_commands.set_aside().map(Ok)).chain(incoming);
@@ -1439,7 +1447,7 @@ where
             refuse_a_secret(setup_commands.stream()).await;
             continue;
         }
-        settled = license::take_answer(&answer, &relay.sink, the_license, Surface::FirstBoot).await == Taken::Accepted;
+        settled = license::take_answer(&answer, &relay.sink, the_license, Surface::BeforeLearning).await == Taken::Accepted;
     }
     relay.flush().await;
     setup_commands.stage_is_left().await;

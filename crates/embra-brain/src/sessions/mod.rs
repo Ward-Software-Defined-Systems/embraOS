@@ -795,8 +795,10 @@ impl SessionStore {
     /// too large with the turn is [`SessionError::Full`].
     ///
     /// `closes` names the record the turn left when it started
-    /// (`open_turn`): the meta write removes it, so a turn is on record as
-    /// open or as saved and never as both.
+    /// (`open_turn`): the meta write removes it, and with it what an earlier
+    /// turn's own write left there, since one turn runs at a time. Where
+    /// that write fails the turn is on record as both until the next one
+    /// does it.
     ///
     /// `led_by` names the model that led the turn, as its provider is asked
     /// for it, and when this run of the turn began (a continued turn's own
@@ -855,15 +857,19 @@ impl SessionStore {
         // write would have set, the next turn's sets; the turn's own record
         // stays open until then, and a boot that finds it finds the turn in
         // the history (`open_turn::recover`).
+        let closed = |meta: &mut SessionMeta| {
+            if let Some(id) = closes {
+                let began = meta.open_turns.iter().find(|open| open.id == id).map(|open| open.started_at);
+                meta.open_turns.retain(|open| open.id != id && began.is_none_or(|began| open.started_at > began));
+            }
+        };
         let recorded = self.rewrite_meta_locked(name, |meta| {
             meta.last_active = Utc::now();
             meta.turn_count = Some(held as u32);
             if let Some(at) = events_seen_at {
                 meta.events_seen_at = Some(at);
             }
-            if let Some(id) = closes {
-                meta.open_turns.retain(|open| open.id != id);
-            }
+            closed(meta);
             if let Some(request) = led_by.and_then(|(model, began)| crate::provider::context::last_request(name, model, began)) {
                 meta.last_request = Some(request);
             }
@@ -871,6 +877,10 @@ impl SessionStore {
         .await;
         if let Err(e) = recorded {
             tracing::warn!(target: "sessions", session = %name, "the turn is in the history, and the session's record does not say so: {e}");
+            // An open turn is shown as one that runs: that is tried once more.
+            if closes.is_some() {
+                let _ = self.rewrite_meta_locked(name, closed).await;
+            }
         }
 
         // The turn is saved once a power cut cannot take it (`durable`).
@@ -1776,6 +1786,25 @@ mod append_turn_tests {
         let writes = puts(&server).await;
         assert_eq!(writes.iter().map(|w| w.0.as_str()).collect::<Vec<_>>(), ["PUT /sessions.s.history/docs/h1", "PUT /sessions.s.meta/docs/m1"]);
         assert_eq!(writes[0].1["turns"].as_array().map(Vec::len), Some(held));
+    }
+
+    /// The mark of a turn that its own save could not take off goes with the
+    /// next turn's: one turn runs at a time. It stood until the brain started
+    /// again, and a console that attached was told that a turn runs. What
+    /// began later is another turn's own.
+    #[tokio::test]
+    async fn an_earlier_turns_mark_goes_with_the_next_turns_save() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        mem.put("config.system", serde_json::json!({"_id": "config", "name": "Embra", "api_key": "", "timezone": "UTC", "deployment_mode": "", "created_at": "", "version": "", "api_provider": "anthropic"}));
+        let store = SessionManager::new(db).store();
+        store.create("s").await.unwrap();
+        let open = || mem.docs("sessions.s.meta")[0]["open_turns"].as_array().map_or(0, Vec::len);
+        let (stale, own) = (store.open_turn("s", &Message::user("old"), 0).await.unwrap(), store.open_turn("s", &Message::user("q"), 0).await.unwrap());
+        let later = store.open_turn("s", &Message::user("later"), 0).await.unwrap();
+        assert!(open() == 3 && stale != own);
+        store.append_turn("s", &[Message::user("q"), Message::assistant("a")], None, Some(&own), None).await.unwrap();
+        assert_eq!(mem.docs("sessions.s.meta")[0]["open_turns"][0]["id"], later);
+        assert_eq!(open(), 1);
     }
 
     /// The provider a session is led by goes onto its record as everything

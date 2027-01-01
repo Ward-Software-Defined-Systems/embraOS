@@ -48,19 +48,22 @@ pub(crate) enum Surface {
     FirstBoot,
     /// A console of a configured machine.
     Console,
+    /// One of a configured machine without a soul, ahead of Learning Mode:
+    /// the commands answered there are those of the first boot.
+    BeforeLearning,
 }
 
 impl Surface {
     fn by(self) -> &'static str {
         match self {
             Surface::FirstBoot => license::AT_THE_WIZARD,
-            Surface::Console => license::AT_A_SESSION,
+            Surface::Console | Surface::BeforeLearning => license::AT_A_SESSION,
         }
     }
 
     fn not_accepted(self) -> &'static str {
         match self {
-            Surface::FirstBoot => license::NOT_ACCEPTED_AT_FIRST_BOOT,
+            Surface::FirstBoot | Surface::BeforeLearning => license::NOT_ACCEPTED_AT_FIRST_BOOT,
             Surface::Console => license::NOT_ACCEPTED,
         }
     }
@@ -71,7 +74,7 @@ impl Surface {
     fn no_answer(self) -> Option<&'static str> {
         match self {
             Surface::FirstBoot => None,
-            Surface::Console => Some(NOT_SENT_ON),
+            Surface::Console | Surface::BeforeLearning => Some(NOT_SENT_ON),
         }
     }
 }
@@ -397,12 +400,14 @@ mod tests {
         drop(gone);
         assert!(!leaves.await.unwrap(), "a console that left goes into no stage");
         say.send(Ok(message("who are you?"))).await.unwrap();
-        assert_eq!(until(&mut shown, "?").await, [QUESTION], "no model is asked");
+        assert_eq!(until(&mut shown, "? ").await, [NOT_SENT_ON, QUESTION], "no model is asked");
         say.send(Ok(command("/new", "work"))).await.unwrap();
         assert!(until(&mut shown, "Not run: /new").await.len() == 1);
         say.send(Ok(message("I accept the license"))).await.unwrap();
         assert!(task.await.unwrap());
         assert!(!license.open());
+        let record = std::fs::read_to_string(root.join("state/license-acceptance")).unwrap();
+        assert!(record.ends_with("\nby=session\n"), "the machine is set up: this is no first boot: {record}");
         // The other console is woken by the stage the first one went through.
         stage.send_replace(3);
         assert!(waits.await.unwrap());

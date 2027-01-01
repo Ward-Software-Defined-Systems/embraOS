@@ -152,7 +152,7 @@ pub(super) struct DeletionAsks {
 
 /// What a console is told of a deletion whose question it was not asked.
 pub(super) fn deletion_not_begun(name: &str) -> String {
-    format!("Nothing waits for a reason: the turn that was to ask why session '{name}' is deleted did not run to its end. /sessions delete {name} begins the deletion again.")
+    format!("Nothing waits for a reason: the turn that was to ask why session '{name}' is deleted ended before it asked. /sessions delete {name} begins the deletion again.")
 }
 
 /// Markers the memorize turn must end with — the learning-loop

@@ -439,9 +439,14 @@ async fn run_request(
             // enrichment step below swaps in the memorize prompt and the
             // post-persistence step executes the deletion on the model's
             // READY marker. Not an early-return intercept: the reason must
-            // reach the model. A command's own words are no answer; the
-            // command took the question away before them.
-            let delete_exec: Option<PendingSessionDelete> = if own || commanded { None } else { pending_session_delete.lock().await.take() };
+            // reach the model. A row the brain wrote is no answer, a
+            // briefing's and a command's among them (the command took the
+            // question away before it). A turn that ends before its first
+            // model call gives the question back: its console was told to
+            // send the message again.
+            let answers = typed && !commanded;
+            let mut reason = TakenReason { slot: pending_session_delete, taken: if answers { pending_session_delete.lock().await.take() } else { None } };
+            let delete_exec = reason.taken.clone();
 
             // No-session guard (session-ux-fixes). The historical fallback
             // ran the turn against a literal "default" session: normally
@@ -1198,6 +1203,10 @@ async fn run_request(
                 crate::tools::settle_reminder(db, id);
             }
 
+            // Nothing before the model's answer ends the turn from here on:
+            // the reason of a deletion is given.
+            reason.taken = None;
+
             // Send thinking indicator. The turn shows itself from here on,
             // and ends with a `Done`.
             entered.shown_waiting = false;
@@ -1937,7 +1946,7 @@ async fn run_request(
             // attach makes another), not a turn of the delete flow, whose
             // state is spent, and not a swarm turn, which its runner runs
             // once more.
-            let kept_for_continue = cut && !is_briefing && delete_exec.is_none() && job.is_none();
+            let kept_for_continue = cut && !is_briefing && delete_exec.is_none() && deletion_asks.is_none() && job.is_none();
             if kept_for_continue {
                 session_mgr.write().await.keep_cut_turn(crate::sessions::CutTurn {
                     session: session_name.clone(),
@@ -2142,6 +2151,12 @@ async fn run_request(
                 }
             }
 
+            // Whether the turn's last words are the model's, and all it had
+            // to say: what a deletion asks or is decided by.
+            let in_its_own_words = answered_whole(ended_as(current_turn.outcome, summary.as_ref().map(|(outcome, _)| *outcome)))
+                && the_models_own.is_none()
+                && !last_response_text.trim().is_empty();
+
             // A swarm turn says how it ended to the runner that started it:
             // what its answer is, and what the intelligence sent itself.
             if let Some(job) = job {
@@ -2171,12 +2186,12 @@ async fn run_request(
                 });
             }
 
-            // The reason is waited for once the operator was asked for it,
-            // in a turn that ran to its end and is on record: the next
-            // message at this console is the answer from here on.
+            // The reason is waited for once the operator was asked for it:
+            // the next message at this console is the answer from here on.
+            // Where the turn was not saved it was asked all the same, and a
+            // session that is full can be left by a deletion.
             if let Some(asks) = deletion_asks
-                && ran_to_its_end(&current_turn)
-                && on_the_hub.was_saved()
+                && in_its_own_words
             {
                 *pending_session_delete.lock().await = Some(PendingSessionDelete { name: asks.name });
             }
@@ -2191,14 +2206,10 @@ async fn run_request(
             // already consumed, so a retry is a fresh /sessions delete).
             if let Some(del) = delete_exec {
                 let was_active = session_name == del.name;
-                // A reply that was cut or stopped decides nothing: its text
-                // is a partial, and a marker in it was not the model's last
-                // word.
-                let verdict = if cut || stopped {
-                    DeleteVerdict::NoMarker
-                } else {
-                    delete_flow_verdict(&last_response_text)
-                };
+                // A reply that is not whole decides nothing, one that was
+                // cut, stopped, refused or ended by its length alike: a
+                // marker in it was not the model's last word.
+                let verdict = if in_its_own_words { delete_flow_verdict(&last_response_text) } else { DeleteVerdict::NoMarker };
                 // Begun while the swarm's service did not answer, it may be a
                 // deletion in the epoch this instance is in by now.
                 let held = super::swarm::held_as_its_own(swarm, &del.name);
@@ -2790,6 +2801,25 @@ pub(super) fn tool_result_sizes(calls: &[Block], results: &[Block]) -> String {
         }
     }
     format!("{} ({} results, {} B total)", parts.join(", "), parts.len(), total)
+}
+
+/// The deletion whose reason a message gave, for as long as its turn has not
+/// begun. Dropped with it, it goes back to the console's slot: nothing of the
+/// turn was sent to a model, and the message that is sent again is the
+/// reason still.
+struct TakenReason<'a> {
+    slot: &'a Mutex<Option<PendingSessionDelete>>,
+    taken: Option<PendingSessionDelete>,
+}
+
+impl Drop for TakenReason<'_> {
+    fn drop(&mut self) {
+        if let Some(taken) = self.taken.take()
+            && let Ok(mut slot) = self.slot.try_lock()
+        {
+            slot.get_or_insert(taken);
+        }
+    }
 }
 
 /// What a model call reasoned, as the OpenAI-compatible wire would send it

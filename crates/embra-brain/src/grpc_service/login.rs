@@ -195,18 +195,15 @@ async fn answer(step: Step, text: &str, login: &Login, tx: &Tx) -> Step {
             }
             match over {
                 Over::Unset | Over::Off => {
-                    let as_it_was = match login.standing() {
+                    let idle = Idle::After(DEFAULT_IDLE_MINUTES);
+                    let as_it_was = |now: &Standing| match now {
                         Standing::Unset => true,
                         Standing::Off { .. } => over == Over::Off,
                         Standing::Set { .. } | Standing::Unreadable(_) => false,
                     };
-                    if !as_it_was {
-                        say(tx, KEPT.to_string(), SystemMessageType::Info).await;
-                        return Step::Idle;
-                    }
-                    let idle = Idle::After(DEFAULT_IDLE_MINUTES);
-                    match login.set(&first, idle).await {
-                        Ok(()) => {
+                    match login.set_over(&first, |now| as_it_was(now).then_some(idle)).await {
+                        Ok(false) => say(tx, KEPT.to_string(), SystemMessageType::Info).await,
+                        Ok(true) => {
                             say(
                                 tx,
                                 format!(
@@ -220,8 +217,13 @@ async fn answer(step: Step, text: &str, login: &Login, tx: &Tx) -> Step {
                         Err(why) => say(tx, format!("Not set: {why}."), SystemMessageType::Error).await,
                     }
                 }
-                Over::Passphrase(idle) => match login.set(&first, idle).await {
-                    Ok(()) => say(tx, "The console passphrase is changed: every console asks for the new one.".to_string(), SystemMessageType::Info).await,
+                // The idle time is the one that stands by then. A login that
+                // was turned off at another console in between stays off; over
+                // a record that does not read the passphrase is written, as
+                // the current one was right a moment ago.
+                Over::Passphrase(idle) => match login.set_over(&first, |now| (!matches!(now, Standing::Off { .. })).then(|| now.idle().unwrap_or(idle))).await {
+                    Ok(true) => say(tx, "The console passphrase is changed: every console asks for the new one.".to_string(), SystemMessageType::Info).await,
+                    Ok(false) => say(tx, KEPT.to_string(), SystemMessageType::Info).await,
                     Err(why) => say(tx, format!("Not changed: {why}."), SystemMessageType::Error).await,
                 },
             }

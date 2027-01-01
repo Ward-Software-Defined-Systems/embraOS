@@ -227,8 +227,9 @@ where
             // An error ends the call, by the type the API gives it or by an
             // `error` at the frame's top without one, as what stands in front
             // of the API may write it. Passed over, it left a reply that read
-            // as cut for no reason.
-            let error = crate::provider::sse::in_stream_error(&event);
+            // as cut for no reason. Behind the model's reason to stop a
+            // frame without the type is not the reply's any more.
+            let error = crate::provider::sse::in_stream_error(&event).filter(|_| event_type == "error" || stop_reason.is_none());
             if event_type == "error" || error.is_some() {
                 let msg = error.unwrap_or_else(|| "Unknown stream error".to_string());
                 // The one kind of send whose result is not read: the
@@ -968,6 +969,9 @@ mod tests {
         }
         // A field of that name that says nothing is none.
         let out = run_stream(&[r#"{"type":"ping","error":null}"#, events[0], events[1], r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#, events[4]]).await;
+        assert!(complete(&out).is_some(), "{out:?}");
+        // And one behind the model's own end takes nothing of the reply away.
+        let out = run_stream(&[events[0], events[1], r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#, r#"{"error":{"message":"upstream closed"}}"#, events[4]]).await;
         assert!(complete(&out).is_some(), "{out:?}");
     }
 

@@ -136,14 +136,17 @@ A console that leaves Learning Mode (a tab closed, a phone that locks) ends
 nothing that is under way: a reply that is being written is read to its end, and
 what it completes is stored, and sealed if it is the soul. The phases that had
 completed are stored, and the next console takes up after them; the phase that
-was in progress starts again, since its conversation is kept in memory alone. A
+was in progress starts again, since its conversation is kept in memory alone.
+Behind the seal none does: a console that leaves in the confirmation ends
+Learning Mode. A
 model call that fails ends no phase: the phase stays open and the operator's
 next message is one more turn of it. An answer that was not finished (declined
 by the provider, cut at a limit of its length) ends no phase either, whatever
 stands in it. Nor does a phase end that the model calls
 complete without having written the phase's own document in it (the operator's
 profile, the identity, the soul): a document from an earlier phase does not
-stand in for it. The console says what is missing, nothing is stored, and the
+stand in for it, nor an earlier version for one that was cut in its middle or
+is no JSON. The console says what is missing, nothing is stored, and the
 model is told in front of the operator's next message.
 
 Two consoles can be in Learning Mode at once: the web console keeps a
@@ -178,7 +181,8 @@ the configuration ahead of the seal
 
 No turn runs on a machine without a soul, and a console that attaches there
 makes no session. Where Learning Mode cannot begin, since no provider can be
-built from the stored configuration (no model, no address), the console says why
+built from the stored configuration (no model, no address) or what was learned
+before could not be read, the console says why
 and answers commands alone: `/provider --setup` names a provider that works, and
 the next message goes on with Learning Mode. A provider that is there and
 refuses a request (a revoked key, a model that is gone, a server that is off)

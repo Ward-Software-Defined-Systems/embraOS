@@ -148,6 +148,31 @@ async fn a_passphrase_set_at_another_console_is_not_replaced_by_a_late_answer() 
         assert_eq!(login.check(PASS).await, crate::login::Checked::Right);
         let _ = drain(&mut rx);
     }
+    // A change of the passphrase is a change of the login that stands: one
+    // that was turned off at another console in between stays off, and the
+    // idle time is the one that was set there.
+    for turned_off in [true, false] {
+        let (login, _root) = scratch("late-change");
+        login.set(PASS, Idle::After(30)).await.unwrap();
+        let flow = Flow::of(login.clone());
+        flow.command("/login", "passphrase", &tx).await;
+        for typed in [PASS, "another one entirely"] {
+            assert!(flow.take(&message(typed), &tx).await);
+        }
+        if turned_off { login.turn_off().unwrap() } else { login.set_idle(Idle::After(5)).unwrap() }
+        let _ = drain(&mut rx);
+        assert!(flow.take(&message("another one entirely"), &tx).await);
+        let told = drain(&mut rx);
+        match login.standing() {
+            Standing::Off { .. } => assert!(turned_off && told == [Seen::Said(KEPT.to_string())], "{told:?}"),
+            Standing::Set { idle, .. } => assert!(!turned_off && idle == Idle::After(5), "{told:?}"),
+            _ => panic!("{told:?}"),
+        }
+    }
+    // What stands is looked at behind the hash, which takes its time.
+    let (login, _root) = scratch("late-hash");
+    assert_eq!(login.set_over(PASS, |now| matches!(now, Standing::Off { .. }).then_some(Idle::After(5))).await, Ok(false));
+    assert!(login.standing() == Standing::Unset);
     // So does the choice of a question asked before the record was there.
     let (login, _root) = scratch("late-choice");
     let flow = Flow::of(login.clone());

@@ -98,8 +98,9 @@ pub const REFUSED_NOTE: &str = "[Your reply to the message above was declined by
 pub const NO_RESPONSE_MARKER: &str = "(no response)";
 
 /// What the model reads in the operator's next message in place of
-/// [`NO_RESPONSE_MARKER`].
-pub const NO_RESPONSE_NOTE: &str = "[You ended your reply to the message above without a word.]";
+/// [`NO_RESPONSE_MARKER`]. The model ended such a turn, or its length or the
+/// provider did.
+pub const NO_RESPONSE_NOTE: &str = "[Your reply to the message above came without a word.]";
 
 /// The assistant text of an answer of Learning Mode's that was the phase's
 /// marker alone (`learning_turn_outcome`).
@@ -168,12 +169,14 @@ pub fn fold_stopped_turns(messages: Vec<ApiMessage>) -> Vec<ApiMessage> {
 }
 
 /// The note for an assistant message that is one of the markers and
-/// nothing else; `None` for any other message.
+/// nothing else but the reasoning that was kept of its turn
+/// (`media::replay::put_back_reasoning`); `None` for any other message.
 fn bare_marker_note(message: &ApiMessage) -> Option<&'static str> {
     let ApiMessage::Assistant { content } = message else {
         return None;
     };
-    let [Block::Text(text)] = content.as_slice() else {
+    let mut said = content.iter().filter(|block| !matches!(block, Block::ProviderOpaque(_)));
+    let (Some(Block::Text(text)), None) = (said.next(), said.next()) else {
         return None;
     };
     let text = text.trim();
@@ -225,6 +228,19 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// A turn that reasoned and ended without a word keeps its reasoning
+    /// for a model that is sent it back: the marker beside it is a marker.
+    #[test]
+    fn a_marker_beside_the_reasoning_of_its_turn_is_folded_as_one_alone() {
+        let reasoned = ApiMessage::Assistant { content: vec![Block::ProviderOpaque(serde_json::json!({"reasoning": "hm"})), Block::Text(NO_RESPONSE_MARKER.to_string())] };
+        let out = fold_stopped_turns(vec![user("Are you there?"), reasoned, user("And now?")]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(texts(&out[0]), [format!("Are you there?\n\n{NO_RESPONSE_NOTE}\n\nAnd now?")]);
+        // A reply of the model's own beside its reasoning stays.
+        let replied = ApiMessage::Assistant { content: vec![Block::ProviderOpaque(serde_json::json!({"reasoning": "hm"})), Block::Text("Yes.".to_string())] };
+        assert_eq!(fold_stopped_turns(vec![user("Are you there?"), replied, user("And now?")]).len(), 3);
     }
 
     #[test]
