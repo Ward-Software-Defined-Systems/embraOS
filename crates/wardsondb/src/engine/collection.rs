@@ -96,6 +96,10 @@ impl Storage {
         let names = self.collection_names()?;
         let mut collections = Vec::new();
         for col_name in names {
+            // One that is being dropped is no more, here as in each request.
+            if !self.collection_exists(&col_name)? {
+                continue;
+            }
             let doc_count = self.doc_counts.get(&col_name).max(0) as u64;
             let indexes = self
                 .index_manager
@@ -114,10 +118,7 @@ impl Storage {
     }
 
     pub fn get_collection_info(&self, name: &str) -> Result<CollectionInfo, AppError> {
-        let meta_key = format!("collection:{name}");
-        if self.engine.get(&self.meta, meta_key.as_bytes())?.is_none() {
-            return Err(AppError::CollectionNotFound(name.to_string()));
-        }
+        self.ensure_collection_exists(name)?;
 
         let doc_count = self.doc_counts.get(name).max(0) as u64;
         let indexes = self
@@ -204,12 +205,20 @@ impl Storage {
         // is what keeps Storage::partitions and every cached PartitionId
         // valid across drops; a re-created collection reuses the same
         // partition.
+        //
+        // The commit, the count and the accelerator are one write for whoever
+        // counts on an instant between two: a group by an index goes on in a
+        // collection that is dropped under it.
+        let write = self.write_under_way();
         if let Err(e) = self.commit_batch(batch) {
             if let Some(replicated) = replicated {
                 self.replication.put_back(replicated);
             }
             return Err(e);
         }
+
+        #[cfg(test)]
+        self.drop_committed.here();
 
         for idx_def in &index_defs {
             self.index_manager.unregister(name, &idx_def.name);
@@ -222,6 +231,7 @@ impl Storage {
         // leaving bitmaps off until restart). The snapshot on disk is of a
         // state before this write, and no start takes it.
         self.scan_accelerator.on_drop_collection(name);
+        drop(write);
 
         self.persist()?;
         Ok(())

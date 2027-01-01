@@ -71,17 +71,25 @@ impl Storage {
         Ok(())
     }
 
-    /// Remove a policy whose collection no longer exists. `delete_ttl` is
-    /// the API route and requires the collection; this is for the TTL
-    /// worker, which meets such a policy only when a drop on an older build
-    /// left it behind.
-    pub fn discard_ttl(&self, collection: &str) -> Result<(), AppError> {
+    /// Remove a policy whose collection no longer exists, and say whether
+    /// there was one. `delete_ttl` is the API route and requires the
+    /// collection; this is for the TTL worker, which meets such a policy when
+    /// a drop on an older build left it behind. A collection that is being
+    /// dropped is no more for whoever asks, and is there again with its
+    /// policy where the drop fails: that end is waited for.
+    pub fn discard_ttl(&self, collection: &str) -> Result<bool, AppError> {
         self.check_not_poisoned()?;
+        let _alone = self.changing_collections.lock();
         let meta_key = format!("ttl:{collection}");
+        if self.collection_exists(collection)?
+            || self.engine.get(&self.meta, meta_key.as_bytes())?.is_none()
+        {
+            return Ok(false);
+        }
         let mut batch = self.write_batch();
         batch.remove(&self.meta, meta_key.as_bytes())?;
         self.commit_batch(batch)?;
-        Ok(())
+        Ok(true)
     }
 
     pub fn get_all_ttl_configs(&self) -> Result<Vec<(String, TtlConfig)>, AppError> {

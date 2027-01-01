@@ -220,8 +220,8 @@ pub trait StorageBackend: Send + Sync {
     fn get(&self, partition: &PartitionId, key: &[u8]) -> BackendResult<Option<Vec<u8>>>;
     /// Point-get many keys, one result per key in input order. A key whose
     /// read failed has its error in its place, and is never told as one that
-    /// is not there: what that means is the caller's to say (a query passes
-    /// over the document, an insert must not write over it).
+    /// is not there: an answer without the document would read as whole, and
+    /// an insert would write over it.
     fn get_many(
         &self,
         partition: &PartitionId,

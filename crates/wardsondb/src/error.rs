@@ -16,7 +16,9 @@ pub enum AppError {
 
     /// The collection was dropped and made again, or its replication was
     /// enabled, between a write's look at it and the write.
-    #[error("Collection changed while this write began: {0}. Nothing was written: send it again")]
+    #[error(
+        "Collection changed while this write began: {0}. It was not written, or not to its end where it goes by a filter: send it again"
+    )]
     CollectionChanged(String),
 
     #[error("Index already exists: {0}")]

@@ -149,6 +149,9 @@ pub struct Storage {
     /// Between a write's look at its collection and its beginning, for a test.
     #[cfg(test)]
     pub(crate) write_begins: crate::engine::stop::Stop,
+    /// Between a drop's commit and the end of its count, for a test.
+    #[cfg(test)]
+    pub(crate) drop_committed: crate::engine::stop::Stop,
     /// Held while a collection is made, dropped, enabled for replication or
     /// given a TTL policy: one at a time. Before `making_indexes` in the locks' order, which is
     /// held for as long as an index is made.
@@ -236,6 +239,8 @@ impl Storage {
             changing_collections: Mutex::new(()),
             #[cfg(test)]
             write_begins: Default::default(),
+            #[cfg(test)]
+            drop_committed: Default::default(),
             making_indexes: Mutex::new(()),
             replication: Replication::new(),
             opened_at,
@@ -1065,7 +1070,142 @@ mod tests {
                 again,
             );
             assert_eq!(holds(), (vec!["d3".to_string()], 1), "{engine}");
+
+            // A write that changes a document reads it once it has begun: the
+            // one it was asked about went with the collection, and its next
+            // revision is not written into the one of that name there is now.
+            type Change = fn(&Storage) -> Result<(), AppError>;
+            let changes: [(&str, Change); 3] = [
+                ("a replace", |storage| {
+                    let doc = serde_json::json!({"a": 5});
+                    storage.replace_document("c", "d4", doc).map(drop)
+                }),
+                ("an update", |storage| {
+                    let patch = serde_json::json!({"a": 6});
+                    storage.partial_update_document("c", "d4", patch).map(drop)
+                }),
+                ("a delete", |storage| storage.delete_document("c", "d4")),
+            ];
+            for (what, change) in changes {
+                storage.insert_document("c", id_of(4)).unwrap();
+                begins.until(
+                    || {
+                        let told = change(&storage);
+                        let gone =
+                            matches!(&told, Err(AppError::DocumentNotFound(id)) if id == "d4");
+                        assert!(gone, "{engine}, {what}: {told:?}");
+                    },
+                    again,
+                );
+                assert_eq!(holds(), (vec![], 0), "{engine}, {what}");
+            }
         }
+    }
+
+    /// A collection that is being dropped is no more for whoever asks: its
+    /// row and the list of them all named it until the drop's commit. And
+    /// that commit is one write with the end of its count: a group by an
+    /// index counts on an instant between two writes, and read a count of
+    /// documents that were gone.
+    #[test]
+    fn a_drop_is_one_write_and_its_collection_is_gone_from_its_first_step_on() {
+        for engine in ["fjall", "rocksdb"] {
+            if cfg!(not(feature = "rocksdb")) && engine == "rocksdb" {
+                continue;
+            }
+            if cfg!(not(feature = "fjall")) && engine == "fjall" {
+                continue;
+            }
+            let tmp = tempfile::TempDir::new().unwrap();
+            let storage =
+                Storage::open_with_config(tmp.path(), engine, MemoryConfig::default()).unwrap();
+            storage.create_collection("c").unwrap();
+            storage.create_collection("stays").unwrap();
+            for n in 0..3 {
+                let doc = serde_json::json!({"_id": format!("d{n}")});
+                storage.insert_document("c", doc).unwrap();
+            }
+            let listed = || -> Vec<String> {
+                let listed = storage.list_collections().unwrap();
+                listed.into_iter().map(|row| row.name).collect()
+            };
+            assert_eq!(listed(), ["c", "stays"], "{engine}");
+            std::thread::scope(|scope| {
+                // The drop waits for it.
+                let under_way = storage.write_under_way();
+                let dropped = scope.spawn(|| {
+                    storage.drop_committed.between(
+                        || storage.drop_collection("c").unwrap(),
+                        || {
+                            let _between = storage.between_writes();
+                            let docs = storage.get_docs_partition("c").unwrap();
+                            let mut there = 0;
+                            let mut count = |_: &[u8], _: &[u8]| {
+                                there += 1;
+                                std::ops::ControlFlow::Continue(())
+                            };
+                            storage.engine.scan_full(&docs, &mut count).unwrap();
+                            let counted = storage.collection_doc_count("c").unwrap();
+                            assert_eq!((there, counted), (0, 0), "{engine}");
+                        },
+                    );
+                });
+                while !storage.dropping.read().contains("c") && !dropped.is_finished() {
+                    std::thread::yield_now();
+                }
+                assert_eq!(listed(), ["stays"], "{engine}");
+                let row = storage.get_collection_info("c").map(|row| row.name);
+                let gone = matches!(&row, Err(AppError::CollectionNotFound(c)) if c == "c");
+                assert!(gone, "{engine}: {row:?}");
+                drop(under_way);
+            });
+            assert_eq!(listed(), ["stays"], "{engine}");
+        }
+    }
+
+    /// A document that is there and cannot be read is an error to a query by
+    /// an index, as it is to a scan: the answer without it read as whole.
+    #[test]
+    fn a_query_by_an_index_passes_over_no_document_it_cannot_read() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let storage =
+            Storage::open_with_config(tmp.path(), "fjall", MemoryConfig::default()).unwrap();
+        storage.create_collection("c").unwrap();
+        let by = vec!["a".to_string()];
+        storage.create_index("c", "by_a", &by).unwrap();
+        for id in ["d1", "d2"] {
+            let doc = serde_json::json!({"_id": id, "a": 1});
+            storage.insert_document("c", doc).unwrap();
+        }
+        let query = crate::query::parser::ParsedQuery {
+            filter: Some(crate::query::filter::parse_filter(&serde_json::json!({"a": 1})).unwrap()),
+            sort: vec![],
+            limit: 10,
+            offset: 0,
+            fields: None,
+            count_only: false,
+            cursor: None,
+        };
+        let ask = || crate::query::executor::execute_query(&storage, "c", &query);
+        let found = ask().unwrap();
+        assert_eq!(
+            (found.docs.len(), found.index_used.as_deref()),
+            (2, Some("by_a"))
+        );
+        let docs = storage.get_docs_partition("c").unwrap();
+        let put = |bytes: Option<&[u8]>| {
+            let mut batch = storage.write_batch();
+            match bytes {
+                Some(bytes) => batch.insert(&docs, b"d1", bytes).unwrap(),
+                None => batch.remove(&docs, b"d1").unwrap(),
+            }
+            storage.commit_batch(batch).unwrap();
+        };
+        put(Some(b"{\"a\": 1, \"cut"));
+        assert!(ask().is_err() && storage.scan_all_documents("c").is_err());
+        // One that went since the index was read is none there is.
+        put(None);
+        assert_eq!(ask().unwrap().docs.len(), 1);
     }
 
     /// Replication is enabled between two writes: what is written is in the

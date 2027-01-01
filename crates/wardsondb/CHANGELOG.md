@@ -271,15 +271,26 @@ Behavior changes an existing client could observe, most significant first.
   write that was under way as the drop read the documents put its own in
   behind it, and the next collection of that name held it. A drop waits for
   the writes that are under way, and no other begins: from the drop's first
-  step on the collection is `404 COLLECTION_NOT_FOUND`. So it is with another
-  database's changes, a freeze, a thaw, a rotation and a seal, which could
-  leave the next collection of that name replicated from the next start on.
+  step on the collection is `404 COLLECTION_NOT_FOUND`, and in no list. So it
+  is with another database's changes, a freeze, a thaw, a rotation and a seal,
+  which could leave the next collection of that name replicated from the next
+  start on, and with a replace, an update and a delete, whose document was read
+  before the drop and written into the next collection. The drop's commit and
+  the end of its count are one write for a group by an index beside it.
 - **Replication is enabled between two writes.** A document that was written
   as its collection was enabled could be in no change, and no other replica
   ever held it. A write that had looked at the collection before and not
-  begun is `409 COLLECTION_CHANGED`: nothing of it is written, and sent again
+  begun is `409 COLLECTION_CHANGED`: nothing of it is written (of an update or
+  a delete by a filter, which goes in chunks, no further one), and sent again
   it is a change like any other. Of an enabling and a TTL policy that come at
   once one is refused.
+- **A TTL sweep goes by the policy as it is.** The worker read every policy at
+  its tick's start, and one that was removed or changed while the sweeps before
+  it ran deleted documents by what it had been. One whose collection is being
+  dropped is discarded once the drop is over, and not where it failed.
+- **A query by an index passes over no document that it cannot read.** It
+  answered without it, as if it had been whole, where a scan of the same
+  collection is an error.
 - **Of two requests that make one collection at once one makes it**, and the
   other is `409 COLLECTION_EXISTS`. Both were `201`, and the second set the
   count of its documents back to 0.

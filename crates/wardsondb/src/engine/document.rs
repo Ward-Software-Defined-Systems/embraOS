@@ -9,6 +9,7 @@ use crate::engine::backend::{BackendResult, PartitionId, StorageBackend, WriteBa
 use crate::error::AppError;
 use crate::query::cancel;
 use crate::query::filter::FilterNode;
+use crate::replication::Replicated;
 use crate::replication::change::Version;
 use crate::replication::journal::{JournalWriter, version_of_doc};
 
@@ -262,11 +263,25 @@ impl Storage {
 
         let docs_partition = self.get_docs_partition(collection)?;
         let _shard = self.lock_document(collection, id);
+        let replicated = self.journal_of(collection)?;
+        // Behind the shard and before the journal, to the end of the hook.
+        let _write = self.write_into(collection, replicated.as_deref())?;
         let existing_doc = self.read_existing(&docs_partition, id)?;
-        self.replace_loaded(collection, id, &docs_partition, existing_doc, doc)
+        self.replace_loaded(
+            collection,
+            id,
+            &docs_partition,
+            replicated.as_deref(),
+            existing_doc,
+            doc,
+        )
     }
 
-    /// The stored document, for a write that is about to replace it.
+    /// The stored document, for a write that is about to replace it or to
+    /// remove it. Read once the write has begun ([`Self::write_into`]): read
+    /// before, it could be of a collection that was dropped and made again
+    /// since, and its next revision was written into the new one, where
+    /// nobody had put it and nothing counted it.
     fn read_existing(&self, docs_partition: &PartitionId, id: &str) -> Result<Value, AppError> {
         let existing_bytes = self
             .engine
@@ -277,14 +292,15 @@ impl Storage {
 
     /// Replace `existing_doc` with `doc`: the revision check, the stamps,
     /// one batch that swaps the index entries with the document, the
-    /// accelerator hook. The caller holds the document's shard and read
-    /// `existing_doc` under it, which is what makes the revision it carries
-    /// the one the commit supersedes.
+    /// accelerator hook. The caller holds the document's shard and the write
+    /// that has begun, and read `existing_doc` under both, which is what
+    /// makes the revision it carries the one the commit supersedes.
     fn replace_loaded(
         &self,
         collection: &str,
         id: &str,
         docs_partition: &PartitionId,
+        replicated: Option<&Replicated>,
         existing_doc: Value,
         mut doc: Value,
     ) -> Result<Value, AppError> {
@@ -323,11 +339,8 @@ impl Storage {
         obj.insert("_updated_at".to_string(), Value::String(now));
         obj.insert("_received_at".to_string(), Value::String(received_at));
 
-        let replicated = self.journal_of(collection)?;
-        // Behind the shards and before the journal, to the end of the hook.
-        let _write = self.write_into(collection, replicated.as_deref())?;
         let mut batch = self.write_batch();
-        let (bytes, journal) = match &replicated {
+        let (bytes, journal) = match replicated {
             Some(replicated) => {
                 let base = stored_version(id, &existing_doc)?;
                 let mut journal = replicated.local_rewrite()?;
@@ -368,10 +381,19 @@ impl Storage {
 
         let docs_partition = self.get_docs_partition(collection)?;
         let _shard = self.lock_document(collection, id);
+        let replicated = self.journal_of(collection)?;
+        let _write = self.write_into(collection, replicated.as_deref())?;
         let existing_doc = self.read_existing(&docs_partition, id)?;
         let mut merged = existing_doc.clone();
         json_merge_patch(&mut merged, &patch);
-        self.replace_loaded(collection, id, &docs_partition, existing_doc, merged)
+        self.replace_loaded(
+            collection,
+            id,
+            &docs_partition,
+            replicated.as_deref(),
+            existing_doc,
+            merged,
+        )
     }
 
     pub fn delete_document(&self, collection: &str, id: &str) -> Result<(), AppError> {
@@ -380,11 +402,10 @@ impl Storage {
 
         let docs_partition = self.get_docs_partition(collection)?;
         let _shard = self.lock_document(collection, id);
-        let existing_doc = self.read_existing(&docs_partition, id)?;
-
         let replicated = self.journal_of(collection)?;
-        // Behind the shards and before the journal, to the end of the hook.
+        // Behind the shard and before the journal, to the end of the hook.
         let _write = self.write_into(collection, replicated.as_deref())?;
+        let existing_doc = self.read_existing(&docs_partition, id)?;
         let mut batch = self.write_batch();
         let journal = match &replicated {
             Some(replicated) => {

@@ -1967,7 +1967,7 @@ By default follows auth policy. Use `--metrics-public` to allow unauthenticated 
 | 409 | `COLLECTION_EXISTS` | Collection with that name already exists |
 | 409 | `INDEX_EXISTS` | Index with that name already exists |
 | 409 | `DOCUMENT_CONFLICT` | Revision mismatch on update |
-| 409 | `COLLECTION_CHANGED` | Replication was enabled on the collection, or the replicated collection was dropped and made again, between this request's look at it and its write. Nothing was written: send it again |
+| 409 | `COLLECTION_CHANGED` | Replication was enabled on the collection, or the replicated collection was dropped and made again, between this request's look at it and its write. Nothing was written, or only a part where the write goes by a filter (update and delete by query, in chunks of their own): send it again |
 | 408 | `QUERY_TIMEOUT` | Read exceeded `--query-timeout` |
 | 413 | `DOCUMENT_TOO_LARGE` | Document exceeds the 16 MB per-document limit, or the request body exceeds `--max-body-mb` |
 | 404 | `REPLICATION_OFF`, `NOT_REPLICATED`, `PEER_NOT_FOUND` | See [Replication](#errors) |

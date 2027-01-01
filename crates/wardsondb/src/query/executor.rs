@@ -107,10 +107,11 @@ fn execute_plan(
 }
 
 /// Hydrate an ordered id list: one batched read + parse. Ids whose doc
-/// vanished in the scan→get gap (or whose read failed) are skipped — the
-/// snapshot-gap tolerance every hydration path has always had (S2-8 owns any
-/// skip-vs-fail policy change). The returned length is what `docs_scanned`
-/// reports on the materializing paths: documents actually loaded and parsed.
+/// vanished in the scan→get gap are skipped — the snapshot-gap tolerance
+/// every hydration path has always had. One that is there and cannot be read
+/// is an error, as it is to a scan: an answer that lacks it would read as
+/// whole. The returned length is what `docs_scanned` reports on the
+/// materializing paths: documents actually loaded and parsed.
 fn load_docs_by_ids<S: AsRef<str>>(
     storage: &Storage,
     docs_partition: &PartitionId,
@@ -125,10 +126,8 @@ fn load_docs_by_ids<S: AsRef<str>>(
     for keys in key_refs.chunks(cancel::CHECK_EVERY as usize) {
         for value in storage.engine.get_many(docs_partition, keys)? {
             cancel::checkpoint(&mut seen)?;
-            if let Ok(Some(bytes)) = value
-                && let Ok(doc) = serde_json::from_slice::<Value>(&bytes)
-            {
-                docs.push(doc);
+            if let Some(bytes) = value? {
+                docs.push(serde_json::from_slice::<Value>(&bytes)?);
             }
         }
     }
