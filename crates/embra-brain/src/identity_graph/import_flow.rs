@@ -56,8 +56,9 @@ pub enum ImportOutcome {
         summary_line: String,
     },
     /// Another stream sealed the soul while we waited for input — the
-    /// caller announces Operational on its own stream and returns.
-    SealedByOtherStream,
+    /// caller announces Operational on its own stream and returns. `agreed`:
+    /// the operator had said yes to a graph here, which is not stored.
+    SealedByOtherStream { agreed: bool },
     /// The operator set Learning Mode aside at this console.
     Aside,
     /// The client went away mid-dialogue. Nothing was written (the offer
@@ -387,7 +388,7 @@ where
 
         let reply = match wait_for_user_line(incoming, stage_rx, db, commands).await? {
             Wait::Line(l) => l,
-            Wait::Sealed => return Ok(ImportOutcome::SealedByOtherStream),
+            Wait::Sealed => return Ok(ImportOutcome::SealedByOtherStream { agreed: false }),
             Wait::Aside => return Ok(ImportOutcome::Aside),
             Wait::Disconnected => return Ok(ImportOutcome::Disconnected),
         };
@@ -422,7 +423,7 @@ where
 
         let confirm = match wait_for_user_line(incoming, stage_rx, db, commands).await? {
             Wait::Line(l) => l,
-            Wait::Sealed => return Ok(ImportOutcome::SealedByOtherStream),
+            Wait::Sealed => return Ok(ImportOutcome::SealedByOtherStream { agreed: false }),
             Wait::Aside => return Ok(ImportOutcome::Aside),
             Wait::Disconnected => return Ok(ImportOutcome::Disconnected),
         };
@@ -471,7 +472,7 @@ where
             // The seal another console made while this one was asked, of the
             // same graph it may be.
             if e.is::<crate::learning::SealedElsewhere>() {
-                return Ok(ImportOutcome::SealedByOtherStream);
+                return Ok(ImportOutcome::SealedByOtherStream { agreed: true });
             }
             // Nothing irreversible happened — sealing itself failed.
             send_system(
@@ -563,6 +564,47 @@ mod import_flow_tests {
                 assert!(matches!(outcome, ImportOutcome::Imported { .. }));
                 assert_eq!((held.name.as_str(), held.name_with_the_seal), ("Meridian", None));
             }
+        }
+    }
+
+    /// Another console sealed the soul. An operator who had said yes to an
+    /// import here is told that it is not stored; one whose console stood at
+    /// the offer, or at the confirmation, had agreed on nothing.
+    #[tokio::test]
+    async fn an_import_is_missed_only_where_the_operator_had_said_yes_to_it() {
+        let _seals = crate::learning::tests_support::SealsIn::a_scratch("import-elsewhere");
+        for (says, agreed) in [(0, false), (1, false), (2, true)] {
+            let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+            let mut stored = serde_json::to_value(crate::config::tests_support::minimal_cfg()).unwrap();
+            stored["_id"] = serde_json::json!("config");
+            mem.put("config.system", stored);
+            let config = crate::config::load_config(&db).await.unwrap();
+            mem.make("memory.edges");
+            mem.put("soul.invariant", serde_json::json!({"_id": "soul", "soul": {"purpose": "to be there"}, "sealed_at": "2026-01-01T00:00:00Z"}));
+            let (tx, mut shown) = mpsc::channel(256);
+            tokio::spawn(async move { while shown.recv().await.is_some() {} });
+            let commands = crate::grpc_service::SetupCommands::for_a_test(&tx);
+            let brings = candidate(Some("Meridian"), "meridian.graph.json");
+            let typed: Vec<String> = [candidate_label(&brings), CONFIRM_YES.to_string()].into_iter().take(says).collect();
+            let message = |content: String| {
+                Ok(ConversationRequest {
+                    request_type: Some(conversation_request::RequestType::UserMessage(embra_common::proto::brain::UserMessage { content, ..Default::default() })),
+                })
+            };
+            let (wakes, mut stage) = watch::channel(OperatingMode::Learning as i32);
+            let mut incoming = tokio_stream::iter(typed.into_iter().map(message)).chain(tokio_stream::pending());
+            let mut state = LearningState::new();
+            // The other console wakes this one once it has taken what its operator typed.
+            let woken = async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                let _ = wakes.send(OperatingMode::Operational as i32);
+                std::future::pending::<()>().await;
+            };
+            let outcome = tokio::select! {
+                outcome = offer(&tx, &mut incoming, &mut stage, &db, &config, &mut state, &commands, (vec![brings], vec![])) => outcome.unwrap(),
+                () = woken => unreachable!(),
+            };
+            assert!(matches!(outcome, ImportOutcome::SealedByOtherStream { agreed: said } if said == agreed), "{says} answers");
         }
     }
 

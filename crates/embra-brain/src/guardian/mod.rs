@@ -1055,8 +1055,8 @@ async fn define(
     let name = module.name.clone();
     let caps = module.caps.clone();
     let escalated = record.as_ref().map(|r| r.verdict == "escalate").unwrap_or(false);
-    let db2 = db.clone();
-    tokio::spawn(async move { build_and_register(db2, module).await });
+    let (db2, build) = (db.clone(), Build { module, begun: doc.updated_at });
+    tokio::spawn(async move { build_and_register(db2, build).await });
     let warn = if escalated {
         " The replicant check ESCALATED this as soul-borderline — review it with /guardian show."
     } else {
@@ -1471,8 +1471,8 @@ async fn approve(
     } else {
         format!(" (capabilities: {:?})", module.caps)
     };
-    let db2 = db.clone();
-    tokio::spawn(async move { build_and_register(db2, module).await });
+    let (db2, build) = (db.clone(), Build { module, begun: d.updated_at });
+    tokio::spawn(async move { build_and_register(db2, build).await });
     format!(
         "guardian: '{name}' approved{caps} — building in background. Poll with /guardian status \
          {name} or the guardian_call status action."
@@ -1651,12 +1651,13 @@ async fn rebuild_gates(
 }
 
 /// Hand a gated module to the build: the record reads `building` and
-/// carries the fresh verdict before the compile starts.
+/// carries the fresh verdict before the compile starts. Gives back when it
+/// was written (`Build::begun`).
 async fn begin_rebuild(
     db: &WardsonDbClient,
     doc: &ToolDoc,
     record: Option<ReplicantRecord>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     as_it_was_judged(db, doc).await?;
     let mut d = doc.clone();
     d.status = ToolStatus::Building;
@@ -1664,7 +1665,8 @@ async fn begin_rebuild(
     if record.is_some() {
         d.replicant = record;
     }
-    write_over(db, &d).await
+    write_over(db, &d).await?;
+    Ok(d.updated_at)
 }
 
 /// A gate stopped the rebuild: say so on the record, where
@@ -1736,11 +1738,12 @@ async fn rebuild_named(
             }
             Some(Ok((module, record))) => {
                 let passed = gates_passed_text(&record);
-                if let Err(e) = begin_rebuild(db, &doc, record).await {
-                    return format!("guardian: could not start the rebuild of '{name}' — {e}");
-                }
+                let begun = match begin_rebuild(db, &doc, record).await {
+                    Ok(begun) => begun,
+                    Err(e) => return format!("guardian: could not start the rebuild of '{name}' — {e}"),
+                };
                 let db2 = db.clone();
-                tokio::spawn(async move { build_and_register(db2, module).await });
+                tokio::spawn(async move { build_and_register(db2, Build { module, begun }).await });
                 format!(
                     "guardian: '{name}' {passed}. Rebuilding in the background — poll with \
                      /guardian status {name}."
@@ -1825,7 +1828,7 @@ async fn rebuild_in_batch(db: &Arc<WardsonDbClient>, name: &str) {
     match rebuild_gates(db, &doc).await {
         Err(why) => record_rebuild_stopped(db, &doc, &why).await,
         Ok((module, record)) => match begin_rebuild(db, &doc, record).await {
-            Ok(()) => build_and_register(db.clone(), module).await,
+            Ok(begun) => build_and_register(db.clone(), Build { module, begun }).await,
             Err(e) => error!("guardian: could not start the rebuild of '{name}': {e}"),
         },
     }
@@ -2081,7 +2084,7 @@ async fn ensure_shipped_tool(db: &Arc<WardsonDbClient>, tool: &ShippedTool, decl
                 return;
             }
             info!("guardian: installing shipped tool '{}' ({})", tool.name, short_sha(&current));
-            build_and_register(db.clone(), module).await;
+            build_and_register(db.clone(), Build { module, begun: doc.updated_at }).await;
         }
         ShippedDecision::Adopt | ShippedDecision::Update => {
             let Some(mut doc) = existing else { return };
@@ -2123,7 +2126,7 @@ async fn ensure_shipped_tool(db: &Arc<WardsonDbClient>, tool: &ShippedTool, decl
                 error!("guardian: could not update the shipped tool '{}': {e}", tool.name);
                 return;
             }
-            build_and_register(db.clone(), module).await;
+            build_and_register(db.clone(), Build { module, begun: doc.updated_at }).await;
         }
     }
 }
@@ -2212,17 +2215,27 @@ async fn list_human(db: &WardsonDbClient) -> String {
 
 // ── background build ──
 
-async fn build_and_register(db: Arc<WardsonDbClient>, module: ValidatedModule) {
+/// One build of a module, and which record it was begun for: that one's
+/// `updated_at` as it was written. The source alone does not tell it: a tool
+/// can be defined again as it is while its first build still compiles, and
+/// that one's end is not the second's.
+struct Build {
+    module: ValidatedModule,
+    begun: String,
+}
+
+async fn build_and_register(db: Arc<WardsonDbClient>, of: Build) {
+    let module = &of.module;
     let tv = toolchain_version();
     let env = build_env(&module.name);
-    let paths = match embra_guardian::scaffold(base(), &module) {
+    let paths = match embra_guardian::scaffold(base(), module) {
         Ok(p) => p,
-        Err(e) => return mark_failed(&db, &module, &tv, &format!("scaffold: {e}")).await,
+        Err(e) => return mark_failed(&db, &of, &tv, &format!("scaffold: {e}")).await,
     };
     match build::build(&paths, &env, build::DEFAULT_BUILD_TIMEOUT).await {
         Ok(art) => match embra_guardian::runtime() {
             // Looked at before the module is put in: what is put in runs.
-            Some(_) if record_that_waits(&db, &module).await.is_none() => {}
+            Some(_) if record_that_waits(&db, &of).await.is_none() => {}
             Some(rt) => match rt.compile_insert(
                 &module.name,
                 &module.description,
@@ -2237,40 +2250,48 @@ async fn build_and_register(db: Arc<WardsonDbClient>, module: ValidatedModule) {
                     // The hash of the bytes just loaded: what boot reconcile
                     // demands of the file on DATA (`artifact_check`).
                     let artifact = Some(sha256_hex_bytes(&art.wasm));
-                    mark(&db, &module, &tv, ToolStatus::Ready, &art.log_tail, artifact).await;
+                    mark(&db, &of, &tv, ToolStatus::Ready, &art.log_tail, artifact).await;
                     info!("guardian: '{}' ready", module.name);
                 }
                 Err(e) => {
-                    mark_failed(&db, &module, &tv, &format!("wasm load: {e}")).await
+                    mark_failed(&db, &of, &tv, &format!("wasm load: {e}")).await
                 }
             },
-            None => mark_failed(&db, &module, &tv, "overlay not initialized").await,
+            None => mark_failed(&db, &of, &tv, "overlay not initialized").await,
         },
-        Err(e) => mark_failed(&db, &module, &tv, &format!("{e}")).await,
+        Err(e) => mark_failed(&db, &of, &tv, &format!("{e}")).await,
     }
 }
 
 /// The pause before a record that could not be read is read again for its
-/// build's outcome.
-const OUTCOME_RETRY: std::time::Duration = if cfg!(test) { std::time::Duration::from_millis(5) } else { std::time::Duration::from_secs(2) };
+/// build's outcome: one more of them at each try, up to fifteen.
+const OUTCOME_RETRY: std::time::Duration = if cfg!(test) { std::time::Duration::from_millis(2) } else { std::time::Duration::from_secs(2) };
 
-/// The record that this build of `m` was begun for, while it waits for the
-/// build's end: with this source, and `Building`. None where it does not wait,
-/// with the reason in the log.
-async fn record_that_waits(db: &WardsonDbClient, m: &ValidatedModule) -> Option<ToolDoc> {
+/// How often it is tried, over about nine minutes: a database that starts
+/// again is there by then.
+const OUTCOME_TRIES: u32 = 24;
+
+/// The record that this build was begun for, while it waits for the build's
+/// end: `Building`, and written as the build began. None where it does not
+/// wait, with the reason in the log.
+async fn record_that_waits(db: &WardsonDbClient, of: &Build) -> Option<ToolDoc> {
+    let m = &of.module;
     // A read that fails is tried again and never taken for no record: that
     // would write the verdict and the mark of a shipped tool away.
     let mut tries = 0;
     let record = loop {
         match load_doc(db, &m.name).await {
             Ok(record) => break record,
-            Err(why) if tries == 5 => {
-                error!("{why}: how its build ended is not on record, and the next boot marks it failed");
+            Err(why) if tries == OUTCOME_TRIES => {
+                error!("{why}: how the build of '{}' ended is not on record, and the next boot marks it failed", m.name);
                 return None;
             }
-            Err(_) => {
+            Err(why) => {
+                if tries == 0 {
+                    warn!("{why}: the build of '{}' has ended, and its record is asked for again", m.name);
+                }
                 tries += 1;
-                tokio::time::sleep(OUTCOME_RETRY).await;
+                tokio::time::sleep(OUTCOME_RETRY * tries.min(15)).await;
             }
         }
     };
@@ -2294,6 +2315,11 @@ async fn record_that_waits(db: &WardsonDbClient, m: &ValidatedModule) -> Option<
         info!("guardian: '{}' is on record as {:?} and waits for no build; the outcome of an earlier one is not recorded", m.name, d.status);
         return None;
     }
+    // Defined again with the source it had: that one's build runs as well.
+    if d.updated_at != of.begun {
+        info!("guardian: '{}' waits for the build that was begun at {}; the outcome of the one before it is not recorded", m.name, d.updated_at);
+        return None;
+    }
     Some(d)
 }
 
@@ -2301,7 +2327,7 @@ async fn record_that_waits(db: &WardsonDbClient, m: &ValidatedModule) -> Option<
 /// artifact on success and `None` on a failure, which trusts no artifact.
 async fn mark(
     db: &WardsonDbClient,
-    m: &ValidatedModule,
+    of: &Build,
     tv: &str,
     status: ToolStatus,
     log_tail: &str,
@@ -2311,20 +2337,20 @@ async fn mark(
     // Load-merge so fields not derivable from the module — the replicant
     // verdict and the original created_at — survive proposed→building→
     // ready/failed.
-    let Some(mut d) = record_that_waits(db, m).await else { return };
+    let Some(mut d) = record_that_waits(db, of).await else { return };
     d.status = status;
     d.toolchain_version = tv.to_string();
     d.build_log_tail = log_tail.chars().take(8 * 1024).collect();
     d.artifact_sha256 = artifact_sha256;
     d.updated_at = now;
     if let Err(e) = write_over(db, &d).await {
-        error!("guardian: failed to persist status for '{}': {e}", m.name);
+        error!("guardian: failed to persist status for '{}': {e}", of.module.name);
     }
 }
 
-async fn mark_failed(db: &WardsonDbClient, m: &ValidatedModule, tv: &str, why: &str) {
-    warn!("guardian: build failed for '{}': {}", m.name, why);
-    mark(db, m, tv, ToolStatus::Failed, why, None).await;
+async fn mark_failed(db: &WardsonDbClient, of: &Build, tv: &str, why: &str) {
+    warn!("guardian: build failed for '{}': {}", of.module.name, why);
+    mark(db, of, tv, ToolStatus::Failed, why, None).await;
 }
 
 // ── meta-tool backends (called from tools/guardian.rs) ──
@@ -3431,30 +3457,43 @@ mod replicant_gate_tests {
         let (_server, mem, db) = crate::db::mem::MemDb::start().await;
         mem.make(COLLECTION);
         let module = embra_guardian::validate(embra_guardian::shipped::HTTP_REQUEST.source, &reserved_names()).expect("the shipped source validates");
-        mark(&db, &module, "1.98.1", ToolStatus::Ready, "", Some("ab".into())).await;
-        mark_failed(&db, &module, "1.98.1", "no room").await;
+        let of = Build { begun: on_record("", "", ToolStatus::Building).updated_at, module: module.clone() };
+        mark(&db, &of, "1.98.1", ToolStatus::Ready, "", Some("ab".into())).await;
+        mark_failed(&db, &of, "1.98.1", "no room").await;
         assert!(mem.docs(COLLECTION).is_empty());
 
         // Another module of that name has the record by now: its own build says how it ended.
         let anew = on_record(&module.name, "another source", ToolStatus::Building);
         mem.put(COLLECTION, stored(&anew));
-        mark(&db, &module, "1.98.1", ToolStatus::Ready, "", Some("ab".into())).await;
+        mark(&db, &of, "1.98.1", ToolStatus::Ready, "", Some("ab".into())).await;
         assert_eq!(mem.docs(COLLECTION), [stored(&anew)]);
+
+        // So with another build of the source it has: a tool is defined again as it is while the first one still compiles.
+        let mut again = on_record(&module.name, &module.source, ToolStatus::Building);
+        again.updated_at = "2026-11-19T00:01:00Z".to_string();
+        mem.put(COLLECTION, stored(&again));
+        mark_failed(&db, &of, "1.98.1", "it ran for too long").await;
+        assert_eq!(mem.docs(COLLECTION), [stored(&again)]);
+        let second = Build { begun: again.updated_at.clone(), module: module.clone() };
+        mark(&db, &second, "1.98.1", ToolStatus::Ready, "", Some("ab".into())).await;
+        assert_eq!(mem.docs(COLLECTION)[0]["status"], "ready");
 
         // Deleted and proposed again with the source it had: it waits for the operator's word, and no build of before gives it.
         for waits in [ToolStatus::Proposed, ToolStatus::Failed, ToolStatus::Ready] {
             let proposed = on_record(&module.name, &module.source, waits);
             mem.put(COLLECTION, stored(&proposed));
-            mark(&db, &module, "1.98.1", ToolStatus::Ready, "", Some("ab".into())).await;
+            mark(&db, &of, "1.98.1", ToolStatus::Ready, "", Some("ab".into())).await;
             assert_eq!(mem.docs(COLLECTION), [stored(&proposed)]);
         }
         // The module is put in behind that look: what is put in runs.
         let build = include_str!("mod.rs").split("async fn build_and_register(").nth(1).unwrap().split("\n}").next().unwrap();
-        assert!(build.find("record_that_waits(&db, &module)").unwrap() < build.find("rt.compile_insert(").unwrap());
+        assert!(build.find("record_that_waits(&db, &of)").unwrap() < build.find("rt.compile_insert(").unwrap());
 
+        // Its own, which a database that starts again keeps back for a while.
         let its_own = on_record(&module.name, &module.source, ToolStatus::Building);
         mem.put(COLLECTION, stored(&its_own));
-        mark(&db, &module, "1.98.1", ToolStatus::Ready, "built", Some("ab".into())).await;
+        mem.fail_calls(COLLECTION, 0, 20);
+        mark(&db, &of, "1.98.1", ToolStatus::Ready, "built", Some("ab".into())).await;
         let held = &mem.docs(COLLECTION)[0];
         assert_eq!((held["status"].as_str(), held["build_log_tail"].as_str()), (Some("ready"), Some("built")), "{held}");
     }

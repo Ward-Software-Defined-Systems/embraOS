@@ -182,11 +182,12 @@ where
                         return Ok(LearningEnd::Sealed);
                     }
                 }
-                ImportOutcome::SealedByOtherStream => {
+                ImportOutcome::SealedByOtherStream { agreed } => {
                     // Mirror the wait-block handling: announce Operational
-                    // on OUR stream and hand off.
+                    // on OUR stream and hand off. An offer nobody had said
+                    // yes to is over, and nothing of it is missed.
                     let _ = tx.send(Ok(soul_sealed_mode_change(&config))).await;
-                    return Ok(LearningEnd::SealedElsewhere(NOT_SEALED_HERE));
+                    return Ok(if agreed { LearningEnd::SealedElsewhere(NOT_SEALED_HERE) } else { LearningEnd::Sealed });
                 }
                 ImportOutcome::Aside => return Ok(LearningEnd::Aside),
                 ImportOutcome::Disconnected => {
@@ -337,6 +338,7 @@ where
             LlmRequestOptions {
                 include_reasoning: config.show_reasoning(),
             },
+            !before_the_seal(&state.phase),
             tx,
             &mut stop_check,
         )
@@ -427,6 +429,7 @@ where
                 LlmRequestOptions {
                     include_reasoning: config.show_reasoning(),
                 },
+                !before_the_seal(&state.phase),
                 tx,
                 &mut stop_check,
             )
@@ -637,7 +640,7 @@ async fn complete_phase(
         // nothing before it: a turn of the loop's own would ask one that
         // keeps calling the phase complete without end.
         Err(e) if e.is::<learning::NoDocument>() => {
-            state.document_missing = true;
+            state.document_missing = e.downcast_ref::<learning::NoDocument>().map(|none| none.note().to_string());
             info!(phase = learning::phase_label(&state.phase), "the phase was called complete without its document and stays open");
             send_system(
                 tx,
@@ -703,16 +706,22 @@ const PHASE_STAYS: &str = "The phase is where it was: write again to go on.";
 /// so far goes with every message of it.
 const PHASE_ANEW: &str = "/provider sets Learning Mode aside, and your next message after it begins the phase anew, without what was said in it.";
 
+/// The same behind the seal, where only the model's last words are left
+/// ([`aside`]).
+const LEARNING_IS_OVER: &str = "/provider ends Learning Mode, since the soul is sealed, and your next message goes on in the session.";
+
 /// What the operator is told of an answer that was not whole, by how it
 /// ended. A turn's own notices name `/new` and `/native context`, which are
-/// not run before a session.
-fn not_finished_words(ended: TurnOutcome, details: Option<&crate::provider::ir::StopDetails>, provider: ProviderKind) -> (SystemMessageType, String) {
+/// not run before a session. `sealed`: the soul is, and no phase is left that
+/// could begin anew.
+fn not_finished_words(ended: TurnOutcome, details: Option<&crate::provider::ir::StopDetails>, provider: ProviderKind, sealed: bool) -> (SystemMessageType, String) {
+    let way_on = if sealed { LEARNING_IS_OVER } else { PHASE_ANEW };
     match ended {
-        TurnOutcome::MaxTokens => (SystemMessageType::Warning, format!("The answer was cut at a limit of its length. {PHASE_STAYS} Where it is cut again, {PHASE_ANEW}")),
-        TurnOutcome::EarlyStop(EarlyStopReason::ContextWindow) => (SystemMessageType::Warning, format!("The answer was cut: the phase's conversation no longer fits the model's context window. {PHASE_ANEW}")),
+        TurnOutcome::MaxTokens => (SystemMessageType::Warning, format!("The answer was cut at a limit of its length. {PHASE_STAYS} Where it is cut again, {way_on}")),
+        TurnOutcome::EarlyStop(EarlyStopReason::ContextWindow) => (SystemMessageType::Warning, format!("The answer was cut: the phase's conversation no longer fits the model's context window. {way_on}")),
         TurnOutcome::EarlyStop(EarlyStopReason::PromptBlocked) => {
             let reason = details.and_then(|d| d.category.as_deref()).unwrap_or("no reason given");
-            (SystemMessageType::Warning, format!("Gemini blocked this message and generated nothing (block reason: {reason}). It stays in the phase's conversation, and can be blocked with your next one. {PHASE_ANEW}"))
+            (SystemMessageType::Warning, format!("Gemini blocked this message and generated nothing (block reason: {reason}). It stays in the phase's conversation, and can be blocked with your next one. {way_on}"))
         }
         _ => {
             let (kind, said) = terminal_outcome_notice(ended, details, provider).unwrap_or((SystemMessageType::Warning, "The answer was not finished.".to_string()));
@@ -726,7 +735,7 @@ fn not_finished_words(ended: TurnOutcome, details: Option<&crate::provider::ir::
 /// error out of the loop: Learning Mode ended for that console, which went
 /// on into the session loop with no session and no seal. It is a turn that
 /// was cut: said, closed with its `Done`, and the phase stays open.
-#[expect(clippy::too_many_arguments, reason = "the call's eight inputs, each used once; a struct would name them twice")]
+#[expect(clippy::too_many_arguments, reason = "the call's nine inputs, each used once; a struct would name them twice")]
 async fn learning_answer(
     provider: &dyn LlmProvider,
     kind: ProviderKind,
@@ -734,11 +743,12 @@ async fn learning_answer(
     system: &SystemPromptBundle,
     tools: &ToolManifest,
     options: LlmRequestOptions,
+    sealed: bool,
     tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
     stop: &mut StopCheck,
 ) -> LearningAnswer {
     match open_model_stream(provider, messages, system, tools, options, stop).await {
-        Opened::Stream(mut brain_rx) => stream_brain_to_grpc(&mut brain_rx, tx, kind, Some(stop)).await,
+        Opened::Stream(mut brain_rx) => stream_brain_to_grpc(&mut brain_rx, tx, kind, sealed, Some(stop)).await,
         Opened::Stopped => {
             close_stopped_answer(tx, String::new()).await;
             LearningAnswer { text: String::new(), ended: TurnOutcome::EarlyStop(EarlyStopReason::OperatorStop) }
@@ -809,11 +819,13 @@ pub(super) fn learning_turn_outcome(answer: &LearningAnswer) -> (String, bool) {
 /// Stream a provider response to gRPC for the learning loop, return
 /// the full response text (concatenation of all `TextDelta`s) and how it
 /// ended. An end that leaves the answer less than whole is said to the
-/// operator, as the operational loop says it.
+/// operator, with what there is to do about it (`sealed`:
+/// [`not_finished_words`]).
 pub(super) async fn stream_brain_to_grpc(
     brain_rx: &mut BoxStream<'static, StreamEvent>,
     tx: &mpsc::Sender<Result<ConversationResponse, Status>>,
     provider: crate::provider::ProviderKind,
+    sealed: bool,
     mut stop: Option<&mut StopCheck>,
 ) -> LearningAnswer {
     let mut full_response = String::new();
@@ -914,7 +926,7 @@ pub(super) async fn stream_brain_to_grpc(
                 // without a word is said too, or the operator waits for one
                 // that came.
                 if !answered_whole(turn.outcome) {
-                    let (kind, said) = not_finished_words(turn.outcome, turn.stop_details.as_ref(), provider);
+                    let (kind, said) = not_finished_words(turn.outcome, turn.stop_details.as_ref(), provider, sealed);
                     send_system(tx, said, kind).await;
                 } else if full_response.trim().is_empty() {
                     send_system(tx, format!("The model answered without a word. {PHASE_STAYS}"), SystemMessageType::Warning).await;
@@ -1229,7 +1241,7 @@ mod loop_tests {
 
         let last_words = |request: &serde_json::Value| request["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
         let requests = asked(&provider).await;
-        assert_eq!(last_words(&requests[1]), format!("{}\n\ngo on", learning::DOCUMENT_MISSING_NOTE));
+        assert_eq!(last_words(&requests[1]), format!("{}\n\ngo on", learning::NoDocument::Unwritten("").note()));
         assert_eq!(last_words(&requests[2]), "the profile", "said once");
         console.detach().await.expect("the loop went on");
     }

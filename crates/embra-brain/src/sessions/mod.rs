@@ -795,10 +795,10 @@ impl SessionStore {
     /// too large with the turn is [`SessionError::Full`].
     ///
     /// `closes` names the record the turn left when it started
-    /// (`open_turn`): the meta write removes it, and with it what an earlier
-    /// turn's own write left there, since one turn runs at a time. Where
-    /// that write fails the turn is on record as both until the next one
-    /// does it.
+    /// (`open_turn`): the meta write removes it. Where that write fails the
+    /// turn is on record as both until the next turn's does it: every record
+    /// goes whose turn the history holds. One that it does not hold, of a
+    /// turn that ended without its save, stays for the next boot.
     ///
     /// `led_by` names the model that led the turn, as its provider is asked
     /// for it, and when this run of the turn began (a continued turn's own
@@ -857,12 +857,7 @@ impl SessionStore {
         // write would have set, the next turn's sets; the turn's own record
         // stays open until then, and a boot that finds it finds the turn in
         // the history (`open_turn::recover`).
-        let closed = |meta: &mut SessionMeta| {
-            if let Some(id) = closes {
-                let began = meta.open_turns.iter().find(|open| open.id == id).map(|open| open.started_at);
-                meta.open_turns.retain(|open| open.id != id && began.is_none_or(|began| open.started_at > began));
-            }
-        };
+        let closed = |meta: &mut SessionMeta| meta.open_turns.retain(|open| Some(open.id.as_str()) != closes && !open_turn::is_saved_in(&history.turns, open));
         let recorded = self.rewrite_meta_locked(name, |meta| {
             meta.last_active = Utc::now();
             meta.turn_count = Some(held as u32);
@@ -1789,22 +1784,27 @@ mod append_turn_tests {
     }
 
     /// The mark of a turn that its own save could not take off goes with the
-    /// next turn's: one turn runs at a time. It stood until the brain started
-    /// again, and a console that attached was told that a turn runs. What
-    /// began later is another turn's own.
+    /// next turn's: it stood until the brain started again, and a console that
+    /// attached was told that a turn runs. One whose turn the history does not
+    /// hold, since it ended in a panic, stays: the next boot writes the
+    /// operator's message into the session by it, and it was lost.
     #[tokio::test]
     async fn an_earlier_turns_mark_goes_with_the_next_turns_save() {
         let (_server, mem, db) = crate::db::mem::MemDb::start().await;
         mem.put("config.system", serde_json::json!({"_id": "config", "name": "Embra", "api_key": "", "timezone": "UTC", "deployment_mode": "", "created_at": "", "version": "", "api_provider": "anthropic"}));
         let store = SessionManager::new(db).store();
         store.create("s").await.unwrap();
-        let open = || mem.docs("sessions.s.meta")[0]["open_turns"].as_array().map_or(0, Vec::len);
-        let (stale, own) = (store.open_turn("s", &Message::user("old"), 0).await.unwrap(), store.open_turn("s", &Message::user("q"), 0).await.unwrap());
-        let later = store.open_turn("s", &Message::user("later"), 0).await.unwrap();
-        assert!(open() == 3 && stale != own);
+        let open = || -> Vec<String> { mem.docs("sessions.s.meta")[0]["open_turns"].as_array().into_iter().flatten().map(|open| open["message"]["content"].as_str().unwrap().to_string()).collect() };
+        let stale = store.open_turn("s", &Message::user("old"), 0).await.unwrap();
+        mem.fail_writes("sessions.s.meta", true);
+        store.append_turn("s", &[Message::user("old"), Message::assistant("a")], None, Some(&stale), None).await.unwrap();
+        mem.fail_writes("sessions.s.meta", false);
+        assert_eq!(open(), ["old"], "the turn is saved, and on record as open");
+        store.open_turn("s", &Message::user("lost"), 2).await.unwrap();
+        let own = store.open_turn("s", &Message::user("q"), 2).await.unwrap();
+        store.open_turn("s", &Message::user("later"), 2).await.unwrap();
         store.append_turn("s", &[Message::user("q"), Message::assistant("a")], None, Some(&own), None).await.unwrap();
-        assert_eq!(mem.docs("sessions.s.meta")[0]["open_turns"][0]["id"], later);
-        assert_eq!(open(), 1);
+        assert_eq!(open(), ["lost", "later"]);
     }
 
     /// The provider a session is led by goes onto its record as everything

@@ -222,8 +222,9 @@ fn next_run_of(job: &serde_json::Value, config_tz: &str) -> String {
 /// hour that the machine's own clock gave at its start, set right by a time
 /// server since), and the job would have been silent until the real time
 /// came to it. A minute is no such thing: the clock is set by less than that
-/// all the time. Nor is a job that ran within the hour: a clock that is set
-/// back by seconds behind nine o'clock has nine o'clock before it again.
+/// all the time. Nor is a daily job's time where it ran within the hour: a
+/// clock that is set back by seconds behind nine o'clock has nine o'clock
+/// before it again. An interval has no hour that comes again.
 ///
 /// Asked where a time server set the clock alone ([`clock_is_set`]). Where
 /// none did, it can be this clock that is behind, and the job would run a
@@ -232,8 +233,9 @@ fn due_sooner(job: &serde_json::Value, config_tz: &str) -> Option<String> {
     let time = |text: &str| DateTime::parse_from_rfc3339(text).ok();
     let gives = next_run_of(job, config_tz);
     let on_record = time(job.get("next_run")?.as_str()?)?;
+    let has_an_hour = job.get("schedule").and_then(|v| v.as_str()).is_some_and(|schedule| schedule.trim().to_lowercase().starts_with("daily "));
     let ran_just_now = job.get("last_run").and_then(|v| v.as_str()).and_then(time).is_some_and(|ran| (Utc::now() - ran.with_timezone(&Utc)).abs() < chrono::Duration::hours(1));
-    (!ran_just_now && on_record > time(&gives)? + chrono::Duration::minutes(1)).then_some(gives)
+    (!(has_an_hour && ran_just_now) && on_record > time(&gives)? + chrono::Duration::minutes(1)).then_some(gives)
 }
 
 /// Whether a time server set the clock since the boot, by embrad's record.
@@ -763,6 +765,10 @@ mod run_record_tests {
         let mut just_ran = job("just-ran", "daily 09:00", at(chrono::Duration::days(3)));
         just_ran["last_run"] = serde_json::json!(at(chrono::Duration::seconds(20)));
         mem.put("crons", just_ran);
+        // So did this one, by a clock that was most of an hour ahead: its next run is five minutes from now, not an hour and more.
+        let mut interval = job("interval", "every 5m", at(chrono::Duration::minutes(64)));
+        interval["last_run"] = serde_json::json!(at(chrono::Duration::minutes(59)));
+        mem.put("crons", interval);
         let before = mem.docs("crons");
 
         // Without a time server's word it can be this clock that is wrong.
@@ -778,7 +784,9 @@ mod run_record_tests {
 
         assert!(check_crons_by(&db, "UTC", &mut OffRecord::new(), true).await.is_empty(), "none is due");
         let after = mem.docs("crons");
-        assert!(after[0]["next_run"].as_str().unwrap() < at(chrono::Duration::seconds(301)).as_str(), "{}", after[0]);
+        for job in [&after[0], &after[5]] {
+            assert!(job["next_run"].as_str().unwrap() < at(chrono::Duration::seconds(301)).as_str(), "{job}");
+        }
         assert_eq!((&after[1], &after[2], &after[4]), (&before[1], &before[2], &before[4]));
         assert_eq!(after[3]["next_run"], daily);
     }

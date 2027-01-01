@@ -2090,7 +2090,8 @@ async fn run_request(
                 // the operator's next turn in this session carries them.
                 let events_seen_at = if job.is_some() { None } else { first_call_completed.then_some(earliest) };
                 // The meta write that follows the history write removes the
-                // turn's record: open, or saved, never both.
+                // turn's record. Where that write fails the turn is both, and
+                // the next turn's save removes the record.
                 // The same write keeps the last request the turn's model
                 // read in it, which the next one's window is measured by.
                 let leads = leading_model_id(&loaded_config);
@@ -2133,7 +2134,6 @@ async fn run_request(
                                 }
                             )),
                         })).await;
-                        return Ok(());
                     }
                     Err(e) => {
                         // A failed write is said, never swallowed (#59): the
@@ -2151,11 +2151,12 @@ async fn run_request(
                 }
             }
 
-            // Whether the turn's last words are the model's, and all it had
-            // to say: what a deletion asks or is decided by.
-            let in_its_own_words = answered_whole(ended_as(current_turn.outcome, summary.as_ref().map(|(outcome, _)| *outcome)))
-                && the_models_own.is_none()
-                && !last_response_text.trim().is_empty();
+            // A deletion is asked and decided by a turn that ended whole. It
+            // asked in any text of the model's, which can stand before a tool
+            // call; it decides in the model's last words, never in the brain's.
+            let whole = answered_whole(ended_as(current_turn.outcome, summary.as_ref().map(|(outcome, _)| *outcome)));
+            let the_model_asked = whole && !the_models_own.as_deref().unwrap_or(&persisted_segments.joined()).trim().is_empty();
+            let in_its_own_words = whole && the_models_own.is_none();
 
             // A swarm turn says how it ended to the runner that started it:
             // what its answer is, and what the intelligence sent itself.
@@ -2191,7 +2192,7 @@ async fn run_request(
             // Where the turn was not saved it was asked all the same, and a
             // session that is full can be left by a deletion.
             if let Some(asks) = deletion_asks
-                && in_its_own_words
+                && the_model_asked
             {
                 *pending_session_delete.lock().await = Some(PendingSessionDelete { name: asks.name });
             }

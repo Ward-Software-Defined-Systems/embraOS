@@ -4236,7 +4236,7 @@ mod operator_stop_tests {
         let (tx, mut rx) = mpsc::channel(8);
         let answer = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            stream_brain_to_grpc(&mut silent, &tx, ProviderKind::Anthropic, Some(&mut check)),
+            stream_brain_to_grpc(&mut silent, &tx, ProviderKind::Anthropic, false, Some(&mut check)),
         )
         .await
         .expect("a stop ends the wait for the provider");
@@ -4332,7 +4332,7 @@ mod operator_stop_tests {
         let (tx, _rx) = mpsc::channel(8);
         let answer = tokio::time::timeout(
             std::time::Duration::from_secs(3600),
-            stream_brain_to_grpc(&mut events, &tx, ProviderKind::Anthropic, Some(&mut check)),
+            stream_brain_to_grpc(&mut events, &tx, ProviderKind::Anthropic, false, Some(&mut check)),
         )
         .await
         .expect("the answer ends at Complete");
@@ -4538,11 +4538,11 @@ mod operator_stop_tests {
     async fn an_answer_that_is_not_whole_is_said_to_the_operator() {
         use crate::provider::StreamEvent;
         use crate::provider::ir::{AssistantTurn, StopDetails};
-        let said = async |text: &str, outcome: TurnOutcome| {
+        let said_of = async |text: &str, outcome: TurnOutcome, sealed: bool| {
             let (tx, mut rx) = tokio::sync::mpsc::channel(16);
             let turn = AssistantTurn { content: Vec::new(), outcome, stop_details: Some(StopDetails { category: Some("bio".into()), explanation: None }) };
             let mut events: futures::stream::BoxStream<'static, StreamEvent> = Box::pin(futures::stream::iter(vec![StreamEvent::TextDelta(text.to_string()), StreamEvent::Complete(turn)]));
-            let answer = stream_brain_to_grpc(&mut events, &tx, ProviderKind::Anthropic, None).await;
+            let answer = stream_brain_to_grpc(&mut events, &tx, ProviderKind::Anthropic, sealed, None).await;
             assert_eq!((answer.text.as_str(), answer.ended), (text, outcome));
             drop(tx);
             let mut lines = Vec::new();
@@ -4553,6 +4553,7 @@ mod operator_stop_tests {
             }
             lines
         };
+        let said = async |text: &str, outcome: TurnOutcome| said_of(text, outcome, false).await;
         assert_eq!(said("Hello.", TurnOutcome::EndTurn).await, Vec::<String>::new());
         assert_eq!(said("", TurnOutcome::EndTurn).await, ["The model answered without a word. The phase is where it was: write again to go on."]);
         const GOES_ON: &str = "The phase is where it was: write again to go on.";
@@ -4573,6 +4574,10 @@ mod operator_stop_tests {
             for not_here in ["/new", "/native", "/continue", "rephrase"] {
                 assert!(!lines[0].contains(not_here), "{outcome:?}: {lines:?}");
             }
+            // Behind the seal no phase begins anew: the same command ends Learning Mode.
+            let lines = said_of("All is set.", outcome, true).await;
+            assert_eq!(lines.len() == 1 && lines[0].ends_with("/provider ends Learning Mode, since the soul is sealed, and your next message goes on in the session."), then == ANEW, "{outcome:?}: {lines:?}");
+            assert!(!lines[0].contains("anew"), "{outcome:?}: {lines:?}");
         }
     }
 }

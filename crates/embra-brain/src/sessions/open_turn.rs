@@ -97,11 +97,16 @@ pub(crate) enum Recovered {
     AlreadySaved,
 }
 
+/// Whether the history holds the turn of `record`: its message, behind the
+/// place the turn began at.
+pub(super) fn is_saved_in(turns: &[Message], record: &OpenTurn) -> bool {
+    let since = turns.get(record.base_len.min(turns.len())..).unwrap_or(&[]);
+    since.iter().any(|m| m.role == "user" && m.content == record.message.content)
+}
+
 /// `record` against the history it was opened on.
 pub(crate) fn recover_record(turns: &[Message], record: &OpenTurn) -> Recovered {
-    let since = turns.get(record.base_len.min(turns.len())..).unwrap_or(&[]);
-    let saved = since.iter().any(|m| m.role == "user" && m.content == record.message.content);
-    if saved {
+    if is_saved_in(turns, record) {
         Recovered::AlreadySaved
     } else {
         Recovered::Turn(Box::new([record.message.clone(), Message::assistant(restart_reply(&record.text))]))

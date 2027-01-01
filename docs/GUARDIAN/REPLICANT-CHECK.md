@@ -83,7 +83,7 @@ The verdict is persisted with the tool (`ReplicantRecord`: `verdict`, `touched_l
 
 ### Rebuilds are checked again
 
-`/guardian rebuild <name> | --all` compiles a tool again from the module on record — after an OS update that changes the in-OS toolchain, or after a failed build. The stored module goes through the same two gates as a paste, in the same order: static validation, then the replicant check against the soul as it is sealed **now**.
+`/guardian rebuild <name> | --all` compiles a tool again from the module on record — after an OS update that changes the in-OS toolchain, or after a failed build. The stored module is held against the hash it was recorded with, and goes through the same two gates as a paste, in the same order: static validation, then the replicant check against the soul as it is sealed **now**.
 
 | verdict | rebuild |
 |---|---|

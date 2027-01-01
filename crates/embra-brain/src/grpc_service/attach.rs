@@ -128,7 +128,7 @@ pub(super) async fn no_session_before_the_seal(db: &WardsonDbClient) -> Option<&
 
 /// A guided `/sessions delete <name>` that waits for the operator's reason
 /// (the pending_key_setup family). The turn that asks for it puts it into its
-/// console's slot at its end, once it ran to it and is saved, and not before
+/// console's slot at its end, once it ran to it, and not before
 /// (`Handed::DeletionAsks`): a turn that was refused, stopped or cut asked
 /// nothing, and the operator's next message is a message. That console's next
 /// message takes it out as the reason: the turn swaps in the memorize prompt

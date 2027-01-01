@@ -1401,11 +1401,11 @@ async fn a_console_that_set_learning_mode_aside_refuses_its_own_message_alone() 
 
 /// `/sessions delete` asks for the reason in a turn of its own, and the
 /// operator's next message is the reason once the model asked, in words it
-/// ended itself. Where it did not, whether the turn was cut, ended by its
-/// length or without a word, refused by the model or refused before any model
-/// was asked, the operator is told so, and what is said next is a message: a
-/// yes in it deletes nothing. Nor is it one where the consoles moved to
-/// another session before the question was asked.
+/// ended itself, which can stand before a tool call. Where it did not, whether
+/// the turn was cut, ended by its length or without a word, refused by the
+/// model or refused before any model was asked, the operator is told so, and
+/// what is said next is a message: a yes in it deletes nothing. Nor is it one
+/// where the consoles moved to another session before the question was asked.
 #[tokio::test]
 async fn a_deletion_waits_for_its_reason_once_the_operator_was_asked_for_it() {
     let waits = async |rig: &Rig| rig.ctx.pending_session_delete.lock().await.as_ref().map(|flow| flow.name.clone());
@@ -1460,6 +1460,42 @@ async fn a_deletion_waits_for_its_reason_once_the_operator_was_asked_for_it() {
     rig.say("it is finished").await;
     assert!(!rig.meta.now()["deleted_at"].is_null(), "it is deleted");
     assert_eq!(waits(&rig).await, None);
+
+    // Asked beside a tool call, behind which the model had nothing to add; in a turn that was not saved; in a
+    // session of before the native tools, which takes no turn. The operator read the question each time, and the
+    // next turn's marker deletes.
+    for how in ["beside a tool call", "not saved", "read-only"] {
+        let rig = Rig::new().await;
+        match how {
+            "beside a tool call" => drop(rig.then(calculates("It holds a plan of 2 ** 10 steps. Why is it to go?", "2 ** 10")).then(ends("", "stop"))),
+            _ => drop(rig.then(says("It holds a plan. Why is it to go?"))),
+        }
+        match how {
+            "not saved" => Mock::given(method("PUT")).and(path(format!("/sessions.{SESSION}.history/docs/h1"))).respond_with(ResponseTemplate::new(413)).with_priority(1).mount(&rig.server).await,
+            "read-only" => rig.history.doc.lock().unwrap()["format_version"] = json!(1),
+            _ => {}
+        }
+        let frames = rig.command("/sessions", &format!("delete {SESSION}")).await;
+        assert_eq!(waits(&rig).await.as_deref(), Some(SESSION), "{how}: {frames:?}");
+        rig.then(says("Kept what matters. [SESSION_DELETE_READY]"));
+        let frames = rig.say("it is finished").await;
+        assert!(!rig.meta.now()["deleted_at"].is_null(), "{how}: {frames:?}");
+    }
+    // A turn with tools that ended without a word of the model's, and one the brain gave its last words at the cap on
+    // a turn's steps: nobody was asked.
+    for at_the_cap in [false, true] {
+        let rig = Rig::new().await;
+        rig.then(calculates("", "2 ** 10"));
+        if at_the_cap {
+            rig.config.0.lock().unwrap()["max_tool_iterations"] = json!(1);
+            rig.then(calculates("", "2 ** 11"));
+        }
+        rig.then(ends("", "stop"));
+        let frames = rig.command("/sessions", &format!("delete {SESSION}")).await;
+        assert!(waits(&rig).await.is_none() && said(&frames).iter().any(|m| m.contains("Nothing waits for a reason")), "{at_the_cap}: {frames:?}");
+        let saved = rig.history.now()["turns"].to_string();
+        assert_eq!(saved.contains("tool iteration cap of 1 reached"), at_the_cap, "{saved}");
+    }
 
     // The consoles are in another session by the time the question's turn comes: it is asked in neither.
     let rig = Rig::new().await;

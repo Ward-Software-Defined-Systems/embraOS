@@ -198,7 +198,9 @@ download. A body over the cap answers `{"error": "the body is
 larger than the save cap of 12582912 bytes; nothing written"}` (or names
 `max_bytes`, where the call set a smaller one); an existing
 target, a path outside the workspace, `MEDIA/…`, `.guardian/…`, a `.git`
-directory, `.ssh/…`, `.config/git/…` and a path that names no file are refused in the sink's words before any request is
+directory, `.ssh/…`, `.config/git/…`, a path that names no file and a
+DATA without room for the largest save beside what it keeps for the
+databases are refused in the sink's words before any request is
 sent; HEAD with `save_to` is refused. A non-2xx answer is not saved: it
 comes back as text under the response cap, the way an error page should.
 
