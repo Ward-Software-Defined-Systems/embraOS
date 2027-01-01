@@ -41,6 +41,16 @@ pub(crate) fn supersessions_query_body() -> serde_json::Value {
 /// another type or outside the knowledge nodes declares nothing.
 pub(crate) fn superseders_from(edges: &[serde_json::Value]) -> HashMap<NodeKey, NodeKey> {
     let mut out: HashMap<NodeKey, NodeKey> = HashMap::new();
+    for (earlier, later) in declared_in(edges) {
+        out.entry(earlier).or_insert(later);
+    }
+    out
+}
+
+/// Every declaration among `edges`: the superseded node, and what supersedes
+/// it.
+fn declared_in(edges: &[serde_json::Value]) -> Vec<(NodeKey, NodeKey)> {
+    let mut out = Vec::new();
     for edge in edges {
         let get = |field: &str| edge.get(field).and_then(|v| v.as_str()).unwrap_or("");
         let marked = edge
@@ -57,10 +67,17 @@ pub(crate) fn superseders_from(edges: &[serde_json::Value]) -> HashMap<NodeKey, 
         );
         let knowledge = |key: &NodeKey| matches!(key.0.as_str(), "memory.semantic" | "memory.procedural") && !key.1.is_empty();
         if knowledge(&source) && knowledge(&target) && source != target {
-            out.entry(target).or_insert(source);
+            out.push((target, source));
         }
     }
     out
+}
+
+/// Every declaration, for a plan that would take one away: a node can have
+/// more than the one successor its mark names, and a read that failed is no
+/// graph without declarations.
+pub(crate) async fn declarations(db: &WardsonDbClient) -> anyhow::Result<Vec<(NodeKey, NodeKey)>> {
+    Ok(declared_in(&db.query("memory.edges", &supersessions_query_body()).await?))
 }
 
 /// Every declared supersession, read once per read surface. A read that fails

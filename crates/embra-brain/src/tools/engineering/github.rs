@@ -37,7 +37,7 @@ async fn github_get_page(token: &str, url: &str, what: &str) -> Result<(serde_js
 }
 
 /// The same with the number of the last page, `None` where no page follows.
-async fn github_get_list(token: &str, url: &str, what: &str) -> Result<(serde_json::Value, Option<u64>), String> {
+async fn github_get_list(token: &str, url: &str, what: &str) -> Result<(serde_json::Value, Option<Behind>), String> {
     let resp = github_request(reqwest::Method::GET, token, url)
         .send()
         .await
@@ -50,17 +50,24 @@ async fn github_get_list(token: &str, url: &str, what: &str) -> Result<(serde_js
     Ok((body, last))
 }
 
-/// The number of the last page where a `Link` header names a next one: the
-/// last page's, or the next one's where the header does not name the last.
-fn pages_behind(link: Option<&str>) -> Option<u64> {
+/// The pages behind the first one of a list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Behind {
+    /// Up to the page of this number.
+    UpTo(u64),
+    /// At least one: GitHub names no last page where it did not count them.
+    Uncounted,
+}
+
+/// What a `Link` header says of the pages behind this one.
+fn pages_behind(link: Option<&str>) -> Option<Behind> {
     let of = |rel: &str| {
         let part = link?.split(',').find(|part| part.split(';').skip(1).any(|param| param.trim() == rel))?;
         let url = part.split(';').next()?.trim().trim_start_matches('<').trim_end_matches('>');
-        // Its number, and a page of no number is a page all the same.
-        Some(url.split(['?', '&']).find_map(|param| param.strip_prefix("page=")).and_then(|number| number.parse().ok()).unwrap_or(2))
+        Some(url.split(['?', '&']).find_map(|param| param.strip_prefix("page=")).and_then(|number| number.parse::<u64>().ok()))
     };
-    let next = of("rel=\"next\"")?;
-    Some(of("rel=\"last\"").unwrap_or(next).max(2))
+    of("rel=\"next\"")?;
+    Some(of("rel=\"last\"").flatten().map_or(Behind::Uncounted, |last| Behind::UpTo(last.max(2))))
 }
 
 /// A list's first line: the rows this page holds, and when GitHub has more,
@@ -173,29 +180,39 @@ impl Thread {
 /// The comments behind `url`. GitHub lists the oldest first, a hundred to a
 /// page, and takes no other order: of a thread of more than two pages the
 /// last two are read, its newest comments, and the number of older ones is
-/// said.
+/// said. So is what could not be read, beside what was.
 async fn thread_at(token: &str, url: &str) -> Thread {
     let page = |number: u64| {
         let url = format!("{url}?per_page={COMMENTS_A_PAGE}&page={number}");
         async move { github_get_list(token, &url, "comments").await }
     };
+    let oldest = |first: serde_json::Value, why: String| Thread { comments: thread_comments(Ok(first)), left_out: Some(format!("only the oldest {COMMENTS_A_PAGE} comments are shown: {why}")) };
     let (first, last) = match page(1).await {
         Ok((first, None)) => return Thread { comments: thread_comments(Ok(first)), left_out: None },
-        Ok((first, Some(last))) => (first, last),
+        Ok((first, Some(Behind::Uncounted))) => return oldest(first, "there are newer ones, and GitHub did not say how many".to_string()),
+        Ok((first, Some(Behind::UpTo(last)))) => (first, last),
         Err(why) => return Thread { comments: thread_comments(Err(why)), left_out: None },
     };
     // Two pages are the whole thread; of more, the two newest.
-    let (one_before, newest) = tokio::join!(async { if last == 2 { Ok((first, None)) } else { page(last - 1).await } }, page(last));
-    let comments = match (one_before, newest) {
-        (Ok((serde_json::Value::Array(mut before), _)), Ok((serde_json::Value::Array(newest), _))) => {
-            before.extend(newest);
-            Ok(serde_json::Value::Array(before))
-        }
-        (Ok(_), Ok(_)) => Ok(serde_json::Value::Null),
-        (Err(why), _) | (_, Err(why)) => Err(why),
+    let before = async { if last == 2 { Ok(first.clone()) } else { page(last - 1).await.map(|(page, _)| page) } };
+    let (before, newest) = tokio::join!(before, async { page(last).await.map(|(page, _)| page) });
+    let list = |page: Result<serde_json::Value, String>| match page {
+        Ok(serde_json::Value::Array(comments)) => Ok(comments),
+        Ok(_) => Err("the server's answer is no list".to_string()),
+        Err(why) => Err(why),
     };
-    let left_out = (last > 2).then(|| format!("the oldest {} comments are not shown", (last - 2) * COMMENTS_A_PAGE));
-    Thread { comments: thread_comments(comments), left_out }
+    let older = (last > 2).then(|| format!("the oldest {} comments are not shown", (last - 2) * COMMENTS_A_PAGE));
+    let (comments, unread) = match (list(before), list(newest)) {
+        (Ok(mut before), Ok(newest)) => {
+            before.extend(newest);
+            (before, None)
+        }
+        (Ok(before), Err(why)) => (before, Some(format!("the newest comments, behind these, could not be read: {why}"))),
+        (Err(why), Ok(newest)) => (newest, Some(format!("{COMMENTS_A_PAGE} comments before these could not be read: {why}"))),
+        (Err(why), Err(_)) => return oldest(first, format!("the newer ones could not be read: {why}")),
+    };
+    let left_out: Vec<String> = older.into_iter().chain(unread).collect();
+    Thread { comments: thread_comments(Ok(serde_json::Value::Array(comments))), left_out: (!left_out.is_empty()).then(|| left_out.join("; ")) }
 }
 
 /// GitHub's largest page.
@@ -780,7 +797,7 @@ impl GhIssuesArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "gh_issue_view",
-    description = "Fetch a single GitHub issue by number. Returns title, body, author, state, labels, assignees, and the conversation thread's comments (the first 100) as JSON. Use this before acting on an issue so the body and prior discussion are in context — the list view only carries the title."
+    description = "Fetch a single GitHub issue by number. Returns title, body, author, state, labels, assignees, and the conversation thread's comments as JSON: all of them up to 200, of a longer thread the newest 101 to 200, with comments_left_out saying how many are missing. Use this before acting on an issue so the body and prior discussion are in context — the list view only carries the title."
 )]
 pub struct GhIssueViewArgs {
     /// owner/repo, e.g. `Ward-Software-Defined-Systems/embraOS`.
@@ -812,7 +829,7 @@ impl GhPrsArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "gh_pr_view",
-    description = "Fetch a single GitHub pull request by number. Returns title, body, author, state, head/base refs, merge status (merged, mergeable, draft), labels, assignees, and the conversation thread's comments (the first 100) as JSON. Symmetric with gh_issue_view — same core fields plus PR-specific merge metadata."
+    description = "Fetch a single GitHub pull request by number. Returns title, body, author, state, head/base refs, merge status (merged, mergeable, draft), labels, assignees, and the conversation thread's comments as JSON: all of them up to 200, of a longer thread the newest 101 to 200, with comments_left_out saying how many are missing. Symmetric with gh_issue_view — same core fields plus PR-specific merge metadata."
 )]
 pub struct GhPrViewArgs {
     /// owner/repo, e.g. `Ward-Software-Defined-Systems/embraOS`.
@@ -1149,8 +1166,8 @@ mod list_tests {
         assert_eq!(list_header("Open Issues", "o/r", 100, true), "=== Open Issues: o/r (100 shown, the first page: GitHub has more) ===\n");
         assert_eq!(list_header("Open PRs", "o/r", 3, false), "=== Open PRs: o/r (3) ===\n");
         let next = r#"<https://api.github.com/repositories/1/issues?page=2>; rel="next", <https://api.github.com/repositories/1/issues?page=4>; rel="last""#;
-        assert_eq!(pages_behind(Some(next)), Some(4));
-        assert_eq!(pages_behind(Some(r#"<https://api.github.com/repositories/1/issues?per_page=100&page=2>; rel="next""#)), Some(2), "the last is not named");
+        assert_eq!(pages_behind(Some(next)), Some(Behind::UpTo(4)));
+        assert_eq!(pages_behind(Some(r#"<https://api.github.com/repositories/1/issues?per_page=100&page=2>; rel="next""#)), Some(Behind::Uncounted), "the last is not named");
         assert_eq!(pages_behind(Some(r#"<https://api.github.com/repositories/1/issues?page=1>; rel="prev", <https://api.github.com/repositories/1/issues?page=1>; rel="first""#)), None);
         assert!(pages_behind(None).is_none() && pages_behind(Some("")).is_none());
 
@@ -1194,13 +1211,33 @@ mod thread_tests {
             let view = thread.in_view(serde_json::json!({"number": 1}));
             assert_eq!(view["comments_left_out"].as_str(), left_out);
         }
-        // A later page that could not be read leaves no thread that reads as whole.
-        let server = MockServer::start().await;
-        let link = format!("<{0}/comments?page=2>; rel=\"next\", <{0}/comments?page=2>; rel=\"last\"", server.uri());
-        Mock::given(query_param("page", "1")).respond_with(ResponseTemplate::new(200).insert_header("link", link.as_str()).set_body_json(of(1, 100))).mount(&server).await;
-        Mock::given(query_param("page", "2")).respond_with(ResponseTemplate::new(502)).mount(&server).await;
-        let thread = thread_at("test-token", &format!("{}/comments", server.uri())).await;
-        assert!(thread.comments.as_str().is_some_and(|said| said.contains("could not be read")), "{}", thread.comments);
+        // A later page that could not be read leaves no thread that reads as whole, and what was read is shown.
+        const FAILED: &str = "GitHub API error: 502 Bad Gateway";
+        for (last, unread, shown, left_out) in [
+            (2, vec![2], (1, 100), format!("the newest comments, behind these, could not be read: {FAILED}")),
+            (4, vec![4], (201, 300), format!("the oldest 200 comments are not shown; the newest comments, behind these, could not be read: {FAILED}")),
+            (4, vec![3], (301, 400), format!("the oldest 200 comments are not shown; 100 comments before these could not be read: {FAILED}")),
+            (4, vec![3, 4], (1, 100), format!("only the oldest 100 comments are shown: the newer ones could not be read: {FAILED}")),
+            // GitHub counted no pages.
+            (0, vec![], (1, 100), "only the oldest 100 comments are shown: there are newer ones, and GitHub did not say how many".to_string()),
+        ] {
+            let server = MockServer::start().await;
+            let mut link = format!("<{}/comments?page=2>; rel=\"next\"", server.uri());
+            if last > 0 {
+                link.push_str(&format!(", <{}/comments?page={last}>; rel=\"last\"", server.uri()));
+            }
+            for page in 1..=last.max(1) {
+                let answer = match unread.contains(&page) {
+                    true => ResponseTemplate::new(502),
+                    false => ResponseTemplate::new(200).insert_header("link", link.as_str()).set_body_json(of(100 * (page - 1) + 1, 100 * page)),
+                };
+                Mock::given(query_param("page", page.to_string())).respond_with(answer).mount(&server).await;
+            }
+            let thread = thread_at("test-token", &format!("{}/comments", server.uri())).await;
+            let ids: Vec<u64> = thread.comments.as_array().unwrap().iter().map(|comment| comment["id"].as_u64().unwrap()).collect();
+            assert_eq!((ids[0], ids[ids.len() - 1], ids.len()), (shown.0, shown.1, 100), "{last} {unread:?}");
+            assert_eq!(thread.left_out, Some(left_out), "{last} {unread:?}");
+        }
     }
 }
 

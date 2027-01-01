@@ -1424,11 +1424,12 @@ pub async fn ssh_session_end() -> String {
     let mut lock = ssh_session_lock().lock().await;
     match lock.take() {
         Some(session) => {
-            if end_master(&session).await {
-                format!("[EXPERIMENTAL] SSH session to {} closed.", session.user_host)
-            } else {
-                format!("[EXPERIMENTAL] SSH session to {} closed (forced cleanup).", session.user_host)
-            }
+            let user_host = session.user_host.clone();
+            // In a task of its own: the session is on no record any more, and
+            // the operator's stop, which drops this call, would leave it open.
+            let ended = tokio::spawn(async move { end_master(&session).await }).await.unwrap_or(false);
+            let how = if ended { "" } else { " (forced cleanup)" };
+            format!("[EXPERIMENTAL] SSH session to {user_host} closed{how}.")
         }
         None => "No SSH session is open.".into(),
     }
@@ -1522,7 +1523,22 @@ mod parse_port_spec_tests {
         .expect("it is ended");
         assert!(opened(&kept).on_record().is_some_and(|session| session.control_path == kept.display().to_string()));
         assert!(kept.exists(), "one that is on record stays");
-        std::fs::remove_file(&kept).unwrap();
+
+        // Nor is one left whose end the operator stopped: a session on record, ended by a call that is dropped at its first wait.
+        *super::ssh_session_lock().lock().await = opened(&kept).on_record();
+        {
+            let ends = super::ssh_session_end();
+            tokio::pin!(ends);
+            assert!(futures::poll!(&mut ends).is_pending());
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while kept.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("it is ended");
+        assert!(super::ssh_session_lock().lock().await.is_none());
     }
 
     #[test]

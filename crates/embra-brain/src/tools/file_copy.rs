@@ -415,8 +415,8 @@ fn render_tree_report(
 pub(crate) fn available_bytes(dir: &Path) -> Result<u64, String> {
     use std::os::unix::ffi::OsStrExt;
     #[cfg(test)]
-    if full_disk::holds(dir) {
-        return Ok(0);
+    if let Some(free) = full_disk::free_at(dir) {
+        return Ok(free);
     }
     let c_path = std::ffi::CString::new(dir.as_os_str().as_bytes())
         .map_err(|_| format!("path contains an interior NUL byte: {}", dir.display()))?;
@@ -442,32 +442,60 @@ pub(crate) fn available_bytes(dir: &Path) -> Result<u64, String> {
 /// databases, which take nothing new once less than their own floor is free,
 /// so files that filled it took the memory with them.
 pub(crate) fn room_for(path: &Path, bytes: u64) -> Result<(), String> {
-    let beside = path.ancestors().skip(1).find(|dir| dir.is_dir()).unwrap_or(Path::new("/"));
-    let free = available_bytes(beside)?;
-    if bytes.saturating_add(FILE_COPY_FREE_RESERVE) <= free {
-        return Ok(());
-    }
-    Err(format!(
-        "no room: {bytes} bytes are to be written, {free} are free, and {FILE_COPY_FREE_RESERVE} of them are kept for the databases. {}",
-        crate::db::error::MAKES_ROOM
-    ))
+    room_above(path, bytes, FILE_COPY_FREE_RESERVE)
 }
 
-/// A directory of a test's that stands on a full disk.
+/// [`room_for`] of what the operator hands over and of a picture that is only
+/// to be looked at: it goes on down to the databases' own floor. Neither is
+/// a file the intelligence makes, and an operator who sends a picture of what
+/// went wrong is to be heard while room is short.
+pub(crate) fn room_to_the_floor(path: &Path, bytes: u64) -> Result<(), String> {
+    room_above(path, bytes, embra_boot::layout::DATABASE_FLOOR_MIB * embra_boot::layout::MIB)
+}
+
+fn free_beside(path: &Path) -> Result<u64, String> {
+    available_bytes(path.ancestors().skip(1).find(|dir| dir.is_dir()).unwrap_or(Path::new("/")))
+}
+
+fn room_above(path: &Path, bytes: u64, kept: u64) -> Result<(), String> {
+    let free = free_beside(path)?;
+    if bytes.saturating_add(kept) <= free {
+        return Ok(());
+    }
+    Err(format!("no room: {bytes} bytes are to be written, {free} are free, and {kept} of them are kept for the databases. {}", crate::db::error::MAKES_ROOM))
+}
+
+/// Whether a file may be rewritten that does not grow. It takes none of the
+/// room in the end, but its new text is written whole beside the old one
+/// first: that copy takes no more than half of what is free.
+pub(crate) fn room_for_its_copy(path: &Path, bytes: u64) -> Result<(), String> {
+    let free = free_beside(path)?;
+    if bytes <= free / 2 {
+        return Ok(());
+    }
+    Err(format!("no room: the new text is written beside the old one first, {bytes} bytes, and {free} are free. {}", crate::db::error::MAKES_ROOM))
+}
+
+/// A directory of a test's that stands on a disk with so much free.
 #[cfg(test)]
 pub(crate) mod full_disk {
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
-    static FULL: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    static FREE: Mutex<Vec<(PathBuf, u64)>> = Mutex::new(Vec::new());
 
     /// Nothing is free under `dir` from here on.
     pub(crate) fn at(dir: &Path) {
-        FULL.lock().unwrap_or_else(|e| e.into_inner()).push(dir.to_path_buf());
+        with(dir, 0);
     }
 
-    pub(super) fn holds(dir: &Path) -> bool {
-        FULL.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|full| dir.starts_with(full))
+    /// So many bytes are free under `dir` from here on, whatever is written.
+    pub(crate) fn with(dir: &Path, bytes: u64) {
+        FREE.lock().unwrap_or_else(|e| e.into_inner()).push((dir.to_path_buf(), bytes));
+    }
+
+    pub(super) fn free_at(dir: &Path) -> Option<u64> {
+        FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().find(|(under, _)| dir.starts_with(under)).map(|&(_, bytes)| bytes)
     }
 }
 
@@ -975,8 +1003,9 @@ pub(crate) async fn copy_at(src: &Path, dst: &Path, opts: &CopyOptions) -> Strin
     let free_space_check = |planned: u64| -> Option<String> {
         if planned.saturating_add(opts.caps.free_reserve) > available {
             Some(nothing(format!(
-                "this copy needs {planned} bytes but only {available} bytes are free on {fs_label}, and the file_copy reserve keeps {} bytes for WardSONDB",
-                opts.caps.free_reserve
+                "this copy needs {planned} bytes but only {available} bytes are free on {fs_label}, and the file_copy reserve keeps {} bytes for WardSONDB. {}",
+                opts.caps.free_reserve,
+                crate::db::error::MAKES_ROOM
             )))
         } else {
             None
@@ -1793,7 +1822,7 @@ mod file_copy_tests {
         o.caps.free_reserve = 100;
         o.available_override = Some(104);
         let out = copy_at(&src, &dir.0.join("b.txt"), &o).await;
-        assert!(out.contains("needs 5 bytes but only 104 bytes are free"), "{out}");
+        assert!(out.contains("needs 5 bytes but only 104 bytes are free") && out.contains("for WardSONDB. Room is made with "), "{out}");
         assert!(out.contains("keeps 100 bytes for WardSONDB"), "{out}");
         assert!(!dir.0.join("b.txt").exists());
         o.available_override = Some(105);

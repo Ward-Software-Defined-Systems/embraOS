@@ -267,6 +267,8 @@ mod unread_tests {
         for n in 0..TRACE_SEARCH_WINDOW {
             mem.put(CALLS, json!({"_id": format!("c{n}"), "session": "two", "tool_name": "time", "input_preview": "", "result_preview": "", "turn_index": 0}));
         }
+        assert!(!session_search(&db, "low water", None, true).await.contains("not the older ones"), "all of them were searched");
+        mem.put(CALLS, json!({"_id": "one-more", "session": "two", "tool_name": "time", "input_preview": "", "result_preview": "", "turn_index": 0}));
         let found = session_search(&db, "low water", None, true).await;
         assert!(found.contains("(1 matches)") && found.contains(&format!("Of the tool calls of two the newest {TRACE_SEARCH_WINDOW} were searched, and not the older ones.")), "{found}");
 
@@ -905,7 +907,7 @@ const TRACE_SEARCH_WINDOW: usize = 500;
 /// answered in key order, oldest first: a session with more traces than the
 /// window would never have its recent tool calls searched.
 pub(crate) fn trace_search_body(session: &str) -> serde_json::Value {
-    let mut body = crate::db::client::recent_query_body(TRACE_SEARCH_WINDOW, None);
+    let mut body = crate::db::client::recent_query_body(TRACE_SEARCH_WINDOW + 1, None);
     body["filter"] = serde_json::json!({"session": session});
     body
 }
@@ -918,7 +920,7 @@ mod trace_search_body_tests {
     fn the_trace_pass_reads_the_newest_traces_of_one_session() {
         let body = trace_search_body("ops");
         assert_eq!(body["filter"], serde_json::json!({"session": "ops"}));
-        assert_eq!(body["limit"], TRACE_SEARCH_WINDOW);
+        assert_eq!(body["limit"], TRACE_SEARCH_WINDOW + 1, "the one more says that there are older ones");
         assert_eq!(
             body["sort"],
             serde_json::json!([{"_created_at": "desc"}, {"_id": "desc"}]),
@@ -1009,7 +1011,7 @@ pub async fn session_search(
         // concatenation and tag the result line with [tool/<name>] so
         // the caller can distinguish it from a content match.
         if include_tool_metadata {
-            let trace_docs = match db.query(CALLS, &trace_search_body(name)).await {
+            let mut trace_docs = match db.query(CALLS, &trace_search_body(name)).await {
                 Ok(docs) => docs,
                 // No tool has run on this instance.
                 Err(e) if is_not_found(&e) => Vec::new(),
@@ -1018,7 +1020,10 @@ pub async fn session_search(
                     Vec::new()
                 }
             };
-            if crate::db::client::window_saturated(trace_docs.len(), TRACE_SEARCH_WINDOW) {
+            // One more than are searched is asked for, which says whether
+            // there are older ones.
+            if trace_docs.len() > TRACE_SEARCH_WINDOW {
+                trace_docs.truncate(TRACE_SEARCH_WINDOW);
                 tracing::warn!(
                     target: "wardsondb::window",
                     session = %name,
@@ -1525,22 +1530,41 @@ struct NormalizedEntry {
     node: Option<(&'static str, String)>,
 }
 
-/// Each superseded node and its successor (`supersession::superseders`).
-type Declared = std::collections::HashMap<crate::knowledge::supersession::NodeKey, crate::knowledge::supersession::NodeKey>;
+/// Each superseded node with what supersedes it (`supersession::declarations`).
+type Declared = Vec<(crate::knowledge::supersession::NodeKey, crate::knowledge::supersession::NodeKey)>;
+
+/// The entries whose nodes a declaration joins, each pair both ways round.
+fn joined_entries(normalized: &[NormalizedEntry], declared: &Declared) -> std::collections::HashSet<(usize, usize)> {
+    let mut of_node: std::collections::HashMap<(&str, &str), Vec<usize>> = std::collections::HashMap::new();
+    for (at, entry) in normalized.iter().enumerate() {
+        if let Some((collection, id)) = &entry.node {
+            of_node.entry((collection, id)).or_default().push(at);
+        }
+    }
+    let entries = |node: &crate::knowledge::supersession::NodeKey| of_node.get(&(node.0.as_str(), node.1.as_str())).cloned().unwrap_or_default();
+    let mut out = std::collections::HashSet::new();
+    for (earlier, later) in declared {
+        for (a, b) in entries(earlier).into_iter().flat_map(|a| entries(later).into_iter().map(move |b| (a, b))) {
+            out.extend([(a, b), (b, a)]);
+        }
+    }
+    out
+}
 
 /// The duplicate groups among `normalized`, each with its strategy: the
 /// first entry of a group and every later one whose normalized text is the
 /// same (Identical) or contains or is contained in it (Subset). An entry
-/// joins one group at most.
+/// joins one group at most. Beside them, how many pairs say the same and are
+/// in no group together for a declaration.
 ///
 /// Two entries whose nodes a declaration joins are no duplicates: the one
 /// is kept as the history of the other, and a merge would take the
-/// declaration away (`declared`, each superseded node and its successor).
-fn duplicate_groups(normalized: &[NormalizedEntry], declared: &Declared) -> Vec<(String, Vec<usize>)> {
-    let joined = |a: usize, b: usize| {
-        let node = |at: usize| normalized[at].node.as_ref().map(|(collection, id)| (collection.to_string(), id.clone()));
-        node(a).zip(node(b)).is_some_and(|(a, b)| declared.get(&a) == Some(&b) || declared.get(&b) == Some(&a))
-    };
+/// declaration away. So they are in no group together, whichever entry the
+/// group began with (`declared`).
+fn duplicate_groups(normalized: &[NormalizedEntry], declared: &Declared) -> (Vec<(String, Vec<usize>)>, usize) {
+    let joined = joined_entries(normalized, declared);
+    let same = |a: usize, b: usize| is_subset_match(&normalized[a].normalized, &normalized[b].normalized);
+    let kept_apart = joined.iter().filter(|&&(a, b)| a < b && same(a, b)).count();
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     let mut used = vec![false; normalized.len()];
     for i in 0..normalized.len() {
@@ -1551,19 +1575,14 @@ fn duplicate_groups(normalized: &[NormalizedEntry], declared: &Declared) -> Vec<
         let mut strategy = String::new();
 
         for j in (i + 1)..normalized.len() {
-            if used[j] || normalized[j].normalized.is_empty() || joined(i, j) {
+            if used[j] || normalized[j].normalized.is_empty() || !same(i, j) {
                 continue;
             }
-
-            if normalized[i].normalized == normalized[j].normalized {
-                group.push(j);
-                strategy = "Identical".into();
-            } else {
-                if is_subset_match(&normalized[i].normalized, &normalized[j].normalized) {
-                    group.push(j);
-                    strategy = "Subset".into();
-                }
+            if !joined.is_empty() && group.iter().any(|&member| joined.contains(&(member, j))) {
+                continue;
             }
+            strategy = if normalized[i].normalized == normalized[j].normalized { "Identical" } else { "Subset" }.into();
+            group.push(j);
         }
 
         if group.len() > 1 {
@@ -1576,7 +1595,21 @@ fn duplicate_groups(normalized: &[NormalizedEntry], declared: &Declared) -> Vec<
             groups.push((strategy, group));
         }
     }
-    groups
+    (groups, kept_apart)
+}
+
+/// What the plan says of the pairs it leaves alone, and of declarations that
+/// could not be read: a merge would take one away without a word.
+fn kept_apart_note(kept_apart: usize, unread: Option<&str>) -> String {
+    let mut out = match kept_apart {
+        0 => String::new(),
+        1 => "\n1 pair that says the same is left alone: a supersedes link keeps the one as the history of the other.".to_string(),
+        n => format!("\n{n} pairs that say the same are left alone: a supersedes link keeps the one as the history of the other."),
+    };
+    if let Some(why) = unread {
+        out.push_str(&format!("\n[!] which nodes a supersedes link keeps as history could not be read ({why}): look at a pair with knowledge_traverse before it is merged."));
+    }
+    out
 }
 
 /// The entry a duplicate group keeps: one that has a node before one that
@@ -1598,16 +1631,15 @@ const OVERLAPS_SHOWN: usize = 10;
 /// each. A promoted entry is left out — its own node carries its text, and
 /// its duplicates among the nodes are `knowledge_audit`'s to find.
 fn cross_collection_overlaps(entries: &[NormalizedEntry], semantic: &[serde_json::Value]) -> Vec<String> {
+    let text = |node: &serde_json::Value, field: &str| node.get(field).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let nodes: Vec<(String, String)> = semantic.iter().map(|node| (text(node, "_id"), normalize_content(&text(node, "content")))).collect();
     let mut cross_dupes: Vec<String> = Vec::new();
     for entry in entries {
         if entry.node.is_some() || entry.normalized.is_empty() {
             continue;
         }
-        for sem in semantic {
-            let sem_id = sem.get("_id").and_then(|v| v.as_str()).unwrap_or("");
-            let sem_content = sem.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            let sem_norm = normalize_content(sem_content);
-            if is_subset_match(&entry.normalized, &sem_norm) {
+        for (sem_id, sem_norm) in &nodes {
+            if is_subset_match(&entry.normalized, sem_norm) {
                 cross_dupes.push(format!(
                     "  Potential cross-collection duplicate: entry {} ≈ semantic node {}",
                     entry.id, sem_id
@@ -1705,8 +1737,11 @@ pub async fn memory_dedup(db: &WardsonDbClient, param: &str) -> String {
         .collect();
 
     // Find duplicate groups, on the blocking pool: the pass is quadratic.
-    let declared = crate::knowledge::supersession::superseders(db).await;
-    let (normalized, declared, groups) = match tokio::task::spawn_blocking(move || {
+    let (declared, unread) = match crate::knowledge::supersession::declarations(db).await {
+        Ok(declared) => (declared, None),
+        Err(e) => (Declared::new(), Some(e.to_string())),
+    };
+    let (normalized, declared, (groups, kept_apart)) = match tokio::task::spawn_blocking(move || {
         let groups = duplicate_groups(&normalized, &declared);
         (normalized, declared, groups)
     })
@@ -1723,10 +1758,8 @@ pub async fn memory_dedup(db: &WardsonDbClient, param: &str) -> String {
     };
 
     if groups.is_empty() {
-        return format!(
-            "No duplicates found. Memory entries appear unique.{}",
-            scan_note
-        );
+        let found = if kept_apart > 0 { "No duplicates to settle." } else { "No duplicates found. Memory entries appear unique." };
+        return format!("{found}{scan_note}{}", kept_apart_note(kept_apart, unread.as_deref()));
     }
 
     let mut output = format!(
@@ -1747,7 +1780,8 @@ pub async fn memory_dedup(db: &WardsonDbClient, param: &str) -> String {
                 .node
                 .as_ref()
                 .map(|(collection, id)| {
-                    let note = crate::knowledge::supersession::superseded_note(crate::knowledge::supersession::successor_of(&declared, collection, id));
+                    let successor = declared.iter().find(|((of, node), _)| of == collection && node == id).map(|(_, later)| later);
+                    let note = crate::knowledge::supersession::superseded_note(successor);
                     format!(" [node {collection}:{id}{note}]")
                 })
                 .unwrap_or_default();
@@ -1765,6 +1799,7 @@ pub async fn memory_dedup(db: &WardsonDbClient, param: &str) -> String {
     }
 
     output.push_str(DEDUP_EXECUTION_NOTE);
+    output.push_str(kept_apart_note(kept_apart, unread.as_deref()).trim_start());
 
     // Cross-collection duplicate detection (Sprint 2): flag unpromoted entries whose
     // normalized content is a subset/superset of an existing semantic node's content.
@@ -1778,7 +1813,10 @@ pub async fn memory_dedup(db: &WardsonDbClient, param: &str) -> String {
         Err(e) => return format!("Failed to load semantic nodes from the database: {}", e),
     };
     if !semantic.is_empty() {
-        let cross_dupes = cross_collection_overlaps(&normalized, &semantic);
+        let cross_dupes = match tokio::task::spawn_blocking(move || cross_collection_overlaps(&normalized, &semantic)).await {
+            Ok(found) => found,
+            Err(e) => return format!("memory_dedup failed while comparing entries with nodes: {e}"),
+        };
         if !cross_dupes.is_empty() {
             output.push_str(&format!("\nCross-collection overlap ({}):\n", cross_dupes.len()));
             for line in cross_dupes.iter().take(OVERLAPS_SHOWN) {
@@ -1832,19 +1870,49 @@ mod memory_dedup_tests {
         let node = |id: &str| ("memory.semantic".to_string(), id.to_string());
         let text = "the tide table is kept in the blue folder";
         let pair = || vec![entry("new", text, "2026-12-02T00:00:00Z", Some("n-new")), entry("old", text, "2026-12-01T00:00:00Z", Some("n-old"))];
-        let declared: super::Declared = [(node("n-old"), node("n-new"))].into();
-        assert!(duplicate_groups(&pair(), &declared).is_empty());
-        assert_eq!(duplicate_groups(&pair(), &Default::default()).len(), 1, "without one they are a pair");
-        // A third that says it too is a duplicate of the one it meets first.
-        let mut three = pair();
-        three.push(entry("again", text, "2026-11-30T00:00:00Z", Some("n-again")));
-        assert_eq!(duplicate_groups(&three, &declared), [("Identical".to_string(), vec![0, 2])]);
+        let declared: super::Declared = vec![(node("n-old"), node("n-new"))];
+        assert_eq!(duplicate_groups(&pair(), &declared), (Vec::new(), 1));
+        assert_eq!(duplicate_groups(&pair(), &Default::default()).0.len(), 1, "without one they are a pair");
+        // A third that says it too is a duplicate of one of them, wherever it
+        // stands: the newest, as a memory that is saved again is, had both
+        // in its group, and the plan deleted the history.
+        let again = || entry("again", text, "2026-12-03T00:00:00Z", Some("n-again"));
+        for at in [0, 1, 2] {
+            let mut three = pair();
+            three.insert(at, again());
+            let (groups, kept_apart) = duplicate_groups(&three, &declared);
+            let ids = |group: &[usize]| group.iter().map(|&i| three[i].id.clone()).collect::<Vec<_>>();
+            assert!(groups.len() == 1 && groups[0].1.len() == 2 && kept_apart == 1, "{at}: {groups:?}");
+            assert!(ids(&groups[0].1).contains(&"again".to_string()), "{at}: {groups:?}");
+        }
+        // Each of two declarations of one node holds.
+        let other = || entry("other", text, "2026-12-04T00:00:00Z", Some("n-other"));
+        let two: super::Declared = vec![(node("n-old"), node("n-new")), (node("n-old"), node("n-other"))];
+        let (groups, kept_apart) = duplicate_groups(&[other(), pair().remove(1)], &two);
+        assert!(groups.is_empty() && kept_apart == 1, "{groups:?}");
+    }
+
+    /// The pairs that are left alone are said, and so are declarations that
+    /// could not be read: without them the plan offers such a pair.
+    #[tokio::test]
+    async fn a_pair_that_is_left_alone_is_said_and_so_are_declarations_that_did_not_read() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        for (at, id) in [("2026-12-02T00:00:00Z", "new"), ("2026-12-01T00:00:00Z", "old")] {
+            mem.put("memory.entries", json!({"_id": id, "content": "the tide table is kept in the blue folder", "created_at": at, "promoted_to": {"collection": "memory.semantic", "id": format!("n-{id}")}}));
+        }
+        mem.put("memory.edges", json!({"_id": "e1", "edge_type": "supersedes", "source_collection": "memory.semantic", "source_id": "n-new", "target_collection": "memory.semantic", "target_id": "n-old", "metadata": {crate::knowledge::types::SUPERSESSION_KEY: true}}));
+        let plan = super::memory_dedup(&db, "").await;
+        assert_eq!(plan, "No duplicates to settle.\n1 pair that says the same is left alone: a supersedes link keeps the one as the history of the other.");
+        mem.put("memory.semantic", json!({"_id": "n-new", "content": "the tide table is kept in the blue folder"}));
+        mem.fail("memory.edges", true);
+        let plan = super::memory_dedup(&db, "").await;
+        assert!(plan.contains("Found 1 duplicate group(s)") && plan.contains("[!] which nodes a supersedes link keeps as history could not be read ("), "{plan}");
     }
 
     #[test]
     fn every_entry_is_compared_the_oldest_included() {
         let entries = entries_with_an_old_pair();
-        let groups = duplicate_groups(&entries, &Default::default());
+        let (groups, _) = duplicate_groups(&entries, &Default::default());
         assert_eq!(groups.len(), 1, "{groups:?}");
         assert_eq!(groups[0].0, "Identical");
         assert_eq!(groups[0].1, vec![600, 601]);

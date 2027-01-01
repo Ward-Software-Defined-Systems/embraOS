@@ -159,8 +159,9 @@ pub struct RetrievalStats {
     pub top_cosine_expanded: Option<f32>,
     /// The candidate reads that failed this turn, by name (`memory.semantic`,
     /// `memory.procedural`, `memory.entries`, `session entries`, `session
-    /// edges`). An empty candidate set beside a name here is an outage, not
-    /// an empty graph, and every reader says so (#57).
+    /// edges`, `the vectors`, `nodes a link or a vector leads to`). An empty
+    /// candidate set beside a name here is an outage, not an empty graph, and
+    /// every reader says so (#57).
     pub failed_reads: Vec<&'static str>,
 }
 

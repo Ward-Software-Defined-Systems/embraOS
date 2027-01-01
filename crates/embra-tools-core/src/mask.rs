@@ -69,24 +69,39 @@ pub fn mask_credential_headers(value: &mut serde_json::Value) -> bool {
 
 /// The value of a `headers` key.
 fn mask_headers(headers: &mut serde_json::Value) -> bool {
-    let masked = || serde_json::Value::String(MASKED_VALUE.to_string());
+    use serde_json::Value;
+    let masked = || Value::String(MASKED_VALUE.to_string());
+    let whole = match &*headers {
+        Value::Object(map) => is_a_credentials_pair(headers) || map.values().any(|v| v.as_str().is_some_and(reads_as_a_credentials)),
+        Value::Array(items) => is_a_credentials_pair(headers) || items.iter().any(is_a_credentials_pair) || names_a_credential(&headers.to_string()),
+        other => names_a_credential(&other.to_string()),
+    };
+    if whole {
+        *headers = masked();
+        return true;
+    }
     let mut moved = false;
-    match headers {
-        serde_json::Value::Object(headers) if !headers.values().any(|v| v.as_str().is_some_and(reads_as_a_credentials)) => {
-            for (name, v) in headers.iter_mut() {
-                if is_a_credentials(name) && !v.is_null() {
-                    *v = masked();
-                    moved = true;
-                }
+    if let Value::Object(headers) = headers {
+        for (name, v) in headers.iter_mut() {
+            if is_a_credentials(name) && !v.is_null() {
+                *v = masked();
+                moved = true;
             }
         }
-        other if names_a_credential(&other.to_string()) => {
-            *other = masked();
-            moved = true;
-        }
-        _ => {}
     }
     moved
+}
+
+/// Whether a header is written as a pair whose name is such a one:
+/// `{"name": …, "value": …}`, or `[name, value]`. The name stands in a name's
+/// place, so it is held to the names and not to the words of a text.
+fn is_a_credentials_pair(header: &serde_json::Value) -> bool {
+    let name = match header {
+        serde_json::Value::Object(pair) => ["name", "key", "header"].iter().find_map(|field| pair.get(*field)),
+        serde_json::Value::Array(pair) if pair.len() == 2 => pair.first(),
+        _ => None,
+    };
+    name.and_then(|name| name.as_str()).is_some_and(|name| is_a_credentials(name.trim()))
 }
 
 /// Whether a header's name is one of [`MASKED_HEADERS`], or of a kind with
@@ -303,6 +318,11 @@ mod tests {
             serde_json::json!({"name": "Authorization", "value": "Bearer made-up-key"}),
             serde_json::json!("X-Auth-Key: made-up-value"),
             serde_json::json!({"name": "apikey", "value": "made-up-value"}),
+            // A name that only ends as such a one does is no word of a text, and is one in a name's place.
+            serde_json::json!({"name": "Ocp-Apim-Subscription-Key", "value": "made-up-value"}),
+            serde_json::json!([{"name": "Accept", "value": "text/plain"}, {"key": "Client-Secret", "value": "made-up-value"}]),
+            serde_json::json!([["Accept", "text/plain"], ["Ocp-Apim-Subscription-Key", "made-up-value"]]),
+            serde_json::json!(["Ocp-Apim-Subscription-Key", "made-up-value"]),
         ] {
             let mut call = serde_json::json!({"input": {"headers": headers}});
             assert!(mask_credential_headers(&mut call));
@@ -321,7 +341,8 @@ mod tests {
         );
         // A header value in prose is no header, nor is a `headers` that
         // names none: nothing moves and the text is as it was.
-        for headers in [serde_json::json!("{\"Accept\": \"text/plain\"}"), serde_json::json!(["Recipe", "Cookies", "Tokens"]), serde_json::json!("a table's primary-key")] {
+        let pairs = serde_json::json!([["Accept", "text/plain"], ["Idempotency-Key", "order-7"]]);
+        for headers in [serde_json::json!("{\"Accept\": \"text/plain\"}"), serde_json::json!(["Recipe", "Cookies", "Tokens"]), serde_json::json!("a table's primary-key"), pairs] {
             let plain = serde_json::json!({"path": "/x", "headers": headers, "content": "cookie: a=b"});
             let mut copy = plain.clone();
             assert!(!mask_credential_headers(&mut copy));

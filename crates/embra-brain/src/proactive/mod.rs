@@ -534,7 +534,7 @@ fn tell_datas_room(tx: &mpsc::Sender<Notification>, low: &mut bool, data: &std::
 }
 
 /// What the operator is told of DATA's room: once when less than
-/// `DATA_RESERVE_MIB` is free, where the tools' files stop
+/// `DATA_RESERVE_MIB` is free, where the file tools stop
 /// (`file_copy::room_for`) and before the database takes nothing new, and
 /// once when twice that is free again. Between the two it says nothing: the
 /// database's own tidying moves the figure by some tens of MiB.
@@ -548,7 +548,7 @@ fn room_notice(low: &mut bool, free_mib: Option<u64>) -> Option<Notification> {
     *low = now_low;
     let message = if now_low {
         format!(
-            "DATA has {free} MiB free. Under {DATA_RESERVE_MIB} MiB the tools write no file that grows, and with less than {DATABASE_FLOOR_MIB} MiB the database takes nothing new: no memory, no new session, no reminder. {}.",
+            "DATA has {free} MiB free. Under {DATA_RESERVE_MIB} MiB the file tools write nothing that grows, and with less than {DATABASE_FLOOR_MIB} MiB the database takes nothing new: no memory, no new session, no reminder. {}.",
             crate::db::error::MAKES_ROOM
         )
     } else {
@@ -569,7 +569,7 @@ mod tests {
         let mut at = |free| room_notice(&mut low, Some(free)).map(|notice| notice.message);
         assert_eq!(at(256), None);
         let told = at(255).expect("under the line");
-        for part in ["DATA has 255 MiB free", "Under 256 MiB the tools write no file that grows", "less than 128 MiB", "/embra/workspace", "/backup delete", "/native remove"] {
+        for part in ["DATA has 255 MiB free", "Under 256 MiB the file tools write nothing that grows", "less than 128 MiB", "/embra/workspace", "/backup delete", "/native remove"] {
             assert!(told.contains(part), "{part}: {told}");
         }
         assert_eq!([at(90), at(256), at(511)], [None, None, None], "still low: told once");

@@ -1638,7 +1638,7 @@ fn unread_line(result: &TraversalResult) -> Option<String> {
         1 => Some(format!("1 {one}")),
         n => Some(format!("{n} {more}")),
     };
-    let unread: Vec<String> = [of(result.unread_hops, "node's links", "nodes' links"), of(result.unread_nodes, "node at the end of one", "nodes at the end of one")].into_iter().flatten().collect();
+    let unread: Vec<String> = [of(result.unread_hops, "node's links", "nodes' links"), of(result.unread_nodes, "linked node", "linked nodes")].into_iter().flatten().collect();
     (!unread.is_empty()).then(|| format!("\n[!] not read, since the database did not answer: {}. The graph may hold more than this.", unread.join(", ")))
 }
 
@@ -1723,8 +1723,13 @@ pub(crate) fn candidates_line(stats: &RetrievalStats) -> String {
 
 /// The categories a filter names. A word that is none is refused, with the
 /// five there are: passed over, the answer was of another question, and with
-/// no word left it was of every category.
+/// no word left it was of every category. `null` and `all` are no filter: a
+/// model that fills every argument by reflex writes the one, and means the
+/// other.
 fn categories_of(csv: &str) -> Result<Vec<SemanticCategory>, String> {
+    if ["null", "all"].iter().any(|word| csv.trim().eq_ignore_ascii_case(word)) {
+        return Ok(Vec::new());
+    }
     let words = csv.split(',').map(str::trim).filter(|word| !word.is_empty());
     words
         .map(|word| {
@@ -5375,6 +5380,11 @@ mod argument_tests {
         }
         assert_eq!(categories_of(" Fact, pattern ,").unwrap(), [SemanticCategory::Fact, SemanticCategory::Pattern]);
         assert!(categories_of(" , ").unwrap().is_empty());
+        // What a model writes that fills every argument, and the word for no filter.
+        for none in ["null", " NULL", "all"] {
+            assert!(categories_of(none).unwrap().is_empty(), "{none}");
+        }
+        assert!(categories_of("fact,null").is_err());
     }
 
     #[test]
@@ -5484,7 +5494,7 @@ mod traverse_render_tests {
             unread_hops: 2,
             unread_nodes: 1,
         };
-        assert_eq!(super::unread_line(&odd).as_deref(), Some("\n[!] not read, since the database did not answer: 2 nodes' links, 1 node at the end of one. The graph may hold more than this."));
+        assert_eq!(super::unread_line(&odd).as_deref(), Some("\n[!] not read, since the database did not answer: 2 nodes' links, 1 linked node. The graph may hold more than this."));
         assert_eq!(super::unread_line(&result), None);
         let (out, _) = depth_blocks(&odd, &|_, _| String::new());
         assert!(out.contains("  ← memory.semantic:a via refines (w=0.60)") && out.contains("  → memory.semantic:z via ? (w=0.00)"), "{out}");

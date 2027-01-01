@@ -275,15 +275,17 @@ impl MediaStore {
             model: made_by.map(|(_, model)| model.to_string()),
         };
         let path = self.dir.join(&file);
-        // Both files through the atomic writer: a reader finds a whole image
-        // and a whole sidecar, or none.
-        crate::tools::file_patch::write_atomic_create(&path, &normalized.bytes)
-            .await
-            .map_err(MediaError::Io)?;
         let sidecar = serde_json::to_vec_pretty(&meta).map_err(|e| MediaError::Io(e.to_string()))?;
-        crate::tools::file_patch::write_atomic_create(&self.sidecar_path(&id), &sidecar)
-            .await
-            .map_err(MediaError::Io)?;
+        // Both files through the atomic writer: a reader finds a whole image
+        // and a whole sidecar, or none. A picture the intelligence makes
+        // leaves the databases what every file of its own does.
+        for (at, bytes) in [(&path, &normalized.bytes), (&self.sidecar_path(&id), &sidecar)] {
+            let written = match origin {
+                MediaOrigin::Generated => crate::tools::file_patch::write_atomic_create(at, bytes).await,
+                _ => crate::tools::file_patch::write_atomic_to_the_floor(at, bytes).await,
+            };
+            written.map_err(MediaError::Io)?;
+        }
         Ok(meta)
     }
 
@@ -325,7 +327,7 @@ impl MediaStore {
         }
         meta.session = session.to_string();
         let sidecar = serde_json::to_vec_pretty(&meta).map_err(|e| MediaError::Io(e.to_string()))?;
-        crate::tools::file_patch::write_atomic_create(&self.sidecar_path(id), &sidecar)
+        crate::tools::file_patch::write_atomic_to_the_floor(&self.sidecar_path(id), &sidecar)
             .await
             .map_err(MediaError::Io)?;
         Ok(meta)
@@ -494,6 +496,31 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
+    }
+
+    /// While room is short the operator can still show what went wrong, and
+    /// the intelligence can look at a picture: what comes in goes on down to
+    /// the databases' own floor, and a picture that is made does not.
+    #[tokio::test]
+    async fn what_an_operator_sends_is_taken_while_room_is_short_and_a_picture_is_not_made() {
+        const MIB: u64 = embra_boot::layout::MIB;
+        let dir = tmp();
+        let store = MediaStore::at(dir.path());
+        let picture = || ingest::normalize(png_fixture(8, 8));
+        crate::tools::file_copy::full_disk::with(dir.path(), 200 * MIB);
+        for origin in [MediaOrigin::Viewed, MediaOrigin::Attached] {
+            store.put(origin, "a.png", "main", picture().await.unwrap()).await.unwrap();
+        }
+        let sent = store.put(MediaOrigin::Attached, "a.png", "", picture().await.unwrap()).await.unwrap();
+        assert_eq!(store.staged_in(&sent.id, "main").await.unwrap().session, "main");
+        let refused = store.put_generated("a.png", "main", picture().await.unwrap(), "gemini", "a-model").await.unwrap_err().to_string();
+        assert!(refused.contains("no room: "), "{refused}");
+        let texts = crate::media::text::UploadsDir::at(dir.path().join("uploads"));
+        texts.store_text("log.txt", b"what went wrong").await.unwrap();
+
+        crate::tools::file_copy::full_disk::with(dir.path(), embra_boot::layout::DATABASE_FLOOR_MIB * MIB);
+        assert!(store.put(MediaOrigin::Attached, "b.png", "main", picture().await.unwrap()).await.is_err_and(|e| e.to_string().contains("no room: ")));
+        assert!(texts.store_text("log.txt", b"what went wrong").await.is_err());
     }
 
     #[test]

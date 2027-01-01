@@ -150,7 +150,11 @@ where
                 match outcome {
                     Ok(vector) => match put_vector(db, coll, id, text, vector, &model, false).await {
                         Put::Stored => report.embedded += 1,
-                        Put::Overtaken => report.overtaken += 1,
+                        // None that is done, and no line of its own.
+                        Put::Overtaken => {
+                            report.overtaken += 1;
+                            continue;
+                        }
                         Put::Failed => report.failed += 1,
                     },
                     Err(e) => {

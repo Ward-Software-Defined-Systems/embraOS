@@ -237,7 +237,8 @@ impl Instance for This<'_> {
 
     async fn embed(&self, collection: &str, id: &str) -> bool {
         match self.db.read(collection, id).await {
-            Ok(doc) => embed_node(self.db, self.config, collection, id, &doc, true).await,
+            // Placed some time ago, by now: it can have been edited since.
+            Ok(doc) => embed_node(self.db, self.config, collection, id, &doc, false).await,
             Err(e) => {
                 tracing::warn!(target: "kg::restore", "{collection}:{id} was not read back for its vector (the backfill computes it): {e}");
                 false

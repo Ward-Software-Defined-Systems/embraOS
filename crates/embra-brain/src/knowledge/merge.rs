@@ -247,10 +247,11 @@ struct EdgeDisposition {
 
 /// A node that the source supersedes and that supersedes the target, or the
 /// other way round. Merged, each of the two declarations would say that the
-/// other's node is history, both would be marked superseded, and no check
-/// would look at either: what `write_link` refuses for a new link. The
-/// sentence names the node and the two edges, since which of them holds is a
-/// judgement.
+/// other's node is history, and both would be marked superseded: what
+/// `write_link` refuses for a new link. The sentence names the node and the
+/// two edges, since which of them holds is a judgement. A ring over more
+/// nodes is not looked for here, nor there: the audit names it
+/// (`audit::history_of`).
 fn against_each_other(src_edges: &[KnowledgeEdge], tgt_edges: &[KnowledgeEdge], src: (&str, &str), tgt: (&str, &str)) -> Option<String> {
     let declares = |edge: &&KnowledgeEdge| edge.edge_type == EdgeType::Supersedes && edge.metadata.get(super::types::SUPERSESSION_KEY).and_then(|v| v.as_bool()) == Some(true);
     // The node at the other end of a declaration, and whether `of` is the one that supersedes.
