@@ -989,10 +989,12 @@ mod tests {
         net.of(der, |db| db.collections.get(collection).map(|held| held.documents().into_iter().filter(|document| document["kind"] == kind).collect()).unwrap_or_default())
     }
 
-    /// The entries of the members' logs that are records there: whose, and
-    /// their place in it.
+    /// The versions of the frame that are records there: whose, and their
+    /// place in that member's log. Who takes the lead writes a claim, which is
+    /// a record as well.
     fn logged(net: &crate::ledger::fake::Net, der: &[u8], collection: &str) -> Vec<(u64, u64)> {
-        let mut found: Vec<(u64, u64)> = kept(net, der, collection, crate::ledger::KIND_LOG).iter().map(|document| (document["member"].as_u64().unwrap(), document["seq"].as_u64().unwrap())).collect();
+        let ratified = kept(net, der, collection, crate::ledger::KIND_LOG).into_iter().filter(|document| document["title"] == embra_swarm::frame::RATIFY);
+        let mut found: Vec<(u64, u64)> = ratified.map(|document| (document["member"].as_u64().unwrap(), document["seq"].as_u64().unwrap())).collect();
         found.sort_unstable();
         found
     }
@@ -1038,7 +1040,8 @@ mod tests {
     /// over again at the service's start, and every one was a record twice. So
     /// they wait until a member's database has told what it holds, over a
     /// further start of the service too, which finds the new stream there. Where
-    /// the old stream's binding does not read here, its records say whose it is.
+    /// the old stream's binding does not read here, and the ledger with it, its
+    /// records say whose it is, each asked for by its id.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_entry_is_one_record_after_the_ledgers_directory_was_lost() {
         let comes_back = async |tag: &str, unread: bool| {

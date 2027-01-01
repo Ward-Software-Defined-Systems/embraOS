@@ -715,7 +715,8 @@ pub fn seen_of(me: usize, machines: &[Machine], collection: &str, own: Option<&R
 /// is: one whose binding is not here yet can be this machine's, and one that
 /// this database has no place for is never here. Where there are `others` and
 /// none of their databases answers, nobody has told; where there are none,
-/// nobody will.
+/// nobody will. One that answers is enough: a record that stands at a member
+/// alone whose database does not answer now is written a second time.
 fn holds_its_own_streams(others: &[&Machine], collection: &str, replica: &Replica, peers: &[Peer], of: impl Fn(&[u8; NAME_LEN]) -> Owner) -> bool {
     let links: Vec<&Link> = others.iter().filter_map(|machine| link_of(machine, collection, peers)).filter(|link| link.answers).collect();
     let is_full = replica.streams_max.is_some_and(|max| replica.streams.len() >= max);
@@ -1273,7 +1274,7 @@ impl<D: Db> Worker<D> {
         let unread = self.bind_streams(&epoch, &collection, told.into_iter()).await;
         let mut seen = seen_of(epoch.me, &epoch.machines, &collection, self.replica.as_ref(), &self.peers, &self.left_out());
         if let Some(own) = &mut seen.own {
-            own.unsure = unread.is_none_or(|unread| !unread.is_empty());
+            own.unsure = !matches!(&unread, Ok(unread) if unread.is_empty());
         }
         let _ = self.out.send(Said::Seen(seen)).await;
         // How much is held and settled, for the epoch's line: said when it moved.
@@ -1435,7 +1436,7 @@ impl<D: Db> Worker<D> {
                 // Whose a stream is is asked first. One whose word this
                 // database refuses can be this machine's: its records say
                 // whose they are.
-                let Some(unread) = self.bind_streams(epoch, collection, replica.streams.iter().map(|head| head.origin)).await else { break };
+                let unread = self.bind_streams(epoch, collection, replica.streams.iter().map(|head| head.origin)).await?;
                 let others: Vec<&Machine> = epoch.machines.iter().enumerate().filter(|(machine, _)| *machine != epoch.me && is_member(epoch, *machine)).map(|(_, machine)| machine).collect();
                 let whole = last || holds_its_own_streams(&others, collection, replica, peers, |origin| self.owner_of(epoch, origin));
                 if whole || self.logged.is_none() {
@@ -1494,9 +1495,36 @@ impl<D: Db> Worker<D> {
     /// database refuses, the records that name this machine. The ledger was
     /// frozen where an entry settled in a pause, and a service that ended then
     /// wrote it nowhere.
+    ///
+    /// The collection is read for it. Where one of its documents does not
+    /// read, that is refused, and each entry that waits is asked for by its id.
     async fn entries_on_record(&self, epoch: &Epoch, collection: &str, origin: &[u8; NAME_LEN], unread: &BTreeSet<[u8; NAME_LEN]>) -> Result<BTreeSet<u64>, Fault> {
         let bound = self.streams.iter().filter(|(_, member)| **member == epoch.me).map(|(origin, _)| origin);
-        let own: Vec<String> = bound.chain([origin]).chain(unread).map(|origin| format!("{}.log-{}-", hex(origin), epoch.me)).collect();
+        let own: BTreeSet<String> = bound.chain([origin]).chain(unread).map(|origin| format!("{}.log-{}-", hex(origin), epoch.me)).collect();
+        match self.entries_by_a_read(collection, &own).await {
+            Err(Fault::Unreached(why)) => Err(Fault::Unreached(why)),
+            Ok(found) => Ok(found),
+            Err(fault) => {
+                tracing::warn!(%fault, "the epoch's ledger does not read as a whole: this machine's entries are asked for one by one");
+                let mut found = BTreeSet::new();
+                for seq in self.mirror.iter().filter(|(of, entry)| *of == epoch.id && entry.read_back).map(|(_, entry)| entry.seq) {
+                    for stream in &own {
+                        match self.db.document(collection, &format!("{stream}{seq}")).await {
+                            Ok(None) => {}
+                            Err(Fault::Unreached(why)) => return Err(Fault::Unreached(why)),
+                            // There, or there and damaged: a record either way.
+                            Ok(Some(_)) | Err(_) => drop(found.insert(seq)),
+                        }
+                    }
+                }
+                Ok(found)
+            }
+        }
+    }
+
+    /// The places in the log that the records have whose ids begin as `own`
+    /// says.
+    async fn entries_by_a_read(&self, collection: &str, own: &BTreeSet<String>) -> Result<BTreeSet<u64>, Fault> {
         let mut found = BTreeSet::new();
         let mut query = json!({"filter": {"kind": KIND_LOG}, "limit": 1000});
         loop {
@@ -1520,8 +1548,9 @@ impl<D: Db> Worker<D> {
     /// says it: its record of that id, which nobody else can write. What a
     /// stream was once found to be it stays. A database holds so many streams
     /// and no more, and all of them are looked up in one look. Given back are
-    /// those whose binding the database refuses; `None`: it does not answer.
-    async fn bind_streams(&mut self, epoch: &Epoch, collection: &str, origins: impl Iterator<Item = [u8; NAME_LEN]>) -> Option<BTreeSet<[u8; NAME_LEN]>> {
+    /// those whose binding the database refuses; it is an error where the
+    /// database does not answer.
+    async fn bind_streams(&mut self, epoch: &Epoch, collection: &str, origins: impl Iterator<Item = [u8; NAME_LEN]>) -> Result<BTreeSet<[u8; NAME_LEN]>, Fault> {
         let unknown: BTreeSet<[u8; NAME_LEN]> = origins.filter(|origin| !self.streams.contains_key(origin) && !self.nobodys.contains(origin)).collect();
         let mut unread = BTreeSet::new();
         for origin in unknown {
@@ -1529,7 +1558,7 @@ impl<D: Db> Worker<D> {
             // and is asked about no further one in this look.
             let found = match self.db.document(collection, &format!("{}.binding", hex(&origin))).await {
                 Ok(found) => found,
-                Err(Fault::Unreached(_)) => return None,
+                Err(Fault::Unreached(why)) => return Err(Fault::Unreached(why)),
                 Err(_) => {
                     unread.insert(origin);
                     continue;
@@ -1545,7 +1574,7 @@ impl<D: Db> Worker<D> {
                 None => drop(self.nobodys.insert(origin)),
             }
         }
-        Some(unread)
+        Ok(unread)
     }
 
     /// The streams a close leaves out ([`left_out_of`]).
@@ -1630,7 +1659,7 @@ impl<D: Db> Worker<D> {
         let collection = collection_of(&epoch.id);
         let (found, meta) = self.page(&collection, &query, limit).await.map_err(|fault| fault.to_string())?;
         let origins: Vec<[u8; NAME_LEN]> = found.iter().filter_map(|document| unhex(document.get("_origin")?.as_str()?)).collect();
-        self.bind_streams(&epoch, &collection, origins.into_iter()).await;
+        let _ = self.bind_streams(&epoch, &collection, origins.into_iter()).await;
         let told = self.told(&epoch, &collection);
         Ok(Page {
             records: found.iter().filter_map(|document| self.found(&epoch, &told, document)).collect(),
@@ -1701,7 +1730,7 @@ impl<D: Db> Worker<D> {
             Ok(replica) => replica,
             Err(fault) => return Status { database: fault.to_string(), epoch: epoch.id.clone(), collection, held, held_stands, ..Status::default() },
         };
-        self.bind_streams(&epoch, &collection, replica.streams.iter().map(|head| head.origin)).await;
+        let _ = self.bind_streams(&epoch, &collection, replica.streams.iter().map(|head| head.origin)).await;
         let told = told_by(epoch.me, epoch.members, &epoch.machines, &collection, Some(&replica), &self.peers);
         let streams = replica
             .streams
@@ -2211,7 +2240,12 @@ pub(crate) mod fake {
 
         async fn query(&self, collection: &str, query: Value) -> Result<(Vec<Value>, Value), Fault> {
             self.call("query", |state| {
+                let back = state.keeps_back.clone();
                 let held = Self::collection(state, collection)?;
+                // A read of a collection errs at a document that does not read.
+                if back.is_some_and(|back| held.streams.values().flatten().any(|document| document["_id"] == back.as_str())) {
+                    return Err(refused(500, "INTERNAL_ERROR", "a document does not read"));
+                }
                 let mut found: Vec<Value> = held.streams.values().flatten().filter(|document| matches(document, &query["filter"])).cloned().collect();
                 found.sort_by_key(|document| (document["at_ms"].as_u64().unwrap_or(0), document["_id"].as_str().unwrap_or_default().to_string()));
                 let from = query["cursor"].as_str().and_then(|cursor| cursor.parse::<usize>().ok()).unwrap_or(0);
