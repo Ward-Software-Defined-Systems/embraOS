@@ -31,7 +31,7 @@ mod session_move_tests;
 pub(crate) use attach::*;
 use learning_loop::*;
 pub(crate) use provider_setup::*;
-pub(crate) use questions::{is_a_secret, refuse_a_secret, said_back};
+pub(crate) use questions::{is_a_secret, refuse_a_secret, said_back, say_ended};
 pub(crate) use slash::{NOT_ONE_WORD, one_word};
 use slash::*;
 pub(crate) use turn::*;
@@ -159,6 +159,9 @@ pub struct BrainGrpcService {
     /// its own channel only: there is no registry of senders, and a stream
     /// that sees the stage move announces it to its own client.
     onboarding_stage: Arc<watch::Sender<i32>>,
+    /// The conversation whose operator was asked before the soul is sealed,
+    /// for a console that comes into Learning Mode meanwhile.
+    unanswered: Arc<learning_loop::Unanswered>,
 }
 
 impl BrainGrpcService {
@@ -194,6 +197,7 @@ impl BrainGrpcService {
             pending_provider: Arc::new(Mutex::new(None)),
             asked: questions::Asked::default(),
             onboarding_stage: Arc::new(stage_tx),
+            unanswered: Arc::default(),
             stop_generation: Arc::new(watch::channel(0u64).0),
             turn_gate: TurnGate::new(),
             mirror,
@@ -289,6 +293,7 @@ impl BrainService for BrainGrpcService {
             backup_restore: pending_backup_restore,
         } = asked.slots();
         let onboarding_stage = self.onboarding_stage.clone();
+        let unanswered = self.unanswered.clone();
         let stop_rx = self.stop_generation.subscribe();
         let turns = Turns { gate: self.turn_gate.clone(), stop: self.stop_generation.clone() };
         let mirror_bus = self.mirror.clone();
@@ -423,7 +428,7 @@ impl BrainService for BrainGrpcService {
                         return;
                     }
                 };
-                match run_learning_loop(&mut incoming, &db, &loaded_config, &api_key, &onboarding_stage, TurnStop { gate: &ctx.turns.gate, in_turn: &in_turn, stop_rx: &stop_rx }, &setup_commands).await {
+                match run_learning_loop(&mut incoming, &db, &loaded_config, &api_key, &onboarding_stage, TurnStop { gate: &ctx.turns.gate, in_turn: &in_turn, stop_rx: &stop_rx }, &setup_commands, &unanswered).await {
                     // The console closed its stream in the middle of
                     // Learning Mode: no session is made for it, and its
                     // conversation ends.
@@ -454,7 +459,7 @@ impl BrainService for BrainGrpcService {
                     Ok(LearningEnd::Aside) => {
                         info!("Learning Mode is set aside at this console, for a command");
                         setup_commands.stage_is_left().await;
-                        send_system(&tx, LEARNING_ASIDE.to_string(), SystemMessageType::Info).await;
+                        send_system(&tx, learning_aside_notice(learning_loop::goes_on_later(&unanswered)), SystemMessageType::Info).await;
                         learned = false;
                     }
                     // A provider that cannot be built, as a rule: the same.
@@ -1161,7 +1166,12 @@ struct NoSoul;
 struct SealedMeanwhile;
 
 /// What a console is told when the operator set Learning Mode aside.
-const LEARNING_ASIDE: &str = "Learning Mode is set aside at this console, and commands are answered: /provider, /model and /local-ai-gateway change which model it speaks to. No message is sent to a model meanwhile. Send any message, and Learning Mode goes on, from the beginning of the phase it was in.";
+/// `goes_on`: in the conversation about the soul, which waits for its next
+/// message (`learning_loop::Unanswered`).
+fn learning_aside_notice(goes_on: bool) -> String {
+    let from = if goes_on { "where the conversation about the soul stands" } else { "from the beginning of the phase it was in" };
+    format!("Learning Mode is set aside at this console, and commands are answered: /provider, /model and /local-ai-gateway change which model it speaks to. No message is sent to a model meanwhile. Send any message, and Learning Mode goes on, {from}.")
+}
 
 /// What a console is told when Learning Mode ended with an error.
 fn learning_failed_notice(why: &anyhow::Error) -> String {

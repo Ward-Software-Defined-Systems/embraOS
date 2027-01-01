@@ -122,6 +122,11 @@ const BARE_MARKERS: &[(&str, &str)] = &[
     (STREAM_FAILED_MARKER, STREAM_FAILED_NOTE),
 ];
 
+/// Whether `text` is one of the markers and no word of the assistant's.
+pub fn is_a_marker(text: &str) -> bool {
+    BARE_MARKERS.iter().any(|(marker, _)| *marker == text.trim())
+}
+
 /// Fold every turn that ended without a word of the assistant's (a stop, a
 /// failed model call) into the operator's next message.
 ///

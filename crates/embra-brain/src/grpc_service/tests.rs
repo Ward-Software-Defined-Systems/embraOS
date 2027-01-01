@@ -3216,8 +3216,8 @@ mod key_setup_model_step_tests {
     /// itself (a Guardian check) end in `handle_turn`, the one caller of
     /// the request, which applies the queue on every way out once nothing
     /// runs; a charter's soul clearance is no request and applies it
-    /// itself; Learning Mode's two turns hold up no switch: before the seal
-    /// one is made at once.
+    /// itself; Learning Mode's turns hold up no switch: before the seal one is
+    /// made at once.
     #[test]
     fn every_holder_of_the_busy_mark_applies_a_queued_switch() {
         use std::path::Path;
@@ -3250,8 +3250,8 @@ mod key_setup_model_step_tests {
         assert_eq!(
             holders,
             [
-                // Learning Mode's two turns: before the seal no switch waits.
-                ("learning_loop.rs".to_string(), 2),
+                // Learning Mode's turns: before the seal no switch waits.
+                ("learning_loop.rs".to_string(), 1),
                 // A Guardian check: a command of a request, so `handle_turn` follows it.
                 ("slash.rs".to_string(), 1),
                 // A charter's soul clearance: it applies the queue itself.
@@ -4571,6 +4571,7 @@ mod operator_stop_tests {
         ] {
             let lines = said("I have what I need. [PHASE_COMPLETE]", outcome).await;
             assert!(lines.len() == 1 && lines[0].contains(part) && lines[0].ends_with(then), "{outcome:?}: {lines:?}");
+            assert_eq!(crate::grpc_service::learning_loop::offers_to_begin_anew(outcome), then == ANEW, "what it says is what /provider does: {outcome:?}");
             for not_here in ["/new", "/native", "/continue", "rephrase"] {
                 assert!(!lines[0].contains(not_here), "{outcome:?}: {lines:?}");
             }

@@ -119,7 +119,7 @@ pub(super) async fn trigger_refusal(ctx: &ServiceCtx, budget: &mut ActBudget) ->
 
 /// Why no session is made on this machine now: its soul is not sealed, and a
 /// session would keep `/provider` from another provider, which may be what a
-/// console without a soul needs (`LEARNING_ASIDE`, `learning_failed_notice`).
+/// console without a soul needs (`learning_aside_notice`, `learning_failed_notice`).
 /// Asked wherever one is made: the attach, `/new`, the API. A look that
 /// failed is no "not sealed".
 pub(super) async fn no_session_before_the_seal(db: &WardsonDbClient) -> Option<&'static str> {

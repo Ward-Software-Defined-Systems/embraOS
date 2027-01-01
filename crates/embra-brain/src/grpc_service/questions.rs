@@ -33,7 +33,7 @@ type Tx = tokio::sync::mpsc::Sender<Result<ConversationResponse, tonic::Status>>
 /// its answer: it takes away what it shows of it, the mask of a secret
 /// among it. Said where a command ends the flow that asked, before the
 /// command's own words.
-pub(super) async fn say_ended(tx: &Tx) {
+pub(crate) async fn say_ended(tx: &Tx) {
     let _ = tx.send(Ok(ConversationResponse { response_type: Some(conversation_response::ResponseType::SetupEnded(SetupEnded {})) })).await;
 }
 

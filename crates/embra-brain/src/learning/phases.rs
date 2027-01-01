@@ -7,7 +7,7 @@ use crate::config::SystemConfig;
 use crate::db::WardsonDbClient;
 use crate::identity_graph::transform;
 
-use super::{LearningPhase, LearningState};
+use super::{Agreement, LearningPhase, LearningState};
 
 pub fn phase_kickoff(phase: &LearningPhase) -> String {
     match phase {
@@ -255,6 +255,107 @@ impl NoDocument {
     }
 }
 
+/// What the operator types at the question before the seal to go back to the
+/// identity, which is sealed with the soul.
+pub const BACK_TO_THE_IDENTITY: &str = "back to identity";
+
+/// What an operator types to seal `canonical`, a soul of the conversation or an
+/// imported one. The number comes from what would be sealed, so that an answer
+/// to another version, or to an identity that has changed since, is none to
+/// this one (one in ten thousand fits by chance).
+pub fn words_that_seal(canonical: &serde_json::Value) -> Result<String> {
+    let hash = super::compute_soul_hash(canonical)?;
+    Ok(format!("seal {:04}", u32::from_str_radix(&hash[..8], 16)? % 10_000))
+}
+
+/// What the model reads in front of the operator's words where these were not
+/// the ones that seal. They can be the answer to its own question: a version
+/// that it only proposed is asked about too, at a console that comes back.
+pub const NOT_AGREED: &str = "[This phase is still open, and nothing is sealed. embraOS has shown the operator your identity and the newest soul you wrote, and seals them once they confirm them to embraOS itself. Their message below is meant for you, and can have been sent before they saw that. \
+If they want something changed, settle it with them and write the whole soul document again in one ```json code block. Once they are content with the newest version, call the phase complete, and embraOS asks them again. Your identity was settled in the phase before this one: to change it, they answer that question with \"back to identity\".]";
+
+/// What the identity phase opens on where the operator went back to it. The
+/// document stands in it: where a console attached anew since that phase,
+/// nothing else of the conversation has it.
+pub fn back_to_the_identity(identity: &Option<serde_json::Value>) -> String {
+    let parts: serde_json::Map<String, serde_json::Value> = IDENTITY
+        .parts
+        .iter()
+        .filter_map(|part| Some((part.to_string(), identity.as_ref()?.get(part)?.clone())))
+        .collect();
+    format!(
+        "Nothing is sealed yet. Let's go back to your identity first, there is something in it that I want to change. This is how it stands:\n\n```json\n{}\n```\n\nAsk me what is to change, and write the whole document again.",
+        pretty(&Some(parts.into()))
+    )
+}
+
+/// The operator goes back to the identity: its phase is open again. The stored
+/// document is marked and stays until another takes its place, so that a
+/// console that comes later, or the next start, goes on in that phase too and
+/// has the identity as it stood.
+pub async fn reopen_the_identity(state: &mut LearningState, db: &WardsonDbClient) -> Result<()> {
+    // What is stored by now is what it goes back to: another console can have
+    // put it there.
+    if let Some(stored) = stored_identity(db).await? {
+        db.patch_document("memory.identity", "identity", &serde_json::json!({"reopened": true})).await?;
+        state.identity = Some(stored);
+    }
+    if let Agreement::Asked { soul, .. } = std::mem::take(&mut state.agreement) {
+        state.soul_before = Some(soul);
+    }
+    state.reopened = true;
+    state.asked = false;
+    state.phase = LearningPhase::IdentityFormation;
+    Ok(())
+}
+
+/// What a soul is sealed as: one graph with the identity of the phase before
+/// it. What the operator is shown and what is sealed both come from here.
+pub fn graph_to_seal(state: &LearningState, soul: &serde_json::Value, name: &str) -> crate::identity_graph::format::IdentityGraph {
+    transform::flat_to_graph(state.identity.as_ref().unwrap_or(&serde_json::json!({})), soul, name)
+}
+
+/// The identity that is stored, if one is.
+async fn stored_identity(db: &WardsonDbClient) -> Result<Option<serde_json::Value>> {
+    match db.read("memory.identity", "identity").await {
+        Ok(stored) => Ok(Some(stored)),
+        Err(e) if crate::db::error::is_not_found(&e) => Ok(None),
+        Err(e) => Err(anyhow::anyhow!("the stored identity could not be read: {e}")),
+    }
+}
+
+/// Takes up the identity that is stored by now: another console can have gone
+/// back to it and put another in its place. The name that it gives, where the
+/// configuration has another one still: the power can have gone between the
+/// two.
+async fn take_the_stored_identity(state: &mut LearningState, db: &WardsonDbClient, config: &SystemConfig) -> Result<Option<String>> {
+    let Some(stored) = stored_identity(db).await? else { return Ok(None) };
+    let has_the_name = stored["name"].as_str().is_some_and(|name| name.trim() == config.name);
+    let renamed_to = if has_the_name { None } else { sync_name_from_identity(db, config, &stored).await };
+    state.identity = Some(stored);
+    Ok(renamed_to)
+}
+
+/// Ends an identity phase that was open again: `identity` takes the place of
+/// the one its operator went back from. Where another console has ended the
+/// phase first, what it stored is kept and adopted, as in every phase.
+async fn replace_the_reopened(db: &WardsonDbClient, identity: serde_json::Value) -> Result<serde_json::Value> {
+    if let Some(stored) = stored_identity(db).await?
+        && stored["reopened"] != true
+    {
+        return Ok(stored);
+    }
+    replace_document(db, "memory.identity", &identity, "identity").await?;
+    Ok(identity)
+}
+
+/// The newest soul of the phase, whether or not the model called the phase
+/// complete with it.
+pub fn newest_soul(state: &LearningState) -> Result<serde_json::Value, NoDocument> {
+    let own = state.conversation_history.get(state.phase_began..).unwrap_or_default();
+    last_document(own, &SOUL, state.soul_before.as_ref())
+}
+
 /// The document a phase ends with.
 struct Kind {
     /// How the operator is told of it.
@@ -299,7 +400,7 @@ pub async fn handle_phase_complete(
 
     match state.phase {
         LearningPhase::UserConfiguration => {
-            let profile = last_document(own, &PROFILE)?;
+            let profile = last_document(own, &PROFILE, None)?;
             // Stored first, and into the state only then: a write that
             // fails leaves the phase and its state as they were.
             let kept = persist_or_adopt(db, "memory.user", &profile, "user", "User profile").await?;
@@ -307,29 +408,60 @@ pub async fn handle_phase_complete(
             state.phase = LearningPhase::IdentityFormation;
         }
         LearningPhase::IdentityFormation => {
-            let identity = last_document(own, &IDENTITY)?;
-            let kept = persist_or_adopt(db, "memory.identity", &identity, "identity", "Identity").await?;
+            let identity = last_document(own, &IDENTITY, state.identity.as_ref().filter(|_| state.reopened))?;
+            let kept = if state.reopened {
+                replace_the_reopened(db, identity).await?
+            } else {
+                persist_or_adopt(db, "memory.identity", &identity, "identity", "Identity").await?
+            };
             renamed_to = sync_name_from_identity(db, config, &kept).await;
             state.identity = Some(kept);
+            state.reopened = false;
             state.phase = LearningPhase::SoulDefinition;
         }
         LearningPhase::SoulDefinition => {
-            let soul = last_document(own, &SOUL)?;
+            // No seal without the words the operator was shown for what is
+            // sealed, whichever way leads here. Without them, or where it is
+            // no longer what they were shown, the phase is where it was and
+            // they are asked (`Agreement::Asked`).
+            let (soul, typed) = match std::mem::take(&mut state.agreement) {
+                Agreement::Given { soul, words } => (soul, Some(words)),
+                Agreement::None | Agreement::Asked { .. } => (newest_soul(state)?, None),
+            };
+            // A seal that was handed over is tried again as it was.
+            if state.made_at.is_none() {
+                match take_the_stored_identity(state, db, config).await {
+                    Ok(renamed) => renamed_to = renamed,
+                    Err(e) => {
+                        if let Some(words) = typed {
+                            state.agreement = Agreement::Asked { soul, words };
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            let name = renamed_to.as_deref().unwrap_or(&config.name);
             // Graph-era seal (kg-native-identity): the sealed inner
             // value is the deterministic star graph transformed from
             // the flat identity+soul documents. seal_soul hashes whatever
             // inner value it receives (to_string_pretty → SHA-256 → STATE
             // hash file).
-            let identity = state
-                .identity
-                .clone()
-                .unwrap_or_else(|| serde_json::json!({}));
-            let graph = transform::flat_to_graph(&identity, &soul, &config.name);
+            let graph = graph_to_seal(state, &soul, name);
             // Canonical display name = the validated config name (the
             // Phase-2 sync already arbitrated it); the sealed doc and
             // SystemConfig agree at seal time.
-            let canonical = graph.canonicalize(&config.name);
-            super::seal_soul(db, &canonical, &mut state.made_at).await?;
+            let canonical = graph.canonicalize(name);
+            let words = words_that_seal(&canonical)?;
+            if typed.as_ref() != Some(&words) {
+                state.agreement = Agreement::Asked { soul, words };
+                return Ok(renamed_to);
+            }
+            if let Err(e) = super::seal_soul(db, &canonical, &mut state.made_at).await {
+                // One that is not finished is tried again under the same
+                // words. After one that was refused they are asked again.
+                state.agreement = if e.is::<super::Unfinished>() { Agreement::Given { soul, words } } else { Agreement::Asked { soul, words } };
+                return Err(e);
+            }
             // Kept FLAT in state for the Phase-5 confirmation display —
             // it is what the operator co-authored.
             state.soul = Some(soul);
@@ -439,6 +571,18 @@ async fn persist_document(
     Ok(())
 }
 
+/// Puts `doc` in the place of the phase's stored document.
+async fn replace_document(db: &WardsonDbClient, collection: &str, doc: &serde_json::Value, doc_id: &str) -> Result<()> {
+    let mut doc = doc.clone();
+    if let Some(fields) = doc.as_object_mut() {
+        fields.insert("_id".into(), serde_json::json!(doc_id));
+    }
+    match db.update(collection, doc_id, &doc).await {
+        Err(e) if crate::db::error::is_not_found(&e) => db.write(collection, &doc).await.map(drop),
+        replaced => replaced,
+    }
+}
+
 /// Store a phase's document under its fixed id and answer the document
 /// that stands in the store: `doc`, or the one already there.
 ///
@@ -494,15 +638,16 @@ async fn persist_or_adopt(
 /// The newest is the one that was written last, behind another one in the
 /// same reply, in a fence without a label or under a key of its own. It is
 /// taken for the one the operator agreed to: what was said of it is not read
-/// here. The seal is for good, so there is none where that one is not whole,
-/// and never the one before it. Not whole is one that does not read, cut in
+/// here, and of a soul they are asked ([`Agreement`]). The seal is for good, so
+/// there is none where that one is not whole, and never the one before it. Not whole is one that does not read, cut in
 /// its middle or no JSON; one that lacks a part the whole one before it had;
 /// and, once the phase has a document in a fence, one that stands in a
 /// sentence, which can be the newest version and as well a part the model
-/// offers to add to it.
-fn last_document(messages: &[crate::brain::Message], kind: &Kind) -> Result<serde_json::Value, NoDocument> {
+/// offers to add to it. `before` is the whole one that an earlier phase left,
+/// where the operator went back: a first version here can be a part as well.
+fn last_document(messages: &[crate::brain::Message], kind: &Kind, before: Option<&serde_json::Value>) -> Result<serde_json::Value, NoDocument> {
     let mut newest = Err(NoDocument::Unwritten(kind.what));
-    let mut whole: Option<serde_json::Value> = None;
+    let mut whole: Option<serde_json::Value> = before.cloned();
     let mut fenced = false;
     // Where the reply before this one ended inside a document: whether that
     // one stood in a fence.
@@ -773,9 +918,14 @@ mod extraction_tests {
     //! What becomes the sealed soul (#53 b5): the document that was written
     //! last, whole and string-aware, never a user turn's, and none where that
     //! one is not whole.
-    use super::{Found, Kind, NoDocument, SOUL, documents_in, last_document};
+    use super::{Found, Kind, NoDocument, SOUL, documents_in};
     use crate::brain::Message;
     use serde_json::{Value, json};
+
+    /// The phase's newest document, in a phase the operator did not come back to.
+    fn last_document(messages: &[crate::brain::Message], kind: &Kind) -> Result<serde_json::Value, NoDocument> {
+        super::last_document(messages, kind, None)
+    }
 
     /// Any object, as the document of a phase without parts.
     const ANY: Kind = Kind { what: "it", parts: &[], is_one: |_| true };
@@ -1110,13 +1260,13 @@ mod completion_tests {
             let mut messages = vec![whole(SOUL)];
             messages.extend(tried);
             messages.push(Message::assistant("Then it is settled."));
-            assert!(matches!(last_document(&messages, &super::SOUL), Err(NoDocument::NotWhole(_))), "{how}");
+            assert!(matches!(last_document(&messages, &super::SOUL, None), Err(NoDocument::NotWhole(_))), "{how}");
             messages.push(whole(&newer));
-            assert_eq!(last_document(&messages, &super::SOUL).unwrap(), serde_json::from_str::<serde_json::Value>(&newer).unwrap(), "{how}");
+            assert_eq!(last_document(&messages, &super::SOUL, None).unwrap(), serde_json::from_str::<serde_json::Value>(&newer).unwrap(), "{how}");
         }
         // A brace or an object of another kind in a later reply takes nothing away.
         let messages = [whole(SOUL), Message::assistant("As in {this way}, or {\"a\": 1}. Settled.")];
-        assert!(last_document(&messages, &super::SOUL).is_ok());
+        assert!(last_document(&messages, &super::SOUL, None).is_ok());
         // In one reply as in two: the operator said yes to the second, and the phase stays open and says why.
         let mut state = LearningState::new();
         state.phase = LearningPhase::SoulDefinition;
@@ -1131,6 +1281,80 @@ mod completion_tests {
         let doc = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
         assert!(holds_a_soul(&doc(SOUL)) && !holds_a_soul(&doc(IDENTITY)) && !holds_a_soul(&doc(r#"{"purpose": " ", "values": []}"#)));
         assert!(holds_an_identity(&doc(IDENTITY)) && !holds_an_identity(&doc(PROFILE)) && !holds_an_identity(&doc(SOUL)));
+    }
+
+    /// Whoever calls the soul phase complete: nothing is handed over without
+    /// the words that the operator was shown for it, and what these were made
+    /// for is what is sealed, whatever the conversation holds by then.
+    #[tokio::test]
+    async fn no_soul_is_handed_over_without_the_words_it_was_shown_with() {
+        let _seals = crate::learning::tests_support::SealsIn::a_scratch("no-words");
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        mem.make("memory.edges");
+        let soul = r#"{"purpose": "To keep the light on.", "values": ["candor"]}"#;
+        let mut state = state_with(LearningPhase::SoulDefinition, soul);
+        state.identity = Some(json!({"name": "Embra", "traits": ["curious"]}));
+        let soul: serde_json::Value = serde_json::from_str(soul).unwrap();
+        let canonical = graph_to_seal(&state, &soul, "Embra").canonicalize("Embra");
+        let words = words_that_seal(&canonical).unwrap();
+        let asked = Agreement::Asked { soul: soul.clone(), words: words.clone() };
+
+        let of_another = "seal 0000".to_string();
+        assert_ne!(words, of_another);
+        for agreement in [Agreement::None, Agreement::Asked { soul: json!({"purpose": "An earlier one."}), words: words.clone() }, Agreement::Given { soul: soul.clone(), words: of_another }] {
+            state.agreement = agreement;
+            assert_eq!(handle_phase_complete(&mut state, &db, &minimal_cfg()).await.unwrap(), None);
+            assert_eq!((&state.agreement, &state.phase), (&asked, &LearningPhase::SoulDefinition));
+            assert!(!mem.has("soul.invariant"));
+        }
+
+        state.agreed();
+        state.conversation_history.push(Message::assistant("```json\n{\"purpose\": \"Another.\"}\n```"));
+        handle_phase_complete(&mut state, &db, &minimal_cfg()).await.expect("they typed them");
+        assert_eq!(mem.docs("soul.invariant")[0]["soul"], canonical);
+        assert_eq!((state.soul, state.agreement), (Some(soul), Agreement::None));
+    }
+
+    /// Two consoles can both be in the identity phase that was opened again: a
+    /// start brings them both there. The first one to end it replaces the
+    /// stored identity, and the other one adopts what it finds. Who goes back
+    /// to the identity goes back to the one that is stored. The name follows
+    /// the identity also where the power went between the two.
+    #[tokio::test]
+    async fn an_identity_that_was_opened_again_is_replaced_once() {
+        let _seals = crate::learning::tests_support::SealsIn::a_scratch("opened-again");
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        mem.make("memory.edges");
+        let mut config = serde_json::to_value(minimal_cfg()).unwrap();
+        config["_id"] = json!("config");
+        mem.put("config.system", config);
+        mem.put("memory.identity", json!({"_id": "identity", "name": "Aster", "voice": "plain"}));
+        let stored = || mem.docs("memory.identity")[0].clone();
+
+        let of_before = Some(json!({"name": "Embra", "voice": "of an older copy"}));
+        let in_the_phase = |voice: &str| {
+            let mut state = state_with(LearningPhase::IdentityFormation, &format!(r#"{{"name": "Aster", "voice": "{voice}"}}"#));
+            (state.reopened, state.identity) = (true, of_before.clone());
+            state
+        };
+        let mut state = LearningState { identity: of_before.clone(), ..LearningState::new() };
+        reopen_the_identity(&mut state, &db).await.unwrap();
+        assert_eq!((state.identity.unwrap()["voice"].as_str(), state.reopened, stored()["reopened"].as_bool()), (Some("plain"), true, Some(true)));
+
+        for (voice, stands) in [("warm", "warm"), ("late", "warm")] {
+            let mut state = in_the_phase(voice);
+            assert_eq!(handle_phase_complete(&mut state, &db, &minimal_cfg()).await.unwrap().as_deref(), Some("Aster"));
+            assert_eq!((stored()["voice"].as_str(), state.identity.as_ref().unwrap()["voice"].as_str()), (Some(stands), Some(stands)));
+            assert!(stored()["reopened"].is_null() && !state.reopened && state.phase == LearningPhase::SoulDefinition);
+        }
+
+        // The name comes with the identity at the question.
+        let mut state = state_with(LearningPhase::SoulDefinition, r#"{"purpose": "To keep the light on."}"#);
+        state.identity = Some(stored());
+        assert_eq!(handle_phase_complete(&mut state, &db, &minimal_cfg()).await.unwrap().as_deref(), Some("Aster"), "the configuration says Embra");
+        state.agreed();
+        handle_phase_complete(&mut state, &db, &SystemConfig { name: "Aster".into(), ..minimal_cfg() }).await.unwrap();
+        assert_eq!(mem.docs("soul.invariant")[0]["soul"]["name"], "Aster");
     }
 
     /// The path every first boot takes: the profile is written under its

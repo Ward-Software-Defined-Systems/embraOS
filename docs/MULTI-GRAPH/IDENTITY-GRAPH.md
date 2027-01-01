@@ -114,12 +114,13 @@ After Phase 1 (the operator profile) completes, embraOS scans:
 Valid `.graph.json` candidates appear in a selector ("Build identity
 conversationally" is the default); invalid files are reported with every
 violation listed. Picking a candidate shows a summary (name, counts, node-
-type histogram, the self node's text) and an explicit confirm —
-**"No — choose again"** is the pre-selected safe option; the seal is
-irreversible. At the selector a reply that names none of the options goes
-on conversationally, and a console that attaches again before the identity
-phase ends is offered the import again; at the confirm any reply but a yes
-returns to the selector. On confirmation: canonicalize → seal → project → operator
+type histogram, the self node's text) and asks before the seal, which is
+irreversible: the operator types `seal` and the four digits that the question
+shows, made from the graph that would be sealed. A "yes" or other digits seal
+nothing, and the question is asked again; any other line returns to the
+selector. At the selector a reply that names none of the options goes on
+conversationally and to no model, and a console that attaches again before the
+identity phase ends is offered the import again. On confirmation: canonicalize → seal → project → operator
 profile graph-ified → display name synced to config → Learning jumps to
 Phase 4 (toolset) and completes normally. Phase 5 (Confirmation) uses an
 import-aware prompt: the sealed graph renders as grouped prose in place of
@@ -132,11 +133,46 @@ time via the deterministic transformer.
 A disconnect mid-dialogue writes nothing and re-offers on the next
 learning loop.
 
+### A soul built in the conversation
+
+embraOS asks the operator itself before it seals one: the model's word that they
+agreed seals nothing. Once the model calls the soul phase complete, the console
+shows what would be sealed, the identity and the soul in one, under the headings
+that `/soul` has for it afterwards, and asks as it does at an import. The answer
+is typed:
+
+- **`seal` and four digits** seals it. The question shows the digits, and they
+  are made from what would be sealed: those of another version, or of an identity
+  that has changed since, do not fit, and the question is asked again.
+- **`back to identity`** opens the identity phase again, since the identity is
+  sealed with the soul. The model is handed the stored one, which stays until
+  this phase ends with another. The soul phase follows, and the question at its
+  end.
+- **A message** goes on in the conversation, and the phase stays open. The digits
+  stay good at that console as long as no newer version of the soul is written,
+  whether or not a model answers meanwhile.
+
+A "yes" seals nothing and goes to no model, since it can have been sent before
+the question was there: the question is asked again. So it is where the database
+refuses the seal.
+
+From its first question on, the conversation of the soul phase stays while the
+brain runs. A console that comes into Learning Mode goes on with it: it shows the
+last reply, and asks about the newest version of the soul where that is whole,
+also one that the model has only proposed. A phone that is locked while its owner
+reads, or while a reply is still being written, loses nothing, and `/provider`
+changes the model under the conversation. Where an answer was cut for what the
+conversation holds, the phase begins anew behind that command, as the console
+says there.
+
+### Consoles that leave, and two at once
+
 A console that leaves Learning Mode (a tab closed, a phone that locks) ends
 nothing that is under way: a reply that is being written is read to its end, and
-what it completes is stored, and sealed if it is the soul. The phases that had
+what it completes is stored. A console that comes meanwhile begins behind that
+reply. The phases that had
 completed are stored, and the next console takes up after them; the phase that
-was in progress starts again, since its conversation is kept in memory alone.
+was in progress starts again, but for a soul phase whose question was asked.
 Behind the seal none does: a console that leaves in the confirmation ends
 Learning Mode. A
 model call that fails ends no phase: the phase stays open and the operator's
@@ -153,7 +189,8 @@ Two consoles can be in Learning Mode at once: the web console keeps a
 console of its own attached beside a chat client's, and each runs its own
 conversation. The first to complete a phase stores its document; a console
 that completes the same phase afterwards adopts the stored one and writes
-nothing over it. A console still in a phase before the seal when another
+nothing over it. An identity phase that the operator went back to replaces the
+stored one, and the first console to complete it does so. A console still in a phase before the seal when another
 one seals writes nothing, announces the sealed soul and follows it. A
 phase whose completion fails (the database refused the write) says so and
 stays open: the operator's next message is the next turn, and no turn is
@@ -190,7 +227,8 @@ fails that message alone: the phase stays open, and goes on once the provider
 answers. `/provider` changes the provider meanwhile: it sets Learning Mode aside
 at that console, where every command is answered and no message goes to a model,
 and the next message takes Learning Mode up again at the beginning of the phase
-it was in. Where another console seals the soul meanwhile, that message goes to
+it was in, or in the conversation about the soul once its question was asked. Where
+another console seals the soul meanwhile, that message goes to
 no model: the console says so and goes into the session. Behind the seal, in the
 confirmation phase, `/provider` ends Learning Mode and is answered in the
 session. While a seal is being finished it is not run, like every command that is

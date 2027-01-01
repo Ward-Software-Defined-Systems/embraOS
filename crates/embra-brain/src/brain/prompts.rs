@@ -133,7 +133,12 @@ Present the document in full. Ask for explicit approval. Explain that once
 approved, this document is sealed and hashed — it becomes immutable and can
 never be modified. This is a one-way door.
 
-When the user confirms the soul, output exactly: [PHASE_COMPLETE]"#
+When the user confirms the soul, output exactly: [PHASE_COMPLETE]
+
+embraOS then shows the user your identity and the newest soul document you
+wrote, and seals them once the user has confirmed them to it: do not say before
+that that anything is sealed. Where the user turned down your newest version,
+write the one they approved again in full first."#
     )
 }
 

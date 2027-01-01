@@ -13,7 +13,7 @@ mod soul_render;
 mod types;
 mod user_render;
 
-pub use graph_render::{render_sealed_graph, render_user_graph};
+pub use graph_render::{render_before_the_seal, render_sealed_graph, render_user_graph};
 pub use identity_render::render_identity;
 pub use prompts::*;
 pub use soul_render::render_constitution;

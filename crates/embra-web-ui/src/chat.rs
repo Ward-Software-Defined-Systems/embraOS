@@ -872,6 +872,14 @@ fn answers_a_mask(asked: Option<&SetupData>, text: &str) -> bool {
     asked.is_some_and(|asked| asked.field_type == "secret") && !text.is_empty() && !text.starts_with('/')
 }
 
+/// The command that was typed into a question's own field, where it is one as in
+/// the message box. What is typed under a mask is never one, since a passphrase
+/// can begin with a slash, and the buttons of a list are not asked: a model
+/// server can name a model by its path.
+fn command_in_a_form(text: &str, secret: bool) -> Option<(String, String)> {
+    (!secret && text.starts_with('/')).then(|| parse_slash(text))
+}
+
 fn send_step(writes: bool) -> SendStep {
     if writes { SendStep::Send } else { SendStep::AskForControl }
 }
@@ -1214,7 +1222,7 @@ pub fn ChatApp() -> impl IntoView {
                 reasoning_open
             />
             <ChatScroll messages streaming />
-            <SetupOverlay current_setup on_submit=send_text />
+            <SetupOverlay current_setup on_submit=send_text on_command=dispatch_slash />
             <ChatInput input connected slashes_open pending next_local_id session_name messages
                 busy=Signal::derive(move || !streaming.with(|s| s.is_empty()) || thinking.get())
                 on_send=send_msg />
@@ -1584,7 +1592,8 @@ fn PaneBody(reading: bool) -> impl IntoView {
                             <button type="button" class="btn ghost" on:click=move |_| chat.keep_observing()>"Not now"</button>
                         </div>
                     })}
-                    <SetupOverlay current_setup on_submit=move |text: String, secret: bool| chat.send_text(text, secret) />
+                    <SetupOverlay current_setup on_submit=move |text: String, secret: bool| chat.send_text(text, secret)
+                        on_command=move |command: String, args: String| chat.dispatch_slash(command, args) />
                     <ChatInput input connected slashes_open pending next_local_id session_name messages
                         busy=Signal::derive(move || !streaming.with(|s| s.is_empty()) || thinking.get())
                         on_send=move || chat.send_msg()
@@ -2329,12 +2338,14 @@ fn BubbleView(idx: usize, bubble: Arc<Bubble>) -> impl IntoView {
 /// `on_submit` takes the form away once the answer went out
 /// (`Chat::send_text`).
 #[component]
-fn SetupOverlay<F>(
+fn SetupOverlay<F, G>(
     current_setup: RwSignal<Option<SetupData>>,
     on_submit: F,
+    on_command: G,
 ) -> impl IntoView
 where
     F: Fn(String, bool) + 'static + Copy + Send + Sync,
+    G: Fn(String, String) + 'static + Copy + Send + Sync,
 {
     view! {
         {move || current_setup.get().map(|setup| {
@@ -2376,7 +2387,10 @@ where
                         if val.is_empty() {
                             return;
                         }
-                        on_submit(val, secret);
+                        match command_in_a_form(&val, secret) {
+                            Some((command, args)) => on_command(command, args),
+                            None => on_submit(val, secret),
+                        }
                     };
                     let input_type = if secret { "password" } else { "text" };
                     view! {
@@ -2713,6 +2727,24 @@ mod secret_tests {
         assert!(chat.current_setup.get_untracked().is_some(), "the form stands while its answer waits");
         chat.keep_observing();
         assert!(chat.current_setup.get_untracked().is_some(), "and once it was not sent");
+    }
+
+    /// A command typed into a question's own field went out as its answer: the
+    /// setup took it for a name, and Learning Mode handed it to the model. A
+    /// passphrase that begins with a slash is an answer.
+    #[test]
+    fn a_command_in_a_questions_field_is_a_command() {
+        assert_eq!(command_in_a_form("/backup create before", false), Some(("/backup".into(), "create before".into())));
+        assert_eq!(command_in_a_form("seal 0427", false), None);
+        assert_eq!(command_in_a_form("/a made-up passphrase", true), None);
+        // A model that its server names by a path is picked, and runs nothing.
+        let owner = Owner::new();
+        owner.set();
+        let chat = Chat::new(true);
+        let (tx, mut rx) = mpsc::unbounded();
+        chat.outbound.set(Some(tx));
+        chat.send_text("/models/made-up-27b".into(), false);
+        assert!(matches!(rx.try_recv(), Ok(ClientMsg::Msg { text, .. }) if text == "/models/made-up-27b"));
     }
 
     /// What was typed into the composer under a mask goes with the question,
