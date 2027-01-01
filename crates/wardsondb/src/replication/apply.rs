@@ -250,7 +250,7 @@ impl Storage {
         let docs_partition = self.get_docs_partition(collection)?;
         let shards =
             self.lock_documents(collection, offered.iter().map(|one| one.change.id.as_str()));
-        let write = self.write_under_way();
+        let write = self.write_into(collection, Some(&replicated))?;
         let mut journal = replicated.write();
         if journal.state.sealed.is_some() {
             return Err(AppError::CollectionSealed(collection.to_string()));

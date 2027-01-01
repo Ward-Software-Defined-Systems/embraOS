@@ -1614,6 +1614,120 @@ fn a_database_that_is_opened_again_goes_on_where_its_journal_ended() {
     }
 }
 
+/// An apply, a freeze, a thaw, a rotation and a seal that looked at their
+/// collection before it was dropped write nothing behind the drop. What they
+/// wrote there was the next collection's of that name: a document nobody put
+/// in, and from the next start on a replication nobody had enabled.
+#[test]
+fn a_drop_leaves_nothing_of_what_had_looked_before_it() {
+    type Begun = fn(&Storage, &[Offered]) -> Result<(), AppError>;
+    let all_of: [(&str, Begun); 5] = [
+        ("an apply", |storage, changes| {
+            storage
+                .apply_changes(C, Some("a"), changes.to_vec())
+                .map(drop)
+        }),
+        ("a freeze", |storage, _| {
+            storage.freeze_replication(C, "pause").map(drop)
+        }),
+        ("a thaw", |storage, _| storage.thaw_replication(C).map(drop)),
+        ("a rotation", |storage, _| {
+            storage.rotate_replication(C).map(drop)
+        }),
+        ("a seal", |storage, _| {
+            storage
+                .seal_replication(C, Default::default(), json!({}))
+                .map(drop)
+        }),
+    ];
+    for engine in engines() {
+        let (_from, from) = replica(engine);
+        write_a_mix(&from);
+        let changes = all(&from);
+        for ((what, begun), made_again) in all_of
+            .into_iter()
+            .flat_map(|one| [(one, false), (one, true)])
+        {
+            let (tmp, storage) = replica(engine);
+            if what == "a thaw" {
+                storage.freeze_replication(C, "pause").unwrap();
+            }
+            storage.write_begins.until(
+                || {
+                    let refused = begun(&storage, &changes);
+                    let told = match &refused {
+                        Err(AppError::CollectionNotFound(c)) => !made_again && c == C,
+                        Err(AppError::CollectionChanged(c)) => made_again && c == C,
+                        _ => false,
+                    };
+                    assert!(told, "{engine}, {what}: {refused:?}");
+                },
+                || {
+                    // Nothing of it is there before it has looked again.
+                    let status = storage.replication_status(C).unwrap();
+                    assert_eq!(
+                        (status.frozen.is_some(), status.sealing, status.journal),
+                        (what == "a thaw", None, 0),
+                        "{engine}, {what}"
+                    );
+                    storage.drop_collection(C).unwrap();
+                    if made_again {
+                        storage.create_collection(C).unwrap();
+                    }
+                },
+            );
+            if !made_again {
+                storage.create_collection(C).unwrap();
+            }
+            drop(storage);
+            let storage = open_at(tmp.path(), engine, true);
+            assert_eq!(docs(&storage), Vec::<Value>::new(), "{engine}, {what}");
+            assert!(storage.replication.names().is_empty(), "{engine}, {what}");
+            let anew = storage
+                .enable_replication(C, Admit::All, None, None)
+                .unwrap();
+            assert_eq!(
+                (anew.journal, anew.pulls.len(), all(&storage).len()),
+                (0, 0, 0),
+                "{engine}, {what}"
+            );
+        }
+    }
+}
+
+/// A policy that is set while its collection is enabled for replication is
+/// refused, or the enabling is. Each looked for the other before either was
+/// stored, and a replicated collection lost documents by each replica's own
+/// clock.
+#[test]
+fn of_an_enabling_and_a_ttl_policy_at_once_one_is_refused() {
+    for engine in engines() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let storage = open_at(tmp.path(), engine, true);
+        for n in 0..40u32 {
+            let name = format!("c{n}");
+            storage.create_collection(&name).unwrap();
+            let start = std::sync::Barrier::new(2);
+            let (enabled, set) = std::thread::scope(|scope| {
+                let enabling = scope.spawn(|| {
+                    start.wait();
+                    storage.enable_replication(&name, Admit::All, None, None)
+                });
+                start.wait();
+                // A little later each time: somewhere between the other's
+                // look and its end.
+                std::thread::sleep(std::time::Duration::from_micros(50) * n);
+                let set = storage.set_ttl(&name, 7, "_created_at");
+                (enabling.join().unwrap(), set)
+            });
+            assert!(
+                enabled.is_ok() != set.is_ok(),
+                "{engine}, {n}: {enabled:?}, {set:?}"
+            );
+        }
+    }
+}
+
 /// Replication is enabled on a collection that is empty and has no TTL
 /// policy, and a replicated collection takes none; a collection that is
 /// dropped takes its journal and its key with it.

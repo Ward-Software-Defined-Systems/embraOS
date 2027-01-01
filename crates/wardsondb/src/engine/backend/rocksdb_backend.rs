@@ -167,7 +167,7 @@ impl StorageBackend for RocksDbBackend {
         &self,
         partition: &PartitionId,
         keys: &[&[u8]],
-    ) -> BackendResult<Vec<Option<Vec<u8>>>> {
+    ) -> BackendResult<Vec<BackendResult<Option<Vec<u8>>>>> {
         let (db, cf_name) = unwrap_rocks(partition)?;
         let cf = db
             .cf_handle(cf_name)
@@ -178,8 +178,8 @@ impl StorageBackend for RocksDbBackend {
             .batched_multi_get_cf(&cf, keys, false)
             .into_iter()
             .map(|r| match r {
-                Ok(Some(v)) => Some(v.as_ref().to_vec()),
-                _ => None,
+                Ok(found) => Ok(found.map(|v| v.as_ref().to_vec())),
+                Err(e) => Err(rocks_err(e)),
             })
             .collect())
     }

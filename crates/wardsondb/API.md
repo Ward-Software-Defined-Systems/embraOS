@@ -389,7 +389,7 @@ curl http://localhost:8080/events
 
 ### DELETE /{collection} — Drop Collection
 
-Deletes all documents in the collection.
+Deletes all documents in the collection, its indexes, its TTL policy and its replication. The writes that are under way are waited for, and from the drop's first step on a read or a write of the collection is `404 COLLECTION_NOT_FOUND`.
 
 ```bash
 curl -X DELETE http://localhost:8080/events
@@ -472,7 +472,7 @@ curl -X POST http://localhost:8080/events/docs \
 
 Insert multiple documents (maximum 10,000 per request). Uses **partial success** semantics: each document is validated individually, and invalid documents are skipped with per-document errors. All valid documents are committed atomically in a single transaction.
 
-Documents may include a custom `_id` field. If provided, it must be a unique non-empty string. Duplicate `_id` values (within the batch or against existing documents) are skipped with per-document errors.
+Documents may include a custom `_id` field. If provided, it must be a unique non-empty string. Duplicate `_id` values (within the batch or against existing documents) are skipped with per-document errors, and so is an `_id` that could not be looked up.
 
 ```bash
 curl -X POST http://localhost:8080/events/docs/_bulk \
@@ -1967,6 +1967,7 @@ By default follows auth policy. Use `--metrics-public` to allow unauthenticated 
 | 409 | `COLLECTION_EXISTS` | Collection with that name already exists |
 | 409 | `INDEX_EXISTS` | Index with that name already exists |
 | 409 | `DOCUMENT_CONFLICT` | Revision mismatch on update |
+| 409 | `COLLECTION_CHANGED` | Replication was enabled on the collection, or the replicated collection was dropped and made again, between this request's look at it and its write. Nothing was written: send it again |
 | 408 | `QUERY_TIMEOUT` | Read exceeded `--query-timeout` |
 | 413 | `DOCUMENT_TOO_LARGE` | Document exceeds the 16 MB per-document limit, or the request body exceeds `--max-body-mb` |
 | 404 | `REPLICATION_OFF`, `NOT_REPLICATED`, `PEER_NOT_FOUND` | See [Replication](#errors) |

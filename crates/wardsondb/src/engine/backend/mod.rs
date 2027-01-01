@@ -218,15 +218,15 @@ pub(crate) fn collect_keys(
 pub trait StorageBackend: Send + Sync {
     fn create_or_open_partition(&self, name: &str) -> BackendResult<PartitionId>;
     fn get(&self, partition: &PartitionId, key: &[u8]) -> BackendResult<Option<Vec<u8>>>;
-    /// Point-get many keys, one `Option` per key in input order. A per-key
-    /// read failure maps to `None` — the same tolerance the doc-hydration
-    /// loops have always had (`if let Ok(Some(bytes)) = get(...)`); S2-8 owns
-    /// any future skip-vs-fail policy change.
+    /// Point-get many keys, one result per key in input order. A key whose
+    /// read failed has its error in its place, and is never told as one that
+    /// is not there: what that means is the caller's to say (a query passes
+    /// over the document, an insert must not write over it).
     fn get_many(
         &self,
         partition: &PartitionId,
         keys: &[&[u8]],
-    ) -> BackendResult<Vec<Option<Vec<u8>>>>;
+    ) -> BackendResult<Vec<BackendResult<Option<Vec<u8>>>>>;
     /// Visit every pair with the given prefix in ascending key order, without
     /// materializing anything.
     ///
@@ -360,7 +360,7 @@ impl StorageBackend for Engine {
         &self,
         partition: &PartitionId,
         keys: &[&[u8]],
-    ) -> BackendResult<Vec<Option<Vec<u8>>>> {
+    ) -> BackendResult<Vec<BackendResult<Option<Vec<u8>>>>> {
         match self {
             #[cfg(feature = "fjall")]
             Engine::Fjall(b) => b.get_many(partition, keys),
@@ -840,7 +840,7 @@ mod tests {
                     let got = engine.get(&p, k).unwrap().unwrap();
                     assert_eq!(got, v);
                     let many = engine.get_many(&p, &[k]).unwrap();
-                    assert_eq!(many[0].as_deref(), Some(v));
+                    assert_eq!(many[0].as_ref().unwrap().as_deref(), Some(v));
                     let mut inner = 0;
                     engine
                         .scan_prefix(&p, b"b:", &mut |_, _| {
@@ -864,6 +864,7 @@ mod tests {
             let keys: Vec<&[u8]> = vec![b"a:00", b"missing", b"a:05", b"also-missing", b"b:09"];
             let got = engine.get_many(&p, &keys).unwrap();
             assert_eq!(got.len(), 5);
+            let got: Vec<Option<Vec<u8>>> = got.into_iter().map(|one| one.unwrap()).collect();
             assert_eq!(got[0].as_deref(), Some(b"va0".as_ref()));
             assert!(got[1].is_none());
             assert_eq!(got[2].as_deref(), Some(b"va5".as_ref()));

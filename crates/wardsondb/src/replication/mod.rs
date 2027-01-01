@@ -632,6 +632,7 @@ impl Storage {
         if !self.replication.is_on() {
             return Err(AppError::ReplicationOff);
         }
+        let _alone = self.changing_collections.lock();
         self.ensure_collection_exists(collection)?;
         if let Some(replicated) = self.replication.get(collection) {
             // Enabled already: the admission is what changes.
@@ -668,6 +669,11 @@ impl Storage {
             )));
         }
         let docs = self.get_docs_partition(collection)?;
+        // Between two writes, until the collection is known as replicated:
+        // one that is under way took it for one that is not, and its
+        // document would be in no change. One that has looked and not begun
+        // looks again (`write_into`).
+        let between = self.between_writes();
         if self.engine.first_key(&docs)?.is_some() {
             return Err(AppError::InvalidReplication(format!(
                 "collection '{collection}' holds documents: replication is enabled on an empty collection"
@@ -723,6 +729,7 @@ impl Storage {
                 created_at,
             },
         )));
+        drop(between);
         self.replication.note_peers_changed();
         self.replication_status(collection)
     }

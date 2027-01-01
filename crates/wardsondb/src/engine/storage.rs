@@ -14,7 +14,7 @@ use crate::engine::backend::{
 use crate::engine::bitmap::{AcceleratorConfig, ScanAccelerator};
 use crate::error::AppError;
 use crate::index::IndexManager;
-use crate::replication::Replication;
+use crate::replication::{Replicated, Replication};
 
 /// Memory configuration for the storage backend.
 /// Prevents unbounded memory growth under sustained write load.
@@ -127,6 +127,11 @@ pub struct Storage {
     /// (re-inserted if that commit fails), so a miss never claims existence
     /// for a half-dropped collection. Misses fall back to `_meta`.
     pub(crate) collections: RwLock<HashSet<String>>,
+    /// The collections that are being dropped. They are no more for whoever
+    /// asks (`collection_exists`), though `_meta` still names them. Held for
+    /// reading while that is looked up there, so that none is cached again
+    /// behind its drop.
+    pub(crate) dropping: RwLock<HashSet<String>>,
     /// Partition handles by name. Staleness-safe because partitions are
     /// NEVER dropped — drop_collection/drop_index empty them and reuse them
     /// on re-create (invariant noted at drop_collection).
@@ -141,6 +146,13 @@ pub struct Storage {
     /// for writing for an instant (`between_writes`). In the locks' order it
     /// is behind the documents' shards and before the collection's journal.
     writes: RwLock<()>,
+    /// Between a write's look at its collection and its beginning, for a test.
+    #[cfg(test)]
+    pub(crate) write_begins: crate::engine::stop::Stop,
+    /// Held while a collection is made, dropped, enabled for replication or
+    /// given a TTL policy: one at a time. Before `making_indexes` in the locks' order, which is
+    /// held for as long as an index is made.
+    pub(crate) changing_collections: Mutex<()>,
     /// Held while an index is made, and by a drop of its collection: one at
     /// a time.
     pub(crate) making_indexes: Mutex<()>,
@@ -217,9 +229,13 @@ impl Storage {
             scan_accelerator,
             engine_name,
             collections: RwLock::new(HashSet::new()),
+            dropping: RwLock::new(HashSet::new()),
             partitions: RwLock::new(HashMap::new()),
             write_shards: (0..WRITE_SHARDS).map(|_| Mutex::new(())).collect(),
             writes: RwLock::new(()),
+            changing_collections: Mutex::new(()),
+            #[cfg(test)]
+            write_begins: Default::default(),
             making_indexes: Mutex::new(()),
             replication: Replication::new(),
             opened_at,
@@ -281,6 +297,34 @@ impl Storage {
     /// the field.
     pub(crate) fn write_under_way(&self) -> RwLockReadGuard<'_, ()> {
         self.writes.read()
+    }
+
+    /// A write into a collection begins: [`Self::write_under_way`], and the
+    /// collection is still what the write took it for. It looked before it
+    /// held this (`replicated`: what `journal_of` said, or what an apply, a
+    /// freeze or a seal works on), and the collection may have been dropped
+    /// or enabled since. Such a write put its document into a collection
+    /// that is gone, and the next one of that name held it, or past the
+    /// journal of one that is replicated, where no other replica ever sees
+    /// it; a freeze put its record behind the drop, and the next collection
+    /// of that name was replicated, and frozen, from the next start on.
+    pub(crate) fn write_into(
+        &self,
+        collection: &str,
+        replicated: Option<&Replicated>,
+    ) -> Result<RwLockReadGuard<'_, ()>, AppError> {
+        #[cfg(test)]
+        self.write_begins.here();
+        let write = self.write_under_way();
+        if !self.collection_exists(collection)? {
+            return Err(AppError::CollectionNotFound(collection.to_string()));
+        }
+        let now = self.replication.get(collection);
+        let now = now.as_deref().map(std::ptr::from_ref);
+        if now != replicated.map(std::ptr::from_ref) {
+            return Err(AppError::CollectionChanged(collection.to_string()));
+        }
+        Ok(write)
     }
 
     /// Wait until no write of documents is under way, and hold the next ones
@@ -953,6 +997,158 @@ mod tests {
             found("b"),
             serde_json::json!([{"_id": 2, "n": 1}, {"_id": 4, "n": 1}])
         );
+    }
+
+    /// A drop takes every document with it: one whose write is under way is
+    /// waited for, and one whose write had looked at the collection and not
+    /// begun is not written. Either stayed behind the drop, and the next
+    /// collection of the name held it, and counted it or not.
+    #[test]
+    fn a_drop_leaves_no_document_of_a_write_beside_it() {
+        for engine in ["fjall", "rocksdb"] {
+            if cfg!(not(feature = "rocksdb")) && engine == "rocksdb" {
+                continue;
+            }
+            if cfg!(not(feature = "fjall")) && engine == "fjall" {
+                continue;
+            }
+            let tmp = tempfile::TempDir::new().unwrap();
+            let storage =
+                Storage::open_with_config(tmp.path(), engine, MemoryConfig::default()).unwrap();
+            let id_of = |n: u32| serde_json::json!({"_id": format!("d{n}"), "a": n});
+            let holds = || {
+                let mut ids = Vec::new();
+                let mut note = |doc: serde_json::Value| {
+                    ids.push(doc["_id"].as_str().unwrap().to_string());
+                    std::ops::ControlFlow::Continue(())
+                };
+                storage.for_each_document("c", &mut note).unwrap();
+                (ids, storage.collection_doc_count("c").unwrap())
+            };
+            let again = || {
+                storage.drop_collection("c").unwrap();
+                storage.create_collection("c").unwrap();
+            };
+
+            storage.create_collection("c").unwrap();
+            let under_way = &storage.index_manager.entries_staged;
+            under_way.between(
+                || drop(storage.insert_document("c", id_of(1)).unwrap()),
+                again,
+            );
+            assert_eq!(
+                holds(),
+                (vec![], 0),
+                "{engine}: under way as it was dropped"
+            );
+
+            let begins = &storage.write_begins;
+            let refused = |result: Result<serde_json::Value, AppError>| {
+                let gone = matches!(&result, Err(AppError::CollectionNotFound(c)) if c == "c");
+                assert!(gone, "{engine}: {result:?}");
+            };
+            begins.until(
+                || refused(storage.insert_document("c", id_of(2))),
+                || storage.drop_collection("c").unwrap(),
+            );
+            storage.create_collection("c").unwrap();
+            assert_eq!(
+                holds(),
+                (vec![], 0),
+                "{engine}: not begun as it was dropped"
+            );
+
+            // Into the one that was made since it goes as any write does,
+            // and is counted once.
+            begins.until(
+                || drop(storage.insert_document("c", id_of(3)).unwrap()),
+                again,
+            );
+            assert_eq!(holds(), (vec!["d3".to_string()], 1), "{engine}");
+        }
+    }
+
+    /// Replication is enabled between two writes: what is written is in the
+    /// journal, or it is not written. A document of a write that had taken
+    /// the collection for one that is not replicated was in no change, and no
+    /// other replica ever held it.
+    #[test]
+    fn an_enabling_leaves_no_document_outside_the_journal() {
+        use crate::replication::Admit;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = if cfg!(feature = "fjall") {
+            "fjall"
+        } else {
+            "rocksdb"
+        };
+        let storage =
+            Storage::open_with_config(tmp.path(), engine, MemoryConfig::default()).unwrap();
+        storage.replication.set_on(true);
+        let insert = |c: &str| storage.insert_document(c, serde_json::json!({"a": 1}));
+        let enable = |c: &str| storage.enable_replication(c, Admit::All, None, None);
+
+        storage.create_collection("c").unwrap();
+        storage.write_begins.until(
+            || {
+                let refused = insert("c");
+                let changed = matches!(&refused, Err(AppError::CollectionChanged(c)) if c == "c");
+                assert!(changed, "{refused:?}");
+            },
+            || drop(enable("c").unwrap()),
+        );
+        assert_eq!(storage.collection_doc_count("c").unwrap(), 0);
+        insert("c").unwrap();
+        assert_eq!(storage.changes_after("c", 0, 10).unwrap().changes.len(), 1);
+
+        // One that is under way is waited for, and the collection is not
+        // empty then.
+        storage.create_collection("d").unwrap();
+        storage.index_manager.entries_staged.between(
+            || drop(insert("d").unwrap()),
+            || {
+                let refused = enable("d");
+                let holds = matches!(&refused, Err(AppError::InvalidReplication(why)) if why.contains("holds documents"));
+                assert!(holds, "{refused:?}");
+            },
+        );
+        assert_eq!(storage.collection_doc_count("d").unwrap(), 1);
+    }
+
+    /// Of two that make one collection at once one makes it. Both did, and
+    /// the count of the second took the place of what was counted since.
+    #[test]
+    fn of_two_that_make_a_collection_one_makes_it() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let engine = if cfg!(feature = "fjall") {
+            "fjall"
+        } else {
+            "rocksdb"
+        };
+        let storage =
+            Storage::open_with_config(tmp.path(), engine, MemoryConfig::default()).unwrap();
+        for n in 0..40 {
+            let name = format!("c{n}");
+            let start = std::sync::Barrier::new(4);
+            let made = std::thread::scope(|scope| {
+                let make = || {
+                    start.wait();
+                    let made = storage.create_collection(&name).is_ok();
+                    if made {
+                        storage
+                            .insert_document(&name, serde_json::json!({"a": 1}))
+                            .unwrap();
+                    }
+                    u32::from(made)
+                };
+                let makers: Vec<_> = (0..4).map(|_| scope.spawn(make)).collect();
+                makers
+                    .into_iter()
+                    .map(|maker| maker.join().unwrap())
+                    .sum::<u32>()
+            });
+            let counted = storage.collection_doc_count(&name).unwrap();
+            assert_eq!((made, counted), (1, 1), "{name}");
+        }
     }
 
     /// A query that was planned by an index, and by a compound one, is asked

@@ -22,6 +22,9 @@ impl Storage {
         field: &str,
     ) -> Result<TtlConfig, AppError> {
         self.check_not_poisoned()?;
+        // Neither an enabling nor a drop comes between the look and the
+        // commit.
+        let _alone = self.changing_collections.lock();
         self.ensure_collection_exists(collection)?;
         // A TTL sweep deletes by itself, on every replica at its own time:
         // a replicated collection's deletes are changes, written once.

@@ -267,6 +267,25 @@ Behavior changes an existing client could observe, most significant first.
 
 ### Fixed
 
+- **A dropped collection takes what was being written to it with it.** A
+  write that was under way as the drop read the documents put its own in
+  behind it, and the next collection of that name held it. A drop waits for
+  the writes that are under way, and no other begins: from the drop's first
+  step on the collection is `404 COLLECTION_NOT_FOUND`. So it is with another
+  database's changes, a freeze, a thaw, a rotation and a seal, which could
+  leave the next collection of that name replicated from the next start on.
+- **Replication is enabled between two writes.** A document that was written
+  as its collection was enabled could be in no change, and no other replica
+  ever held it. A write that had looked at the collection before and not
+  begun is `409 COLLECTION_CHANGED`: nothing of it is written, and sent again
+  it is a change like any other. Of an enabling and a TTL policy that come at
+  once one is refused.
+- **Of two requests that make one collection at once one makes it**, and the
+  other is `409 COLLECTION_EXISTS`. Both were `201`, and the second set the
+  count of its documents back to 0.
+- **A bulk insert writes over no document that it could not look up.** An id
+  whose read failed was taken for one that is not there. It is an error of
+  that document now, as an id that is taken.
 - **An index that is made while its collection is written to holds every
   document.** What was written between its look at the documents and its
   registration was not in it, and every query by that index left the document

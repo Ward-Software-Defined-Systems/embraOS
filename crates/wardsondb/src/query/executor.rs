@@ -125,7 +125,7 @@ fn load_docs_by_ids<S: AsRef<str>>(
     for keys in key_refs.chunks(cancel::CHECK_EVERY as usize) {
         for value in storage.engine.get_many(docs_partition, keys)? {
             cancel::checkpoint(&mut seen)?;
-            if let Some(bytes) = value
+            if let Ok(Some(bytes)) = value
                 && let Ok(doc) = serde_json::from_slice::<Value>(&bytes)
             {
                 docs.push(doc);
