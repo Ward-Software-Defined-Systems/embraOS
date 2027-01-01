@@ -1246,8 +1246,10 @@ mod tests {
         assert!(ways.len() >= 5, "{ways:?}");
         put(Some(b"{\"a\": 1, \"cut"));
         assert!(storage.scan_all_documents("c").is_err());
+        // The server's fault, and not the request's.
         for body in &bodies {
-            assert!(ask(body.clone()).is_err(), "{body}");
+            let refused = ask(body.clone()).err();
+            assert!(matches!(refused, Some(AppError::Internal(_))), "{body}");
         }
         // One that went since the index was read is none there is.
         put(None);

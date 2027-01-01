@@ -1975,7 +1975,7 @@ By default follows auth policy. Use `--metrics-public` to allow unauthenticated 
 | 404 | `REPLICATION_OFF`, `NOT_REPLICATED`, `PEER_NOT_FOUND` | See [Replication](#errors) |
 | 400 | `INVALID_REPLICATION` | See [Replication](#errors) |
 | 409 | `COLLECTION_FROZEN`, `COLLECTION_SEALED`, `APPEND_ONLY`, `CHECKPOINT_MOVED` | See [Replication](#errors) |
-| 500 | `INTERNAL_ERROR` | Unexpected server error |
+| 500 | `INTERNAL_ERROR` | Unexpected server error, a stored document that cannot be read among them |
 | 507 | `INSUFFICIENT_STORAGE` | The data directory's filesystem has less free space than `--min-free-mb`. An insert, a new collection or index, the first enabling of replication on a collection and another database's documents are refused; below half of it a replace, an update and another database's changes that bring no document are refused as well. Reads, this database's own deletes, drops and TTL cleanup go on. `GET /_health` stays healthy: the server serves what it has |
 | 503 | `STORAGE_POISONED` | Storage engine suffered a fatal flush/compaction failure. Writes rejected, reads may continue. Restart required. |
 

@@ -296,7 +296,10 @@ Behavior changes an existing client could observe, most significant first.
 - **No query passes over a document that it cannot read.** One by an index or
   by the scan accelerator, and a page of a scan behind a cursor, answered
   without it, as if it had been whole, where a scan of the same collection is an
-  error.
+  error. Each of them is `500 INTERNAL_ERROR` now, and so is a read, a change and
+  a delete of such a document: a scan called it `400 INVALID_DOCUMENT`, as if the
+  request were at fault. A rebuild of the scan accelerator that meets one leaves
+  it off until the next start.
 - **Of two requests that make one collection at once one makes it**, and the
   other is `409 COLLECTION_EXISTS`. Both were `201`, and the second set the
   count of its documents back to 0.

@@ -133,6 +133,14 @@ fn stored_bytes(doc: &Value) -> Result<Vec<u8>, AppError> {
     Ok(bytes)
 }
 
+/// A document as it is stored. One that does not parse is the server's fault
+/// and not the request's: 500, where the conversion from serde gives the 400 of
+/// a body that does not read.
+pub(crate) fn read_stored(bytes: &[u8]) -> Result<Value, AppError> {
+    serde_json::from_slice(bytes)
+        .map_err(|e| AppError::Internal(format!("a stored document does not parse: {e}")))
+}
+
 impl Storage {
     /// Commit a batch of document writes: through the collection's journal
     /// when it is replicated, which puts the batch on the disk before it
@@ -244,10 +252,7 @@ impl Storage {
 
         let docs_partition = self.get_docs_partition(collection)?;
         match self.engine.get(&docs_partition, id.as_bytes())? {
-            Some(bytes) => {
-                let doc: Value = serde_json::from_slice(&bytes)?;
-                Ok(doc)
-            }
+            Some(bytes) => read_stored(&bytes),
             None => Err(AppError::DocumentNotFound(id.to_string())),
         }
     }
@@ -287,7 +292,7 @@ impl Storage {
             .engine
             .get(docs_partition, id.as_bytes())?
             .ok_or_else(|| AppError::DocumentNotFound(id.to_string()))?;
-        Ok(serde_json::from_slice(&existing_bytes)?)
+        read_stored(&existing_bytes)
     }
 
     /// Replace `existing_doc` with `doc`: the revision check, the stamps,
@@ -657,10 +662,10 @@ impl Storage {
                 scan_err = Some(e);
                 return ControlFlow::Break(());
             }
-            match serde_json::from_slice::<Value>(v) {
+            match read_stored(v) {
                 Ok(doc) => visit(doc),
                 Err(e) => {
-                    scan_err = Some(e.into());
+                    scan_err = Some(e);
                     ControlFlow::Break(())
                 }
             }
@@ -728,7 +733,7 @@ impl Storage {
                 let Some(bytes) = self.engine.get(&docs_partition, id.as_bytes())? else {
                     continue;
                 };
-                let doc: Value = serde_json::from_slice(&bytes)?;
+                let doc = read_stored(&bytes)?;
                 if !filter.matches(&doc) {
                     continue;
                 }
@@ -812,7 +817,7 @@ impl Storage {
                 let Some(bytes) = self.engine.get(&docs_partition, id.as_bytes())? else {
                     continue;
                 };
-                let old_doc: Value = serde_json::from_slice(&bytes)?;
+                let old_doc = read_stored(&bytes)?;
                 if !filter.matches(&old_doc) {
                     continue;
                 }
@@ -972,7 +977,7 @@ impl Storage {
                 .zip(self.engine.get_many(&docs_partition, &keys)?)
             {
                 let Some(bytes) = bytes? else { continue }; // deleted since
-                let doc: Value = serde_json::from_slice(&bytes)?;
+                let doc = read_stored(&bytes)?;
                 self.index_manager
                     .add_entry_of_index_to_batch(&mut batch, collection, name, id, &doc)?;
             }

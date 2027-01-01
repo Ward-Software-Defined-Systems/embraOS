@@ -1,6 +1,7 @@
 use serde_json::Value;
 
 use crate::engine::backend::{Engine, PartitionId, StorageBackend};
+use crate::engine::document::read_stored;
 use crate::engine::storage::Storage;
 use crate::error::AppError;
 use crate::index::IndexScanShape;
@@ -127,7 +128,7 @@ fn load_docs_by_ids<S: AsRef<str>>(
         for value in storage.engine.get_many(docs_partition, keys)? {
             cancel::checkpoint(&mut seen)?;
             if let Some(bytes) = value? {
-                docs.push(serde_json::from_slice::<Value>(&bytes)?);
+                docs.push(read_stored(&bytes)?);
             }
         }
     }
@@ -303,7 +304,7 @@ fn load_doc(
     id: &str,
 ) -> Result<Option<Value>, AppError> {
     match storage.engine.get(docs_partition, id.as_bytes())? {
-        Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Some(bytes) => read_stored(&bytes).map(Some),
         None => Ok(None),
     }
 }
@@ -705,10 +706,10 @@ fn execute_full_scan(
                 parse_err = Some(e);
                 return ControlFlow::Break(());
             }
-            let doc: Value = match serde_json::from_slice(v) {
+            let doc: Value = match read_stored(v) {
                 Ok(doc) => doc,
                 Err(e) => {
-                    parse_err = Some(e.into());
+                    parse_err = Some(e);
                     return ControlFlow::Break(());
                 }
             };
@@ -751,10 +752,10 @@ fn execute_full_scan(
                 sink.matches += 1;
                 return ControlFlow::Continue(());
             }
-            let doc: Value = match serde_json::from_slice(v) {
+            let doc: Value = match read_stored(v) {
                 Ok(doc) => doc,
                 Err(e) => {
-                    parse_err = Some(e.into());
+                    parse_err = Some(e);
                     return ControlFlow::Break(());
                 }
             };
@@ -807,10 +808,10 @@ fn execute_full_scan(
             parse_err = Some(e);
             return ControlFlow::Break(());
         }
-        let doc: Value = match serde_json::from_slice(v) {
+        let doc: Value = match read_stored(v) {
             Ok(doc) => doc,
             Err(e) => {
-                parse_err = Some(e.into());
+                parse_err = Some(e);
                 return ControlFlow::Break(());
             }
         };
@@ -880,10 +881,10 @@ fn execute_full_scan_id_seek(
                 scan_err = Some(e);
                 return ControlFlow::Break(());
             }
-            let doc: Value = match serde_json::from_slice(v) {
+            let doc: Value = match read_stored(v) {
                 Ok(doc) => doc,
                 Err(e) => {
-                    scan_err = Some(e.into());
+                    scan_err = Some(e);
                     return ControlFlow::Break(());
                 }
             };
