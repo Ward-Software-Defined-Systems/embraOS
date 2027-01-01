@@ -237,6 +237,22 @@ fn qnm_client(
     QnmServiceClient::new(ch)
 }
 
+/// One call, as the brain has it scored before it runs.
+fn scored_call(session: &str, action_id: &str) -> PreFlightRequest {
+    PreFlightRequest {
+        session_id: session.to_string(),
+        horizon_steps: 2,
+        candidates: vec![CandidateAction {
+            action_id: action_id.to_string(),
+            action_kind: "tool_call".to_string(),
+            target_name: "remember".to_string(),
+            arg_embedding: vec![0.1; 16],
+            touched_node_ids: Vec::new(),
+            mutates_state: true,
+        }],
+    }
+}
+
 #[tokio::test]
 async fn mtls_caller_admission_soul_verification_and_tamper_standby() {
     let root = scratch_dir("security");
@@ -324,8 +340,10 @@ async fn mtls_caller_admission_soul_verification_and_tamper_standby() {
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(cf.foresight_nodes.len(), 1);
-    assert!(cf.structured_readout_block.contains("[QNM WORLD-STATE READOUT v1]"));
+    // No model is admitted on this service: its frame says so, predicts no memory and says no
+    // stretch of the conversation ended. The readout stands, and names its generation.
+    assert_eq!((cf.model_generation, cf.model_admitted, cf.foresight_nodes.len(), cf.epoch_boundary_crossed), (0, false, 0, false));
+    assert!(cf.structured_readout_block.contains("[QNM WORLD-STATE READOUT v1]") && cf.structured_readout_block.contains("gen=0"), "{}", cf.structured_readout_block);
 
     let ack = brain
         .record_outcome(OutcomeRecord {
@@ -341,7 +359,51 @@ async fn mtls_caller_admission_soul_verification_and_tamper_standby() {
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(ack.replay_ring_len, 1);
+    assert_eq!((ack.replay_ring_len, ack.recorded), (1, true));
+    // The outcome of a call nobody scored is taken and makes no transition.
+    let unscored = brain
+        .record_outcome(OutcomeRecord {
+            session_id: "s1".to_string(),
+            action_id: "a-call-nobody-scored".to_string(),
+            succeeded: false,
+            guardian_blocked: false,
+            observed_latency_ms: 2.0,
+            resource_delta: 0.0,
+            swarm_budget_delta: 0.0,
+            timestamp_ms: 1_060,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!((unscored.replay_ring_len, unscored.recorded), (1, false));
+    // The brain's own requests are held to sizes and to numbers at the port as well: an
+    // outcome whose figure is no number, more calls to score than one request takes, and a
+    // frame's question with a figure that is no number are each refused whole.
+    let no_number = brain
+        .record_outcome(OutcomeRecord {
+            session_id: "s1".to_string(),
+            action_id: "a1".to_string(),
+            succeeded: true,
+            guardian_blocked: false,
+            observed_latency_ms: f32::NAN,
+            resource_delta: 0.0,
+            swarm_budget_delta: 0.0,
+            timestamp_ms: 1_070,
+        })
+        .await
+        .expect_err("an outcome with a figure that is no number");
+    assert_eq!((no_number.code(), no_number.message()), (tonic::Code::InvalidArgument, "one of the outcome's figures is no number"));
+    let mut too_many = scored_call("s1", "b0");
+    too_many.candidates = (0..=embra_common::qnm_wire::CANDIDATES_MAX).map(|n| CandidateAction { action_id: format!("b{n}"), ..too_many.candidates[0].clone() }).collect();
+    let refused = brain.evaluate_pre_flight(too_many).await.expect_err("more calls than one request takes");
+    assert_eq!((refused.code(), refused.message()), (tonic::Code::InvalidArgument, "more calls in one request than the service scores"));
+    let refused = brain
+        .query_cognitive_frame(CognitiveFrameRequest { session_id: "s1".to_string(), turn_embedding: vec![0.2, f32::INFINITY], seed_kg_node_ids: Vec::new(), max_foresight_nodes: 4 })
+        .await
+        .expect_err("a frame's question with a figure that is no number");
+    assert_eq!((refused.code(), refused.message()), (tonic::Code::InvalidArgument, "the turn's figures are more than the service keeps, or one of them is no number"));
+    let health = brain.get_health_and_invariants(HealthRequest {}).await.unwrap().into_inner();
+    assert_eq!(health.replay_ring_entries, 1, "and nothing of them was recorded");
 
     // 2. `embra-swarmd` client certificate: allowed on PushWorldDeltas + Health, denied on Brain-only RPCs
     let mut swarm = qnm_client(&ca, Some("embra-swarmd"), addr);
@@ -350,7 +412,7 @@ async fn mtls_caller_admission_soul_verification_and_tamper_standby() {
             .push_world_deltas(PushWorldDeltasRequest {
                 emitter_service: "embra-swarmd".to_string(),
                 nodes: vec![NodeDelta {
-                    node_id: "col:peer:1".to_string(),
+                    node_id: "swarm:peer:3f9a:1".to_string(),
                     stratum: Stratum::Collective as i32,
                     node_kind: "SwarmPeer".to_string(),
                     removed: false,
@@ -364,6 +426,20 @@ async fn mtls_caller_admission_soul_verification_and_tamper_standby() {
             .is_ok()
     );
     assert!(swarm.get_health_and_invariants(HealthRequest {}).await.is_ok());
+    // What it tells is held to the swarm: a memory's node under its certificate is refused whole,
+    // and so is a node of the sealed soul under anybody's.
+    let one = |id: &str, stratum: Stratum, kind: &str| PushWorldDeltasRequest {
+        emitter_service: "embra-brain".to_string(),
+        nodes: vec![NodeDelta { node_id: id.to_string(), stratum: stratum as i32, node_kind: kind.to_string(), removed: false, feature_vec: vec![0.5; 16], attrs: HashMap::new(), timestamp_ms: 1_120 }],
+        edges: Vec::new(),
+    };
+    let refused = swarm.push_world_deltas(one("memory.semantic:a1b2", Stratum::Cognitive, "KgSemantic")).await.unwrap_err();
+    assert_eq!((refused.code(), refused.message()), (Code::InvalidArgument, "node 0: the swarm service tells of the swarm alone: its kinds, under its ids, in the collective stratum"));
+    let a_node_of_the_soul = serde_json::from_str::<Value>(&soul_json).unwrap()["nodes"][0]["id"].as_str().unwrap().to_string();
+    for teller in [&mut swarm, &mut brain] {
+        let refused = teller.push_world_deltas(one(&a_node_of_the_soul, Stratum::Collective, "SwarmPeer")).await.unwrap_err();
+        assert_eq!((refused.code(), refused.message()), (Code::InvalidArgument, "node 0: it is a node of the sealed soul, which nobody tells the service of"));
+    }
     assert_eq!(
         swarm
             .evaluate_pre_flight(PreFlightRequest::default())
@@ -514,7 +590,30 @@ async fn persistence_replay_ring_recovery_and_corrupt_checkpoint_rollback() {
         }"#;
     let mini_soul_sha = hex::encode(Sha256::digest(mini_soul.as_bytes()));
     // What is kept for this soul lies in the directory of its hash.
-    let state_dir = embra_qnmd::storage::soul_dir(&store_dir, &mini_soul_sha).unwrap();
+    let embra_qnmd::storage::SoulDir::Ready(state_dir) = embra_qnmd::storage::soul_dir(&store_dir, &mini_soul_sha).unwrap() else {
+        panic!("a directory that is new is of this release's form");
+    };
+    assert_eq!(std::fs::read_to_string(state_dir.join("format")).unwrap(), format!("{}\n", embra_qnmd::storage::STORE_FORMAT), "and says so");
+
+    // A directory that another release wrote in another form is left as it is: not marked as
+    // used, and nothing in it is read or written. One without a mark is of the first form.
+    let other_soul = "c".repeat(64);
+    let other = store_dir.join(&other_soul);
+    std::fs::create_dir_all(other.join("checkpoints")).unwrap();
+    std::fs::write(other.join("format"), "2\n").unwrap();
+    std::fs::write(other.join("replay.ring"), b"IN ANOTHER FORM").unwrap();
+    assert_eq!(embra_qnmd::storage::soul_dir(&store_dir, &other_soul).unwrap(), embra_qnmd::storage::SoulDir::OtherForm { found: "2".to_string() });
+    let mut left: Vec<String> = std::fs::read_dir(&other).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    left.sort();
+    assert_eq!(left, ["checkpoints", "format", "replay.ring"], "no mark of use, nothing new");
+    assert_eq!(std::fs::read(other.join("replay.ring")).unwrap(), b"IN ANOTHER FORM");
+    let unmarked = "d".repeat(64);
+    std::fs::create_dir_all(store_dir.join(&unmarked)).unwrap();
+    assert!(matches!(embra_qnmd::storage::soul_dir(&store_dir, &unmarked).unwrap(), embra_qnmd::storage::SoulDir::Ready(_)));
+    assert_eq!(std::fs::read_to_string(store_dir.join(&unmarked).join("format")).unwrap(), "1\n", "a directory of the first form gets its mark");
+    for made in [&other, &store_dir.join(&unmarked)] {
+        std::fs::remove_dir_all(made).unwrap();
+    }
 
     let ca = TestCa::new();
     std::fs::create_dir_all(&tokens_dir).unwrap();
@@ -555,6 +654,21 @@ async fn persistence_replay_ring_recovery_and_corrupt_checkpoint_rollback() {
         store
             .promote_checkpoint(&m2.export_checkpoint_dto(Some(&e2)))
             .unwrap();
+    }
+
+    // With less room left than DATA keeps free, nothing is written: not a model, and the
+    // models that are there stay as they are.
+    {
+        let (store, _) = QnmStore::open(&state_dir, 16, Some(6)).unwrap();
+        let store = store.with_floor(u64::MAX);
+        let before = std::fs::read(state_dir.join("checkpoints/active.cbor")).unwrap();
+        let mut m3 = QnmWorldModel::<NdArray<f32>>::init(CouplingConfig::for_algebra_dims(6, 5), 33, &NdArrayDevice::Cpu);
+        m3.generation = 3;
+        let e3 = EmaTargetEncoder::from_online(&m3.encoder, DEFAULT_EMA_TAU);
+        let refused = store.promote_checkpoint(&m3.export_checkpoint_dto(Some(&e3))).expect_err("no room");
+        assert!(format!("{refused:#}").contains("less room is left than the") && format!("{refused:#}").contains("nothing is written"), "{refused:#}");
+        assert_eq!(std::fs::read(state_dir.join("checkpoints/active.cbor")).unwrap(), before);
+        assert!(!state_dir.join("checkpoints/shadow.cbor").exists(), "nothing was begun");
     }
 
     // Check 0700 directory isolation & absence of sacred soul files
@@ -598,6 +712,8 @@ async fn persistence_replay_ring_recovery_and_corrupt_checkpoint_rollback() {
             })
             .await
             .unwrap();
+        // A transition is what a scored call came to: the call is scored before its outcome.
+        brain.evaluate_pre_flight(scored_call("sess", &format!("act_{k}"))).await.unwrap();
         let ack = brain
             .record_outcome(OutcomeRecord {
                 session_id: "sess".to_string(),
@@ -614,6 +730,19 @@ async fn persistence_replay_ring_recovery_and_corrupt_checkpoint_rollback() {
             .into_inner();
         assert_eq!(ack.replay_ring_len, k + 1);
     }
+    // Under an admitted model the frame says so, and predicts among the memories it was told of.
+    let frame = brain
+        .query_cognitive_frame(CognitiveFrameRequest {
+            session_id: "sess".to_string(),
+            turn_embedding: vec![0.2; 384],
+            seed_kg_node_ids: vec!["cog:entry:0".to_string()],
+            max_foresight_nodes: 4,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!((frame.model_generation, frame.model_admitted), (2, true));
+    assert!(!frame.foresight_nodes.is_empty() && frame.foresight_nodes.iter().all(|node| node.kg_node_id.starts_with("cog:entry:")), "{:?}", frame.foresight_nodes);
     d1.shutdown().await.unwrap();
     assert!(
         state_dir.join("state.cbor").exists() && state_dir.join("state.sha256").exists(),
@@ -701,6 +830,38 @@ async fn persistence_replay_ring_recovery_and_corrupt_checkpoint_rollback() {
     assert_eq!(h3.active_model_generation, 0);
     d3.shutdown().await.unwrap();
 
+    // Boot #4: the soul's directory names a form this release does not read. The service
+    // stands by and says why, and leaves every file as it is: read as damage, what another
+    // release kept would be written over.
+    std::fs::write(state_dir.join("format"), "7\n").unwrap();
+    let kept = |name: &str| std::fs::read(state_dir.join(name)).unwrap_or_default();
+    let (ring_before, active_before) = (kept("replay.ring"), kept("checkpoints/active.cbor"));
+    let d4 = start_on_listener(
+        make_cfg(),
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+    )
+    .await
+    .unwrap();
+    let mut brain4 = qnm_client(&stand_in_trust.ca, Some("embra-brain"), d4.listen_addr);
+    let h4 = brain4
+        .get_health_and_invariants(HealthRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!h4.ready, "{h4:?}");
+    assert_eq!(
+        h4.standby_reason,
+        "what is kept under this soul was written by another release in a form this one does not read, and is left as it is (it names form \"7\", and this release reads form 1)"
+    );
+    let refused = brain4
+        .record_outcome(OutcomeRecord { session_id: "sess".to_string(), action_id: "act_9".to_string(), succeeded: true, guardian_blocked: false, observed_latency_ms: 1.0, resource_delta: 0.0, swarm_budget_delta: 0.0, timestamp_ms: 900 })
+        .await
+        .expect_err("a service that stands by records nothing");
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+    d4.shutdown().await.unwrap();
+    assert_eq!((kept("replay.ring"), kept("checkpoints/active.cbor")), (ring_before, active_before), "nothing of it was written over");
+    assert_eq!(std::fs::read_to_string(state_dir.join("format")).unwrap(), "7\n");
+
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -777,6 +938,7 @@ async fn every_call_is_answered_while_several_clients_ask_and_the_learner_trains
             .await
             .unwrap();
 
+        seed_client.evaluate_pre_flight(scored_call("seed", &format!("seed_act_{i}"))).await.unwrap();
         seed_client
             .record_outcome(OutcomeRecord {
                 session_id: "seed".to_string(),
@@ -842,7 +1004,7 @@ async fn every_call_is_answered_while_several_clients_ask_and_the_learner_trains
                 .push_world_deltas(PushWorldDeltasRequest {
                     emitter_service: "embra-swarmd".to_string(),
                     nodes: vec![NodeDelta {
-                        node_id: format!("col:frame:{seq}"),
+                        node_id: format!("swarm:frame:3f9a:v{seq}"),
                         stratum: Stratum::Collective as i32,
                         node_kind: "SwarmFrame".to_string(),
                         removed: false,

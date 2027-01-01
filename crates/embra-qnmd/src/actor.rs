@@ -5,18 +5,26 @@
 //! map. Publishes immutable [`PublishedSnapshot`]s into `ArcSwap` so concurrent hot-path RPCs
 //! (`EvaluatePreFlight`, `QueryCognitiveFrame`, `GetHealthAndInvariants`) execute with zero
 //! lock contention even while `PushWorldDeltas` or `SCHED_IDLE` consolidation runs.
+//!
+//! The actor is the one writer, and it owns what it writes: the store and the ring of recorded
+//! transitions are its own, behind no lock. It runs on a thread of its own, so a step of the
+//! arena or a write to the disk holds up no call at the port. The learner, which runs at idle
+//! priority, holds nothing of the actor's: it asks for a copy of the ring and hands a model it
+//! admitted over to be written (`ActorCmd::ReplaySnapshot`, `ActorCmd::PromoteModel`). A lock
+//! shared with a thread that the scheduler may leave waiting for seconds would leave the actor
+//! waiting with it.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
 use burn_ndarray::{NdArray, NdArrayDevice};
 use embra_common::proto::qnm::v1::{EpochStateSummary, OutcomeRecord, RecordAck};
 use embra_qnm::{
     CandidateActionSpec, DeterministicRng, EffectiveHamiltonian, EgoSubgraph, GraphPoissonAlgebra,
-    MidpointConfig, MidpointIntegrator, MultigraphConfig, ObservedOutcomeSpec, QnmWorldModel,
-    TemporalMultigraph, TransitionSample,
+    MidpointConfig, MidpointIntegrator, MultigraphConfig, ObservedOutcomeSpec,
+    QnmModelCheckpointDto, QnmWorldModel, TemporalMultigraph, TransitionSample,
 };
 use nalgebra::DVector;
 use tokio::sync::{mpsc, oneshot};
@@ -27,8 +35,12 @@ use crate::storage::{PersistedArenaStateDto, QNM_ARENA_STATE_FORMAT_VERSION, Qnm
 
 type CpuBackend = NdArray<f32>;
 
-/// Maximum pending pre-flight candidate contexts cached awaiting `RecordOutcome`.
-const MAX_PENDING_ACTIONS: usize = 256;
+/// The most scored calls that are held until their outcome is told. Each holds the graph's view
+/// and the arena as they were when it was scored; the oldest goes first. (An estimate: a turn
+/// has a handful of calls under way at once.)
+pub const MAX_PENDING_ACTIONS: usize = 64;
+/// The most commands that wait for the actor.
+pub const ACTOR_QUEUE_CAPACITY: usize = 256;
 
 /// Symplectic step size $\Delta t$ per coalesced world-delta tick.
 const ACTOR_DT: f64 = 0.01;
@@ -95,9 +107,16 @@ pub enum ActorCmd {
         record: OutcomeRecord,
         reply: oneshot::Sender<Result<RecordAck, String>>,
     },
+    /// The learner's copy of what was recorded.
+    ReplaySnapshot {
+        reply: oneshot::Sender<Vec<TransitionSample>>,
+    },
+    /// A model the learner's checks admitted: it is written first and used then. The answer is
+    /// why it could not be written, and then it is not used either.
     PromoteModel {
         model: Arc<QnmWorldModel<CpuBackend>>,
-        ack: oneshot::Sender<()>,
+        checkpoint: Box<QnmModelCheckpointDto>,
+        ack: oneshot::Sender<Result<(), String>>,
     },
     Shutdown {
         ack: oneshot::Sender<()>,
@@ -109,18 +128,46 @@ pub enum ActorCmd {
 pub struct RuntimeShared {
     pub published: Arc<ArcSwap<PublishedSnapshot>>,
     pub replay_entries: Arc<AtomicU64>,
+    /// The outcomes that were told of a call nobody scored here, and made no transition.
+    pub unscored_outcomes: Arc<AtomicU64>,
     pub actor_tx: mpsc::Sender<ActorCmd>,
 }
 
+/// The exit code of a service whose actor ended in a panic.
+pub const ACTOR_GONE_EXIT: i32 = 70;
+
+/// Runs the actor to its end on the thread that calls this, with a runtime of that thread's
+/// own: what the actor computes and writes holds up no call at the port. Where it ends in a
+/// panic, `end` is called with the panic's words. An actor that returned, as at a stop or once
+/// every sender is gone, is no fault and ends nothing.
+fn on_a_thread_of_its_own(actor: impl Future<Output = ()>, end: impl FnOnce(String)) {
+    let gone = panic_of(|| {
+        // The actor waits on its two queues alone: it needs no timer and no socket.
+        match tokio::runtime::Builder::new_current_thread().build() {
+            Ok(runtime) => runtime.block_on(actor),
+            Err(e) => panic!("no runtime could be made for the actor ({e})"),
+        }
+    });
+    if let Some(why) = gone {
+        end(why);
+    }
+}
+
+/// Runs `body` to its end on this thread, and says the panic's words where it ended in one.
+/// For the two threads whose end is the service's: the actor's and the learner's.
+pub(crate) fn panic_of(body: impl FnOnce()) -> Option<String> {
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).err()?;
+    Some(payload.downcast_ref::<&str>().map(|text| (*text).to_string()).or_else(|| payload.downcast_ref::<String>().cloned()).unwrap_or_else(|| "with no words".to_string()))
+}
+
 /// Spawns the single-writer symplectic state actor loop for a verified sealed soul.
-#[allow(clippy::too_many_arguments)]
 pub fn spawn_sealed_actor(
     algebra: Arc<GraphPoissonAlgebra>,
     soul_sha256: String,
     initial_model: Arc<QnmWorldModel<CpuBackend>>,
     degraded_baseline_only: bool,
-    shared_replay: Arc<Mutex<VecDeque<TransitionSample>>>,
-    shared_store: Arc<Mutex<QnmStore>>,
+    recorded: VecDeque<TransitionSample>,
+    store: QnmStore,
     mut ingest_rx: mpsc::Receiver<IngestItem>,
 ) -> RuntimeShared {
     let mg_cfg = MultigraphConfig {
@@ -132,9 +179,6 @@ pub fn spawn_sealed_actor(
     let initial_ego = Arc::new(multigraph.extract_ego_subgraph(0, &[]));
 
     let restored_arena = if !degraded_baseline_only && initial_model.generation >= 1 {
-        let store = shared_store
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         store.load_validated_arena_state(&algebra, &soul_sha256, initial_model.generation)
     } else {
         None
@@ -174,13 +218,8 @@ pub fn spawn_sealed_actor(
         0.0
     };
 
-    let initial_replay_len = {
-        let g = shared_replay
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        g.len() as u64
-    };
-    let replay_entries = Arc::new(AtomicU64::new(initial_replay_len));
+    let replay_entries = Arc::new(AtomicU64::new(recorded.len() as u64));
+    let unscored_outcomes = Arc::new(AtomicU64::new(0));
 
     let initial_snap = PublishedSnapshot {
         ready: true,
@@ -199,19 +238,20 @@ pub fn spawn_sealed_actor(
         active_graph_nodes: multigraph.num_nodes() as u32,
     };
     let published = Arc::new(ArcSwap::from_pointee(initial_snap));
-    let (actor_tx, mut actor_rx) = mpsc::channel::<ActorCmd>(256);
+    let (actor_tx, mut actor_rx) = mpsc::channel::<ActorCmd>(ACTOR_QUEUE_CAPACITY);
 
     let pub_clone = published.clone();
     let replay_cnt_clone = replay_entries.clone();
+    let unscored_clone = unscored_outcomes.clone();
 
-    tokio::spawn(async move {
+    let actor = async move {
+        let mut store = store;
+        let mut ring = recorded;
         let mut mg = multigraph;
         let mut active_model = initial_model;
         let mut is_degraded = degraded_baseline_only;
         let mut curr_ego = initial_ego;
-        let mut prev_ego = curr_ego.clone();
         let mut curr_x = x_t;
-        let mut prev_x = curr_x.clone();
         let mut gate_state = epoch_gate;
         let mut latest_surprise = 0.0_f32;
         let mut psi_current = psi_current_init;
@@ -242,21 +282,18 @@ pub fn spawn_sealed_actor(
                                 .position(|p| p.action_id == record.action_id)
                                 .and_then(|idx| pending_actions.remove(idx));
 
-                            let (ego_t, x_start, action_spec) = match matched {
-                                Some(ctx) => ((*ctx.ego_t).clone(), ctx.x_t, ctx.action),
-                                None => (
-                                    (*prev_ego).clone(),
-                                    prev_x.clone(),
-                                    CandidateActionSpec {
-                                        action_id: record.action_id.clone(),
-                                        action_kind: "tool_call".to_string(),
-                                        target_name: record.action_id.clone(),
-                                        arg_embedding: vec![0.0; active_model.cfg.d_ext],
-                                        touched_node_ids: Vec::new(),
-                                        mutates_state: !record.succeeded || record.guardian_blocked,
-                                    },
-                                ),
+                            // A transition is what a scored call came to: the graph's view and
+                            // the arena as they were when it was scored, the call, and what
+                            // followed. An outcome of a call that was not scored here has no
+                            // such beginning, and none is made up for it: a made-up one would
+                            // carry its own outcome in what the model is given to predict it
+                            // from.
+                            let Some(ctx) = matched else {
+                                unscored_clone.fetch_add(1, Ordering::Relaxed);
+                                let _ = reply.send(Ok(RecordAck { replay_ring_len: ring.len() as u64, recorded: false }));
+                                continue;
                             };
+                            let (ego_t, x_start, action_spec) = ((*ctx.ego_t).clone(), ctx.x_t, ctx.action);
 
                             let sample = TransitionSample {
                                 ego_t,
@@ -273,29 +310,31 @@ pub fn spawn_sealed_actor(
                                 },
                             };
 
-                            let res = {
-                                let mut store = shared_store
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                let mut ring = shared_replay
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                store
-                                    .append_transition(&mut ring, sample)
-                                    .map(|len| {
-                                        replay_cnt_clone.store(len, Ordering::Relaxed);
-                                        RecordAck { replay_ring_len: len }
-                                    })
-                                    .map_err(|e| format!("failed to record transition: {e:#}"))
-                            };
+                            let res = store
+                                .append_transition(&mut ring, sample)
+                                .map(|len| {
+                                    replay_cnt_clone.store(len, Ordering::Relaxed);
+                                    RecordAck { replay_ring_len: len, recorded: true }
+                                })
+                                .map_err(|e| format!("failed to record transition: {e:#}"));
                             let _ = reply.send(res);
                         }
-                        ActorCmd::PromoteModel { model, ack } => {
+                        ActorCmd::ReplaySnapshot { reply } => {
+                            let _ = reply.send(ring.iter().cloned().collect());
+                        }
+                        ActorCmd::PromoteModel { model, checkpoint, ack } => {
+                            // On the disk first: a model that is used and not kept would be
+                            // gone at the next start, with an arena that was moved by it.
+                            if let Err(e) = store.promote_checkpoint(&checkpoint) {
+                                warn!(generation = model.generation, "a model the learner admitted could not be written, and is not used: {e:#}");
+                                let _ = ack.send(Err(format!("the model could not be written: {e:#}")));
+                                continue;
+                            }
                             active_model = model;
                             is_degraded = false;
                             gate_state.reset_for_promoted_encoder();
                             persist_arena_if_validated(
-                                &shared_store,
+                                &store,
                                 &soul_sha256,
                                 &algebra,
                                 active_model.generation,
@@ -320,11 +359,11 @@ pub fn spawn_sealed_actor(
                                 suggest_epoch_close: false,
                                 active_graph_nodes: mg.num_nodes() as u32,
                             }));
-                            let _ = ack.send(());
+                            let _ = ack.send(Ok(()));
                         }
                         ActorCmd::Shutdown { ack } => {
                             persist_arena_if_validated(
-                                &shared_store,
+                                &store,
                                 &soul_sha256,
                                 &algebra,
                                 active_model.generation,
@@ -333,9 +372,6 @@ pub fn spawn_sealed_actor(
                                 &psi_ker_0,
                                 &gate_state,
                             );
-                            let store = shared_store
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
                             let _ = store.sync_replay();
                             let _ = ack.send(());
                             return;
@@ -344,8 +380,6 @@ pub fn spawn_sealed_actor(
                 }
                 Some(first_delta) = ingest_rx.recv() => {
                     let (nodes, edges, replies) = drain_coalesced_burst(first_delta, &mut ingest_rx);
-                    prev_ego = curr_ego.clone();
-                    prev_x = curr_x.clone();
 
                     let stats = mg.apply_deltas(&nodes, &edges);
                     let now_ms = mg.latest_timestamp_ms();
@@ -372,11 +406,12 @@ pub fn spawn_sealed_actor(
                             let psi_ker_now = algebra.vertex_casimir_coords(&curr_x);
                             psi_current = compute_total_psi_norm(&algebra, &psi_ker_now);
                             latest_surprise = surprise;
-                            let suggest_close = crossed;
+                            // Said to the tellers only under an admitted model, as the frame says it.
+                            let suggest_close = crossed && !is_degraded && active_model.generation >= 1;
                             curr_ego = Arc::new(ego);
                             if crossed {
                                 persist_arena_if_validated(
-                                    &shared_store,
+                                    &store,
                                     &soul_sha256,
                                     &algebra,
                                     active_model.generation,
@@ -424,16 +459,31 @@ pub fn spawn_sealed_actor(
                 else => break,
             }
         }
+    };
+    // Gone in a panic, the actor would leave a process that still answers its health with what
+    // was published last and takes nothing it is told: the process ends instead, and embrad
+    // starts the service again.
+    let started = std::thread::Builder::new().name("qnm-actor".to_string()).spawn(move || {
+        on_a_thread_of_its_own(actor, |why| {
+            tracing::error!("the QNM service's actor ended in a panic ({why}): the service ends");
+            std::process::exit(ACTOR_GONE_EXIT)
+        });
     });
+    if let Err(e) = started {
+        // Without its writer the service would answer and take nothing in.
+        tracing::error!("the QNM service's actor could not be started ({e}): the service ends");
+        std::process::exit(ACTOR_GONE_EXIT);
+    }
 
     RuntimeShared {
         published,
         replay_entries,
+        unscored_outcomes,
         actor_tx,
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "one step of the actor over its own state, which lives in the loop that calls it")]
 fn advance_symplectic_tick(
     algebra: &GraphPoissonAlgebra,
     model: &QnmWorldModel<CpuBackend>,
@@ -529,9 +579,9 @@ fn advance_symplectic_tick(
     Ok((step_out.next_state, step_out.psi_residual, surprise, crossed))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "what is written names the soul, the model and the arena it is of")]
 fn persist_arena_if_validated(
-    shared_store: &Arc<Mutex<QnmStore>>,
+    store: &QnmStore,
     soul_sha256: &str,
     algebra: &GraphPoissonAlgebra,
     model_generation: u64,
@@ -553,9 +603,6 @@ fn persist_arena_if_validated(
         psi_ker_initial: psi_ker_0.as_slice().to_vec(),
         epoch_gate: gate_state.clone(),
     };
-    let store = shared_store
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Err(e) = store.save_arena_state(&dto) {
         warn!(error = %e, "failed to persist state.cbor");
     }
@@ -564,4 +611,44 @@ fn persist_arena_if_validated(
 fn compute_total_psi_norm(alg: &GraphPoissonAlgebra, psi_ker: &DVector<f64>) -> f64 {
     let w_norm_sq: f64 = alg.w_seal().iter().map(|&w| w * w).sum();
     (w_norm_sq + psi_ker.norm_squared()).sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::on_a_thread_of_its_own;
+    use std::sync::{Arc, Mutex};
+
+    /// An actor that ended in a panic ends the service, with the panic's words; one that
+    /// returned, as at a stop, ends nothing. And it runs where it was started: on the thread
+    /// that is its own, with a runtime of that thread's.
+    #[test]
+    fn an_actor_gone_in_a_panic_ends_the_service_and_one_that_stopped_does_not() {
+        let said: Arc<Mutex<Vec<String>>> = Arc::default();
+        let end = |said: &Arc<Mutex<Vec<String>>>| {
+            let said = said.clone();
+            move |why: String| said.lock().unwrap().push(why)
+        };
+        on_a_thread_of_its_own(async { panic!("the arena's step failed at node {}", 7) }, end(&said));
+        on_a_thread_of_its_own(async { std::panic::panic_any(42_u8) }, end(&said));
+        assert_eq!(*said.lock().unwrap(), ["the arena's step failed at node 7", "with no words"]);
+
+        // One that waits on a queue and is told something runs to its end here, on this thread.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<std::thread::ThreadId>(1);
+        let here = std::thread::current().id();
+        let teller = std::thread::spawn(move || tx.blocking_send(std::thread::current().id()));
+        let seen: Arc<Mutex<Option<(std::thread::ThreadId, std::thread::ThreadId)>>> = Arc::default();
+        let seen_there = seen.clone();
+        on_a_thread_of_its_own(
+            async move {
+                let from = rx.recv().await.expect("the teller's word");
+                *seen_there.lock().unwrap() = Some((from, std::thread::current().id()));
+            },
+            end(&said),
+        );
+        teller.join().expect("the teller").expect("its word was taken");
+        let (from, ran_on) = seen.lock().unwrap().expect("the actor ran");
+        assert_eq!(ran_on, here, "on the thread it was started on");
+        assert_ne!(from, here, "and told from another");
+        assert_eq!(said.lock().unwrap().len(), 2, "a return ends nothing");
+    }
 }

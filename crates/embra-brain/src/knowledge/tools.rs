@@ -1532,7 +1532,11 @@ pub async fn knowledge_update(params: &str, db: &WardsonDbClient, config: &Syste
         .and_then(|v| v.as_str())
         .unwrap_or("(no preview)");
     let preview = content_preview(preview_src, 60);
-    crate::qnm::emit_kg_node(coll, id, preview_src, &[], false, None);
+    // The QNM service is told of the node as it reads now: the update's own text where it
+    // changed it, and the tags the node has now.
+    let text_now = patch.get("content").or_else(|| patch.get("title")).and_then(|v| v.as_str()).unwrap_or(preview_src);
+    let tags_now = if patch.get("tags").is_some() { super::text::string_array(&patch, "tags") } else { super::text::string_array(&existing, "tags") };
+    crate::qnm::emit_kg_node(coll, id, text_now, &tags_now, false, None);
 
     format!(
         "Updated {}:{} (\"{}\") — {} field(s): {}",

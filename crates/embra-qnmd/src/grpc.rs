@@ -29,7 +29,8 @@ use tokio::sync::oneshot;
 use tonic::{Request, Response, Status};
 
 use crate::actor::{ActorCmd, PendingActionContext, RuntimeShared};
-use crate::ingest::IngestHandle;
+use crate::ingest::{IngestHandle, NotTaken};
+use embra_common::qnm_wire::{self, Teller};
 use crate::learner::LearnerHandle;
 
 /// Loopback client certificates accepted by `embra-qnmd`'s TLS 1.3 handshake.
@@ -66,7 +67,12 @@ pub struct QnmGrpcService {
     learner: Option<LearnerHandle>,
     started_at: Instant,
     unready_reason: Option<String>,
+    /// The requests that found the queue full and were not taken.
+    not_taken_full: std::sync::atomic::AtomicU64,
 }
+
+/// What a teller is answered whose request found the queue full.
+pub const QUEUE_FULL: &str = "the QNM service has as much to take in as it holds: this was not taken";
 
 impl QnmGrpcService {
     pub fn active(
@@ -80,6 +86,7 @@ impl QnmGrpcService {
             learner: Some(learner),
             started_at: Instant::now(),
             unready_reason: None,
+            not_taken_full: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -90,6 +97,7 @@ impl QnmGrpcService {
             learner: None,
             started_at: Instant::now(),
             unready_reason: Some(reason),
+            not_taken_full: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -129,10 +137,33 @@ impl QnmService for QnmGrpcService {
         let Some(ingest) = &self.ingest else {
             return Err(self.ensure_ready_reason());
         };
-        let summary = ingest
-            .submit(request.into_inner())
-            .await
-            .map_err(Status::internal)?;
+        // Who tells is the certificate's word; what each may tell is held here, before it is queued.
+        let Some(teller) = Teller::of(Caller::of(&request).and_then(|c| c.service.as_deref())) else {
+            return Err(Status::permission_denied("nobody but the brain and the swarm service tells the QNM service anything"));
+        };
+        let snap = self.runtime.published.load_full();
+        let Some(algebra) = snap.algebra.clone() else {
+            return Err(self.ensure_ready_reason());
+        };
+        let sealed: std::collections::HashSet<&str> = algebra.ids().iter().map(String::as_str).collect();
+        let told = qnm_wire::admit(teller, request.into_inner(), &|id| sealed.contains(id)).map_err(|why| {
+            // The rule and the place, which hold nothing of what was sent.
+            tracing::warn!(teller = teller.name(), "a request was refused whole: {why}");
+            Status::invalid_argument(why)
+        })?;
+        let summary = ingest.submit(told).await.map_err(|not_taken| match not_taken {
+            NotTaken::Full => {
+                // Said at the first, and then each time the count doubles: a teller that goes on
+                // sending into a full queue must not fill the log as well.
+                let so_far = self.not_taken_full.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if so_far.is_power_of_two() {
+                    tracing::warn!(teller = teller.name(), so_far, "the queue is full: a request was not taken");
+                }
+                Status::resource_exhausted(QUEUE_FULL)
+            }
+            NotTaken::Stopping => Status::unavailable("the QNM service is stopping"),
+            NotTaken::Failed(why) => Status::internal(why),
+        })?;
         Ok(Response::new(summary))
     }
 
@@ -154,6 +185,9 @@ impl QnmService for QnmGrpcService {
         };
 
         let req = request.into_inner();
+        if let Some(why) = qnm_wire::scored_fault(&req) {
+            return Err(Status::invalid_argument(why));
+        }
         let horizon = if req.horizon_steps == 0 {
             2
         } else {
@@ -264,6 +298,9 @@ impl QnmService for QnmGrpcService {
         };
 
         let req = request.into_inner();
+        if let Some(why) = qnm_wire::frame_fault(&req) {
+            return Err(Status::invalid_argument(why));
+        }
         let max_nodes = if req.max_foresight_nodes == 0 {
             16
         } else {
@@ -293,19 +330,30 @@ impl QnmService for QnmGrpcService {
         .await
         .map_err(|e| Status::internal(format!("cognitive frame worker panicked: {e}")))??;
 
+        // What a model nobody admitted predicts lifts no memory and ends no stretch of the
+        // conversation: the frame says which model it is of, and carries neither. (A call's
+        // score is held the same way above.) The readout stays, and names its generation.
+        let model_generation = snap.model.as_ref().map_or(0, |model| model.generation);
+        let model_admitted = !snap.degraded_baseline_only && model_generation >= 1;
         Ok(Response::new(CognitiveFrameResponse {
             epoch_id: frame.epoch_id,
-            epoch_boundary_crossed: frame.epoch_boundary_crossed,
+            epoch_boundary_crossed: model_admitted && frame.epoch_boundary_crossed,
             world_surprise: frame.world_surprise,
-            foresight_nodes: frame
-                .foresight_nodes
-                .into_iter()
-                .map(|f| WireForesightNode {
-                    kg_node_id: f.kg_node_id,
-                    activation_score: f.activation_score,
-                    predicted_step_offset: f.predicted_step_offset,
-                })
-                .collect(),
+            foresight_nodes: if model_admitted {
+                frame
+                    .foresight_nodes
+                    .into_iter()
+                    .map(|f| WireForesightNode {
+                        kg_node_id: f.kg_node_id,
+                        activation_score: f.activation_score,
+                        predicted_step_offset: f.predicted_step_offset,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            model_generation,
+            model_admitted,
             structured_readout_block: frame.structured_readout_block,
         }))
     }
@@ -319,11 +367,15 @@ impl QnmService for QnmGrpcService {
         if !snap.ready {
             return Err(self.ensure_ready_reason());
         }
+        let record = request.into_inner();
+        if let Some(why) = qnm_wire::outcome_fault(&record) {
+            return Err(Status::invalid_argument(why));
+        }
         let (reply_tx, reply_rx) = oneshot::channel();
         self.runtime
             .actor_tx
             .send(ActorCmd::RecordOutcome {
-                record: request.into_inner(),
+                record,
                 reply: reply_tx,
             })
             .await
@@ -377,7 +429,7 @@ impl QnmService for QnmGrpcService {
         let res = learner
             .trigger_consolidation(req.max_gradient_steps, req.time_budget_ms)
             .await
-            .map_err(Status::internal)?;
+            .map_err(|why| if why == crate::learner::LEARNER_BUSY { Status::resource_exhausted(why) } else { Status::internal(why) })?;
         Ok(Response::new(ConsolidationResponse {
             promoted_new_generation: res.promoted_new_generation,
             active_model_generation: res.active_model_generation,

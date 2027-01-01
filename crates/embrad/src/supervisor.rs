@@ -2837,12 +2837,19 @@ pub(crate) mod test_support {
     /// A descriptor that goes through an exec, as one made with `dup` does.
     pub(crate) struct Passing(pub(crate) i32);
 
+    /// The lowest number a passing descriptor is given. A test looks for its
+    /// number in a child shell, and a shell holds low numbers of its own
+    /// while it runs: dash keeps the output it redirected at 10, the lowest
+    /// free number from there. A descriptor that `dup` happened to number
+    /// 10 was found "held" in a child that had inherited nothing.
+    pub(crate) const PASSING_FROM: i32 = 64;
+
     impl Passing {
         pub(crate) fn new() -> Self {
             // SAFETY: a copy of this process's own standard input, which
             // the drop closes.
-            let fd = unsafe { libc::dup(0) };
-            assert!(fd > 2 && !closed_at_exec(fd), "{fd}");
+            let fd = unsafe { libc::fcntl(0, libc::F_DUPFD, PASSING_FROM) };
+            assert!(fd >= PASSING_FROM && !closed_at_exec(fd), "{fd}");
             Passing(fd)
         }
     }

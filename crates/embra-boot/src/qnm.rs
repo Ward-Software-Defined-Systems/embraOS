@@ -54,6 +54,10 @@ pub const SERVICE_ID: u32 = 50004;
 
 /// The service's gRPC port, on loopback.
 pub const LOOPBACK_PORT: u16 = 50004;
+/// What the service takes at most from the signal that ends it to its end: it writes the arena
+/// and what was recorded, and closes its port. embrad's grace for a child it stops is above it,
+/// and each of the two holds the other to this figure where it is built.
+pub const ENDS_WITHIN: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// The service's loopback address as a client dials it, over TLS under the
 /// service's own name (`embra_common::tls`).

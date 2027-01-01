@@ -11,8 +11,8 @@ pub mod soul;
 pub mod storage;
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -37,6 +37,19 @@ use crate::storage::{CheckpointLoadOutcome, QnmStore, load_cpu_checkpoint};
 
 type CpuBackend = NdArray<f32>;
 
+/// How long the end waits for the learner's word. It writes nothing, so nothing waits for a
+/// pass of its to finish.
+const LEARNER_TOLD_WITHIN: Duration = Duration::from_millis(250);
+/// How long the end waits for the actor to write the arena and what was recorded.
+const ACTOR_WRITES_WITHIN: Duration = Duration::from_secs(2);
+/// How long the end waits for the port to close by itself.
+const PORT_CLOSES_WITHIN: Duration = Duration::from_millis(250);
+// The three together are what the service says its end takes, which embrad's grace is held to.
+const _: () = assert!(
+    LEARNER_TOLD_WITHIN.as_millis() + ACTOR_WRITES_WITHIN.as_millis() + PORT_CLOSES_WITHIN.as_millis()
+        <= embra_boot::qnm::ENDS_WITHIN.as_millis()
+);
+
 /// Running `embra-qnmd` daemon handle (used by `main.rs` and multi-client mTLS integration tests).
 pub struct RunningQnmDaemon {
     pub listen_addr: SocketAddr,
@@ -53,16 +66,23 @@ impl RunningQnmDaemon {
     pub async fn shutdown(self) -> Result<()> {
         let _ = self.stop_tx.send(true);
         if let Some(learner) = &self.learner {
-            learner.shutdown().await;
+            learner.shutdown(LEARNER_TOLD_WITHIN).await;
         }
         if let Some(actor_tx) = &self.actor_tx {
+            // The word and its answer within one time: a queue that is full must not hold the
+            // end for longer than the answer may take.
             let (ack_tx, ack_rx) = oneshot::channel();
-            if actor_tx.send(ActorCmd::Shutdown { ack: ack_tx }).await.is_ok() {
-                let _ = tokio::time::timeout(Duration::from_secs(2), ack_rx).await;
+            let written = async {
+                if actor_tx.send(ActorCmd::Shutdown { ack: ack_tx }).await.is_ok() {
+                    let _ = ack_rx.await;
+                }
+            };
+            if tokio::time::timeout(ACTOR_WRITES_WITHIN, written).await.is_err() {
+                warn!("the actor did not write within its time: what it held since its last write is lost");
             }
         }
         let mut server_task = self.server_task;
-        match tokio::time::timeout(Duration::from_millis(250), &mut server_task).await {
+        match tokio::time::timeout(PORT_CLOSES_WITHIN, &mut server_task).await {
             Ok(joined) => joined.context("gRPC server task panicked")?,
             Err(_) => {
                 // Open HTTP/2 client keepalive channels prevent graceful drain from exiting on its
@@ -101,14 +121,29 @@ pub async fn start_on_listener(config: Config, listener: TcpListener) -> Result<
     let incoming = tls::serving(listener, &authority, &identity, loopback_callers())
         .map_err(|e| anyhow::anyhow!("failed to initialize TLS 1.3 incoming stream: {e}"))?;
 
+    // What was learned under this soul lies in a directory of its hash, and
+    // under another soul nothing of it is read. A directory that another
+    // release wrote in another form is left as it is: the service stands by.
+    let mut kept_in = None;
+    let soul_state = match soul_state {
+        VerifiedSoul::Sealed { algebra, soul_sha256 } => match storage::soul_dir(&config.store_dir, &soul_sha256)? {
+            storage::SoulDir::Ready(dir) => {
+                kept_in = Some(dir);
+                VerifiedSoul::Sealed { algebra, soul_sha256 }
+            }
+            storage::SoulDir::OtherForm { found } => VerifiedSoul::Standby { reason: format!("{} (it names form {found:?}, and this release reads form {})", soul::OTHER_FORM, storage::STORE_FORMAT) },
+        },
+        standby => standby,
+    };
+
     let (grpc_service, actor_tx_opt, learner_opt, sched_idle_active) = match soul_state {
         VerifiedSoul::Sealed {
             algebra,
             soul_sha256,
         } => {
-            // What was learned under this soul lies in a directory of its
-            // hash, and under another soul nothing of it is read.
-            let soul_dir = storage::soul_dir(&config.store_dir, &soul_sha256)?;
+            let Some(soul_dir) = kept_in.take() else {
+                anyhow::bail!("a sealed soul's directory was not opened");
+            };
             for gone in storage::give_up_older_souls(&config.store_dir, &soul_sha256) {
                 info!(soul_sha256 = %gone, "an older soul's directory was removed: the one used before this soul is kept");
             }
@@ -153,17 +188,16 @@ pub async fn start_on_listener(config: Config, listener: TcpListener) -> Result<
                 };
 
             let initial_dto = active_model.export_checkpoint_dto(Some(&active_ema));
-            let shared_store = Arc::new(Mutex::new(store));
-            let shared_replay = Arc::new(Mutex::new(recovered_replay));
 
+            // The store and what was recorded are the actor's from here on, and nobody else's.
             let (ingest_handle, ingest_rx) = IngestHandle::channel();
             let runtime = spawn_sealed_actor(
                 algebra.clone(),
                 soul_sha256,
                 Arc::new(active_model),
                 degraded_due_to_corruption,
-                shared_replay.clone(),
-                shared_store.clone(),
+                recovered_replay,
+                store,
                 ingest_rx,
             );
             let actor_tx = runtime.actor_tx.clone();
@@ -171,8 +205,6 @@ pub async fn start_on_listener(config: Config, listener: TcpListener) -> Result<
                 algebra,
                 initial_dto,
                 config.replay_capacity,
-                shared_replay,
-                shared_store,
                 actor_tx.clone(),
             );
             // Brief yield so the learner OS thread records its SCHED_IDLE status
@@ -192,6 +224,7 @@ pub async fn start_on_listener(config: Config, listener: TcpListener) -> Result<
             let runtime = RuntimeShared {
                 published: Arc::new(ArcSwap::from_pointee(PublishedSnapshot::standby())),
                 replay_entries: Arc::new(AtomicU64::new(0)),
+                unscored_outcomes: Arc::new(AtomicU64::new(0)),
                 actor_tx: dummy_tx,
             };
             let svc = QnmGrpcService::standby(runtime, reason);
@@ -202,7 +235,8 @@ pub async fn start_on_listener(config: Config, listener: TcpListener) -> Result<
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let server_task = tokio::spawn(async move {
         Server::builder()
-            .add_service(QnmServiceServer::new(grpc_service))
+            // Nothing larger than a request may be is decoded, whoever sends it.
+            .add_service(QnmServiceServer::new(grpc_service).max_decoding_message_size(embra_common::qnm_wire::REQUEST_BYTES_MAX))
             .serve_with_incoming_shutdown(incoming, async move {
                 let _ = stop_rx.changed().await;
             })

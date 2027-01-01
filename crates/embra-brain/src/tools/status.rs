@@ -2250,7 +2250,7 @@ mod slot_report_tests {
         let off = build_qnm_status_report(&Standing { settings: Settings { gate: true, ..Settings::default() }, unread: None, status: Some(Status::of(ServiceState::Off)) }, None).unwrap();
         assert_eq!((off.state, off.parts_on.as_slice(), off.parts_in_force.is_empty()), ("off", ["gate"].as_slice(), true));
 
-        let counters = crate::qnm::QnmClientCountersSnapshot { preflight_proceed: 5, preflight_unadmitted_observe: 12, preflight_escalate: 2, preflight_hard_hold: 1, preflight_prefer_alternative: 1, preflight_unavailable: 3, hygiene_promotions: 4, hygiene_supersedes: 1 };
+        let counters = crate::qnm::QnmClientCountersSnapshot { preflight_proceed: 5, preflight_unadmitted_observe: 12, preflight_escalate: 2, preflight_hard_hold: 1, preflight_prefer_alternative: 1, preflight_unavailable: 3, hygiene_promotions: 4, hygiene_supersedes: 1, tellings_refused: 0 };
         let unadmitted = build_qnm_status_report(&standing_with(&[Part::Readout, Part::Gate], false), Some(counters)).unwrap();
         assert_eq!((unadmitted.state, unadmitted.model_generation), ("unadmitted", 0));
         assert_eq!((unadmitted.parts_on.as_slice(), unadmitted.parts_in_force.as_slice()), (["readout", "gate"].as_slice(), ["readout"].as_slice()), "the gate waits for an admitted model");

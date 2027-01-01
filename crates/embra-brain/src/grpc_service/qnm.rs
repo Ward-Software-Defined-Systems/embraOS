@@ -30,7 +30,7 @@ pub(crate) const fn does(part: Part) -> &'static str {
 }
 
 /// What the service is and does while it is on, said where it is switched.
-const WHAT_IT_DOES: &str = "The QNM service works from the sealed soul: it is told of turns, memories and tool calls (figures made from a text and a memory's tags, never the text), learns from that while every session is idle, and scores tool calls. It changes nothing of a turn until one of its parts is switched on.";
+const WHAT_IT_DOES: &str = "The QNM service works from the sealed soul: it is told of turns, memories and tool calls (figures made from a text, never the text), scores each tool call that changes or sends something, and learns from the calls it scored while every session is idle. It changes nothing of what a turn is sent or does until one of its parts is switched on; a call it scores waits for the score first (40 ms, and up to half a second more at a first connection).";
 
 /// How the service stands, in a sentence.
 fn service_says(standing: &Standing) -> String {
@@ -110,6 +110,9 @@ pub(crate) fn listing(standing: &Standing, counters: Option<&QnmClientCountersSn
     if let Some(line) = gate_line(counters, standing) {
         out.push_str(&line);
         out.push('\n');
+    }
+    if let Some(refused) = counters.map(|c| c.tellings_refused).filter(|refused| *refused > 0) {
+        out.push_str(&format!("The service did not take {refused} of the brain's requests since the brain started: it had as much waiting as it holds, or held one to be against its rules.\n"));
     }
     out.push_str(WHAT_IT_DOES);
     out
@@ -326,6 +329,11 @@ mod tests {
         assert!(text.contains("Tool calls scored since the brain started: 20 (5 to run, 12 scored without an admitted model, 2 to be judged first, 1 to be refused); 3 got no answer in time. The gate is not in force, so every call ran."), "{text}");
         qnm::write_settings(&paths.0, &Settings { on: true, gate: true, ..Settings::default() }).unwrap();
         assert!(qnm_answer("", &paths.0, &paths.1, Some(&counters)).0.contains("The gate is in force."));
+        // What the service did not take is said once there is any of it.
+        assert!(!text.contains("did not take"), "{text}");
+        let counters = QnmClientCountersSnapshot { tellings_refused: 3, ..counters };
+        let text = qnm_answer("", &paths.0, &paths.1, Some(&counters)).0;
+        assert!(text.contains("\nThe service did not take 3 of the brain's requests since the brain started: it had as much waiting as it holds, or held one to be against its rules.\n"), "{text}");
     }
 
     /// Settings this release cannot read switch nothing on, are said, and

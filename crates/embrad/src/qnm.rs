@@ -55,6 +55,24 @@ const UNREADY_EXITS_MAX: u32 = 3;
 /// How often in a row the service may be started again for a failed
 /// invariant check.
 const ROLL_BACKS_MAX: u32 = 3;
+// The service writes what it holds when it is told to end: the grace it is stopped with is
+// above the time it says it takes.
+const _: () = assert!(qnm::ENDS_WITHIN.as_millis() < crate::supervisor::STOP_GRACE.as_millis());
+
+/// How many looks in a row a service that answered before may leave without an answer.
+const MISSED_LOOKS_MAX: u32 = 6;
+/// How often in a row the service is started again after it fell: after it ended, or stopped
+/// answering, though it had answered. One that falls each time something it is told makes its
+/// actor fail would otherwise be started, handed its soul and fall again for as long as the
+/// machine runs.
+const FALLS_MAX: u32 = 3;
+/// How many looks a service has to answer after a start for its falls to be counted anew
+/// (ten minutes of embrad's looks; an estimate).
+const STEADY_LOOKS: u32 = 120;
+/// How many looks a service may leave without its first answer before it is ended, which
+/// counts as an end before an answer (five minutes of embrad's looks; an estimate: its start
+/// waits for the soul and builds the algebra of the soul's graph, which grows with its size).
+const FIRST_ANSWER_LOOKS: u32 = 60;
 /// How far the arena's invariants may have moved from where they began.
 pub(crate) const PSI_RESIDUAL_MAX: f64 = 1e-7;
 /// How much of the service's own sentence goes into the record.
@@ -192,6 +210,10 @@ struct Service {
     child: Child,
     /// It answered on its port once.
     ready: bool,
+    /// The looks it answered since this start.
+    answered: u32,
+    /// The looks since this start that it left without an answer, while it has answered none.
+    unanswered: u32,
 }
 
 /// The operator's switch, as it was read.
@@ -279,6 +301,15 @@ pub(crate) struct Keeper {
     roll_backs: u32,
     /// The next start carries the word to give up the model in use.
     roll_back_next: bool,
+    /// The looks in a row that a service which answered before left without an answer.
+    missed_looks: u32,
+    /// The falls in a row: each an end, or a silence, of a service that had answered, before
+    /// it had answered for `steady_looks` looks.
+    falls: u32,
+    /// The looks a service answers before its falls are counted anew.
+    steady_looks: u32,
+    /// The looks a service may leave without its first answer.
+    first_answer_looks: u32,
     /// What the service said at the last look that it answered.
     said: Option<Said>,
     published: Option<Status>,
@@ -290,7 +321,7 @@ impl Keeper {
     }
 
     pub(crate) fn with_paths(enabled: bool, paths: Paths) -> Self {
-        Keeper { enabled, paths, followed: None, service: None, unready_exits: 0, last_end: String::new(), roll_backs: 0, roll_back_next: false, said: None, published: None }
+        Keeper { enabled, paths, followed: None, service: None, unready_exits: 0, last_end: String::new(), roll_backs: 0, roll_back_next: false, missed_looks: 0, falls: 0, steady_looks: STEADY_LOOKS, first_answer_looks: FIRST_ANSWER_LOOKS, said: None, published: None }
     }
 
     /// The service's process, for the reaper to leave alone.
@@ -350,6 +381,8 @@ impl Keeper {
             self.last_end.clear();
             self.roll_backs = 0;
             self.roll_back_next = false;
+            self.missed_looks = 0;
+            self.falls = 0;
             self.followed = Some(followed.clone());
         }
         let status = match (&followed.setting, &followed.soul) {
@@ -373,6 +406,9 @@ impl Keeper {
                 format!("its invariant check failed {ROLL_BACKS_MAX} times in a row, each after it gave up the model it used; nothing more is tried until the setting or the soul changes"),
             );
         }
+        if self.falls > FALLS_MAX {
+            return Status::because(ServiceState::Halted, self.fell_too_often());
+        }
         let mut cannot = None;
         if self.service.is_none() && self.unready_exits < UNREADY_EXITS_MAX {
             cannot = self.start().err();
@@ -386,18 +422,60 @@ impl Keeper {
                 ),
             };
         };
+        let was_ready = service.ready;
         let Some(answer) = health(self.paths.port, &self.paths.ca).await else {
             // No answer at this look. One that answered before is not
-            // said to be starting for a look it missed.
-            return match (service.ready, &self.said) {
+            // said to be starting for a look it missed; one that leaves
+            // look after look without an answer is ended and started
+            // again, since its record would say that it runs for good.
+            if was_ready {
+                self.missed_looks += 1;
+                if self.missed_looks > MISSED_LOOKS_MAX {
+                    self.falls += 1;
+                    warn!(looks = self.missed_looks, in_a_row = self.falls, "qnm: the QNM service stopped answering: it is ended");
+                    self.stop().await;
+                    self.said = None;
+                    self.missed_looks = 0;
+                    self.last_end = format!("it stopped answering ({} looks in a row without an answer)", MISSED_LOOKS_MAX + 1);
+                    if self.falls > FALLS_MAX {
+                        return Status::because(ServiceState::Halted, self.fell_too_often());
+                    }
+                    return match self.start() {
+                        Ok(()) => Status::because(ServiceState::Starting, self.last_end.clone()),
+                        Err(why) => Status::because(ServiceState::Unavailable, why),
+                    };
+                }
+            }
+            // One that was started and answers no look at all is not said to be starting
+            // for good either: it is ended, and that is an end before an answer.
+            if !was_ready && let Some(service) = &mut self.service {
+                service.unanswered += 1;
+                if service.unanswered > self.first_answer_looks {
+                    warn!(looks = service.unanswered, "qnm: the QNM service did not answer after its start: it is ended");
+                    self.last_end = format!("it did not answer within {} looks of its start", service.unanswered);
+                    self.stop().await;
+                    self.unready_exits += 1;
+                    return Status::because(ServiceState::Starting, self.last_end.clone());
+                }
+            }
+            return match (was_ready, &self.said) {
                 (true, Some(said)) => Status::running(said.clone()),
                 _ if self.last_end.is_empty() => Status::of(ServiceState::Starting),
                 _ => Status::because(ServiceState::Starting, self.last_end.clone()),
             };
         };
+        self.missed_looks = 0;
+        let Some(service) = &mut self.service else {
+            return Status::of(ServiceState::Starting);
+        };
         if !service.ready {
             service.ready = true;
             info!(ready = answer.ready, generation = answer.active_model_generation, "qnm: the QNM service answers on its loopback port");
+        }
+        service.answered = service.answered.saturating_add(1);
+        if service.answered >= self.steady_looks {
+            // It has answered for long enough: what it fell by before is behind it.
+            self.falls = 0;
         }
         if out_of_bounds(&answer) {
             self.roll_backs += 1;
@@ -432,15 +510,27 @@ impl Keeper {
         Status::running(said)
     }
 
+    /// The status's words for a service that is left stopped after its falls.
+    fn fell_too_often(&self) -> String {
+        format!(
+            "it ended or stopped answering again after each of {FALLS_MAX} new starts, each time after it had answered (the last time: {}); nothing more is tried until the setting or the soul changes",
+            self.last_end
+        )
+    }
+
     fn look_at_the_service(&mut self) {
         let Some(service) = &mut self.service else { return };
         match service.child.try_wait() {
             Ok(Some(status)) => {
                 self.last_end = ended_words(status);
                 warn!("qnm: the QNM service is gone: {}", self.last_end);
-                // One that answered and ended later is started again and
-                // counted anew.
+                // One that answered and ended later is started again, and
+                // its ends before an answer are counted anew. Its falls
+                // are counted too, until it has answered for a while.
                 self.unready_exits = if service.ready { 0 } else { self.unready_exits + 1 };
+                if service.ready {
+                    self.falls += 1;
+                }
                 self.service = None;
                 self.said = None;
             }
@@ -472,7 +562,7 @@ impl Keeper {
         match command.spawn() {
             Ok(child) => {
                 info!("qnm: started {} (pid {})", self.paths.program.display(), child.id().map_or_else(|| "unknown".to_string(), |pid| pid.to_string()));
-                self.service = Some(Service { child, ready: false });
+                self.service = Some(Service { child, ready: false, answered: 0, unanswered: 0 });
                 Ok(())
             }
             Err(e) => {
@@ -619,7 +709,7 @@ mod tests {
     /// A service of the test's own on the keeper's port: it answers the
     /// health the test sets, over TLS under the service's name.
     #[derive(Clone)]
-    struct Answers(Arc<Mutex<HealthResponse>>);
+    struct Answers(Arc<Mutex<HealthResponse>>, Arc<std::sync::atomic::AtomicBool>);
 
     #[tonic::async_trait]
     impl QnmService for Answers {
@@ -636,6 +726,9 @@ mod tests {
             Err(tonic::Status::unimplemented("embrad asks its health alone"))
         }
         async fn get_health_and_invariants(&self, _: Request<HealthRequest>) -> Result<Response<HealthResponse>, tonic::Status> {
+            if self.1.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(tonic::Status::unavailable("it answers nothing now"));
+            }
             Ok(Response::new(self.0.lock().unwrap().clone()))
         }
         async fn trigger_consolidation(&self, _: Request<ConsolidationRequest>) -> Result<Response<ConsolidationResponse>, tonic::Status> {
@@ -655,7 +748,7 @@ mod tests {
             std::fs::write(&self.paths.ca, &ca.pem).unwrap();
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", self.paths.port)).await.unwrap();
             let incoming = tls::serving(listener, &ca.authority(), &ca.service(tls::QNM_SERVICE, Usage::Server), tls::Callers::OneOfOrNone(vec!["embra-brain".into(), "embra-swarmd".into()])).unwrap();
-            let answers = Answers(Arc::new(Mutex::new(health)));
+            let answers = Answers(Arc::new(Mutex::new(health)), Arc::default());
             let served = answers.clone();
             tokio::spawn(async move {
                 let _ = tonic::transport::Server::builder().add_service(QnmServiceServer::new(served)).serve_with_incoming(incoming).await;
@@ -922,7 +1015,7 @@ mod tests {
         let mut said = BufReader::new(child.stdout.take().unwrap()).lines();
         assert_eq!(said.next_line().await.unwrap().as_deref(), Some("ready"));
         let mut keeper = Keeper::with_paths(true, Paths::os());
-        keeper.service = Some(Service { child, ready: true });
+        keeper.service = Some(Service { child, ready: true, answered: 0, unanswered: 0 });
 
         // The tick is dropped a moment into the stop.
         assert!(tokio::time::timeout(Duration::from_millis(100), keeper.stop()).await.is_err(), "the service takes longer than that to end");
@@ -932,6 +1025,130 @@ mod tests {
         assert!(keeper.service.is_none());
         assert_eq!(std::fs::read_to_string(&ended).unwrap_or_default().trim(), "by-itself", "it ended by itself, inside its grace");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A service that answered and then answers no look is said to run for
+    /// a few looks, and is then ended and started again: a record that says
+    /// "running" is not left standing for a process that answers nothing.
+    /// One that ends after it answered is started again as well. After
+    /// three new starts that each ended so, it is left stopped with the
+    /// reason: a service whose actor fails on something it is told again at
+    /// each start would otherwise fall for as long as the machine runs.
+    #[tokio::test]
+    async fn a_service_that_falls_after_it_answered_is_started_again_three_times_and_then_left() {
+        let _children = crate::supervisor::test_support::CHILDREN.lock().await;
+        let rig = Rig::new("falls", "trap 'exit 0' TERM\nwhile :; do sleep 0.02; done");
+        rig.switch(true);
+        rig.seal(&"a".repeat(64));
+        let answers = rig.answering(working(0, false)).await;
+        let silent = |on: bool| answers.1.store(on, std::sync::atomic::Ordering::SeqCst);
+        let mut keeper = rig.keeper();
+        let silence = "it stopped answering (7 looks in a row without an answer)";
+        for round in 1..=(FALLS_MAX as usize + 1) {
+            rig.ticked_until(&mut keeper, "the service did not come to run", |rig, _| rig.status().state == ServiceState::Running).await;
+            // The process's own first line, which it writes in its own time.
+            rig.started(round).await;
+            let running = keeper.pids();
+            let last = round > FALLS_MAX as usize;
+            if round % 2 == 1 {
+                // It falls silent.
+                silent(true);
+                for look in 1..=MISSED_LOOKS_MAX {
+                    keeper.tick().await;
+                    assert_eq!((rig.status().state, keeper.pids() == running), (ServiceState::Running, true), "round {round}, look {look}: a look it missed is no end");
+                }
+                keeper.tick().await;
+                silent(false);
+                if !last {
+                    let status = rig.status();
+                    assert_eq!((status.state, status.reason.as_deref()), (ServiceState::Starting, Some(silence)), "round {round}");
+                    assert_ne!(keeper.pids(), running, "round {round}: another process");
+                }
+            } else {
+                // It ends, by a signal nobody of embrad sent.
+                // SAFETY: a signal to a process this test started and still holds.
+                assert_eq!(unsafe { libc::kill(running[0] as libc::pid_t, libc::SIGKILL) }, 0);
+                rig.ticked_until(&mut keeper, "the end was not seen", |_, keeper| keeper.pids() != running).await;
+                if !last {
+                    // The look that saw the end started another, which the stand-in answers for.
+                    assert_eq!(keeper.pids().len(), 1, "round {round}: another process: {:?}", rig.status());
+                }
+            }
+            assert_eq!(keeper.falls as usize, round, "round {round}: each is counted");
+        }
+        let status = rig.status();
+        assert_eq!(status.state, ServiceState::Halted, "{status:?}");
+        let reason = status.reason.expect("a reason");
+        assert!(reason.starts_with("it ended or stopped answering again after each of 3 new starts, each time after it had answered (the last time: ") && reason.ends_with("); nothing more is tried until the setting or the soul changes"), "{reason}");
+        assert_eq!((keeper.pids().len(), rig.starts().len()), (0, FALLS_MAX as usize + 1));
+        keeper.tick().await;
+        assert_eq!((rig.status().state, keeper.pids().len()), (ServiceState::Halted, 0), "nothing more is tried");
+        // The operator's switch begins anew.
+        rig.switch(false);
+        keeper.tick().await;
+        rig.switch(true);
+        rig.ticked_until(&mut keeper, "the service did not come to run again", |rig, _| rig.status().state == ServiceState::Running).await;
+        keeper.stop().await;
+    }
+
+    /// A service that is started and answers no look at all is not said to be
+    /// starting for good: after its looks it is ended, which counts as an end
+    /// before an answer, and after three of those it is left stopped with
+    /// the reason.
+    #[tokio::test]
+    async fn a_service_that_never_answers_is_ended_and_left_after_three_such_starts() {
+        let _children = crate::supervisor::test_support::CHILDREN.lock().await;
+        let rig = Rig::new("mute", "trap 'exit 0' TERM\nwhile :; do sleep 0.02; done");
+        rig.switch(true);
+        rig.seal(&"a".repeat(64));
+        let mut keeper = rig.keeper();
+        keeper.first_answer_looks = 2;
+        for round in 1..=UNREADY_EXITS_MAX as usize {
+            keeper.tick().await;
+            rig.started(round).await;
+            let running = keeper.pids();
+            assert_eq!((rig.status().state, running.len()), (ServiceState::Starting, 1), "round {round}");
+            keeper.tick().await;
+            assert_eq!(keeper.pids(), running, "round {round}: within its looks it is left to start");
+            keeper.tick().await;
+            assert!(keeper.pids().is_empty(), "round {round}: past them it is ended");
+            let status = rig.status();
+            assert_eq!((status.state, status.reason.as_deref()), (ServiceState::Starting, Some("it did not answer within 3 looks of its start")), "round {round}");
+        }
+        keeper.tick().await;
+        let status = rig.status();
+        assert_eq!(status.state, ServiceState::Halted, "{status:?}");
+        assert_eq!(status.reason.as_deref(), Some("the QNM service ended 3 times before it answered (it did not answer within 3 looks of its start); nothing more is tried until the setting or the soul changes"));
+        assert_eq!((keeper.pids().len(), rig.starts().len()), (0, UNREADY_EXITS_MAX as usize));
+    }
+
+    /// A service that has answered for a while after a start has its falls
+    /// behind it: the next one is the first again. Without that, three ends
+    /// in a month would leave a service stopped that runs well.
+    #[tokio::test]
+    async fn a_service_that_answered_for_a_while_has_its_falls_counted_anew() {
+        let _children = crate::supervisor::test_support::CHILDREN.lock().await;
+        let rig = Rig::new("steady", "trap 'exit 0' TERM\nwhile :; do sleep 0.02; done");
+        rig.switch(true);
+        rig.seal(&"a".repeat(64));
+        let _answers = rig.answering(working(0, false)).await;
+        let mut keeper = rig.keeper();
+        keeper.steady_looks = 3;
+        for round in 1..=(2 * FALLS_MAX as usize + 2) {
+            rig.ticked_until(&mut keeper, "the service did not come to run", |rig, _| rig.status().state == ServiceState::Running).await;
+            rig.started(round).await;
+            // It answers for as long as makes it steady, and ends then.
+            for _ in 0..keeper.steady_looks {
+                keeper.tick().await;
+            }
+            assert_eq!(keeper.falls, 0, "round {round}: what it fell by is behind it");
+            let running = keeper.pids();
+            // SAFETY: a signal to a process this test started and still holds.
+            assert_eq!(unsafe { libc::kill(running[0] as libc::pid_t, libc::SIGKILL) }, 0);
+            rig.ticked_until(&mut keeper, "the end was not seen", |_, keeper| keeper.pids() != running).await;
+            assert_eq!((keeper.falls, keeper.pids().len()), (1, 1), "round {round}: started again, as after a first fall: {:?}", rig.status());
+        }
+        keeper.stop().await;
     }
 
     /// The keeper makes the service's directory the service's own, on

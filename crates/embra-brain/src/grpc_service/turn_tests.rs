@@ -3757,6 +3757,17 @@ mod qnm_stand_in {
         pub frames: Arc<AtomicUsize>,
         /// Whether it says, with each thing it is told, that a stretch of the conversation ended.
         pub closes: Arc<AtomicBool>,
+        /// What it was told, as the real service would take it (`embra_common::qnm_wire`)...
+        pub told: Arc<StdMutex<Vec<PushWorldDeltasRequest>>>,
+        /// ...and why it refused a request whole, where it would have.
+        pub refused: Arc<StdMutex<Vec<String>>>,
+        /// Whether it has as much waiting as it holds, and takes nothing it is told.
+        pub full: Arc<AtomicBool>,
+        /// The generation its frames name, where that is another than `generation`: a service
+        /// that gave up its model since embrad looked.
+        pub frame_generation: Option<u64>,
+        /// The learning passes it was asked for.
+        pub passes: Arc<AtomicUsize>,
     }
 
     impl GateStandIn {
@@ -3793,8 +3804,19 @@ mod qnm_stand_in {
     impl QnmService for GateStandIn {
         async fn push_world_deltas(
             &self,
-            _: tonic::Request<PushWorldDeltasRequest>,
+            request: tonic::Request<PushWorldDeltasRequest>,
         ) -> Result<tonic::Response<EpochStateSummary>, Status> {
+            if self.full.load(Ordering::SeqCst) {
+                return Err(Status::resource_exhausted("the QNM service has as much to take in as it holds: this was not taken"));
+            }
+            // Held to the rules the service holds the brain to at its port.
+            match embra_common::qnm_wire::admit(embra_common::qnm_wire::Teller::Brain, request.into_inner(), &|id| id == "honest") {
+                Ok(told) => self.told.lock().unwrap().push(told),
+                Err(why) => {
+                    self.refused.lock().unwrap().push(why.clone());
+                    return Err(Status::invalid_argument(why));
+                }
+            }
             Ok(tonic::Response::new(EpochStateSummary {
                 epoch_id: 1,
                 psi_residual: 0.0,
@@ -3856,6 +3878,8 @@ mod qnm_stand_in {
                     predicted_step_offset: 1,
                 }],
                 structured_readout_block: "anchor=self:0.91".to_string(),
+                model_generation: self.frame_generation.unwrap_or(self.generation),
+                model_admitted: self.frame_generation.unwrap_or(self.generation) > 0,
             }))
         }
 
@@ -3867,6 +3891,7 @@ mod qnm_stand_in {
             guard.push(request.into_inner());
             Ok(tonic::Response::new(RecordAck {
                 replay_ring_len: guard.len() as u64,
+                recorded: true,
             }))
         }
 
@@ -3881,7 +3906,8 @@ mod qnm_stand_in {
             &self,
             _: tonic::Request<ConsolidationRequest>,
         ) -> Result<tonic::Response<ConsolidationResponse>, Status> {
-            Err(Status::unimplemented("unused"))
+            self.passes.fetch_add(1, Ordering::SeqCst);
+            Ok(tonic::Response::new(ConsolidationResponse::default()))
         }
 
         async fn health_check(
@@ -4030,6 +4056,7 @@ async fn with_no_part_switched_on_a_turn_is_what_it_is_without_the_qnm_service()
     assert_eq!((with.1, with.2), (without.1, without.2), "the same memories and links are written");
     assert_eq!(with.1, 1, "the call that the gate would have refused ran");
     assert_eq!(service.frames.load(Ordering::SeqCst), 0, "no frame is asked while no part reads one");
+    assert!(service.refused.lock().unwrap().is_empty() && !service.told.lock().unwrap().is_empty(), "what the turns told the service passes its rules: {:?}", service.refused.lock().unwrap());
     assert_eq!(service.scored.load(Ordering::SeqCst), 1, "the call was scored all the same");
     let counted = client.counters_snapshot();
     assert_eq!((counted.preflight_hard_hold, counted.hygiene_promotions, counted.hygiene_supersedes), (1, 0, 0), "what the gate would have done is counted, and the upkeep wrote nothing");
@@ -4038,6 +4065,146 @@ async fn with_no_part_switched_on_a_turn_is_what_it_is_without_the_qnm_service()
         assert_eq!(outcomes.len(), 1, "the call's outcome is told to the service");
         assert!(outcomes[0].succeeded && !outcomes[0].guardian_blocked, "as a call that ran: {:?}", outcomes[0]);
     }
+    served.abort();
+}
+
+/// The service makes a transition of a call it scored. So the brain tells it the outcome of
+/// such a call alone: of a call that reads (here, a calculation) it is told that the call ran,
+/// as a node, and no outcome, which it would have nothing to set beside. And what the service
+/// does not take, because it has as much waiting as it holds, is counted, said by `/qnm`, and
+/// costs the brain neither its connection nor the turn.
+#[tokio::test]
+async fn the_service_is_told_the_outcome_of_a_call_it_scored_and_of_no_other() {
+    use qnm_stand_in::{GateStandIn, Ordering};
+
+    fn calculates(expression: &str) -> ResponseTemplate {
+        let call = json!({"tool_calls": [{
+            "index": 0, "id": "call_calc_1", "type": "function",
+            "function": {"name": "calculate", "arguments": json!({"expression": expression}).to_string()},
+        }]});
+        stream(format!("{}{}data: [DONE]\n\n", chunk(call, None), chunk(json!({}), Some("tool_calls"))))
+    }
+    let tool_nodes = |service: &GateStandIn| -> Vec<String> {
+        service.told.lock().unwrap().iter().flat_map(|told| told.nodes.iter()).filter(|node| node.node_kind == "ToolCall").filter_map(|node| node.attrs.get("tool").cloned()).collect()
+    };
+
+    let service = GateStandIn::default();
+    let (client, served) = service.serve().await;
+    let standing = crate::qnm::standing_with(&[], false);
+    crate::qnm::with_client_standing(client.clone(), standing, async {
+        let rig = Rig::new().await;
+        let (_entries, _edges) = memory_collections(&rig).await;
+
+        // A call that reads: not scored, and no outcome.
+        rig.then(calculates("6 * 7")).then(says("42."));
+        assert_eq!(dones(&rig.say("What is six times seven, worked out by the calculator?").await), ["", "42."]);
+        client.flush_for_test().await;
+        assert_eq!(service.scored.load(Ordering::SeqCst), 0, "a call that changes nothing and sends nothing is not scored");
+        assert_eq!(tool_nodes(&service), ["calculate"], "the service is told that it ran");
+        assert!(service.outcomes.lock().unwrap().is_empty(), "and no outcome of it: {:?}", service.outcomes.lock().unwrap());
+
+        // A call that changes something: scored, and its outcome told.
+        rig.then(remembers("", "six times seven is forty-two", "fact")).then(says("Saved."));
+        assert_eq!(dones(&rig.say("Save that six times seven is forty-two, as a fact of its own.").await), ["", "Saved."]);
+        client.flush_for_test().await;
+        assert_eq!(service.scored.load(Ordering::SeqCst), 1);
+        assert_eq!(tool_nodes(&service), ["calculate", "remember"]);
+        assert_eq!(service.outcomes.lock().unwrap().len(), 1, "the scored call's outcome");
+        assert_eq!(client.counters_snapshot().tellings_refused, 0);
+
+        // A service with as much waiting as it holds: the turn is what it is, and what was not
+        // taken is counted.
+        service.full.store(true, Ordering::SeqCst);
+        let told_before = service.told.lock().unwrap().len();
+        rig.then(calculates("2 + 2")).then(says("4."));
+        assert_eq!(dones(&rig.say("And what is two and two, by the calculator once more?").await), ["", "4."]);
+        client.flush_for_test().await;
+        assert_eq!(service.told.lock().unwrap().len(), told_before, "nothing was taken");
+        let refused = client.counters_snapshot().tellings_refused;
+        assert!(refused > 0, "what the service did not take is counted");
+
+        // With room again it is told as before, over the connection it had.
+        service.full.store(false, Ordering::SeqCst);
+        rig.then(calculates("3 + 3")).then(says("6."));
+        assert_eq!(dones(&rig.say("And three and three, by the calculator, for the last time?").await), ["", "6."]);
+        client.flush_for_test().await;
+        assert!(service.told.lock().unwrap().len() > told_before, "it is told again");
+        assert_eq!(client.counters_snapshot().tellings_refused, refused, "and nothing more was refused");
+    })
+    .await;
+    served.abort();
+}
+
+/// `knowledge_update` tells the QNM service of the node as it reads after the update: the
+/// figures of its new text with the tags it has now. It told the text from before the update
+/// and no tags, so the service's picture of an edited node was of what it no longer said.
+#[tokio::test]
+async fn an_updated_node_is_told_to_the_service_as_it_reads_now() {
+    use qnm_stand_in::GateStandIn;
+    let service = GateStandIn::default();
+    let (client, served) = service.serve().await;
+    let rig = Rig::new().await;
+    let node = json!({"_id": "n1", "content": "the cert refresh runs weekly", "tags": ["certs"], "category": "fact"});
+    Mock::given(method("GET")).and(path("/memory.semantic/docs/n1")).respond_with(data(node)).mount(&rig.server).await;
+    Mock::given(method("PATCH")).and(path("/memory.semantic/docs/n1")).respond_with(data(json!({"_id": "n1"}))).mount(&rig.server).await;
+    let told_of_the_node = |service: &GateStandIn| -> Vec<Vec<f32>> {
+        service.told.lock().unwrap().iter().flat_map(|told| told.nodes.iter()).filter(|node| node.node_id == "memory.semantic:n1").map(|node| node.feature_vec.clone()).collect()
+    };
+    let config = crate::config::load_config(&rig.ctx.db).await.expect("the stored configuration");
+
+    crate::qnm::with_client_standing(client.clone(), crate::qnm::standing_with(&[], false), async {
+        // The text changes, the tags stay.
+        let said = crate::knowledge::tools::knowledge_update(r#"memory.semantic:n1 | {"content": "the cert refresh runs daily"}"#, &rig.ctx.db, &config).await;
+        assert!(said.starts_with("Updated memory.semantic:n1"), "{said}");
+        // The tags change, the text stays.
+        let said = crate::knowledge::tools::knowledge_update(r#"memory.semantic:n1 | {"tags": ["certs", "cron"]}"#, &rig.ctx.db, &config).await;
+        assert!(said.starts_with("Updated memory.semantic:n1"), "{said}");
+        client.flush_for_test().await;
+    })
+    .await;
+
+    let told = told_of_the_node(&service);
+    let figures = |text: &str, tags: &[&str]| crate::qnm::compact_text_features(text, &tags.iter().map(|tag| (*tag).to_string()).collect::<Vec<_>>());
+    assert_eq!(told.len(), 2, "each update is told");
+    assert_eq!(told[0], figures("the cert refresh runs daily", &["certs"]), "the new text, with the tags the node has");
+    assert_ne!(told[0], figures("the cert refresh runs weekly", &[]), "and not the text from before, without tags");
+    assert_eq!(told[1], figures("the cert refresh runs weekly", &["certs", "cron"]), "the text it has, with the new tags");
+    served.abort();
+}
+
+/// The service learns while every session is idle, and the brain looks once a minute whether
+/// that is so. A list of sessions that does not read is no idle machine: at such a look the
+/// learner is asked for nothing.
+#[tokio::test]
+async fn nothing_is_learned_at_a_look_that_cannot_read_the_sessions() {
+    use qnm_stand_in::{GateStandIn, Ordering};
+    let service = GateStandIn::default();
+    let (client, served) = service.serve().await;
+    let rig = Rig::new().await;
+    Mock::given(method("GET"))
+        .and(path("/_collections"))
+        .respond_with(data(json!([{"name": format!("sessions.{SESSION}.meta"), "doc_count": 1}])))
+        .mount(&rig.server)
+        .await;
+    // A machine without a GPU and without a temperature zone, an hour after its last turn.
+    let nowhere = std::env::temp_dir().join(format!("embra-brain-no-such-place-{}", std::process::id()));
+    let looked = || {
+        let (db, client, nowhere) = (rig.ctx.db.clone(), client.clone(), nowhere.clone());
+        async move {
+            crate::qnm::with_client_standing(client, crate::qnm::standing_with(&[], false), async {
+                let mut sampler = embra_boot::gpu_meter::Sampler::new(nowhere.clone(), nowhere.clone());
+                let later = chrono::Utc::now() + chrono::Duration::hours(1);
+                crate::sessions::away::maybe_consolidate_qnm_on_idle(&db, &mut sampler, &nowhere, later, 300).await.is_some()
+            })
+            .await
+        }
+    };
+    assert!(looked().await, "every session is idle and the machine has room: the learner is asked");
+    assert_eq!(service.passes.load(Ordering::SeqCst), 1);
+
+    Mock::given(method("GET")).and(path("/_collections")).respond_with(ResponseTemplate::new(500)).with_priority(1).mount(&rig.server).await;
+    assert!(!looked().await, "the sessions could not be read");
+    assert_eq!(service.passes.load(Ordering::SeqCst), 1, "and the learner was asked for nothing");
     served.abort();
 }
 
@@ -4137,6 +4304,50 @@ async fn a_part_that_is_off_changes_nothing_while_another_is_on() {
     served.abort();
 }
 
+/// A frame goes by the model it was computed with as well. embrad's record is a few seconds
+/// old: where it still says that a model is admitted and the service, having given its model
+/// up, answers with a frame of generation 0, the memory that frame predicts is not looked up
+/// and the stretch it says ended is nobody's to act on. The readout stays: it names its
+/// generation.
+#[tokio::test]
+async fn a_frame_of_a_model_nobody_admitted_lifts_no_memory_and_ends_no_stretch() {
+    use embra_boot::qnm::Part;
+    use qnm_stand_in::{GateStandIn, Ordering};
+    const ASKED: &str = "What do we know of the note which the gate of the manifold would refuse?";
+
+    let rig = Rig::new().await;
+    let (_entries, _edges) = memory_collections(&rig).await;
+    let looked_up = || async { rig.server.received_requests().await.unwrap_or_default().iter().filter(|r| r.url.path().contains("predicted")).count() };
+    // embrad's record says a model is admitted; every part that reads a frame is switched on.
+    let enriched = |service: &GateStandIn| {
+        let (service, db) = (service.clone(), rig.ctx.db.clone());
+        async move {
+            let (client, served) = service.serve().await;
+            let parts: &[Part] = &[Part::Readout, Part::Foresight, Part::Upkeep];
+            let out = crate::qnm::with_client_standing(client, crate::qnm::standing_with(parts, true), async {
+                let config = crate::config::load_config(&db).await.expect("the stored configuration");
+                crate::knowledge::enrichment::build_turn_context_with_qnm(&db, ASKED, SESSION, &[], &config).await
+            })
+            .await;
+            served.abort();
+            out
+        }
+    };
+
+    let gave_up = GateStandIn { generation: 2, frame_generation: Some(0), ..Default::default() };
+    let (text, crossed) = enriched(&gave_up).await;
+    assert_eq!(gave_up.frames.load(Ordering::SeqCst), 1, "the frame was asked");
+    assert!(!crossed, "a stretch that a model nobody admitted says ended is acted on by nobody");
+    assert_eq!(looked_up().await, 0, "and the memory it predicts is not looked up");
+    assert!(text.starts_with("<cognitive_state epoch=") && text.ends_with(ASKED), "the readout stays: {text}");
+
+    // The same under a frame of the admitted model: both take effect.
+    let admitted = GateStandIn { generation: 2, ..Default::default() };
+    let (_, crossed) = enriched(&admitted).await;
+    assert!(crossed);
+    assert!(looked_up().await >= 1);
+}
+
 /// What the service says of a stretch of the conversation that ended is acted on only while the
 /// upkeep is in force, once, and is not kept for a later switch: a stretch that ended while the
 /// upkeep was off starts nothing when it is switched on.
@@ -4167,6 +4378,47 @@ async fn the_end_of_a_stretch_is_acted_on_only_while_the_upkeep_is_in_force_and_
     assert!(!later, "a stretch that ended while the upkeep was off is not acted on later");
     assert_eq!(told(2, &[Part::Upkeep], true).await, (true, false), "in force: acted on, once");
     assert_eq!(told(3, &[Part::Upkeep], false).await, (false, false), "switched on without an admitted model: not in force");
+    served.abort();
+}
+
+/// What the brain tells the QNM service of a memory and of a turn holds none of their words:
+/// the text and the tags go into figures, and the ids and the collection beside them. What
+/// would not pass the service's rules is left out before it is queued, so that a node past a
+/// bound takes nothing else with it: the service refuses a request whole.
+#[tokio::test]
+async fn what_the_service_is_told_holds_no_word_of_a_memory_and_nothing_it_would_refuse() {
+    use qnm_stand_in::GateStandIn;
+    let service = GateStandIn::default();
+    let (client, served) = service.serve().await;
+    crate::qnm::with_client_standing(client.clone(), crate::qnm::standing_with(&[], false), async {
+        let tags = vec!["zanzibar".to_string(), "a-tag-of-the-operators".to_string()];
+        crate::qnm::emit_kg_node("memory.semantic", "a1b2", "a sentence of the operator's with the word quixotic in it", &tags, false, Some("e9f0"));
+        crate::qnm::emit_session_turn(SESSION, 3, "what the operator typed, with the word obsidian in it", &[("memory.semantic".to_string(), "a1b2".to_string())]);
+        // Past the bounds: an id longer than the service keeps, and a link to it.
+        let long = "x".repeat(embra_common::qnm_wire::ID_BYTES_MAX + 1);
+        crate::qnm::emit_kg_node("memory.semantic", &long, "another sentence", &[], false, None);
+        crate::qnm::emit_kg_edge(("memory.semantic", "a1b2"), "related_to", ("memory.semantic", &long), 0.5, false);
+        crate::qnm::emit_kg_edge(("memory.semantic", "a1b2"), "related_to", ("memory.semantic", "c3d4"), f32::NAN, false);
+        crate::qnm::emit_kg_edge(("memory.semantic", "a1b2"), "related_to", ("memory.semantic", "c3d4"), 0.5, false);
+        client.flush_for_test().await;
+    })
+    .await;
+
+    assert!(service.refused.lock().unwrap().is_empty(), "nothing the brain sent was refused: {:?}", service.refused.lock().unwrap());
+    let told = service.told.lock().unwrap();
+    let all = format!("{told:?}");
+    for word in ["zanzibar", "a-tag-of-the-operators", "quixotic", "obsidian", "sentence", "typed"] {
+        assert!(!all.contains(word), "a word of a memory or a turn was sent: {word} in {all}");
+    }
+    let nodes: Vec<&str> = told.iter().flat_map(|request| request.nodes.iter()).map(|node| node.node_id.as_str()).collect();
+    assert!(nodes.contains(&"memory.semantic:a1b2") && nodes.contains(&format!("turn:{SESSION}:3").as_str()), "{nodes:?}");
+    assert!(nodes.iter().all(|id| id.len() <= embra_common::qnm_wire::ID_BYTES_MAX), "the node past the bound was left out: {nodes:?}");
+    let links: Vec<(&str, &str, &str)> = told.iter().flat_map(|request| request.edges.iter()).map(|edge| (edge.src_id.as_str(), edge.relation.as_str(), edge.dst_id.as_str())).collect();
+    assert!(links.contains(&("memory.semantic:a1b2", "related_to", "memory.semantic:c3d4")), "{links:?}");
+    assert_eq!(links.iter().filter(|(_, relation, _)| *relation == "related_to").count(), 1, "the link to the node past the bound and the one whose weight is no number were left out: {links:?}");
+    let memory = told.iter().flat_map(|request| request.nodes.iter()).find(|node| node.node_id == "memory.semantic:a1b2").unwrap();
+    assert_eq!(memory.feature_vec.len(), 16, "the text and the tags as sixteen figures");
+    assert_eq!(memory.attrs.keys().collect::<Vec<_>>(), ["collection"], "and no attribute but the collection");
     served.abort();
 }
 

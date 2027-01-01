@@ -1607,7 +1607,7 @@ impl InvariantGate {
         &self.config
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "the check takes the candidate, what it is held against and how, each of which a caller names")]
     pub fn validate_candidate<B: Backend>(
         &self,
         alg: &GraphPoissonAlgebra,

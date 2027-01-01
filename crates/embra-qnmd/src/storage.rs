@@ -90,6 +90,40 @@ pub struct QnmStore {
     records_on_disk: usize,
     bytes_on_disk: u64,
     append_file: File,
+    /// What DATA keeps free beside what the service writes: below it nothing is written.
+    floor_bytes: u64,
+}
+
+/// The form of what the service keeps under a soul. A directory that names another form is
+/// another release's: it is left as it is, and nothing of it is read.
+pub const STORE_FORMAT: u32 = 1;
+const FORMAT_MARK: &str = "format";
+
+/// A soul's directory as this release finds it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SoulDir {
+    /// Its form is this release's: what is kept there is read and written.
+    Ready(PathBuf),
+    /// Another release wrote it in a form this one does not read. `found` is what the mark
+    /// says, cut to a few characters.
+    OtherForm { found: String },
+}
+
+/// How much room the filesystem of `dir` has left for a program that is not root.
+fn free_bytes(dir: &Path) -> io::Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` is a C string that outlives the call, and `stat` is room for one `statvfs`,
+    // which the call fills when it answers 0.
+    let filled = unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } == 0;
+    if !filled {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call answered 0, so it wrote the whole structure.
+    let stat = unsafe { stat.assume_init() };
+    // Both are 64 bits wide on the targets the OS is built for.
+    Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
 }
 
 impl QnmStore {
@@ -121,6 +155,7 @@ impl QnmStore {
             records_on_disk: raw_count,
             bytes_on_disk: initial_bytes,
             append_file: open_append_secure(&replay_path)?,
+            floor_bytes: embra_boot::layout::DATA_RESERVE_MIB * embra_boot::layout::MIB,
         };
 
         if had_corrupt_tail || raw_count > cap * 2 || initial_bytes > MAX_REPLAY_RING_BYTES {
@@ -132,6 +167,23 @@ impl QnmStore {
 
     pub fn state_dir(&self) -> &Path {
         &self.state_dir
+    }
+
+    /// The same store with another floor of free room, for a test of a disk that is nearly full.
+    pub fn with_floor(mut self, bytes: u64) -> Self {
+        self.floor_bytes = bytes;
+        self
+    }
+
+    /// Whether DATA has its reserve free: the service shares the partition with the database,
+    /// which needs room to go on, and writes nothing once less than the reserve is left
+    /// (`embra_boot::layout::DATA_RESERVE_MIB`, as the swarm service does).
+    fn room_to_write(&self) -> Result<()> {
+        let free = free_bytes(&self.state_dir).with_context(|| format!("the room left at {} could not be read", self.state_dir.display()))?;
+        if free < self.floor_bytes {
+            bail!("less room is left than the {} MiB DATA keeps free: nothing is written", self.floor_bytes / embra_boot::layout::MIB);
+        }
+        Ok(())
     }
 
     pub fn checkpoints_dir(&self) -> &Path {
@@ -150,6 +202,7 @@ impl QnmStore {
         in_memory_ring: &mut VecDeque<TransitionSample>,
         sample: TransitionSample,
     ) -> Result<u64> {
+        self.room_to_write()?;
         let seq = self.next_seq;
         self.next_seq += 1;
 
@@ -190,6 +243,7 @@ impl QnmStore {
     /// Atomically persists validated arena state `x_t` and `EpochGateState` to
     /// `/embra/data/qnm/<soul>/state.{cbor,sha256}` (`F4`).
     pub fn save_arena_state(&self, dto: &PersistedArenaStateDto) -> Result<()> {
+        self.room_to_write()?;
         let mut cbor_bytes = Vec::new();
         ciborium::into_writer(dto, &mut cbor_bytes)
             .map_err(|e| anyhow::anyhow!("CBOR arena state encode failed: {e}"))?;
@@ -264,6 +318,7 @@ impl QnmStore {
     /// Atomically writes `dto` to `shadow.{cbor,sha256}`, rotates a verified `active` to `previous`,
     /// and promotes `shadow` $\to$ `active`.
     pub fn promote_checkpoint(&self, dto: &QnmModelCheckpointDto) -> Result<()> {
+        self.room_to_write()?;
         let mut cbor_bytes = Vec::new();
         ciborium::into_writer(dto, &mut cbor_bytes)
             .map_err(|e| anyhow::anyhow!("CBOR checkpoint encode failed: {e}"))?;
@@ -475,15 +530,25 @@ fn is_soul_hash(name: &str) -> bool {
 /// The directory of one soul's files under the service's own, made ready:
 /// the service's directory and the soul's, each `0700` and no link, and
 /// the soul's marked as the one used last.
-pub fn soul_dir(store_dir: &Path, soul_sha256: &str) -> Result<PathBuf> {
+pub fn soul_dir(store_dir: &Path, soul_sha256: &str) -> Result<SoulDir> {
     if !is_soul_hash(soul_sha256) {
         bail!("{soul_sha256:?} is no soul's hash: no directory is named after it");
     }
     ensure_secure_dir(store_dir)?;
     let dir = store_dir.join(soul_sha256);
     ensure_secure_dir(&dir)?;
+    // The form first: a directory another release wrote in another form is not marked as
+    // used, not read and not written. One without a mark is of the first form, which had none.
+    let mark = dir.join(FORMAT_MARK);
+    reject_symlink_if_present(&mark)?;
+    match std::fs::read_to_string(&mark) {
+        Ok(text) if text.trim() == STORE_FORMAT.to_string() => {}
+        Ok(text) => return Ok(SoulDir::OtherForm { found: text.trim().chars().filter(|c| !c.is_control()).take(24).collect() }),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => write_atomic_secure(&mark, format!("{STORE_FORMAT}\n").as_bytes())?,
+        Err(e) => return Err(e).with_context(|| format!("the form of {} could not be read", dir.display())),
+    }
     write_atomic_secure(&dir.join(OPENED_MARK), b"")?;
-    Ok(dir)
+    Ok(SoulDir::Ready(dir))
 }
 
 /// Removes the directories of souls other than `current` but the

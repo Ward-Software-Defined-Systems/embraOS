@@ -46,6 +46,7 @@ pub const FLAT_SOUL: &str = "the sealed soul is a flat document, and embraOS-QNM
 pub const REFUSED: &str = "the trust service does not hand the soul over";
 pub const NOT_THE_HASHED: &str = "the soul that was handed over is not the one its hash names";
 pub const NO_ALGEBRA: &str = "the sealed graph is one no algebra is built from";
+pub const OTHER_FORM: &str = "what is kept under this soul was written by another release in a form this one does not read, and is left as it is";
 
 /// What the service starts with.
 pub enum VerifiedSoul {

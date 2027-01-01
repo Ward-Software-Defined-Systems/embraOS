@@ -586,7 +586,7 @@ impl<B: Backend> RelationalGnnLayer<B> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "a forward pass over the graph's tensors, each one an input of the layer")]
     pub fn forward(
         &self,
         h: Tensor<B, 2>,

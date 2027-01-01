@@ -254,6 +254,9 @@ pub(crate) struct QnmClientCountersSnapshot {
     pub preflight_unavailable: u64,
     pub hygiene_promotions: u64,
     pub hygiene_supersedes: u64,
+    /// What the service answered that it did not take: its queue was full, or it held the
+    /// request to be against its rules.
+    pub tellings_refused: u64,
 }
 
 #[derive(Default)]
@@ -266,6 +269,14 @@ struct QnmClientCounters {
     preflight_unavailable: AtomicU64,
     hygiene_promotions: AtomicU64,
     hygiene_supersedes: AtomicU64,
+    tellings_refused: AtomicU64,
+}
+
+/// Whether the service took a request and answered that it keeps none of it: the connection
+/// is as good as it was, and the request is not sent again. Against its rules, its queue full,
+/// or past the size its port decodes.
+fn not_taken(status: &tonic::Status) -> bool {
+    matches!(status.code(), tonic::Code::InvalidArgument | tonic::Code::ResourceExhausted | tonic::Code::OutOfRange)
 }
 
 /// Thread-safe non-blocking client to `embra-qnmd`.
@@ -352,6 +363,7 @@ impl QnmClient {
             preflight_unavailable: self.counters.preflight_unavailable.load(Ordering::Relaxed),
             hygiene_promotions: self.counters.hygiene_promotions.load(Ordering::Relaxed),
             hygiene_supersedes: self.counters.hygiene_supersedes.load(Ordering::Relaxed),
+            tellings_refused: self.counters.tellings_refused.load(Ordering::Relaxed),
         }
     }
 
@@ -392,7 +404,12 @@ impl QnmClient {
     }
 
     /// Enqueues a graph delta burst without awaiting or blocking.
-    pub(crate) fn enqueue_deltas(&self, nodes: Vec<NodeDelta>, edges: Vec<EdgeDelta>) {
+    pub(crate) fn enqueue_deltas(&self, mut nodes: Vec<NodeDelta>, mut edges: Vec<EdgeDelta>) {
+        // The service refuses a request whole for one node or link past its bounds
+        // (`embra_common::qnm_wire`), and requests are merged on their way: what would not pass
+        // is left out here, so that it takes nothing else with it.
+        nodes.retain(|node| embra_common::qnm_wire::node_fault(node).is_none());
+        edges.retain(|edge| embra_common::qnm_wire::edge_fault(edge).is_none());
         if nodes.is_empty() && edges.is_empty() {
             return;
         }
@@ -615,6 +632,10 @@ impl QnmClient {
                                 }
                             }
                             Ok(Err(status)) if status.code() == tonic::Code::FailedPrecondition => {}
+                            Ok(Err(status)) if not_taken(&status) => {
+                                self.counters.tellings_refused.fetch_add(1, Ordering::Relaxed);
+                                tracing::debug!(target: "qnm::client", code = ?status.code(), "the QNM service did not take what it was told");
+                            }
                             _ => {
                                 bg_client = None;
                             }
@@ -630,6 +651,9 @@ impl QnmClient {
                                 self.clear_cooloff();
                             }
                             Ok(Err(status)) if status.code() == tonic::Code::FailedPrecondition => {}
+                            Ok(Err(status)) if not_taken(&status) => {
+                                self.counters.tellings_refused.fetch_add(1, Ordering::Relaxed);
+                            }
                             _ => {
                                 bg_client = None;
                             }
@@ -749,10 +773,8 @@ pub(crate) fn emit_kg_node(
     } else {
         compact_text_features(text_or_label, tags)
     };
-    let mut attrs = HashMap::from([("collection".to_string(), collection.to_string())]);
-    if !tags.is_empty() {
-        attrs.insert("tags".to_string(), tags.join(","));
-    }
+    // The collection, and no word of the memory: its text and its tags go into the figures.
+    let attrs = HashMap::from([("collection".to_string(), collection.to_string())]);
     let mut edges = Vec::new();
     if !removed && let Some(entry_id) = source_entry_id.filter(|s| !s.is_empty()) {
         edges.push(EdgeDelta {
@@ -916,6 +938,12 @@ pub(crate) fn record_tool_outcome(
     }
 
     client.enqueue_deltas(nodes, edges);
+    // The service makes a transition of a call it scored, from the graph and the arena as they
+    // were then. Of any other call it is told that it ran (the node above) and no outcome,
+    // which it would have nothing to set beside.
+    if !preflight_word.is_some_and(|word| word != "unavailable") {
+        return;
+    }
     client.enqueue_outcome(OutcomeRecord {
         session_id: session.to_string(),
         action_id: action_id.to_string(),
@@ -1229,6 +1257,20 @@ pub(crate) async fn run_quiescent_epoch_hygiene(
 #[cfg(test)]
 mod standing_tests {
     use super::*;
+
+    /// A request the service answered that it does not keep costs the brain no connection
+    /// and is counted: one against its rules, one that found its queue full, and one past the
+    /// size its port decodes, which the port's own decoder answers. A service that is not
+    /// there, or took too long, is something else: its connection is made anew.
+    #[test]
+    fn a_request_the_service_did_not_keep_is_told_from_a_service_that_is_not_there() {
+        for kept_none in [tonic::Status::invalid_argument("a rule"), tonic::Status::resource_exhausted("full"), tonic::Status::out_of_range("too large")] {
+            assert!(not_taken(&kept_none), "{kept_none:?}");
+        }
+        for elsewhere in [tonic::Status::unavailable("gone"), tonic::Status::deadline_exceeded("late"), tonic::Status::internal("a step failed"), tonic::Status::failed_precondition("stands by"), tonic::Status::permission_denied("no")] {
+            assert!(!not_taken(&elsewhere), "{elsewhere:?}");
+        }
+    }
     use embra_boot::qnm::{Said, ServiceState, Standing as SaidStanding};
 
     fn scratch(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {

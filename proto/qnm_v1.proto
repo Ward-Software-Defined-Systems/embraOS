@@ -125,6 +125,8 @@ message CognitiveFrameResponse {
   float world_surprise = 3;
   repeated ForesightNode foresight_nodes = 4;
   string structured_readout_block = 5; // Compact \pi(x_t, Z_t) telemetry block for prompts.rs
+  uint64 model_generation = 6;         // the model this frame was computed with
+  bool model_admitted = 7;             // false: foresight_nodes is empty and no boundary is said
 }
 
 message OutcomeRecord {
@@ -140,6 +142,7 @@ message OutcomeRecord {
 
 message RecordAck {
   uint64 replay_ring_len = 1;
+  bool recorded = 2;               // false: the call was not scored here, and made no transition
 }
 
 message EpochStateSummary {

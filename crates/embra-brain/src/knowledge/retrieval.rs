@@ -517,14 +517,17 @@ pub async fn retrieve_relevant_knowledge(
 
         if let Some(frame) = frame_opt {
             stats.qnm_epoch_id = Some(frame.epoch_id);
-            stats.qnm_epoch_boundary_crossed = upkeep && frame.epoch_boundary_crossed;
+            // By the frame's own word as well: embrad's record is a few seconds old, and a
+            // service that just gave up its model answers with one nobody admitted.
+            let admitted = frame.model_admitted && frame.model_generation > 0;
+            stats.qnm_epoch_boundary_crossed = upkeep && admitted && frame.epoch_boundary_crossed;
             stats.qnm_world_surprise = Some(frame.world_surprise);
             if readout && !frame.structured_readout_block.trim().is_empty() {
                 stats.qnm_readout_block = Some(frame.structured_readout_block);
             }
 
             let confident = frame.world_surprise.is_finite() && frame.world_surprise <= 2.5;
-            if foresight && confident && !frame.foresight_nodes.is_empty() {
+            if foresight && admitted && confident && !frame.foresight_nodes.is_empty() {
                 let mut foresight_signals: Vec<((String, String), f64)> = Vec::new();
                 for fnode in &frame.foresight_nodes {
                     if !fnode.activation_score.is_finite() || fnode.activation_score <= 0.05 {

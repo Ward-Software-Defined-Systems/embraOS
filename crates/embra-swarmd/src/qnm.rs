@@ -295,9 +295,10 @@ pub fn deltas_from_watch(
                 node_kind: "SwarmPeer".to_string(),
                 removed,
                 feature_vec: vec![link_score],
+                // The member by its number and its link, and not its name: a name is another
+                // machine's own words, and the QNM service has no use for them.
                 attrs: HashMap::from([
                     ("member".to_string(), row.member.to_string()),
-                    ("name".to_string(), row.name.clone()),
                     ("link".to_string(), format!("{link:?}")),
                 ]),
                 timestamp_ms: ts_ms,
@@ -333,10 +334,9 @@ pub fn deltas_from_watch(
                 node_kind: "SwarmFrame".to_string(),
                 removed: false,
                 feature_vec: vec![if entry.work { 1.0 } else { 0.5 }],
-                attrs: HashMap::from([
-                    ("kind".to_string(), entry.kind.clone()),
-                    ("work".to_string(), entry.work.to_string()),
-                ]),
+                // Whether it is work, and not its kind: a kind's name is a frame's, which the
+                // intelligences of other machines write.
+                attrs: HashMap::from([("work".to_string(), entry.work.to_string())]),
                 timestamp_ms: ts_ms,
             });
             edges.push(EdgeDelta {
@@ -372,7 +372,7 @@ mod tests {
         PreFlightResponse, RecordAck,
     };
     use embra_common::tls::test_support::{StandInTrust, TestCa, Usage};
-    use embra_swarm::proto::{EpochChange, EpochInfo, Frame, LedgerInfo, MemberRow};
+    use embra_swarm::proto::{EntryRef, EpochChange, EpochInfo, Frame, LedgerInfo, MemberRow, WireEntry};
     use std::sync::Mutex;
     use tokio::net::TcpListener;
     use tonic::{Request, Response, Status};
@@ -429,6 +429,50 @@ mod tests {
         assert!(e_req.nodes.iter().any(|n| n.node_kind == "SwarmCharter"));
         assert!(e_req.nodes.iter().any(|n| n.node_kind == "LedgerHead"));
         assert!(e_req.edges.iter().any(|e| e.relation == "commits_ledger"));
+    }
+
+    /// Whatever this service makes of a change passes the rules the QNM service holds it to at
+    /// its port (`embra_common::qnm_wire`): the swarm's kinds, ids and relations. A kind or a
+    /// relation added here without a place in those rules would have its whole request refused,
+    /// and nothing of the swarm would reach the QNM service. No delta carries a member's name
+    /// or a message kind's, which are other machines' words.
+    #[test]
+    fn what_is_made_of_every_change_passes_the_qnm_services_rules_and_carries_no_words_of_another_machine() {
+        use embra_common::qnm_wire::{Teller, admit};
+        let event = |change: Change| WatchEvent { seq: 1, at_ms: 4200, change: Some(change) };
+        let member = |link: MemberLink| Change::Member(MemberRow { member: 2, name: "boreas-the-north-wind".into(), link: link as i32, ..Default::default() });
+        let epoch = |phase: Phase, stand: LedgerStand| {
+            Change::Epoch(EpochChange {
+                phase: phase as i32,
+                epoch: Some(EpochInfo { id: vec![0x3f, 0x9a, 0x1c, 0x2e, 0x77, 0xb0], term: 2, leader: 1, ledger: Some(LedgerInfo { stand: stand as i32, ..Default::default() }), ..Default::default() }),
+                ..Default::default()
+            })
+        };
+        let entry = |work: bool| Change::Entry(WireEntry { at: Some(EntryRef { author: 2, seq: 7 }), kind: "a-kind-the-frame-names".into(), work, ..Default::default() });
+        let changes = vec![
+            member(MemberLink::Own), member(MemberLink::Up), member(MemberLink::Lost), member(MemberLink::Out),
+            epoch(Phase::Forming, LedgerStand::Open), epoch(Phase::Running, LedgerStand::Open), epoch(Phase::Paused, LedgerStand::Paused), epoch(Phase::Running, LedgerStand::Sealed), epoch(Phase::Idle, LedgerStand::Sealed),
+            Change::Frame(Frame { version: 3, ..Default::default() }),
+            entry(true), entry(false),
+        ];
+        let mut made = 0;
+        for change in changes {
+            let Some(request) = deltas_from_watch(Some("3f9a1c2e77b0"), &event(change.clone())) else {
+                panic!("nothing was made of {change:?}");
+            };
+            made += 1;
+            let told = format!("{request:?}");
+            assert!(!told.contains("boreas") && !told.contains("a-kind-the-frame-names"), "another machine's words are sent on: {told}");
+            if let Err(refused) = admit(Teller::SwarmService, request, &|_| false) {
+                panic!("the QNM service would refuse what is made of {change:?}: {refused}");
+            }
+        }
+        assert_eq!(made, 12);
+        // A charter that was put away is told as a removal, and passes too.
+        let (tx, mut rx) = mpsc::channel(4);
+        QnmSender { tx, let_go: watch::channel(0).1 }.observe_epoch_closed("3f9a1c2e77b0");
+        let closed = rx.try_recv().expect("the charter's removal");
+        assert!(admit(Teller::SwarmService, closed, &|_| false).is_ok());
     }
 
     type ReceivedBatches = Vec<(Option<String>, PushWorldDeltasRequest)>;
@@ -534,8 +578,8 @@ mod tests {
             })),
         };
         let mut let_go = sender.let_go.clone();
-        let names_sent = |batches: &ReceivedBatches| -> Vec<String> {
-            batches.iter().flat_map(|(_, batch)| batch.nodes.iter()).filter_map(|node| node.attrs.get("name").cloned()).collect()
+        let members_sent = |batches: &ReceivedBatches| -> Vec<String> {
+            batches.iter().flat_map(|(_, batch)| batch.nodes.iter()).map(|node| node.node_id.clone()).collect()
         };
 
         // No record, as on a machine without embrad, and each state in which no QNM service was started.
@@ -574,7 +618,9 @@ mod tests {
             assert_eq!(batches[0].0.as_deref(), Some("embra-swarmd"), "the caller, by its certificate");
             assert_eq!(batches[0].1.emitter_service, "embra-swarmd");
             assert!(batches[0].1.nodes.iter().any(|n| n.node_kind == "SwarmPeer"));
-            assert_eq!(names_sent(&batches), ["zephyr"], "what was said while it was off is not sent later");
+            assert_eq!(members_sent(&batches), ["swarm:peer:deadbeefcafe:20"], "what was said while it was off is not sent later");
+            let peer = &batches[0].1.nodes[0];
+            assert!(!peer.attrs.contains_key("name") && !format!("{peer:?}").contains("zephyr"), "a member's name is its machine's own words and is not sent on: {peer:?}");
         }
         let asked = trust.asked();
         assert_eq!(asked.len(), 1, "one certificate: {asked:?}");

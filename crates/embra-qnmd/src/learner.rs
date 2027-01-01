@@ -3,12 +3,12 @@
 //! Runs reverse-mode `Autodiff<NdArray<f32>>` Graph-JEPA + operational cost + contrastive
 //! Hamiltonian + variance-floor gradient steps on a dedicated OS thread scheduled under
 //! `SCHED_IDLE` (with `nice(19)` fallback), validates candidates through the 64-step
-//! [`InvariantGate`], persists accepted checkpoints to `/embra/data/qnm/<soul>/checkpoints/`, and
-//! hands promoted inner models to the state actor for lock-free `ArcSwap` publication.
+//! [`InvariantGate`], and hands an accepted model to the state actor, which writes it to
+//! `/embra/data/qnm/<soul>/checkpoints/` and publishes it. The thread writes no file and holds
+//! no lock of the actor's: what it needs of the ring it asks the actor for.
 
-use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use burn_autodiff::Autodiff;
@@ -24,7 +24,6 @@ use tokio::sync::oneshot;
 use tracing::{info, warn};
 
 use crate::actor::ActorCmd;
-use crate::storage::QnmStore;
 
 type CpuBackend = NdArray<f32>;
 type TrainBackend = Autodiff<NdArray<f32>>;
@@ -69,9 +68,17 @@ pub enum LearnerCmd {
 /// Cloneable handle to the background `SCHED_IDLE` learner thread.
 #[derive(Clone)]
 pub struct LearnerHandle {
-    tx: std::sync::mpsc::Sender<LearnerCmd>,
+    /// Room for one pass beside the one that runs: the learner runs at idle priority, and what
+    /// it is asked meanwhile would otherwise pile up behind it without a bound.
+    tx: std::sync::mpsc::SyncSender<LearnerCmd>,
     sched_idle_flag: Arc<AtomicBool>,
 }
+
+/// The exit code of a service whose learner ended in a panic.
+pub const LEARNER_GONE_EXIT: i32 = 71;
+
+/// What a caller is told when a pass is asked for while one waits already.
+pub const LEARNER_BUSY: &str = "a learning pass waits already behind the one that runs";
 
 impl LearnerHandle {
     pub fn sched_idle_active(&self) -> bool {
@@ -85,7 +92,7 @@ impl LearnerHandle {
     ) -> Result<ConsolidationResult, String> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
-            .send(LearnerCmd::Consolidate {
+            .try_send(LearnerCmd::Consolidate {
                 max_gradient_steps: max_gradient_steps.clamp(1, 256),
                 time_budget_ms: if time_budget_ms == 0 {
                     2_000
@@ -94,16 +101,22 @@ impl LearnerHandle {
                 },
                 reply: reply_tx,
             })
-            .map_err(|_| "shadow learner thread is offline".to_string())?;
+            .map_err(|e| match e {
+                std::sync::mpsc::TrySendError::Full(_) => LEARNER_BUSY.to_string(),
+                std::sync::mpsc::TrySendError::Disconnected(_) => "shadow learner thread is offline".to_string(),
+            })?;
         reply_rx
             .await
             .map_err(|_| "shadow learner dropped consolidation reply".to_string())?
     }
 
-    pub async fn shutdown(&self) {
+    /// Tells the learner to end, and waits `within` for its word at most. It writes nothing and
+    /// holds nothing of the actor's, so a service that ends does not wait for a pass to finish:
+    /// the thread ends with the process.
+    pub async fn shutdown(&self, within: Duration) {
         let (ack_tx, ack_rx) = oneshot::channel();
-        if self.tx.send(LearnerCmd::Shutdown { ack: ack_tx }).is_ok() {
-            let _ = tokio::time::timeout(Duration::from_secs(2), ack_rx).await;
+        if self.tx.try_send(LearnerCmd::Shutdown { ack: ack_tx }).is_ok() {
+            let _ = tokio::time::timeout(within, ack_rx).await;
         }
     }
 }
@@ -113,11 +126,9 @@ pub fn spawn_shadow_learner(
     algebra: Arc<GraphPoissonAlgebra>,
     initial_dto: QnmModelCheckpointDto,
     replay_capacity: usize,
-    shared_replay: Arc<Mutex<VecDeque<TransitionSample>>>,
-    shared_store: Arc<Mutex<QnmStore>>,
     actor_tx: tokio::sync::mpsc::Sender<ActorCmd>,
 ) -> LearnerHandle {
-    let (tx, rx) = std::sync::mpsc::channel::<LearnerCmd>();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<LearnerCmd>(1);
     let sched_idle_flag = Arc::new(AtomicBool::new(false));
     let flag_clone = sched_idle_flag.clone();
 
@@ -131,15 +142,21 @@ pub fn spawn_shadow_learner(
                 nice_19 = sched.nice_low_applied,
                 "qnm-shadow-learner thread started"
             );
-            run_learner_loop(
-                algebra,
-                initial_dto,
-                replay_capacity,
-                shared_replay,
-                shared_store,
-                actor_tx,
-                rx,
-            );
+            // Gone in a panic, the learner would leave a service that admits no model again and
+            // says so nowhere: the process ends instead, and embrad starts the service again.
+            let gone = crate::actor::panic_of(|| {
+                run_learner_loop(
+                    algebra,
+                    initial_dto,
+                    replay_capacity,
+                    actor_tx,
+                    rx,
+                );
+            });
+            if let Some(why) = gone {
+                tracing::error!("the QNM service's learner ended in a panic ({why}): the service ends");
+                std::process::exit(LEARNER_GONE_EXIT);
+            }
         })
         .expect("spawn qnm-shadow-learner OS thread");
 
@@ -153,8 +170,6 @@ fn run_learner_loop(
     algebra: Arc<GraphPoissonAlgebra>,
     mut accepted_dto: QnmModelCheckpointDto,
     replay_capacity: usize,
-    shared_replay: Arc<Mutex<VecDeque<TransitionSample>>>,
-    shared_store: Arc<Mutex<QnmStore>>,
     actor_tx: tokio::sync::mpsc::Sender<ActorCmd>,
     rx: std::sync::mpsc::Receiver<LearnerCmd>,
 ) {
@@ -198,8 +213,6 @@ fn run_learner_loop(
                     &gate,
                     &loss_cfg,
                     &genesis_anchors,
-                    &shared_replay,
-                    &shared_store,
                     &actor_tx,
                     &mut batch_cursor,
                     &mut consecutive_rejections,
@@ -213,7 +226,7 @@ fn run_learner_loop(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "one pass of the learner over its own state, which lives in the loop that calls it")]
 fn execute_consolidation(
     algebra: &GraphPoissonAlgebra,
     expected_cfg: &CouplingConfig,
@@ -225,8 +238,6 @@ fn execute_consolidation(
     gate: &InvariantGate,
     loss_cfg: &ShadowLossConfig,
     genesis_rollouts: &[AnchorRolloutCase],
-    shared_replay: &Arc<Mutex<VecDeque<TransitionSample>>>,
-    shared_store: &Arc<Mutex<QnmStore>>,
     actor_tx: &tokio::sync::mpsc::Sender<ActorCmd>,
     batch_cursor: &mut usize,
     consecutive_rejections: &mut u32,
@@ -236,12 +247,14 @@ fn execute_consolidation(
 ) -> Result<ConsolidationResult, String> {
     let deadline = Instant::now() + time_budget;
 
-    // Snapshot a local working slice of replay transitions without holding the mutex during backprop
+    // The actor's copy of what was recorded: this thread runs at idle priority and holds no
+    // lock of the actor's, which would wait with it for as long as the scheduler leaves it.
     let replay_snapshot: Vec<TransitionSample> = {
-        let guard = shared_replay
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.iter().cloned().collect()
+        let (reply_tx, reply_rx) = oneshot::channel();
+        actor_tx
+            .blocking_send(ActorCmd::ReplaySnapshot { reply: reply_tx })
+            .map_err(|_| "the actor is gone: nothing was learned".to_string())?;
+        reply_rx.blocking_recv().map_err(|_| "the actor is gone: nothing was learned".to_string())?
     };
 
     let cap_floor = replay_capacity.max(4);
@@ -333,22 +346,28 @@ fn execute_consolidation(
         *consecutive_rejections = 0;
         shadow_model.generation = candidate_inner.generation;
         let new_dto = candidate_inner.export_checkpoint_dto(Some(&candidate_ema_inner));
-        {
-            let store = shared_store
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            store
-                .promote_checkpoint(&new_dto)
-                .map_err(|e| format!("failed to persist promoted checkpoint: {e:#}"))?;
+        // The actor writes it and uses it then; one it could not write is used by nobody, and
+        // this pass's weights go back to the model in use.
+        let (ack_tx, ack_rx) = oneshot::channel();
+        let handed = actor_tx
+            .blocking_send(ActorCmd::PromoteModel {
+                model: Arc::new(candidate_inner),
+                checkpoint: Box::new(new_dto.clone()),
+                ack: ack_tx,
+            })
+            .map_err(|_| "the actor is gone: the admitted model is not used".to_string())
+            .and_then(|()| ack_rx.blocking_recv().map_err(|_| "the actor is gone: the admitted model is not used".to_string()))
+            .and_then(|written| written);
+        if let Err(why) = handed {
+            shadow_model.generation = accepted_dto.generation;
+            if let Ok((rev_m, rev_e)) = QnmWorldModel::<TrainBackend>::from_checkpoint_dto(accepted_dto, expected_cfg, device) {
+                *shadow_model = rev_m;
+                *shadow_ema = rev_e;
+                *trainer = ShadowTrainer::new(*loss_cfg);
+            }
+            return Err(why);
         }
         *accepted_dto = new_dto;
-
-        let (ack_tx, ack_rx) = oneshot::channel();
-        let _ = actor_tx.blocking_send(ActorCmd::PromoteModel {
-            model: Arc::new(candidate_inner),
-            ack: ack_tx,
-        });
-        let _ = ack_rx.blocking_recv();
 
         info!(
             generation = accepted_dto.generation,

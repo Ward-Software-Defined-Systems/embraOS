@@ -429,15 +429,17 @@ pub(crate) async fn maybe_consolidate_qnm_on_idle(
         return None;
     }
 
+    // A list that did not read is no idle machine: nothing is learned at this look.
     let store = super::SessionManager::new(db.clone()).store();
-    if let Ok(metas) = store.list().await {
-        let any_recently_active = metas
-            .iter()
-            .filter(|m| m.state != SessionState::Deleted)
-            .any(|m| now.signed_duration_since(m.last_active).num_seconds() < min_idle_secs);
-        if any_recently_active {
-            return None;
-        }
+    let Ok(metas) = store.list().await else {
+        return None;
+    };
+    let any_recently_active = metas
+        .iter()
+        .filter(|m| m.state != SessionState::Deleted)
+        .any(|m| now.signed_duration_since(m.last_active).num_seconds() < min_idle_secs);
+    if any_recently_active {
+        return None;
     }
 
     let gpus = sampler.sample(std::time::Instant::now());

@@ -37,5 +37,15 @@ async fn main() -> Result<()> {
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     terminate.recv().await;
     info!("embra-qnmd received SIGTERM; flushing replay.ring and stopping");
-    daemon.shutdown().await
+    let ended = daemon.shutdown().await;
+    // What was to be written is written, or given up within its time. A score or a frame that
+    // is still computed is answered to nobody now, and the process does not wait for it: the
+    // runtime's own end would, without a bound.
+    match ended {
+        Ok(()) => std::process::exit(0),
+        Err(e) => {
+            tracing::error!("embra-qnmd did not end in order: {e:#}");
+            std::process::exit(1)
+        }
+    }
 }
