@@ -235,6 +235,9 @@ fn hand_owed<F: FnOnce() -> Delivery>(down: &mpsc::Sender<BrainDown>, handed: &m
     Ok(left)
 }
 
+/// How many changes a watcher may be behind before it is sent the state anew.
+const WATCH_HOLDS: usize = 1024;
+
 /// Where this start's certificate comes from.
 pub enum LeafFrom {
     Trustd(trust::Link),
@@ -703,6 +706,9 @@ impl Driver {
                     node.known(hello.known.iter().map(|known| Known { name: known.name.clone(), ca_certificate: known.ca_certificate.clone() }).collect());
                 }
                 self.node = Some(node);
+                // Whoever watched before there was a node holds the state of
+                // a service that starts. It is sent the whole state anew.
+                self.watch = broadcast::channel(WATCH_HOLDS).0;
                 tracing::info!("the swarm's node is up");
                 self.act(outs);
                 if self.brain.is_some() {
@@ -945,10 +951,11 @@ impl Driver {
     /// majority never held stays out of it, and goes with the epoch.
     fn mirror_what_is_settled(&mut self) {
         let Some(member) = self.node.as_ref().and_then(Node::member).filter(|_| !self.unsettled.is_empty()) else { return };
+        let epoch = member.sealed().view.epoch.0.to_vec();
         let (settled, waits): (Vec<_>, Vec<_>) = std::mem::take(&mut self.unsettled).into_iter().partition(|entry| member.is_settled(member.me(), entry.seq));
         self.unsettled = waits;
         if !settled.is_empty() {
-            self.tell_the_ledger(ledger::Cmd::Mirror(settled));
+            self.tell_the_ledger(ledger::Cmd::Mirror { epoch, entries: settled });
         }
     }
 
@@ -1649,7 +1656,7 @@ pub async fn run(sources: Sources) -> anyhow::Result<()> {
     let (on_v6, bus_v6) = watch::channel(Vec::new());
     tokio::spawn(bus::run(config.bus.clone(), groups, bus_rx, heard, on_v6));
     let (link_events, mut link_arriving) = mpsc::channel(1024);
-    let (watch, _) = broadcast::channel(1024);
+    let (watch, _) = broadcast::channel(WATCH_HOLDS);
 
     match leaf {
         LeafFrom::Given(leaf) => {

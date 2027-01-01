@@ -1086,8 +1086,10 @@ impl Lobby {
         }
         self.draft = None;
         self.links.clear();
-        out.push(LobbyOut::Keep(self.pending()));
+        // The epoch is this machine's first, and then what was kept of its
+        // forming is given up: between the two a power cut found neither.
         out.push(LobbyOut::Sealed { sealed, read: Box::new(read), owed });
+        out.push(LobbyOut::Keep(self.pending()));
         Ok(())
     }
 
@@ -1815,8 +1817,9 @@ impl Lobby {
                 for link in std::mem::take(&mut self.links).into_keys() {
                     out.push(LobbyOut::LinkClose { link, reason: "the epoch began".to_string() });
                 }
-                out.push(LobbyOut::Keep(self.pending()));
+                // In this order, as at the machine that began it.
                 out.push(LobbyOut::Sealed { sealed, read: Box::new(read), owed: Vec::new() });
+                out.push(LobbyOut::Keep(self.pending()));
             }
             Err(why) => {
                 self.fail(fp, &format!("the sealed charter it sent does not hold: {why}"), out);

@@ -567,6 +567,16 @@ mod tests {
         // The one it fetched is sealed as its holder sealed it, in the same
         // look that reads the seal of the epoch's own.
         eventually("the ledger that was fetched is sealed", || net.of(&ders[1], |db| db.collections.get(&fetched).is_some_and(|held| held.sealed.is_some()))).await;
+        // Asked for again it is made no second time, and one that this
+        // machine does not hold is granted to nobody: the database is asked
+        // for no collection that is not there, and for none that is to be made.
+        let made = || net.of(&ders[1], |db| db.asked.iter().filter(|what| **what == "make").count());
+        let before = made();
+        let asked = machines[1].ledger(ledger_ask::Ask::Fetch(share("Embra"))).await;
+        assert!(asked.ok && made() == before, "{}", asked.said);
+        let nowhere = machines[1].ledger(ledger_ask::Ask::Grant(LedgerShare { epoch_id: vec![0xee; 16], machine: "Embra".to_string(), at: None })).await;
+        assert!(!nowhere.ok && nowhere.said.contains("this machine holds no ledger of that epoch"), "{}", nowhere.said);
+        net.of(&ders[1], |db| assert!(!db.refused.iter().any(|(_, code)| code == "COLLECTION_NOT_FOUND"), "refused: {:?}", db.refused));
         net.of(&ders[1], |db| {
             let held = &db.collections[&own];
             assert!(held.sealed.is_none() && held.sealing.is_none(), "the epoch goes on, and so does its ledger here");
@@ -940,6 +950,52 @@ mod tests {
         for der in &ders {
             net.of(der, |db| assert!(db.refused.is_empty(), "refused: {:?}", db.refused));
         }
+    }
+
+    /// What settled while the epoch was paused is in the ledger once it goes
+    /// on, a start of the service in between or not. A paused ledger takes no
+    /// record, so the entry waited in the service alone; the start dropped it
+    /// with the entries that were records already, and nothing handed it over
+    /// again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_settled_in_a_pause_is_a_record_after_a_start_of_the_service() {
+        let net = crate::ledger::fake::Net::default();
+        let (cas, mut machines) = formed_with_ledgers("ledger-pause-start", &net).await;
+        let epoch = machines[0].snapshot().await.epoch.unwrap();
+        let collection = crate::ledger::collection_of(&epoch.id);
+        let der = cas[0].der();
+        let logged = || -> Vec<u64> { net.of(&der, |db| db.collections.get(&collection).map(|held| held.documents().iter().filter(|document| document["kind"] == crate::ledger::KIND_LOG).filter_map(|document| document["seq"].as_u64()).collect()).unwrap_or_default()) };
+        let ratify = |frame: Option<embra_swarm::proto::Frame>, kind: &str| {
+            let mut next = frame.expect("the epoch's frame");
+            next.kinds.push(embra_swarm::proto::KindDecl { name: kind.to_string(), may_send: embra_swarm::proto::Sender::Any as i32, expects_answer: false, max_bytes: 2048, meaning: "A kind the members agreed on.".to_string(), ordinal: 0, by: 0 });
+            Control::Ratify(embra_swarm::proto::RatifyFrame { proposal: None, frame: Some(next) })
+        };
+        // One version before the pause, which is a record, and one in it.
+        let before = machines[0].snapshot().await.frame;
+        machines[0].control(ratify(before, "challenge")).await.unwrap();
+        eventually("the first version is a record", || logged().len() == 1).await;
+        machines[0].control(Control::Pause(true)).await.unwrap();
+        machines[0].until("the ledger is paused", |s| ledger_of(s).stand() == LedgerStand::Paused).await;
+        eventually("the database is frozen", || net.of(&der, |db| db.collections[&collection].frozen.is_some())).await;
+        let before = machines[0].snapshot().await.frame;
+        machines[0].control(ratify(before, "rejoinder")).await.unwrap();
+        for machine in machines.iter_mut() {
+            machine.until("the second version is every member's", |s| s.frame.as_ref().is_some_and(|frame| frame.kinds.iter().any(|kind| kind.name == "rejoinder"))).await;
+        }
+        assert_eq!(logged().len(), 1, "a paused ledger takes none");
+
+        let former = machines.remove(0);
+        let (port, dir) = (former.link_port, former.stop().await);
+        let mut back = Machine::start_with_ledger(dir, "Embra", &cas[0], port, &net).await;
+        back.until("the machine is in its paused epoch again, both members linked", |s| {
+            s.epoch.as_ref().is_some_and(|held| held.id == epoch.id) && ledger_of(s).stand() == LedgerStand::Paused && s.members.iter().filter(|row| row.link == MemberLink::Up as i32).count() == 2
+        })
+        .await;
+        assert_eq!(logged().len(), 1);
+        back.control(Control::Pause(false)).await.unwrap();
+        back.until("the ledger is open again", |s| ledger_of(s).stand() == LedgerStand::Open).await;
+        eventually("the version of the pause is a record too", || logged().len() == 2).await;
+        net.of(&der, |db| assert!(!db.refused.iter().any(|(_, code)| code == "DOCUMENT_CONFLICT"), "no record is written twice: {:?}", db.refused));
     }
 
     /// A machine that was away while the epoch ended learns the end when
@@ -2135,6 +2191,41 @@ mod tests {
         *fault.lock().unwrap() = Some("DATA is full: the swarm stores no more entries until there is room".to_string());
         let details = service.health_check(request()).await.unwrap().into_inner().details;
         assert_eq!(details.get("store").map(String::as_str), Some("DATA is full: the swarm stores no more entries until there is room"));
+    }
+
+    /// A watcher that came before the service had its node holds the state of
+    /// a service that starts, and what passed between the members is in no
+    /// change: its page said that nothing had, until the stream was renewed.
+    /// The node's making ends the channel it watches, and it is sent the
+    /// whole state.
+    #[tokio::test]
+    async fn a_watcher_from_before_the_node_is_sent_the_whole_state() {
+        use crate::driver::{Ask, Input};
+        use embra_swarm::proto::swarm_service_server::SwarmService;
+        let (_says, heard) = watch::channel(None);
+        let (inputs, mut asked) = mpsc::channel(8);
+        let service = crate::service::Service::new(inputs, heard);
+        let (made, mut is_made) = mpsc::channel::<()>(1);
+        tokio::spawn(async move {
+            let mut changes = tokio::sync::broadcast::channel(8).0;
+            for seq in 1u64..=2 {
+                let Some(Input::Ask(Ask::Watch { reply })) = asked.recv().await else { return };
+                let _ = reply.send((Snapshot { seq, ..Snapshot::default() }, changes.subscribe()));
+                let _ = is_made.recv().await;
+                changes = tokio::sync::broadcast::channel(8).0;
+            }
+        });
+        let mut request = tonic::Request::new(WatchRequest {});
+        request.extensions_mut().insert(embra_common::tls::Caller { service: Some("embra-web".to_string()), remote: None });
+        let mut watched = service.watch(request).await.unwrap().into_inner();
+        for seq in 1u64..=2 {
+            let frame = tokio::time::timeout(WITHIN, tokio_stream::StreamExt::next(&mut watched)).await.expect("the state comes").unwrap().unwrap().frame;
+            assert!(matches!(&frame, Some(watch_frame::Frame::Snapshot(state)) if state.seq == seq), "{seq}: {frame:?}");
+            made.send(()).await.unwrap();
+        }
+        let driver = include_str!("driver.rs");
+        let at = |what: &str| driver.find(what).unwrap_or_else(|| panic!("{what}"));
+        assert!(at("self.node = Some(node);") < at("self.watch = broadcast::channel(WATCH_HOLDS).0;") && at("self.watch = broadcast::channel(WATCH_HOLDS).0;") < at("self.act(outs);\n                if self.brain.is_some() {"), "made, then what the node says first is told");
     }
 
     /// The health check carries what mDNS's responder says of itself and the

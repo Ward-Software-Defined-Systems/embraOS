@@ -905,7 +905,7 @@ impl Feed {
     /// bytes.
     pub fn bound(&mut self) {
         let state = &mut self.state;
-        for name in [&mut state.this.id, &mut state.this.name, &mut state.this.address, &mut state.this.release] {
+        for name in [&mut state.this.id, &mut state.this.name, &mut state.this.address, &mut state.this.release, &mut state.this.lost] {
             hold(name, NAME_MAX);
         }
         hold(&mut state.this.build, BUILD_MAX);
@@ -930,6 +930,10 @@ impl Feed {
             epoch.order.truncate(MEMBERS_MAX);
             hold_text(&mut epoch.goal, GOAL_MAX);
             hold_text(&mut epoch.reason, REASON_MAX);
+            if let Some(ledger) = &mut epoch.ledger {
+                hold_text(&mut ledger.refused, REASON_MAX);
+                hold(&mut ledger.digest, NAME_MAX);
+            }
         }
         state.members.truncate(MEMBERS_MAX);
         for member in &mut state.members {
@@ -1704,6 +1708,8 @@ mod tests {
         large.note = Text { text: "n".repeat(REASON_MAX + 1), bytes: REASON_MAX as u64 + 1, cut: false };
         large.epoch.as_mut().unwrap().goal = Text { text: "g".repeat(GOAL_MAX * 2), bytes: GOAL_MAX as u64 * 2, cut: false };
         large.epoch.as_mut().unwrap().order = (0..100).collect();
+        large.epoch.as_mut().unwrap().ledger = Some(LedgerLine { refused: Text { text: "r".repeat(REASON_MAX + 9), bytes: REASON_MAX as u64 + 9, cut: false }, digest: "d".repeat(300), ..LedgerLine::default() });
+        large.this.lost = "l".repeat(300);
         large.frame.kinds = (0..500).map(|n| FrameKind { n, name: "k".repeat(100), meaning: "m".repeat(1_000), ..FrameKind::default() }).collect();
         large.frame.terms = (0..500).map(|_| FrameTerm { name: "t".repeat(100), ..FrameTerm::default() }).collect();
         large.invitations[0].verdict.as_mut().unwrap().lines = (0..40).map(|_| Text { text: "l".repeat(900), bytes: 900, cut: false }).collect();
@@ -1715,6 +1721,8 @@ mod tests {
         let state = &feed.state;
         assert_eq!((state.peers.len(), state.members.len(), state.frame.kinds.len(), state.frame.terms.len(), state.can.len()), (PEERS_MAX, MEMBERS_MAX, KINDS_MAX, TERMS_MAX, CAN_MAX));
         assert!(state.peers.iter().all(|peer| peer.name.chars().count() == NAME_MAX && peer.seen_ms >= 200 - PEERS_MAX as u64), "the machines heard last stay");
+        let ledger = state.epoch.as_ref().unwrap().ledger.as_ref().unwrap();
+        assert_eq!((ledger.refused.text.len(), ledger.refused.cut, ledger.digest.len(), state.this.lost.len()), (REASON_MAX, true, NAME_MAX, NAME_MAX));
         assert!(state.members.iter().all(|member| member.verdict.as_ref().unwrap().judge.len() == NAME_MAX));
         // A judge's reason is held to its bound, and one of a judge's usual length is whole.
         let reason = |n: usize| state.members[n].verdict.as_ref().unwrap().reason.clone();

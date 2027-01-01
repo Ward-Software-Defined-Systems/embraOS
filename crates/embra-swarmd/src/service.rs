@@ -170,7 +170,11 @@ impl SwarmService for Service {
             loop {
                 let next = match changes.recv().await {
                     Ok(event) => watch_frame::Frame::Event(event),
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                    // It fell behind, or the node was made since (the
+                    // service's loop takes another channel then): what a
+                    // change does not carry, the wire among it, is in the
+                    // state alone. A service that is gone answers nothing.
+                    Err(broadcast::error::RecvError::Lagged(_) | broadcast::error::RecvError::Closed) => {
                         let (reply, answer) = oneshot::channel();
                         if inputs.send(Input::Ask(Ask::Watch { reply })).await.is_err() {
                             return;
@@ -179,7 +183,6 @@ impl SwarmService for Service {
                         changes = again;
                         watch_frame::Frame::Snapshot(snapshot)
                     }
-                    Err(broadcast::error::RecvError::Closed) => return,
                 };
                 if frames.send(frame(next)).await.is_err() {
                     return;
