@@ -253,7 +253,7 @@ backfilled (see `docs/BUILD/QUICK-START.md`).
 > Mac it runs in the container with the rest of the build. The build fails if the model is
 > missing from the rootfs rather than shipping keyword-only retrieval.
 
-> **Port forwarding:** QEMU forwards 8443 (REST) on the host's loopback only (the gRPC ports, 50000 to 50003, the database's, 8090, and the API of the ledger's database, 8092, bind the machine's loopback and are not forwarded),
+> **Port forwarding:** QEMU forwards 8443 (REST) on the host's loopback only (the gRPC ports, 50000 to 50004, the database's, 8090, and the API of the ledger's database, 8092, bind the machine's loopback and are not forwarded),
 > and 3345 (HTTPS — https://localhost:3345/embraOS, behind the console's access token) on every host interface, in both UI modes, with the swarm's three ports beside it (embraOS-Epoch-Swarm, experimental: 3346 for its page, 3347 for the links between the machines of an epoch, 3348 for the ledger's database);
 > other machines on the host's network reach the web console, only with the URL embraOS printed at boot, and those three ports, and nothing else. apid's REST port answers `/health`
 > to any caller, and nothing else (the version and the brain's status, the LLM provider's
@@ -443,7 +443,7 @@ nothing is edited for either.
 | Step 0.5 (Trunk → WASM) | Builds `crates/embra-web-ui` before the cargo cross-build; needs host `trunk` + `wasm32-unknown-unknown` |
 | Step 3.5 (in-OS Rust toolchain) | Stages `vendor/rust-toolchain` (aarch64 host triple); in the container on a Mac |
 | Buildroot pin | `2026.02.3` by its commit, on every build (stops on a changed or added file; wipes `output/` when it goes from another release to this one) |
-| dirclean list | The nine programs' packages, `embra-rust-toolchain`, `embra-embedding-model`, `git`, `openssl`, `libcurl` and `openssh` (`build-image.sh`) |
+| dirclean list | The ten programs' packages, `embra-rust-toolchain`, `embra-embedding-model`, `git`, `openssl`, `libcurl` and `openssh` (`build-image.sh`) |
 | defconfig packages | `BR2_PACKAGE_EMBRA_WEB=y` and `BR2_PACKAGE_EMBRA_RUST_TOOLCHAIN=y`, as x86_64's |
 
 #### Defconfig differences (aarch64 vs x86_64)
