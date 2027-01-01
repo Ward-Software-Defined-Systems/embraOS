@@ -343,12 +343,17 @@ pub(crate) struct PartWriter {
     parts: Vec<Part>,
     open: Option<tokio::io::BufWriter<tokio::fs::File>>,
     bytes: u64,
+    /// Where a dump looks for room again (`leaves_room`).
+    room_until: Option<u64>,
 }
+
+/// How much a dump writes before it looks for room again.
+const ROOM_STEP: u64 = 1024 * 1024;
 
 impl PartWriter {
     pub(crate) async fn open(dir: &str, stem: &str, meta: Value, part_bytes: u64) -> Result<Self, String> {
         let held = held_dir(Path::new(dir)).map_err(|e| format!("Failed to create {dir}: {e}"))?;
-        let mut writer = Self { dir: dir.to_string(), held, stem: String::new(), part_bytes, meta, parts: Vec::new(), open: None, bytes: 0 };
+        let mut writer = Self { dir: dir.to_string(), held, stem: String::new(), part_bytes, meta, parts: Vec::new(), open: None, bytes: 0, room_until: None };
         {
             let _naming = NAMING.lock().unwrap_or_else(|e| e.into_inner());
             writer.stem = free_stem(dir, stem)?;
@@ -356,6 +361,21 @@ impl PartWriter {
         }
         writer.head_part().await?;
         Ok(writer)
+    }
+
+    /// The set is written while the databases' share of the partition is left
+    /// to them (`file_copy::room_for`), and is an error past that. For a dump,
+    /// which can be as large as the graph. The record of a removal goes
+    /// without it: what it holds is about to be taken out.
+    pub(crate) fn leaves_room(mut self) -> Result<Self, String> {
+        self.look_for_room()?;
+        Ok(self)
+    }
+
+    fn look_for_room(&mut self) -> Result<(), String> {
+        crate::tools::file_copy::room_for(&Path::new(&self.dir).join(&self.stem), ROOM_STEP)?;
+        self.room_until = Some(self.bytes + ROOM_STEP);
+        Ok(())
     }
 
     /// A part's file, in the directory that is held.
@@ -388,6 +408,9 @@ impl PartWriter {
 
     /// Writes to the part that is open; the part.
     async fn write(&mut self, line: &str) -> Result<&mut Part, String> {
+        if self.room_until.is_some_and(|until| self.bytes + line.len() as u64 > until) {
+            self.look_for_room()?;
+        }
         let (Some(writer), Some(part)) = (&mut self.open, self.parts.last_mut()) else {
             return Err("the part writer is closed".into());
         };

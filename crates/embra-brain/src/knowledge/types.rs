@@ -400,6 +400,12 @@ pub struct TraversalResult {
     /// exhausting the frontier (FIX-7). Serde-additive default.
     #[serde(default)]
     pub truncated: bool,
+    /// The nodes whose edges could not be read, and the nodes an edge led to
+    /// that could not be read themselves: the walk went on without them.
+    #[serde(default)]
+    pub unread_hops: usize,
+    #[serde(default)]
+    pub unread_nodes: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

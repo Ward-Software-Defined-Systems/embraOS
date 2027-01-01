@@ -273,6 +273,14 @@ mod write_link_tests {
         let out = super::knowledge_traverse(ask("a"), &db, &config).await;
         assert!(out.contains("could not read the node memory.semantic:a") && !out.contains("not found"), "{out}");
         assert!(super::knowledge_traverse(ask("c"), &db, &config).await.contains("Node memory.semantic:c not found"));
+
+        // The walk itself: links and nodes that could not be read are named,
+        // or the node reads as one that nothing is linked to.
+        let whole = super::knowledge_traverse(ask("a"), &db, &config).await;
+        assert!(whole.contains("memory.semantic:b via ") && !whole.contains("not read"), "{whole}");
+        mem.fail_calls("memory.edges", 0, 1);
+        let out = super::knowledge_traverse(ask("a"), &db, &config).await;
+        assert!(out.contains("edges: none") && out.ends_with("[!] not read, since the database did not answer: 1 node's links. The graph may hold more than this."), "{out}");
     }
 
     /// The checks of `knowledge_link` hold for the brain's own links too: an
@@ -984,6 +992,20 @@ mod dump_file_tests {
         assert!(!one.contains("\n  parts: "), "{one}");
     }
 
+    /// A dump can be as large as the graph. It leaves the databases their
+    /// share of the partition, and what it had written goes with it.
+    #[tokio::test]
+    async fn a_dump_leaves_the_databases_their_room() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        mem.put("memory.semantic", json!({"_id": "n1", "content": "one"}));
+        let root = TempDir::new("dump-no-room");
+        let dumps = root.0.join("KG_DUMPS");
+        crate::tools::file_copy::full_disk::at(&root.0);
+        let failed = run_knowledge_dump_at(&db, Some(vec!["semantic".into()]), None, true, None, None, root.path(), dumps.to_str().unwrap()).await.unwrap_err();
+        assert!(failed.contains("no room: ") && failed.contains("kept for the databases"), "{failed}");
+        assert_eq!(std::fs::read_dir(&dumps).map_or(0, |files| files.count()), 0);
+    }
+
     /// A dump whose call ends before it, by `/stop` or by the time a call
     /// has, leaves no file, and neither does one whose query fails.
     #[tokio::test]
@@ -1595,6 +1617,9 @@ pub async fn knowledge_traverse(ask: TraverseAsk, db: &WardsonDbClient, config: 
     if result.truncated {
         out.push_str("\n[!] traversal truncated: node budget reached (kg_traversal_node_budget)");
     }
+    if let Some(unread) = unread_line(&result) {
+        out.push_str(&unread);
+    }
     // Access-touch the RETURNED node set (2026-07-04 returned-only
     // semantics) in one background task — BFS visiting no longer touches.
     spawn_access_touches(
@@ -1603,6 +1628,18 @@ pub async fn knowledge_traverse(ask: TraverseAsk, db: &WardsonDbClient, config: 
     );
     let _ = max_seen;
     out
+}
+
+/// What a traversal could not read, where there is any: without it a walk
+/// that failed at its first step reads as a node without an edge.
+fn unread_line(result: &TraversalResult) -> Option<String> {
+    let of = |count: usize, one: &str, more: &str| match count {
+        0 => None,
+        1 => Some(format!("1 {one}")),
+        n => Some(format!("{n} {more}")),
+    };
+    let unread: Vec<String> = [of(result.unread_hops, "node's links", "nodes' links"), of(result.unread_nodes, "node at the end of one", "nodes at the end of one")].into_iter().flatten().collect();
+    (!unread.is_empty()).then(|| format!("\n[!] not read, since the database did not answer: {}. The graph may hold more than this.", unread.join(", ")))
 }
 
 /// The edge each node of a traversal was reached by, and whether it points
@@ -1684,6 +1721,21 @@ pub(crate) fn candidates_line(stats: &RetrievalStats) -> String {
     line
 }
 
+/// The categories a filter names. A word that is none is refused, with the
+/// five there are: passed over, the answer was of another question, and with
+/// no word left it was of every category.
+fn categories_of(csv: &str) -> Result<Vec<SemanticCategory>, String> {
+    let words = csv.split(',').map(str::trim).filter(|word| !word.is_empty());
+    words
+        .map(|word| {
+            SemanticCategory::from_str(word).ok_or_else(|| {
+                let known: Vec<&str> = SemanticCategory::ALL.iter().map(SemanticCategory::as_str).collect();
+                format!("Error: '{word}' is no category of the knowledge graph. categories takes: {}", known.join(", "))
+            })
+        })
+        .collect()
+}
+
 /// `knowledge_query`: the text is looked for whole, whatever it holds;
 /// `max_results` and `categories` are each taken as given, with or without
 /// the other.
@@ -1711,12 +1763,10 @@ pub async fn knowledge_query(
         max_results
     };
 
-    let category_filter: Option<Vec<SemanticCategory>> = categories.and_then(|csv| {
-        let cats: Vec<SemanticCategory> = csv.split(',')
-            .filter_map(|c| SemanticCategory::from_str(c.trim()))
-            .collect();
-        if cats.is_empty() { None } else { Some(cats) }
-    });
+    let category_filter = match categories.map(categories_of).transpose() {
+        Ok(named) => named.filter(|categories| !categories.is_empty()),
+        Err(why) => return why,
+    };
 
     // Derive tags from the query text — shared rule (knowledge/text.rs):
     // punctuation-trimmed, deduped, same as auto-enrichment's derivation.
@@ -3821,7 +3871,7 @@ pub(crate) async fn run_knowledge_dump_at(
         }
         None => (dump_meta_record(&selected, edge_types.as_deref(), include_payload, None), None),
     };
-    let mut writer = PartWriter::open(dumps_dir, &stem, meta, part_bytes).await?;
+    let mut writer = PartWriter::open(dumps_dir, &stem, meta, part_bytes).await?.leaves_room()?;
     let result = match (&source, &info) {
         (Some(set), Some(info)) => {
             let effective = include_payload && !info.slim;
@@ -5312,6 +5362,21 @@ mod argument_tests {
         .ask()
     }
 
+    /// A category that is none is refused with those there are: left out of
+    /// the filter, the answer was of another question than the one asked.
+    #[tokio::test]
+    async fn a_category_that_is_none_is_refused() {
+        use super::{categories_of, SemanticCategory};
+        let db = WardsonDbClient::from_url("http://127.0.0.1:1");
+        let config = crate::config::tests_support::minimal_cfg();
+        for named in ["fact,opinion", "opinion"] {
+            let said = knowledge_query("tide", None, Some(named), &db, "main", &config).await;
+            assert_eq!(said, "Error: 'opinion' is no category of the knowledge graph. categories takes: fact, preference, decision, observation, pattern");
+        }
+        assert_eq!(categories_of(" Fact, pattern ,").unwrap(), [SemanticCategory::Fact, SemanticCategory::Pattern]);
+        assert!(categories_of(" , ").unwrap().is_empty());
+    }
+
     #[test]
     fn knowledge_traverse_takes_each_argument_as_given_whatever_the_others_are() {
         let both = Some(vec![EdgeType::TagOverlap, EdgeType::DerivedFrom]);
@@ -5398,6 +5463,8 @@ mod traverse_render_tests {
             depth_reached: 2,
             nodes_visited: 4,
             truncated: false,
+            unread_hops: 0,
+            unread_nodes: 0,
         };
         let (out, deepest) = depth_blocks(&result, &|_, _| String::new());
         assert_eq!(deepest, 2);
@@ -5414,7 +5481,11 @@ mod traverse_render_tests {
             depth_reached: 1,
             nodes_visited: 3,
             truncated: false,
+            unread_hops: 2,
+            unread_nodes: 1,
         };
+        assert_eq!(super::unread_line(&odd).as_deref(), Some("\n[!] not read, since the database did not answer: 2 nodes' links, 1 node at the end of one. The graph may hold more than this."));
+        assert_eq!(super::unread_line(&result), None);
         let (out, _) = depth_blocks(&odd, &|_, _| String::new());
         assert!(out.contains("  ← memory.semantic:a via refines (w=0.60)") && out.contains("  → memory.semantic:z via ? (w=0.00)"), "{out}");
     }

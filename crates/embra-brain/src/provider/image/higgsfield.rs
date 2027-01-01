@@ -332,7 +332,7 @@ impl HiggsfieldImageProvider {
                 _ => tracing::warn!(
                     target: "media",
                     request_id,
-                    named = %net::url_shown(&reqwest::Url::parse(named).unwrap_or_else(|_| self.base.clone())),
+                    named = %reqwest::Url::parse(named).map_or_else(|_| "no whole URL".to_string(), |url| net::host_shown(&url)),
                     "Higgsfield named a {what} URL that is not under the API's base; the request's own is used"
                 ),
             }

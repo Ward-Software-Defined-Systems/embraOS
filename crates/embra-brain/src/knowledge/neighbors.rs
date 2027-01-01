@@ -51,7 +51,7 @@ pub(crate) enum Candidates {
     /// The node has no vector: no model, embeddings off, or the embedding
     /// failed. Nothing can be said about what is near it.
     NoVector,
-    /// There are nodes near it, and none of them could be read.
+    /// What is near it could not be read: the vectors, or the nodes.
     Unread(String),
 }
 
@@ -68,7 +68,10 @@ pub(crate) async fn link_candidates(
     // Two counts in the steady state. Before the first turn of a boot the
     // index is not loaded and the write path's upsert was a no-op: this
     // loads it, the new node's stored vector included.
-    crate::embedding::cache::ensure_current(db, provider.as_ref()).await;
+    // One that cannot be loaded says nothing of this node.
+    if let Err(why) = crate::embedding::cache::ensure_current(db, provider.as_ref()).await {
+        return Candidates::Unread(why);
+    }
     let Some(hits) =
         crate::embedding::cache::neighbors(collection, id, LINK_CANDIDATE_TOP_K, LINK_CANDIDATE_MIN_COSINE).await
     else {

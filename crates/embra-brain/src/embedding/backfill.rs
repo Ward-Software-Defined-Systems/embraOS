@@ -13,8 +13,8 @@ use crate::db::WardsonDbClient;
 
 use super::cache::EMBEDDED_COLLECTIONS;
 use super::local::INFERENCE_SLOTS;
-use super::write::embed_text;
-use super::{cache, encode_vector, EmbeddingProvider};
+use super::write::{Put, embed_text, put_vector};
+use super::{cache, EmbeddingProvider};
 
 /// Documents embedded per progress report.
 const PROGRESS_EVERY: usize = 100;
@@ -25,6 +25,9 @@ pub struct BackfillReport {
     pub failed: usize,
     pub skipped_empty: usize,
     pub already_current: usize,
+    /// Edited or deleted while the run was at them: what changed them embeds
+    /// them.
+    pub overtaken: usize,
 }
 
 /// Fields the coverage survey fetches. An INCLUSION list, and it MUST cover
@@ -142,25 +145,14 @@ where
         for chunk in pending.chunks(INFERENCE_SLOTS) {
             let outcomes =
                 futures::future::join_all(chunk.iter().map(|(_, text)| provider.embed_query_or_document(text))).await;
-            for ((id, _), outcome) in chunk.iter().zip(outcomes) {
+            for ((id, text), outcome) in chunk.iter().zip(outcomes) {
                 let id: &str = id;
                 match outcome {
-                    Ok(vector) => {
-                        let patch = serde_json::json!({
-                            "embedding": encode_vector(&vector),
-                            "embedding_model": model,
-                            "embedding_updated_at": chrono::Utc::now().to_rfc3339(),
-                        });
-                        if let Err(e) = db.patch_document(coll, id, &patch).await {
-                            tracing::warn!(target: "kg::embedding", "backfill store {coll}:{id}: {e}");
-                            cache::record_failure(cache::FailureKind::Write, &format!("{coll}:{id}"), &e.to_string())
-                                .await;
-                            report.failed += 1;
-                        } else {
-                            cache::upsert(coll, id, vector, &model, false).await;
-                            report.embedded += 1;
-                        }
-                    }
+                    Ok(vector) => match put_vector(db, coll, id, text, vector, &model, false).await {
+                        Put::Stored => report.embedded += 1,
+                        Put::Overtaken => report.overtaken += 1,
+                        Put::Failed => report.failed += 1,
+                    },
                     Err(e) => {
                         tracing::warn!(target: "kg::embedding", "backfill embed {coll}:{id}: {e}");
                         cache::record_failure(cache::FailureKind::Write, &format!("{coll}:{id}"), &e.to_string())
@@ -218,6 +210,46 @@ mod tests {
         }
     }
 
+    /// A node that is edited while the run embeds its text: the vector of the
+    /// old text is not stored over the one of the new. A node that is deleted
+    /// in that time is not written to either.
+    #[tokio::test]
+    async fn a_node_that_changed_meanwhile_keeps_what_the_change_gave_it() {
+        struct Edited(crate::db::mem::MemDb);
+        #[async_trait::async_trait]
+        impl EmbeddingProvider for Edited {
+            async fn embed_query(&self, text: &str) -> Result<Vec<f32>, super::super::EmbeddingError> {
+                self.embed_query_or_document(text).await
+            }
+            async fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, super::super::EmbeddingError> {
+                if texts[0] == "the old text" {
+                    self.0.put("memory.semantic", json!({"_id": "edited", "content": "the new text", "embedding": "of the new text", "embedding_model": "edited"}));
+                }
+                if texts[0] == "on its way out" {
+                    self.0.clear("memory.procedural");
+                }
+                Ok(vec![vec![0.5, 0.5]; texts.len()])
+            }
+            fn model_id(&self) -> &str {
+                "edited"
+            }
+            fn dimensions(&self) -> usize {
+                2
+            }
+        }
+        let _index = cache::tests::INDEX_TEST_LOCK.lock().await;
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        mem.put("memory.semantic", json!({"_id": "edited", "content": "the old text"}));
+        mem.put("memory.semantic", json!({"_id": "as-it-was", "content": "another"}));
+        mem.put("memory.procedural", json!({"_id": "gone", "title": "on its way out"}));
+        let report = run_with(&db, &Edited(mem.clone()), false, |_| async {}).await.expect("the backfill ran");
+        assert_eq!((report.embedded, report.overtaken, report.failed), (1, 2, 0));
+        let held = mem.docs("memory.semantic");
+        assert_eq!((held[0]["content"].as_str(), held[0]["embedding"].as_str()), (Some("the new text"), Some("of the new text")));
+        assert_eq!(held[1]["embedding"], crate::embedding::encode_vector(&[0.5, 0.5]));
+        assert!(mem.docs("memory.procedural").is_empty());
+    }
+
     /// #44: the backfill embeds `INFERENCE_SLOTS` documents at once and
     /// stores every one of them; the order of the patches follows the
     /// documents.
@@ -230,7 +262,7 @@ mod tests {
             (1..=4).map(|i| json!({"_id": format!("n{i}"), "content": format!("node {i}")})).collect();
         Mock::given(method("POST"))
             .and(path("/memory.semantic/query"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "data": docs, "meta": {}})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "data": docs.clone(), "meta": {}})))
             .mount(&server)
             .await;
         Mock::given(method("POST"))
@@ -238,6 +270,10 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "data": [], "meta": {}})))
             .mount(&server)
             .await;
+        for doc in &docs {
+            let at = format!("/memory.semantic/docs/{}", doc["_id"].as_str().unwrap());
+            Mock::given(method("GET")).and(path(at)).respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "data": doc, "meta": {}}))).mount(&server).await;
+        }
         Mock::given(method("PATCH"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true, "data": {}, "meta": {}})))
             .mount(&server)

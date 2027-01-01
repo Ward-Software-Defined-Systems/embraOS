@@ -779,6 +779,16 @@ pub fn resolve_timezone(input: &str) -> String {
 
 // ── Helpers ──
 
+/// The moment `seconds` from now, where it is one that can be stored: a time
+/// is compared as its text, and a year of five digits stands before every
+/// year of four, so what was set for one was due at once. Past what a date
+/// holds the arithmetic itself panics.
+pub(crate) fn from_now(seconds: u64) -> Option<chrono::DateTime<Utc>> {
+    use chrono::Datelike;
+    let after = chrono::Duration::try_seconds(i64::try_from(seconds).ok()?)?;
+    Utc::now().checked_add_signed(after).filter(|at| at.year() <= 9999)
+}
+
 /// A duration in seconds: a number with a unit's letter ("5m", "30s",
 /// "1h"), a number with a unit's word ("20 minutes", "1 hour"), or a bare
 /// number of seconds. 0 is what does not read. The words are tried before

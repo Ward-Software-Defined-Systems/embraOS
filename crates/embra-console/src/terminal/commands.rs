@@ -83,7 +83,7 @@ Media:
 
 Git & SSH:
   /git-setup <name> | <email>    Set git user config
-  /github-token <token>          Set GitHub token
+  /github-token <token>          Set GitHub token (remove: /github-token remove)
   /git-token <host> <token>      Set a token for a self-hosted git server (remove: /git-token <host> remove)
   /ssh-keygen                    Generate the SSH key pair (comment: the instance's name at embraos), or show the public key
   /ssh-keygen remove|rotate      Delete the key pair and show the public key and fingerprint it had, or replace it with a new one

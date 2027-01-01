@@ -690,7 +690,7 @@ const SLASH_GROUPS: &[(&str, &[(&str, &str)])] = &[
     ]),
     ("Git & SSH", &[
         ("/git-setup", "show git identity"),
-        ("/github-token", "set / show GitHub token"),
+        ("/github-token", "set / show / remove GitHub token"),
         ("/git-token", "set token for a self-hosted git server"),
         ("/ssh-keygen", "SSH key: generate or show / remove / rotate"),
         ("/ssh-copy-id", "the line that lets the SSH key in on a host"),

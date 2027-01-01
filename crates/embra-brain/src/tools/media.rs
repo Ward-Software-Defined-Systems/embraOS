@@ -480,6 +480,12 @@ pub async fn image_generate(
         reference_weight: args.reference_weight,
     };
 
+    // Asked before the provider is: a picture that cannot be kept is paid for
+    // all the same.
+    if let Err(why) = super::file_copy::room_for(&store.dir().join("a-picture"), crate::media::MEDIA_UPLOAD_MAX as u64) {
+        return Ok(ToolOutput::text(format!("image_generate: nothing was asked of the provider: {why}")));
+    }
+
     let started = std::time::Instant::now();
     let limit = provider.kind().time_limit();
     let generated = match tokio::time::timeout(limit, provider.generate(&req)).await {

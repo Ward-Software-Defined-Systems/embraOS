@@ -9,7 +9,7 @@ use embra_tool_macro::embra_tool;
 use embra_tools_core::DispatchError;
 use schemars::JsonSchema;
 
-use super::{ensure_collection, parse_duration};
+use super::{ensure_collection, from_now, parse_duration};
 use crate::db::WardsonDbClient;
 use crate::tools::registry::DispatchContext;
 
@@ -24,7 +24,9 @@ async fn countdown(db: &WardsonDbClient, duration: &str, message: &str, act: boo
     let message = message.as_str();
 
     let now = Utc::now();
-    let trigger_at = now + chrono::Duration::seconds(seconds as i64);
+    let Some(trigger_at) = from_now(seconds) else {
+        return format!("Not set: '{}' from now lies past the year 9999.", duration.trim());
+    };
 
     ensure_collection(db, "reminders").await;
 
@@ -788,6 +790,17 @@ mod duration_tests {
         for text in ["", "minutes", "m", "five minutes", "5 m", "20 minutes and a bit", "-5m", "1.5h"] {
             assert_eq!(parse_duration(text), 0, "{text:?}");
         }
+    }
+
+    /// A reminder for a time past every date is refused, and the tool stands.
+    #[tokio::test]
+    async fn a_countdown_past_every_date_is_refused() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        for far in ["999999999h", "99999999999999h", "18446744073709551615"] {
+            assert_eq!(countdown(&db, far, "tea", false).await, format!("Not set: '{far}' from now lies past the year 9999."));
+        }
+        assert!(mem.docs("reminders").is_empty());
+        assert!(countdown(&db, "200h", "tea", false).await.starts_with("Reminder set."));
     }
 
     /// The duration is read whole: cut at its first space, "20 minutes" set

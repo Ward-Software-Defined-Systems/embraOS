@@ -58,8 +58,9 @@ pub(crate) const FILE_COPY_MAX_BYTES: u64 = 512 * 1024 * 1024;
 /// the pre-pass on any source, including virtual filesystems.
 pub(crate) const FILE_COPY_MAX_ENTRIES: usize = 100_000;
 
-/// Bytes that must remain free on the destination filesystem after the copy.
-pub(crate) const FILE_COPY_FREE_RESERVE: u64 = 256 * 1024 * 1024;
+/// Bytes that must remain free on the destination filesystem after the copy:
+/// what every writer on DATA leaves to the databases.
+pub(crate) const FILE_COPY_FREE_RESERVE: u64 = embra_boot::layout::DATA_RESERVE_MIB * embra_boot::layout::MIB;
 
 /// Temp-file tag (see `file_patch::Staged`): a leaked
 /// `.name.embra-copy.pid.seq.tmp` is attributable to this tool. The leak
@@ -413,6 +414,10 @@ fn render_tree_report(
 #[allow(clippy::unnecessary_cast)]
 pub(crate) fn available_bytes(dir: &Path) -> Result<u64, String> {
     use std::os::unix::ffi::OsStrExt;
+    #[cfg(test)]
+    if full_disk::holds(dir) {
+        return Ok(0);
+    }
     let c_path = std::ffi::CString::new(dir.as_os_str().as_bytes())
         .map_err(|_| format!("path contains an interior NUL byte: {}", dir.display()))?;
     let mut buf: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -428,6 +433,42 @@ pub(crate) fn available_bytes(dir: &Path) -> Result<u64, String> {
         ));
     }
     Ok((buf.f_bavail as u64).saturating_mul(buf.f_frsize as u64))
+}
+
+/// Whether `bytes` more may be written at `path`, which need not be there,
+/// nor the directories it stands in. Every writer of the brain's on DATA asks
+/// this first: the files of the tools, of the media store and of a Guardian
+/// tool, and a dump of the graph. They share the partition with the
+/// databases, which take nothing new once less than their own floor is free,
+/// so files that filled it took the memory with them.
+pub(crate) fn room_for(path: &Path, bytes: u64) -> Result<(), String> {
+    let beside = path.ancestors().skip(1).find(|dir| dir.is_dir()).unwrap_or(Path::new("/"));
+    let free = available_bytes(beside)?;
+    if bytes.saturating_add(FILE_COPY_FREE_RESERVE) <= free {
+        return Ok(());
+    }
+    Err(format!(
+        "no room: {bytes} bytes are to be written, {free} are free, and {FILE_COPY_FREE_RESERVE} of them are kept for the databases. {}",
+        crate::db::error::MAKES_ROOM
+    ))
+}
+
+/// A directory of a test's that stands on a full disk.
+#[cfg(test)]
+pub(crate) mod full_disk {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static FULL: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    /// Nothing is free under `dir` from here on.
+    pub(crate) fn at(dir: &Path) {
+        FULL.lock().unwrap_or_else(|e| e.into_inner()).push(dir.to_path_buf());
+    }
+
+    pub(super) fn holds(dir: &Path) -> bool {
+        FULL.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|full| dir.starts_with(full))
+    }
 }
 
 /// The one streaming pass behind the copy and the two hashes (#47): the
@@ -470,9 +511,18 @@ fn stream_hash(
 /// and fsyncs it. Returns `(bytes, sha256 hex)`. Blocking — runs inside
 /// `spawn_blocking`.
 fn copy_bounded_blocking(src: &Path, writer: &mut std::fs::File, limit: u64) -> Result<(u64, String), String> {
+    // Looked at once more: a device or a pipe can have taken the place of
+    // the file that was asked for, and a pipe's open waits for a writer.
+    let regular = |md: std::io::Result<std::fs::Metadata>| match md {
+        Ok(md) if md.is_file() => Ok(()),
+        Ok(_) => Err(format!("source {} is no regular file any more", src.display())),
+        Err(e) => Err(format!("failed to open source: {e}")),
+    };
+    regular(std::fs::metadata(src))?;
     let mut reader =
         std::fs::File::open(src).map_err(|e| format!("failed to open source: {e}"))?;
     super::jail::opened(&reader)?;
+    regular(reader.metadata())?;
     let out = stream_hash(&mut reader, Some(writer), Some(limit), "failed to read source")?;
     writer
         .sync_all()
@@ -1781,6 +1831,20 @@ mod file_copy_tests {
         assert!(desc.contains("contents never enter the conversation"), "{desc}");
         assert!(desc.contains("recursive=true"), "{desc}");
         assert!(desc.contains("512 MiB"), "{desc}");
+    }
+
+    /// What is copied is asked of the handle: a link to a device put where
+    /// the file was gave up to the whole budget of it into the workspace.
+    #[test]
+    fn what_is_no_regular_file_by_now_is_not_copied() {
+        let dir = TempDir::new("no-regular");
+        let out = dir.0.join("out");
+        let mut writer = std::fs::File::create(&out).unwrap();
+        let link = dir.0.join("was-a-file");
+        std::os::unix::fs::symlink("/dev/zero", &link).unwrap();
+        let err = copy_bounded_blocking(&link, &mut writer, 4096).unwrap_err();
+        assert!(err.contains("is no regular file any more"), "{err}");
+        assert_eq!(std::fs::metadata(&out).unwrap().len(), 0);
     }
 
     #[test]

@@ -172,7 +172,7 @@ impl ImageProvider for GeminiImageProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|e| ImageGenError::Transport(e.to_string()))?;
+            .map_err(|e| ImageGenError::Transport(crate::net::error_chain(&e.without_url())))?;
         let status = resp.status().as_u16();
         let answer = crate::net::read_capped(resp, ANSWER_MAX).await.map_err(ImageGenError::Transport)?;
         let text = String::from_utf8_lossy(&answer);
@@ -193,6 +193,15 @@ impl ImageProvider for GeminiImageProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A request that got no answer says why, and not the URL it went to.
+    #[tokio::test]
+    async fn a_request_that_reached_nobody_names_its_cause() {
+        let at = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let provider = GeminiImageProvider::with_endpoint("made-up-key".to_string(), "gemini-3.1-flash-image".to_string(), format!("http://{at}/v1beta/interactions"));
+        let Err(ImageGenError::Transport(why)) = provider.generate(&req()).await else { panic!("nobody listens there") };
+        assert!(why.contains("refused") && !why.contains("/v1beta"), "{why}");
+    }
 
     fn req() -> ImageGenRequest {
         ImageGenRequest {

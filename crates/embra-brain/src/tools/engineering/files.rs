@@ -422,6 +422,7 @@ pub(crate) async fn append_at(path: &Path, content: &str) -> String {
 
 fn append_to(path: &Path, content: &str) -> Result<(), String> {
     use std::io::Write;
+    crate::tools::file_copy::room_for(path, content.len() as u64).map_err(|e| format!("Failed to append: {e}"))?;
     let opened = held(path).and_then(|place| place.appended().map_err(|e| e.to_string()));
     let mut file = opened.map_err(|e| format!("Failed to open file for append: {e}"))?;
     file.write_all(content.as_bytes()).map_err(|e| format!("Failed to append: {e}"))

@@ -270,60 +270,82 @@ const PORT_SCAN_IN_FLIGHT: usize = 50;
 /// - `all` → 1–65535 (exhaustive; may take many minutes)
 /// - otherwise comma-separated list, each token either `N` or `A-B`.
 ///   Duplicates are de-duplicated; total capped at `MAX_USER_PORTS`.
-fn parse_port_spec(spec: &str) -> Vec<(u16, String)> {
+fn parse_port_spec(spec: &str) -> PortSpec {
     let spec = spec.trim();
+    let preset = |ports: Vec<(u16, String)>| PortSpec { ports, ..Default::default() };
     if spec.is_empty() {
-        return COMMON_PORTS.iter().map(|&(p, s)| (p, s.to_string())).collect();
+        return preset(COMMON_PORTS.iter().map(|&(p, s)| (p, s.to_string())).collect());
     }
 
     match spec {
-        "web" => return vec![
+        "web" => return preset(vec![
             (80, "HTTP".into()),
             (443, "HTTPS".into()),
             (8080, "HTTP-Alt".into()),
             (8443, "HTTPS-Alt".into()),
-        ],
-        "db" => return vec![
+        ]),
+        "db" => return preset(vec![
             (3306, "MySQL".into()),
             (5432, "PostgreSQL".into()),
             (6379, "Redis".into()),
             (27017, "MongoDB".into()),
             (5984, "CouchDB".into()),
-        ],
-        "low" => return (1u16..=1024).map(|p| (p, port_label(p))).collect(),
-        "all" => return (1u16..=65535).map(|p| (p, port_label(p))).collect(),
+        ]),
+        "low" => return preset((1u16..=1024).map(|p| (p, port_label(p))).collect()),
+        "all" => return preset((1u16..=65535).map(|p| (p, port_label(p))).collect()),
         _ => {}
     }
 
     // Generic parse: comma-separated tokens, each either "N" or "A-B".
-    let mut out: Vec<(u16, String)> = Vec::new();
+    let mut out = PortSpec::default();
     let mut seen = std::collections::HashSet::<u16>::new();
     for tok in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some((a, b)) = tok.split_once('-') {
-            let (Ok(start), Ok(end)) = (a.trim().parse::<u16>(), b.trim().parse::<u16>()) else {
-                continue;
-            };
-            if start > end {
+        let (from, to) = tok.split_once('-').unwrap_or((tok, tok));
+        let (Ok(start), Ok(end)) = (from.trim().parse::<u16>(), to.trim().parse::<u16>()) else {
+            out.not_read.push(tok.to_string());
+            continue;
+        };
+        if start > end {
+            out.not_read.push(tok.to_string());
+            continue;
+        }
+        for p in start..=end {
+            if !seen.insert(p) {
                 continue;
             }
-            for p in start..=end {
-                if seen.insert(p) {
-                    out.push((p, port_label(p)));
-                    if out.len() >= MAX_USER_PORTS {
-                        return out;
-                    }
-                }
-            }
-        } else if let Ok(p) = tok.parse::<u16>()
-            && seen.insert(p)
-        {
-            out.push((p, port_label(p)));
-            if out.len() >= MAX_USER_PORTS {
-                return out;
+            if out.ports.len() < MAX_USER_PORTS {
+                out.ports.push((p, port_label(p)));
+            } else {
+                out.left_out += 1;
             }
         }
     }
     out
+}
+
+/// A port specification as it was read.
+#[derive(Debug, Default)]
+struct PortSpec {
+    ports: Vec<(u16, String)>,
+    /// How many ports of a list are past `MAX_USER_PORTS`.
+    left_out: usize,
+    /// The parts of a list that are neither a port nor a range.
+    not_read: Vec<String>,
+}
+
+impl PortSpec {
+    /// What a scan of this leaves out, a line each: without them "no open
+    /// ports" was said of ports that no connection had gone to.
+    fn not_scanned(&self) -> String {
+        let mut out = String::new();
+        if self.left_out > 0 {
+            out.push_str(&format!("Not scanned: {} more ports of the list. A scan takes {MAX_USER_PORTS} ports of a list; the preset all takes every port.\n", self.left_out));
+        }
+        if !self.not_read.is_empty() {
+            out.push_str(&format!("Not read in the port list, and not scanned: {}\n", self.not_read.join(", ")));
+        }
+        out
+    }
 }
 
 /// Attempt banner grabbing on an open TCP connection.
@@ -394,10 +416,12 @@ pub async fn port_scan(host: &str, port_spec: &str) -> String {
         return not_private_denial(host, "port_scan");
     }
 
-    let ports = parse_port_spec(port_spec);
-    if ports.is_empty() {
+    let spec = parse_port_spec(port_spec);
+    if spec.ports.is_empty() {
         return format!("Could not parse port spec: '{}'", port_spec);
     }
+    let not_scanned = spec.not_scanned();
+    let ports = spec.ports;
 
     let total = ports.len();
     let mut output = format!("=== Port Scan: {} ({} ports) ===\n", host, total);
@@ -420,6 +444,7 @@ pub async fn port_scan(host: &str, port_spec: &str) -> String {
     if cut {
         output.push_str(&cut_note(checked, total));
     }
+    output.push_str(&not_scanned);
 
     output
 }
@@ -719,6 +744,44 @@ mod ssh_key_comment_tests {
 struct SshSession {
     user_host: String,      // "user@host"
     control_path: String,   // "/tmp/embra-ssh-{uuid}"
+}
+
+/// Ends the master of a session: it put itself into the background, so no
+/// child of ours reaches it, and a socket that is left opens nothing.
+async fn end_master(session: &SshSession) -> bool {
+    let told = tokio::time::timeout(
+        Duration::from_secs(5),
+        ssh_command()
+            .arg("-O").arg("exit")
+            .arg("-o").arg(format!("ControlPath={}", session.control_path))
+            .arg("--")
+            .arg(&session.user_host)
+            .output(),
+    )
+    .await;
+    let _ = std::fs::remove_file(&session.control_path);
+    matches!(told, Ok(Ok(_)))
+}
+
+/// A session that is being opened. One that is not taken over by the record
+/// of the open session is ended, however the opening ended: by a failure, by
+/// the operator's stop or by the end of the call's time, both of which drop
+/// it. A stopped start left the connection open, and on no record that
+/// `ssh_session_end` goes by.
+struct Opening(Option<SshSession>);
+
+impl Opening {
+    fn on_record(mut self) -> Option<SshSession> {
+        self.0.take()
+    }
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        if let Some(session) = self.0.take() {
+            tokio::spawn(async move { end_master(&session).await });
+        }
+    }
 }
 
 fn ssh_session_lock() -> &'static tokio::sync::Mutex<Option<SshSession>> {
@@ -1217,6 +1280,7 @@ pub async fn ssh_session_start(param: &str) -> String {
         format!("{}:{}", user_host, port)
     };
     let control_path = format!("/tmp/embra-ssh-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+    let opening = Opening(Some(SshSession { user_host: user_host.clone(), control_path: control_path.clone() }));
 
     // Start ControlMaster in background (-MNf): authenticates, then backgrounds itself
     let master_result = tokio::time::timeout(
@@ -1260,23 +1324,12 @@ pub async fn ssh_session_start(param: &str) -> String {
                 Ok(Ok(probe_out)) => {
                     let stdout = String::from_utf8_lossy(&probe_out.stdout);
                     if stdout.contains("embra_probe_ok") {
-                        *lock = Some(SshSession {
-                            user_host: user_host.clone(),
-                            control_path,
-                        });
+                        *lock = opening.on_record();
                         format!(
                             "[EXPERIMENTAL] SSH session opened to {}. Use ssh_session_exec to run commands, ssh_session_end to close.",
                             user_host_port_display
                         )
                     } else {
-                        // Probe didn't return expected output — tear down
-                        let _ = ssh_command()
-                            .arg("-O").arg("exit")
-                            .arg("-o").arg(format!("ControlPath={}", control_path))
-                            .arg("--")
-                            .arg(&user_host)
-                            .output().await;
-                        let _ = std::fs::remove_file(&control_path);
                         let stderr = String::from_utf8_lossy(&probe_out.stderr);
                         format!(
                             "[EXPERIMENTAL] SSH connection to {} failed: probe returned unexpected output. {}",
@@ -1284,35 +1337,19 @@ pub async fn ssh_session_start(param: &str) -> String {
                         )
                     }
                 }
-                Ok(Err(e)) => {
-                    let _ = std::fs::remove_file(&control_path);
-                    format!("[EXPERIMENTAL] SSH connection to {} failed: {}", user_host_port_display, e)
-                }
-                Err(_) => {
-                    let _ = ssh_command()
-                        .arg("-O").arg("exit")
-                        .arg("-o").arg(format!("ControlPath={}", control_path))
-                        .arg("--")
-                        .arg(&user_host)
-                        .output().await;
-                    let _ = std::fs::remove_file(&control_path);
-                    format!("[EXPERIMENTAL] SSH connection to {} failed: probe timed out", user_host_port_display)
-                }
+                Ok(Err(e)) => format!("[EXPERIMENTAL] SSH connection to {} failed: {}", user_host_port_display, e),
+                Err(_) => format!("[EXPERIMENTAL] SSH connection to {} failed: probe timed out", user_host_port_display),
             }
         }
         Ok(Ok(output)) => {
             // ControlMaster exited with non-zero — connection failed
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let _ = std::fs::remove_file(&control_path);
             format!("[EXPERIMENTAL] SSH connection to {} failed: {}", user_host_port_display, stderr.trim())
         }
         Ok(Err(e)) => {
             format!("[EXPERIMENTAL] Failed to start SSH session: {}", e)
         }
-        Err(_) => {
-            let _ = std::fs::remove_file(&control_path);
-            format!("[EXPERIMENTAL] SSH connection to {} failed: connection timed out", user_host_port_display)
-        }
+        Err(_) => format!("[EXPERIMENTAL] SSH connection to {} failed: connection timed out", user_host_port_display),
     }
 }
 
@@ -1387,30 +1424,10 @@ pub async fn ssh_session_end() -> String {
     let mut lock = ssh_session_lock().lock().await;
     match lock.take() {
         Some(session) => {
-            // Send exit signal to ControlMaster
-            let exit_result = tokio::time::timeout(
-                Duration::from_secs(5),
-                ssh_command()
-                    .arg("-O").arg("exit")
-                    .arg("-o").arg(format!("ControlPath={}", session.control_path))
-                    .arg("--")
-                    .arg(&session.user_host)
-                    .output(),
-            )
-            .await;
-
-            // Best-effort socket cleanup
-            let _ = std::fs::remove_file(&session.control_path);
-
-            match exit_result {
-                Ok(Ok(_)) => format!(
-                    "[EXPERIMENTAL] SSH session to {} closed.",
-                    session.user_host
-                ),
-                _ => format!(
-                    "[EXPERIMENTAL] SSH session to {} closed (forced cleanup).",
-                    session.user_host
-                ),
+            if end_master(&session).await {
+                format!("[EXPERIMENTAL] SSH session to {} closed.", session.user_host)
+            } else {
+                format!("[EXPERIMENTAL] SSH session to {} closed (forced cleanup).", session.user_host)
             }
         }
         None => "No SSH session is open.".into(),
@@ -1423,7 +1440,7 @@ mod parse_port_spec_tests {
 
     #[test]
     fn empty_returns_common_ports() {
-        let out = parse_port_spec("");
+        let out = parse_port_spec("").ports;
         assert_eq!(out.len(), 17); // matches COMMON_PORTS
         assert!(out.iter().any(|(p, _)| *p == 22));
     }
@@ -1449,17 +1466,17 @@ mod parse_port_spec_tests {
 
     #[test]
     fn preset_low_is_1024_ports() {
-        assert_eq!(parse_port_spec("low").len(), 1024);
+        assert_eq!(parse_port_spec("low").ports.len(), 1024);
     }
 
     #[test]
     fn preset_all_is_65535_ports() {
-        assert_eq!(parse_port_spec("all").len(), 65535);
+        assert_eq!(parse_port_spec("all").ports.len(), 65535);
     }
 
     #[test]
     fn range_plus_commas_with_dedup() {
-        let out = parse_port_spec("80,443,8000-8002,443");
+        let out = parse_port_spec("80,443,8000-8002,443").ports;
         let nums: Vec<u16> = out.iter().map(|(p, _)| *p).collect();
         assert_eq!(nums, vec![80, 443, 8000, 8001, 8002]);
     }
@@ -1467,13 +1484,52 @@ mod parse_port_spec_tests {
     #[test]
     fn cap_applies_only_to_user_ranges() {
         // 3000-port request clamps to MAX_USER_PORTS (2048)
-        assert_eq!(parse_port_spec("1-3000").len(), 2048);
+        assert_eq!(parse_port_spec("1-3000").ports.len(), 2048);
+    }
+
+    /// What a scan leaves out is in its answer: "no open ports" was said of
+    /// ports that no connection had gone to.
+    #[test]
+    fn the_ports_a_scan_leaves_out_are_named() {
+        let cut = parse_port_spec("1-3000,2990-3010");
+        assert_eq!((cut.ports.len(), cut.left_out), (2048, 962), "each port once");
+        assert_eq!(cut.not_scanned(), "Not scanned: 962 more ports of the list. A scan takes 2048 ports of a list; the preset all takes every port.\n");
+        let odd = parse_port_spec("80, http ,90-80,70000,443");
+        assert_eq!(odd.ports.iter().map(|(port, _)| *port).collect::<Vec<_>>(), [80, 443]);
+        assert_eq!(odd.not_scanned(), "Not read in the port list, and not scanned: http, 90-80, 70000\n");
+        for whole in ["", "web", "all", "80,443"] {
+            assert_eq!(parse_port_spec(whole).not_scanned(), "", "{whole}");
+        }
+    }
+
+    /// A session whose opening did not come to its end is closed again: it
+    /// stood on no record, and nothing could end it.
+    #[tokio::test]
+    async fn an_opening_that_is_dropped_leaves_no_session_behind() {
+        let socket = |name: &str| std::env::temp_dir().join(format!("embra-opening-{name}-{}", std::process::id()));
+        let opened = |socket: &std::path::Path| {
+            std::fs::write(socket, "").unwrap();
+            super::Opening(Some(super::SshSession { user_host: "root@127.0.0.1".to_string(), control_path: socket.display().to_string() }))
+        };
+        let (dropped, kept) = (socket("dropped"), socket("kept"));
+        drop(opened(&dropped));
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while dropped.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("it is ended");
+        assert!(opened(&kept).on_record().is_some_and(|session| session.control_path == kept.display().to_string()));
+        assert!(kept.exists(), "one that is on record stays");
+        std::fs::remove_file(&kept).unwrap();
     }
 
     #[test]
     fn mixed_range_comma_reproducer_finding8() {
         // Finding 8 repro: "50000-50002,8090" used to scan only 8090.
         let nums: Vec<u16> = parse_port_spec("50000-50002,8090")
+            .ports
             .iter()
             .map(|(p, _)| *p)
             .collect();
@@ -1482,8 +1538,8 @@ mod parse_port_spec_tests {
 
     #[test]
     fn web_and_db_presets() {
-        assert_eq!(parse_port_spec("web").len(), 4);
-        assert_eq!(parse_port_spec("db").len(), 5);
+        assert_eq!(parse_port_spec("web").ports.len(), 4);
+        assert_eq!(parse_port_spec("db").ports.len(), 5);
     }
 }
 

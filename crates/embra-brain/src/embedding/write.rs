@@ -94,7 +94,8 @@ pub async fn text_changed(db: &WardsonDbClient, cfg: Option<&SystemConfig>, coll
 /// invoke this AFTER the document is durably written, and say whether the
 /// document is NEW (promotion, seed insert) or an existing one being
 /// re-embedded — see `cache::upsert`. An existing one that gets no vector
-/// loses the one it had ([`take_off`]).
+/// loses the one it had ([`take_off`]), and one whose text was changed again
+/// meanwhile is left to that change ([`Put::Overtaken`]).
 pub async fn embed_node(
     db: &WardsonDbClient,
     cfg: &SystemConfig,
@@ -103,11 +104,52 @@ pub async fn embed_node(
     doc: &serde_json::Value,
     new_document: bool,
 ) -> bool {
-    let stored = embed_and_store(db, cfg, collection, id, doc, new_document).await;
-    if !stored && !new_document {
+    let put = embed_and_store(db, cfg, collection, id, doc, new_document).await;
+    if put == Put::Failed && !new_document {
         take_off(db, collection, id).await;
     }
-    stored
+    put == Put::Stored
+}
+
+/// What became of a vector on its way to its node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Put {
+    Stored,
+    /// The node says something else by now, or is gone. The vector is of a
+    /// text that is not there, and whoever changed it embeds the new one.
+    Overtaken,
+    Failed,
+}
+
+/// Stores a vector of `text` on its node, and in the index. Making one takes
+/// a while, and a node can be edited in it: the text is read once more, or the
+/// vector of the old one went over that of the new, and the node was ranked
+/// by words it does not hold any more. A document that was just made has
+/// nobody who could have changed it.
+pub(super) async fn put_vector(db: &WardsonDbClient, collection: &str, id: &str, text: &str, vector: Vec<f32>, model: &str, new_document: bool) -> Put {
+    let failed = async |e: &str| {
+        tracing::warn!(target: "kg::embedding", "storing embedding for {collection}:{id} failed: {e}");
+        cache::record_failure(cache::FailureKind::Write, &format!("{collection}:{id}"), e).await;
+        Put::Failed
+    };
+    if !new_document {
+        match db.read(collection, id).await {
+            Ok(doc) if embed_text(&doc, collection) == text => {}
+            Ok(_) => return Put::Overtaken,
+            Err(e) if crate::db::error::is_not_found(&e) => return Put::Overtaken,
+            Err(e) => return failed(&e.to_string()).await,
+        }
+    }
+    let patch = json!({
+        "embedding": encode_vector(&vector),
+        "embedding_model": model,
+        "embedding_updated_at": chrono::Utc::now().to_rfc3339(),
+    });
+    if let Err(e) = db.patch_document(collection, id, &patch).await {
+        return failed(&e.to_string()).await;
+    }
+    cache::upsert(collection, id, vector, model, new_document).await;
+    Put::Stored
 }
 
 /// Take a node's vector off: its text has changed and no vector of the new
@@ -135,11 +177,11 @@ async fn embed_and_store(
     id: &str,
     doc: &serde_json::Value,
     new_document: bool,
-) -> bool {
-    let Some(provider) = super::provider(cfg).await else { return false };
+) -> Put {
+    let Some(provider) = super::provider(cfg).await else { return Put::Failed };
     let text = embed_text(doc, collection);
     if text.trim().is_empty() {
-        return false;
+        return Put::Failed;
     }
     let vector = match provider.embed_query_or_document(&text).await {
         Ok(v) => v,
@@ -150,23 +192,10 @@ async fn embed_and_store(
             );
             cache::record_failure(cache::FailureKind::Write, &format!("{collection}:{id}"), &e.to_string())
                 .await;
-            return false;
+            return Put::Failed;
         }
     };
-    let model = provider.model_id().to_string();
-    let patch = json!({
-        "embedding": encode_vector(&vector),
-        "embedding_model": model,
-        "embedding_updated_at": chrono::Utc::now().to_rfc3339(),
-    });
-    if let Err(e) = db.patch_document(collection, id, &patch).await {
-        tracing::warn!(target: "kg::embedding", "storing embedding for {collection}:{id} failed: {e}");
-        cache::record_failure(cache::FailureKind::Write, &format!("{collection}:{id}"), &e.to_string())
-            .await;
-        return false;
-    }
-    cache::upsert(collection, id, vector, &model, new_document).await;
-    true
+    put_vector(db, collection, id, &text, vector, provider.model_id(), new_document).await
 }
 
 /// Drop a node's vector from the index. Called where nodes are deleted.

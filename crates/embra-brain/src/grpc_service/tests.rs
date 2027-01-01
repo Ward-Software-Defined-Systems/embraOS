@@ -984,8 +984,9 @@ mod native_loop_tests {
         assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o600);
         let code = include_str!("slash.rs");
         let arm = code.split("\"/github-token\" => {").nth(1).unwrap().split("\"/git-token\" => {").next().unwrap();
-        assert!(arm.contains("config::write_credential_state(\"/embra/state/github_token\", &token)"), "the token is stored through it");
-        assert!(!arm.contains("std::fs::write("));
+        assert!(arm.contains("config::keep_github_token(Some(&token))") && !arm.contains("std::fs::write("));
+        let keeps = include_str!("../config/mod.rs").split("fn keep_credential(").nth(1).unwrap().split("\n}").next().unwrap();
+        assert!(keeps.contains("write_credential_state(path, token)") && !keeps.contains("std::fs::write("), "the token is stored through it");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

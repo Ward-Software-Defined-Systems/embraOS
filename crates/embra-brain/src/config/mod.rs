@@ -625,6 +625,58 @@ pub(crate) fn write_credential_state(path: &str, contents: &str) -> std::io::Res
     std::fs::rename(&fresh, path)
 }
 
+/// A preset's bearer token as the operator set it, or none
+/// ([`keep_credential`]; its error in words: [`bearer_not_kept`]).
+pub(crate) fn keep_bearer(preset: crate::provider::openai_compat::OpenAiCompatPreset, token: Option<&str>) -> std::io::Result<()> {
+    use crate::provider::openai_compat::{bearer_env_var, bearer_state_path};
+    match bearer_state_path(preset).zip(bearer_env_var(preset)) {
+        Some((path, name)) => keep_credential(path, name, token),
+        // A native model's server takes the key embrad made for it.
+        None => Ok(()),
+    }
+}
+
+/// The GitHub token as the operator set it, or none. The stored
+/// configuration has it too, and that one goes first
+/// (`engineering::resolve_github_token`).
+pub(crate) fn keep_github_token(token: Option<&str>) -> std::io::Result<()> {
+    keep_credential("/embra/state/github_token", "GITHUB_TOKEN", token)
+}
+
+/// A credential that the brain is started with, as the operator set it, or
+/// none: in its file on STATE, which embrad reads at each start of the brain,
+/// and in the brain's own environment, which every call reads and the set of
+/// stored secrets goes by. The environment follows whatever became of the
+/// file, whose error this gives back.
+fn keep_credential(path: &str, name: &str, token: Option<&str>) -> std::io::Result<()> {
+    match token.filter(|token| !token.is_empty()) {
+        Some(token) => {
+            // SAFETY: as at the other commands that store a credential. A
+            // token is one word (`one_word`), so no NUL is in it.
+            unsafe { std::env::set_var(name, token) };
+            write_credential_state(path, token)
+        }
+        None => {
+            // SAFETY: as above.
+            unsafe { std::env::remove_var(name) };
+            match std::fs::remove_file(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        }
+    }
+}
+
+/// What the operator is told when [`keep_bearer`] could not change the file.
+pub(crate) fn bearer_not_kept(preset: crate::provider::openai_compat::OpenAiCompatPreset, set: bool, e: &std::io::Error) -> String {
+    let again = format!("/provider --setup {}", preset.as_kind().as_str());
+    if set {
+        format!("The bearer token could not be written to STATE ({e}). It is used until the next restart; {again} stores it again.")
+    } else {
+        format!("The stored bearer token could not be removed from STATE ({e}). It is not used until the next restart, which reads it again; {again} removes it.")
+    }
+}
+
 /// What the legacy `api_key` field (and its STATE file,
 /// `/embra/state/api_key`) holds while `kind` leads: the provider's key for
 /// Anthropic and Gemini, the two that field has always served, and nothing
