@@ -26,7 +26,7 @@ use embra_swarm::node::{DialTo, Do, Node, Parts, Stored, ToHand};
 use embra_swarm::proto::{
     BrainDown, BrainHello, BrainState, Charter, ControlReply, ControlRequest, Delivery, Endpoint, EntryRef, Envelope, HeldLedger, LedgerAnswer, LedgerAsk, LedgerPeer, LedgerRecord,
     LedgerStatus, LedgerStream, PeerEndpoints, Pending, Phase, ReadReply, ReadRequest, SealedCharter, SendReply, SendRequest, Snapshot, ThisMachine, Waiting, WatchEvent, brain_down,
-    brain_up, control_request::Control, invite_whom, ledger_ask, watch_event,
+    brain_up, control_request::Control, invite_whom, ledger_ask, link_frame, watch_event,
 };
 use embra_swarm::time::{AWAY_AFTER_MS, PAIRING_WINDOW_MS, TICK_MS, Time};
 use prost::Message as _;
@@ -116,6 +116,8 @@ pub enum Input {
     StoreFailed(String),
     /// The store writes again: what waited is written.
     StoreWrites,
+    /// The sealed charter of the epoch that began is on the disk.
+    Sealed,
     /// An entry that was handed over just now is not on the disk, and why.
     Waits { author: usize, seq: u64, why: String },
     /// This start's certificate, and when it ends.
@@ -486,6 +488,9 @@ impl Unwritten {
                 continue;
             }
             match cmd.run(store) {
+                Ok(()) if matches!(cmd, StoreCmd::Seal(_)) => {
+                    let _ = inputs.blocking_send(Input::Sealed);
+                }
                 Ok(()) => {}
                 Err(StoreError::Io(e)) => {
                     fault.get_or_insert(StoreError::Io(e).to_string());
@@ -578,6 +583,12 @@ struct Driver {
     /// Entries of this machine's own log that the ledger records once they
     /// are settled ([`Driver::mirror_what_is_settled`]).
     unsettled: Vec<ledger::Mirrored>,
+    /// How far this machine's own log was read back, and not written in
+    /// this service's life.
+    read_back_to: u64,
+    /// What waits until the epoch that began is on the disk
+    /// ([`Driver::may_go_out`]); none where no epoch is on its way there.
+    behind_the_seal: Option<Vec<Do>>,
     /// Why sealed ledgers' statements were refused: each reason is said once.
     ledger_refused: Vec<String>,
 }
@@ -682,6 +693,9 @@ impl Driver {
         let parts = || Parts { trust: Arc::new(X509), leaf: leaf.clone(), entropy: Box::new(|| Box::new(SystemEntropy(SystemRandom::new()))), ledger: keeps_a_ledger };
         let Some(stored) = self.stored.take() else { return };
         let had_an_epoch = stored.sealed.is_some();
+        // The own log of an epoch that is being taken back is read back from
+        // the members, however much of it is here.
+        let held: Vec<u64> = stored.logs.iter().map(|log| if stored.taking_back.is_some() { u64::MAX } else { log.len() as u64 }).collect();
         let (now, wall) = (self.now(), wall_ms());
         // An epoch the store holds that is not this machine's any more (its
         // CA key is another one) is left where it is: the instance is in
@@ -705,6 +719,7 @@ impl Driver {
                     }
                     node.known(hello.known.iter().map(|known| Known { name: known.name.clone(), ca_certificate: known.ca_certificate.clone() }).collect());
                 }
+                self.read_back_to = node.member().and_then(|member| held.get(member.me()).copied()).unwrap_or(0);
                 self.node = Some(node);
                 // Whoever watched before there was a node holds the state of
                 // a service that starts. It is sent the whole state anew.
@@ -803,6 +818,7 @@ impl Driver {
     fn another_epoch(&mut self) {
         self.ledger_refused.clear();
         self.unsettled.clear();
+        self.read_back_to = 0;
         if let Some(brain) = &mut self.brain {
             brain.handed.clear();
             brain.told_left = [0; 2];
@@ -810,9 +826,33 @@ impl Driver {
         }
     }
 
+    /// What may be done at once of what the node asked for. The machine that
+    /// begins an epoch holds it on its own disk before it hands another one
+    /// the sealed charter: with the power gone between the two every member
+    /// was in the epoch, and the machine that had begun it in none. So until
+    /// its seal is written a sealed charter waits, and whatever goes to the
+    /// same link behind it.
+    fn may_go_out(&mut self, done: Do) -> Option<Do> {
+        let Some(waits) = &mut self.behind_the_seal else { return Some(done) };
+        let link = |done: &Do| match done {
+            Do::LinkSend { link, .. } | Do::LinkClose { link, .. } => Some(*link),
+            _ => None,
+        };
+        let a_charter = matches!(&done, Do::LinkSend { frame, .. } if matches!(frame.frame, Some(link_frame::Frame::SealedCharter(_))));
+        if a_charter || link(&done).is_some_and(|to| waits.iter().any(|held| link(held) == Some(to))) {
+            waits.push(done);
+            return None;
+        }
+        Some(done)
+    }
+
     /// Carries out what the node asked for.
     fn act(&mut self, outs: Vec<Do>) {
+        if outs.iter().any(|done| matches!(done, Do::Seal(_))) {
+            self.behind_the_seal.get_or_insert_default();
+        }
         for done in outs {
+            let Some(done) = self.may_go_out(done) else { continue };
             match done {
                 Do::Datagram(bytes) => {
                     let _ = self.bus.try_send(bytes);
@@ -840,9 +880,13 @@ impl Driver {
                 }
                 Do::SealAgain { sealed, from } => {
                     self.another_epoch();
+                    self.read_back_to = u64::MAX;
                     self.store(StoreCmd::SealAgain { sealed, from });
                 }
-                Do::Whole => self.store(StoreCmd::Whole),
+                Do::Whole => {
+                    self.read_back_to = self.node.as_ref().and_then(Node::member).map_or(0, |member| member.heads()[member.me()]);
+                    self.store(StoreCmd::Whole);
+                }
                 Do::Keep(pending) => self.store(StoreCmd::Keep(pending)),
                 Do::Acked(at) => self.store(StoreCmd::Acked(at)),
                 Do::Reach(reach) => self.store(StoreCmd::Reach(reach)),
@@ -850,6 +894,9 @@ impl Driver {
                 Do::KeepEnd(statement) => self.store(StoreCmd::End(Box::new(statement))),
                 Do::Closed => {
                     self.another_epoch();
+                    // It never was on the disk: nobody is handed it.
+                    let closes = self.behind_the_seal.take().into_iter().flatten().filter(|held| matches!(held, Do::LinkClose { .. })).collect();
+                    self.act(closes);
                     self.store(StoreCmd::Close);
                 }
                 // It is among what the node says is owed.
@@ -941,7 +988,8 @@ impl Driver {
         let Some(me) = self.node.as_ref().and_then(Node::member).map(|member| member.me()) else { return };
         let mine = row.at.as_ref().is_some_and(|at| at.author as usize == me);
         if mine && !row.work && row.refused.is_empty() && [embra_swarm::frame::RATIFY, embra_swarm::frame::REMOVE, embra_swarm::frame::CLAIM].contains(&row.kind.as_str()) {
-            let entry = ledger::Mirrored { seq: row.at.as_ref().map_or(0, |at| at.seq), kind: row.kind.clone(), term: row.term, at_ms: row.at_ms, said: String::from_utf8_lossy(&row.preview).into_owned() };
+            let seq = row.at.as_ref().map_or(0, |at| at.seq);
+            let entry = ledger::Mirrored { seq, read_back: seq <= self.read_back_to, kind: row.kind.clone(), term: row.term, at_ms: row.at_ms, said: String::from_utf8_lossy(&row.preview).into_owned() };
             self.unsettled.retain(|held| held.seq != entry.seq);
             self.unsettled.push(entry);
         }
@@ -1448,6 +1496,11 @@ impl Driver {
                 tracing::info!("the swarm's store writes again: what waited is on the disk");
                 self.store_says(None);
             }
+            Input::Sealed => {
+                if let Some(waits) = self.behind_the_seal.take() {
+                    self.act(waits);
+                }
+            }
             Input::Leaf(leaf, ends) => {
                 self.tls = Some(Arc::new(Tls::new(leaf.clone())));
                 self.leaf = Some(leaf);
@@ -1702,6 +1755,8 @@ pub async fn run(sources: Sources) -> anyhow::Result<()> {
         ledger,
         ledger_told: None,
         unsettled: Vec::new(),
+        read_back_to: 0,
+        behind_the_seal: None,
         ledger_looked: Instant::now(),
         ledger_refused: Vec::new(),
     };
@@ -1820,6 +1875,7 @@ mod tests {
             cmds.send(StoreCmd::Append { author, seq, envelope: entry(n) }).unwrap();
         }
         let mut next = async || tokio::time::timeout(Duration::from_secs(60), arriving.recv()).await.expect("the store says it").expect("the thread runs");
+        assert!(matches!(next().await, Input::Sealed), "an epoch's beginning is no entry, and asks for no room");
         assert!(matches!(next().await, Input::StoreFailed(why) if why == DATA_IS_FULL));
         // Each of them waits, and is said to.
         for of in [(0, 1), (0, 2), (1, 1)] {
@@ -1865,6 +1921,7 @@ mod tests {
         cmds.send(StoreCmd::Acked(work)).unwrap();
         cmds.send(StoreCmd::Settled { term: 1, mark: 1 }).unwrap();
         let mut next = async || tokio::time::timeout(Duration::from_secs(60), arriving.recv()).await.expect("the store says it").expect("the thread runs");
+        assert!(matches!(next().await, Input::Sealed), "an epoch's beginning is no entry, and asks for no room");
         assert!(matches!(next().await, Input::StoreFailed(why) if why == DATA_IS_FULL));
         assert!(matches!(next().await, Input::Waits { author: 0, seq: 1, .. }));
         let inbox = dir.join("09".repeat(16)).join("inbox");
@@ -1906,6 +1963,7 @@ mod tests {
         assert!(matches!(next().await, Input::StoreFailed(_)), "the epoch has no directory");
         assert!(matches!(next().await, Input::Waits { author: 0, seq: 1, .. }), "an entry behind it waits");
         std::fs::remove_file(&epoch).unwrap();
+        assert!(matches!(next().await, Input::Sealed));
         assert!(matches!(next().await, Input::Persisted { author: 0, seq: 1 }), "the epoch first, then its entries");
         assert!(matches!(next().await, Input::StoreWrites));
 

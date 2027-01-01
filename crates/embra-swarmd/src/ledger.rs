@@ -710,6 +710,16 @@ pub fn seen_of(me: usize, machines: &[Machine], collection: &str, own: Option<&R
     Seen { own, members }
 }
 
+/// Whether this machine's database holds every stream of the epoch's ledger
+/// as far as the members' databases tell of it. Where none of them answers
+/// nobody has told of any.
+fn holds_what_the_members_tell(epoch: &Epoch, collection: &str, replica: &Replica, peers: &[Peer]) -> bool {
+    let others = epoch.machines.iter().enumerate().filter(|(machine, _)| *machine != epoch.me && is_member(epoch, *machine));
+    let links: Vec<&Link> = others.filter_map(|(_, machine)| link_of(machine, collection, peers)).filter(|link| link.answers).collect();
+    let here = |told: &Head| replica.streams.iter().any(|held| held.origin == told.origin && held.oseq >= told.oseq);
+    !links.is_empty() && links.iter().all(|link| link.streams.iter().all(here))
+}
+
 /// What each member in effect tells of the collection as held: this
 /// machine's own database by what it tells others, each other member's by
 /// what it told this one last (a member that does not answer now told it
@@ -919,6 +929,9 @@ pub enum Cmd {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mirrored {
     pub seq: u64,
+    /// It was read back from the log as the service started, and can be a
+    /// record since before.
+    pub read_back: bool,
     pub kind: String,
     pub term: u64,
     pub at_ms: u64,
@@ -975,9 +988,11 @@ pub struct Worker<D: Db> {
     /// The entries that are to be records, each with the epoch it is of.
     mirror: VecDeque<(Vec<u8>, Mirrored)>,
     /// Those of them that are records already, by their place in the log:
-    /// looked up once in this service's life, where the stream held records
-    /// before it.
+    /// looked up once in this service's life.
     logged: Option<BTreeSet<u64>>,
+    /// This machine's stream was begun in this service's life: its binding
+    /// was written in it.
+    begun_here: bool,
     charter_written: bool,
     /// What the database said at the last look.
     replica: Option<Replica>,
@@ -1011,6 +1026,7 @@ impl<D: Db> Worker<D> {
             binding: None,
             mirror: VecDeque::new(),
             logged: None,
+            begun_here: false,
             charter_written: false,
             replica: None,
             peers: Vec::new(),
@@ -1050,6 +1066,7 @@ impl<D: Db> Worker<D> {
                     // waits; what is another one's goes with it.
                     self.mirror.retain(|(of, _)| epoch.as_ref().is_some_and(|next| next.id == *of));
                     self.logged = None;
+                    self.begun_here = false;
                     self.charter_written = false;
                     self.replica = None;
                     self.streams.clear();
@@ -1128,7 +1145,9 @@ impl<D: Db> Worker<D> {
                 listed.push(collection.clone());
             }
         }
-        if !is_there {
+        // One that is there and not replicated is what a fetch left that was
+        // cut between the two: it is made to its end.
+        if !is_there || matches!(self.db.replica(&collection).await, Err(fault) if fault.is("NOT_REPLICATED")) {
             self.db.make(&collection).await.map_err(|fault| fault.to_string())?;
         }
         self.share(&collection, machine, false, true).await?;
@@ -1280,7 +1299,7 @@ impl<D: Db> Worker<D> {
         // frozen one takes none: these go first. One that is refused keeps
         // no ledger from its freeze.
         if matches!(self.make, Some(Stand::Frozen(_)))
-            && let Err(fault) = self.write_own(epoch, collection, &replica).await
+            && let Err(fault) = self.write_own(epoch, collection, &replica, &peers).await
         {
             if matches!(fault, Fault::Unreached(_)) {
                 return Err(fault);
@@ -1307,7 +1326,7 @@ impl<D: Db> Worker<D> {
                 }
             }
         }
-        self.write_own(epoch, collection, &replica).await?;
+        self.write_own(epoch, collection, &replica, &peers).await?;
         // The epoch's seal, in this machine's own database and in each
         // member's: the protocol is shown what they say of the end, each
         // statement once, so that one it refuses hides no other. A machine
@@ -1333,7 +1352,7 @@ impl<D: Db> Worker<D> {
     /// Writes what is this machine's own to write into an open ledger: whose
     /// its stream is, the charter by the machine that formed the epoch, and
     /// the entries of its own log that are settled.
-    async fn write_own(&mut self, epoch: &Epoch, collection: &str, replica: &Replica) -> Result<(), Fault> {
+    async fn write_own(&mut self, epoch: &Epoch, collection: &str, replica: &Replica, peers: &[Peer]) -> Result<(), Fault> {
         let open = replica.frozen.is_none() && replica.sealing.is_none() && replica.sealed.is_none();
         // How much of this machine's stream there was before this look: a
         // stream that holds records was written by this service's life
@@ -1352,7 +1371,10 @@ impl<D: Db> Worker<D> {
             } else {
                 match self.binding.take().and_then(|binding| binding_document(&replica.origin, &binding, wall_ms())) {
                     Some(document) => match self.db.insert(collection, document).await {
-                        Ok(_) => self.bound.push(replica.origin),
+                        Ok(_) => {
+                            self.bound.push(replica.origin);
+                            self.begun_here = true;
+                        }
                         Err(fault) if fault.is("DOCUMENT_CONFLICT") => self.bound.push(replica.origin),
                         Err(fault) => return Err(fault),
                     },
@@ -1389,13 +1411,26 @@ impl<D: Db> Worker<D> {
                 Err(fault) => return Err(fault),
             }
         }
-        while open && let Some((of, entry)) = self.mirror.front() {
+        while open && let Some((of, entry)) = self.mirror.front().cloned() {
             // Handed over ahead of its epoch's name, which comes.
-            if *of != epoch.id {
+            if of != epoch.id {
                 break;
             }
             if self.logged.is_none() {
-                self.logged = Some(if held_before > 0 { self.entries_on_record(collection, &replica.origin).await? } else { BTreeSet::new() });
+                // A stream that was begun in this service's life says nothing
+                // of what the log held before it: the ledger's directory can
+                // have been lost, and the records of it stand in the stream
+                // this machine had, which the members hold. They waited for
+                // nothing, and were written a second time.
+                if entry.read_back && self.begun_here && !holds_what_the_members_tell(epoch, collection, replica, peers) {
+                    break;
+                }
+                // Whose a stream is is asked first: one whose word did not
+                // read could be this machine's.
+                if !self.bind_streams(epoch, collection, replica.streams.iter().map(|head| head.origin)).await {
+                    break;
+                }
+                self.logged = Some(self.entries_on_record(epoch, collection, &replica.origin).await?);
             }
             if self.logged.as_ref().is_some_and(|logged| logged.contains(&entry.seq)) {
                 self.mirror.pop_front();
@@ -1421,16 +1456,18 @@ impl<D: Db> Worker<D> {
         Ok(())
     }
 
-    /// The entries of this machine's own log that its stream holds the record
-    /// of, by their place in the log. The ledger was frozen where one of them
-    /// settled in a pause, and a service that ended then wrote it nowhere.
-    async fn entries_on_record(&self, collection: &str, origin: &[u8; NAME_LEN]) -> Result<BTreeSet<u64>, Fault> {
-        let own = format!("{}.log-", hex(origin));
+    /// The entries of this machine's own log that a stream of its own holds
+    /// the record of, by their place in the log: `origin` and every other one
+    /// that is bound to it. The ledger was frozen where one of them settled in
+    /// a pause, and a service that ended then wrote it nowhere.
+    async fn entries_on_record(&self, epoch: &Epoch, collection: &str, origin: &[u8; NAME_LEN]) -> Result<BTreeSet<u64>, Fault> {
+        let bound = self.streams.iter().filter(|(_, member)| **member == epoch.me).map(|(origin, _)| origin);
+        let own: Vec<String> = bound.chain([origin]).map(|origin| format!("{}.log-", hex(origin))).collect();
         let mut found = BTreeSet::new();
         let mut query = json!({"filter": {"kind": KIND_LOG}, "limit": 1000});
         loop {
             let (page, meta) = self.db.query(collection, query.clone()).await?;
-            let of_this_log = page.iter().filter(|document| document["_id"].as_str().is_some_and(|id| id.starts_with(&own)));
+            let of_this_log = page.iter().filter(|document| document["_id"].as_str().is_some_and(|id| own.iter().any(|own| id.starts_with(own))));
             found.extend(of_this_log.filter_map(|document| document["seq"].as_u64()));
             match meta.get("next_cursor").and_then(Value::as_str) {
                 Some(next) => query["cursor"] = json!(next),
@@ -1846,6 +1883,12 @@ pub(crate) mod fake {
         pub(crate) refused: Vec<(&'static str, String)>,
         /// A document that is asked for by its id does not read.
         pub(crate) keeps_documents_back: bool,
+        /// The collections that are there and were not enabled for
+        /// replication yet: a making that was cut between the two.
+        pub(crate) half_made: BTreeSet<String>,
+        /// How often its directory was lost: each collection that is made
+        /// after that has a stream of another name.
+        lost: u8,
         next_id: u64,
     }
 
@@ -1896,6 +1939,11 @@ pub(crate) mod fake {
         /// in its memory, and is gone until a peer answers again.
         pub(crate) fn started_again(&mut self) {
             self.links.clear();
+        }
+
+        /// Its directory is gone, and it starts with nothing.
+        pub(crate) fn lose_everything(&mut self) {
+            *self = State { lost: self.lost + 1, ..State::default() };
         }
     }
 
@@ -1984,6 +2032,9 @@ pub(crate) mod fake {
     impl Db for FakeDb {
         async fn replica(&self, collection: &str) -> Result<Replica, Fault> {
             self.call("replica", |state| {
+                if state.half_made.contains(collection) {
+                    return Err(refused(404, "NOT_REPLICATED", collection));
+                }
                 let held = Self::collection(state, collection)?;
                 Ok(Replica { origin: held.origin, streams: held.heads(), frozen: held.frozen.clone(), sealing: held.sealing.clone(), sealed: held.sealed.clone(), discarded: held.discarded.len() as u64, streams_max: None })
             })
@@ -1992,7 +2043,9 @@ pub(crate) mod fake {
         async fn make(&self, collection: &str) -> Result<(), Fault> {
             let me = self.me;
             self.call("make", |state| {
-                state.collections.entry(collection.to_string()).or_insert_with(|| Collection { origin: sha256(&[&me, collection.as_bytes()]), ..Collection::default() });
+                state.half_made.remove(collection);
+                let lost = [state.lost];
+                state.collections.entry(collection.to_string()).or_insert_with(|| Collection { origin: sha256(&[&me, collection.as_bytes(), &lost]), ..Collection::default() });
                 Ok(())
             })
         }

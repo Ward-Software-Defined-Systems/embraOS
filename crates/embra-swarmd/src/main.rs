@@ -509,7 +509,19 @@ mod tests {
             machine.control(Control::Answer(AnswerCharter { accept: true, clearance: Some(allow()), charter_sha256 })).await.unwrap();
         }
         machines[0].until("every machine accepted", |s| s.can.iter().any(|can| can == "start")).await;
+        let holds_nothing = store::seals_nothing_in_a_test(&machines[0].dir);
+        let held_back = holds_nothing.exists();
         assert_eq!(machines[0].control(Control::Start(true)).await.unwrap(), "The epoch began.");
+        // Where a test has the first one's disk take nothing, no other machine is in an epoch yet.
+        if held_back {
+            machines[0].until("the first machine says that it stores nothing", |s| s.this.as_ref().is_some_and(|this| this.store_fault.contains("takes no write in this test"))).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            for machine in machines[1..].iter_mut() {
+                let stands = machine.snapshot().await;
+                assert!(stands.epoch.is_none() && stands.phase != Phase::Running as i32, "{stands:?}");
+            }
+            std::fs::remove_file(&holds_nothing).unwrap();
+        }
         let others = machines.len() - 1;
         for machine in machines.iter_mut() {
             machine
@@ -952,6 +964,59 @@ mod tests {
         }
     }
 
+    /// A ledger's directory that was lost is filled again from the members,
+    /// and with it the records of this machine's own entries, in the stream it
+    /// had. The stream that is begun then holds none of them: they were handed
+    /// over again at the service's start, and every one was a record twice. So
+    /// they wait until a member's database has told what it holds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_entry_is_one_record_after_the_ledgers_directory_was_lost() {
+        let net = crate::ledger::fake::Net::default();
+        let (cas, mut machines) = formed_with_ledgers("ledger-lost", &net).await;
+        let epoch = machines[0].snapshot().await.epoch.unwrap();
+        let collection = crate::ledger::collection_of(&epoch.id);
+        let ders: Vec<Vec<u8>> = cas.iter().map(Ca::der).collect();
+        let records = |der: &Vec<u8>, kind: &str| -> Vec<serde_json::Value> { net.of(der, |db| db.collections.get(&collection).map(|held| held.documents().into_iter().filter(|document| document["kind"] == kind).collect()).unwrap_or_default()) };
+        let logged = |der: &Vec<u8>| -> Vec<u64> { records(der, crate::ledger::KIND_LOG).iter().filter_map(|document| document["seq"].as_u64()).collect() };
+        let ratify = |frame: Option<embra_swarm::proto::Frame>, kind: &str| {
+            let mut next = frame.expect("the epoch's frame");
+            next.kinds.push(embra_swarm::proto::KindDecl { name: kind.to_string(), may_send: embra_swarm::proto::Sender::Any as i32, expects_answer: false, max_bytes: 2048, meaning: "A kind the members agreed on.".to_string(), ordinal: 0, by: 0 });
+            Control::Ratify(embra_swarm::proto::RatifyFrame { proposal: None, frame: Some(next) })
+        };
+        let before = machines[0].snapshot().await.frame;
+        machines[0].control(ratify(before, "challenge")).await.unwrap();
+        for der in &ders {
+            eventually("the version is a record of every database", || logged(der).len() == 1).await;
+        }
+
+        let former = machines.remove(0);
+        let (port, dir) = (former.link_port, former.stop().await);
+        net.of(&ders[0], crate::ledger::fake::State::lose_everything);
+        for other in &ders[1..] {
+            net.cut(&ders[0], other, true);
+        }
+        let mut back = Machine::start_with_ledger(dir, "Embra", &cas[0], port, &net).await;
+        back.until("the machine is in its epoch again", |s| s.epoch.as_ref().is_some_and(|held| held.id == epoch.id) && s.members.iter().filter(|row| row.link == MemberLink::Up as i32).count() == 2).await;
+        eventually("its new stream is bound", || records(&ders[0], crate::ledger::KIND_BINDING).len() == 1).await;
+        tokio::time::sleep(crate::ledger::LOOK_EVERY * 6).await;
+        assert!(logged(&ders[0]).is_empty(), "no member's database has told what it holds: {:?}", records(&ders[0], crate::ledger::KIND_LOG));
+        for other in &ders[1..] {
+            net.cut(&ders[0], other, false);
+        }
+        eventually("its new stream stands beside the one it had", || records(&ders[0], crate::ledger::KIND_BINDING).len() == 4).await;
+        back.until("its ledger is open", |s| ledger_of(s).stand() == LedgerStand::Open).await;
+        // What it has to record from here on it does, in the stream it has now.
+        let before = back.until("the epoch's frame", |s| s.frame.is_some()).await.frame;
+        back.control(ratify(before, "rejoinder")).await.unwrap();
+        for der in &ders {
+            eventually("the next version is a record of every database", || logged(der).len() >= 2).await;
+            let mut seqs = logged(der);
+            seqs.sort_unstable();
+            seqs.dedup();
+            assert_eq!((seqs.len(), logged(der).len()), (2, 2), "each entry once: {:?}", records(der, crate::ledger::KIND_LOG));
+        }
+    }
+
     /// What settled while the epoch was paused is in the ledger once it goes
     /// on, a start of the service in between or not. A paused ledger takes no
     /// record, so the entry waited in the service alone; the start dropped it
@@ -1294,6 +1359,11 @@ mod tests {
         assert!(held.ok && held.records.is_empty(), "{}", held.said);
         assert!(held.status.as_ref().is_some_and(|status| !status.sealed && status.seal_digest.is_empty() && status.epoch_id == epoch.id), "where it stands goes with the records: nothing sealed here yet");
 
+        // A fetch that was cut between the collection's making and its enabling is made to its end by the next one.
+        net.of(&delta.der(), |db| db.half_made.insert(collection.clone()));
+        let again = fourth.ledger(ledger_ask::Ask::Fetch(share("Embra", Some(machines[0].link_port)))).await;
+        assert!(again.ok && net.of(&delta.der(), |db| db.half_made.is_empty()), "{}", again.said);
+
         // With the holder's grant it is served the ledger, and seals as the holder did.
         let granted = machines[0].ledger(ledger_ask::Ask::Grant(share("Delta", Some(fourth_port)))).await;
         assert!(granted.ok && granted.said == "Delta may read that epoch's ledger from this machine.", "{}", granted.said);
@@ -1587,6 +1657,23 @@ mod tests {
 
         let health = machines[2].client.health_check(embra_common::proto::common::HealthCheckRequest {}).await.unwrap().into_inner();
         assert_eq!((health.service_name.as_str(), health.details.get("phase").map(String::as_str)), ("embra-swarmd", Some("running")));
+    }
+
+    /// The machine that begins an epoch holds it on its own disk before any
+    /// other is handed the sealed charter: with the power gone between the two
+    /// the members were in an epoch whose leader was in none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_members_are_handed_the_charter_once_the_leader_holds_it_on_its_disk() {
+        let cas = [Ca::new("Embra"), Ca::new("Aspen"), Ca::new("Cerulean")];
+        let mut machines = Vec::new();
+        for (name, ca) in ["Embra", "Aspen", "Cerulean"].iter().zip(&cas) {
+            machines.push(Machine::start("charter-waits", name, ca).await);
+        }
+        let holds_nothing = store::seals_nothing_in_a_test(&machines[0].dir);
+        std::fs::write(&holds_nothing, "").unwrap();
+        // `begin` looks at the members while the leader's disk takes nothing, and gives it back.
+        form(&mut machines).await;
+        assert!(!holds_nothing.exists());
     }
 
     /// What a brain was handed of an epoch and did not take is of that

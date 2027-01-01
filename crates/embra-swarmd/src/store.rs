@@ -162,10 +162,25 @@ pub struct Store {
     inbox: Option<File>,
 }
 
+/// Makes [`Store::seal`] fail for the store at `root`, as a disk would that
+/// takes no write, while the file is there.
+#[cfg(test)]
+pub(crate) fn seals_nothing_in_a_test(root: &Path) -> PathBuf {
+    root.with_extension("seals-nothing")
+}
+
 /// The epoch whose forming is kept, by the name its directory has.
 fn formed(pending: &Pending) -> Option<String> {
     let charter = Charter::decode(pending.charter.as_slice()).ok()?;
     (charter.epoch_id.len() == 16).then(|| hex(&charter.epoch_id))
+}
+
+/// Whether the sealed charter of the epoch `pending` forms is on the disk,
+/// under the epoch's name: that very one, and not the charter of an epoch that
+/// had its id before and was put away.
+fn began(root: &Path, name: &str, pending: &Pending) -> bool {
+    let held = fs::read(root.join(name).join("charter")).ok().and_then(|bytes| SealedCharter::decode(bytes.as_slice()).ok());
+    held.is_some_and(|sealed| sealed.charter == pending.charter)
 }
 
 /// What stays of it once its epoch began: the invitations that were declined.
@@ -210,17 +225,21 @@ impl Store {
         // An epoch begins as its sealed charter is on the disk; `current`
         // names it, and then what was kept of its forming is given up
         // (`seal`, `keep`). A power cut on the way left an epoch that has
-        // begun, and it is this machine's: taken for one that is still being
+        // begun, and it is this machine's, whatever `current` names still (an
+        // epoch this release holds apart): taken for one that is still being
         // formed, or for none, the others went on without this machine.
         if let Some(name) = stored.pending.as_ref().and_then(formed)
-            && current.as_ref().map_or_else(|| root.join(&name).join("charter").exists(), |current| *current == name)
+            && (current.as_ref() == Some(&name) || stored.pending.as_ref().is_some_and(|pending| began(root, &name, pending)))
         {
-            if current.is_none() {
+            if current.as_ref() != Some(&name) {
                 write_whole(&root.join("current"), format!("{name}\n").as_bytes())?;
                 current = Some(name);
             }
             stored.pending = stored.pending.take().and_then(declines_alone);
-            store.keep(stored.pending.as_ref())?;
+            // The next start gives it up where this one cannot.
+            if let Err(e) = store.keep(stored.pending.as_ref()) {
+                tracing::warn!("what was kept of forming the epoch is on the disk still: {e}");
+            }
         }
         // The charter is written behind that name (`seal_again`): without it
         // nothing was taken back yet.
@@ -300,6 +319,10 @@ impl Store {
         let charter = Charter::decode(sealed.charter.as_slice()).map_err(|e| StoreError::Corrupt(format!("a charter that does not read: {e}")))?;
         if charter.epoch_id.len() != 16 || !(1..=MEMBERS_MAX).contains(&charter.members.len()) {
             return Err(StoreError::Corrupt("a charter without an epoch or without machines".to_string()));
+        }
+        #[cfg(test)]
+        if seals_nothing_in_a_test(&self.root).exists() {
+            return Err(StoreError::Io(io::Error::other("the disk takes no write in this test")));
         }
         let name = hex(&charter.epoch_id);
         let dir = self.root.join(&name);
@@ -924,6 +947,35 @@ mod tests {
             let (_, stored) = Store::open(&root).unwrap();
             assert_eq!((stored.sealed, stored.pending), (None, after.clone()), "{cut}");
         }
+
+        // `current` names another epoch still, one that is held apart: the one that began is this machine's all the same.
+        let apart = sealed_of(5, 2);
+        let begun = |under: &SealedCharter| {
+            let _ = fs::remove_dir_all(&root);
+            let (mut store, _) = Store::open(&root).unwrap();
+            store.keep(Some(&forming)).unwrap();
+            store.seal(under).unwrap();
+            store.seal(&apart).unwrap();
+        };
+        begun(&sealed);
+        let (_, stored) = Store::open(&root).unwrap();
+        assert_eq!((stored.sealed, stored.pending), (Some(sealed.clone()), after.clone()));
+        assert_eq!(fs::read_to_string(root.join("current")).unwrap(), format!("{}\n", "04".repeat(16)));
+        // Not where the charter on the disk is another one under its id.
+        let another = SealedCharter { charter: Charter { goal: "Another one.".to_string(), ..Charter::decode(sealed.charter.as_slice()).unwrap() }.encode_to_vec(), ..sealed.clone() };
+        begun(&another);
+        let (_, stored) = Store::open(&root).unwrap();
+        assert_eq!((stored.sealed, stored.pending), (Some(apart.clone()), Some(forming.clone())));
+
+        // A start does not end on the one write it can do without.
+        begun(&sealed);
+        let in_the_way = root.join(format!(".pending.tmp-{}", std::process::id()));
+        fs::create_dir(&in_the_way).unwrap();
+        for _ in 0..2 {
+            let (_, stored) = Store::open(&root).unwrap();
+            assert_eq!((stored.sealed, stored.pending), (Some(sealed.clone()), after.clone()));
+        }
+        fs::remove_dir(&in_the_way).unwrap();
         let _ = fs::remove_dir_all(&root);
     }
 
