@@ -949,7 +949,11 @@ mod tests {
             assert!(verifies(&trusting(&old_cert), &leaf_of(&pki), "embra-brain.localhost", UnixTime::now()).is_err(), "the premise: nothing verified under the old one");
             a_service_verifies(&pki).unwrap_or_else(|e| panic!("{tag}: {e}"));
             assert_eq!(std::fs::read(dir.join("ca.key")).unwrap(), old_key, "with the key it had");
-            assert!(!std::fs::read_to_string(dir.join(CA_NAMES_FILE)).unwrap().contains("42"));
+            // The name is gone from the record. Its lines are looked at, and not its digits:
+            // without a name of its own the machine answers under `.local` to one made of its
+            // key's first digits, and those can be 42 as well.
+            let record = std::fs::read_to_string(dir.join(CA_NAMES_FILE)).unwrap();
+            assert!(!record.lines().any(|line| line == "hostname=42" || line == "local=42.local"), "{record}");
             // Once: the next start changes nothing.
             let repaired = std::fs::read(dir.join("ca.crt")).unwrap();
             let mut again = PKIManager::new(dir.clone());

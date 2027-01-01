@@ -333,6 +333,10 @@ impl QnmClient {
         self.elapsed_ms() < self.cooloff_until_ms.load(Ordering::Relaxed)
     }
 
+    /// After a score or a frame that failed, neither is asked for half a second. The wait ends
+    /// by its time, or when a connection for the two is made anew; what goes through in the
+    /// background meanwhile does not end it, or a call scored right after a tool's telling
+    /// would pay for a connection again at once.
     fn trip_cooloff(&self) {
         self.cooloff_until_ms
             .store(self.elapsed_ms().saturating_add(OFFLINE_COOLOFF_MS), Ordering::Relaxed);
@@ -340,6 +344,19 @@ impl QnmClient {
 
     fn clear_cooloff(&self) {
         self.cooloff_until_ms.store(0, Ordering::Relaxed);
+    }
+
+    /// A test's failed score: the wait after it begins, and here it is an hour, so that a test
+    /// sees whether something ended it and never whether its time ran out.
+    #[cfg(test)]
+    pub(crate) fn fail_a_score_for_test(&self) {
+        self.cooloff_until_ms.store(self.elapsed_ms().saturating_add(3_600_000), Ordering::Relaxed);
+    }
+
+    /// Whether a score would not be asked now, for a test.
+    #[cfg(test)]
+    pub(crate) fn waits_after_a_failure_for_test(&self) -> bool {
+        self.in_cooloff()
     }
 
     /// Takes and clears any `suggest_epoch_close` signal returned by recent `PushWorldDeltas` calls.
@@ -626,7 +643,6 @@ impl QnmClient {
                         req.set_timeout(BG_RPC_TIMEOUT);
                         match tokio::time::timeout(BG_RPC_TIMEOUT, c.push_world_deltas(req)).await {
                             Ok(Ok(resp)) => {
-                                self.clear_cooloff();
                                 if resp.into_inner().suggest_epoch_close {
                                     self.suggest_epoch_close.store(true, Ordering::Release);
                                 }
@@ -647,9 +663,7 @@ impl QnmClient {
                         let mut req = tonic::Request::new(record);
                         req.set_timeout(BG_RPC_TIMEOUT);
                         match tokio::time::timeout(BG_RPC_TIMEOUT, c.record_outcome(req)).await {
-                            Ok(Ok(_)) => {
-                                self.clear_cooloff();
-                            }
+                            Ok(Ok(_)) => {}
                             Ok(Err(status)) if status.code() == tonic::Code::FailedPrecondition => {}
                             Ok(Err(status)) if not_taken(&status) => {
                                 self.counters.tellings_refused.fetch_add(1, Ordering::Relaxed);
@@ -676,7 +690,6 @@ impl QnmClient {
             )
             .await
             {
-                self.clear_cooloff();
                 *slot = Some(QnmServiceClient::new(ch).max_decoding_message_size(64 * 1024));
             }
         }
@@ -940,8 +953,9 @@ pub(crate) fn record_tool_outcome(
     client.enqueue_deltas(nodes, edges);
     // The service makes a transition of a call it scored, from the graph and the arena as they
     // were then. Of any other call it is told that it ran (the node above) and no outcome,
-    // which it would have nothing to set beside.
-    if !preflight_word.is_some_and(|word| word != "unavailable") {
+    // which it would have nothing to set beside. Nor of a call the gate did not let run: it
+    // never ran, and a model that learned from its own refusals would learn to repeat them.
+    if guardian_blocked || !preflight_word.is_some_and(|word| word != "unavailable") {
         return;
     }
     client.enqueue_outcome(OutcomeRecord {
@@ -1085,8 +1099,8 @@ pub(crate) fn build_candidate_action(
     }
 }
 
-/// Runs post-turn task-quiescent knowledge promotion & supersession hygiene whenever an epoch
-/// boundary crossed during the turn (`QNM-BRIDGE-SPEC.md` §5).
+/// The upkeep of a session's memories (embraOS-QNM, experimental), behind a turn of the
+/// operator's own at whose end the QNM service said that a stretch of the conversation ended.
 pub(crate) fn spawn_quiescent_epoch_hygiene(
     db: Arc<WardsonDbClient>,
     session_name: String,
@@ -1101,15 +1115,58 @@ pub(crate) fn spawn_quiescent_epoch_hygiene(
                     .await
             }
             None => run_quiescent_epoch_hygiene(&db, &session_name, &config).await,
-        }
+        };
     });
 }
 
+/// What the upkeep wrote to the knowledge graph in one run.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Written {
+    /// The nodes it made of memories, by their id in `memory.semantic`.
+    pub promoted: Vec<String>,
+    /// The nodes it marked superseded: the newer node's id, then the older one's.
+    pub superseded: Vec<(String, String)>,
+}
+
+impl Written {
+    /// What the operator is told of a run, or nothing where it wrote nothing. Every node and
+    /// link is named, with the two commands that undo them and the switch: the upkeep writes
+    /// to the knowledge graph without having been asked in the turn.
+    pub(crate) fn notice(&self, session: &str) -> Option<String> {
+        if self.promoted.is_empty() && self.superseded.is_empty() {
+            return None;
+        }
+        let nodes: Vec<String> = self.promoted.iter().map(|id| format!("memory.semantic:{id}")).collect();
+        let mut said = format!(
+            "embraOS-QNM's upkeep (experimental) wrote to the knowledge graph behind the last turn of session '{session}': it made {} of memories that had none ({})",
+            if nodes.len() == 1 { "a node".to_string() } else { format!("{} nodes", nodes.len()) },
+            nodes.join(", ")
+        );
+        if !self.superseded.is_empty() {
+            let links: Vec<String> = self.superseded.iter().map(|(newer, older)| format!("memory.semantic:{older} by memory.semantic:{newer}")).collect();
+            said.push_str(&format!(", and marked {} superseded ({})", if links.len() == 1 { "an older node".to_string() } else { format!("{} older nodes", links.len()) }, links.join(", ")));
+        }
+        said.push_str(". knowledge_unlink_node removes a node and knowledge_unlink_edge a link; /qnm upkeep off switches the upkeep off.");
+        Some(said)
+    }
+}
+
+/// One run of the upkeep: what it wrote is told to the operator, whatever came of the rest of
+/// the run, and handed back.
 pub(crate) async fn run_quiescent_epoch_hygiene(
     db: &WardsonDbClient,
     session_name: &str,
     config: &SystemConfig,
-) {
+) -> Written {
+    let mut written = Written::default();
+    upkeep(db, session_name, config, &mut written).await;
+    if let Some(notice) = written.notice(session_name) {
+        crate::proactive::tell_operator(crate::proactive::Notification::new(crate::proactive::Priority::Low, notice));
+    }
+    written
+}
+
+async fn upkeep(db: &WardsonDbClient, session_name: &str, config: &SystemConfig, written: &mut Written) {
     use crate::knowledge::promotion::promote_to_semantic;
     use crate::knowledge::supersession::superseders;
     use crate::knowledge::text::{content_tokens, string_array};
@@ -1142,6 +1199,11 @@ pub(crate) async fn run_quiescent_epoch_hygiene(
         let Some(entry_id) = doc.get("_id").and_then(|v| v.as_str()) else {
             continue;
         };
+        // A memory whose node was removed on purpose has none by a decision, which the upkeep
+        // does not undo (`knowledge_unlink_node` leaves the mark).
+        if doc.get("node_removed_at").is_some_and(|at| !at.is_null()) {
+            continue;
+        }
         let content = doc
             .get("content")
             .and_then(|v| v.as_str())
@@ -1169,6 +1231,7 @@ pub(crate) async fn run_quiescent_epoch_hygiene(
                 semantic_id = %new_id,
                 "quiescent epoch boundary promoted episodic entry"
             );
+            written.promoted.push(new_id.clone());
             newly_promoted.push((new_id, content_tokens(content), tags));
         }
     }
@@ -1233,6 +1296,7 @@ pub(crate) async fn run_quiescent_epoch_hygiene(
                 .await
                 .is_ok()
                 {
+                    written.superseded.push((new_id.clone(), old_id.to_string()));
                     if let Some(c) = &qnm_client {
                         c.counters
                             .hygiene_supersedes

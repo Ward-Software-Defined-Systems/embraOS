@@ -329,6 +329,10 @@ async fn mtls_caller_admission_soul_verification_and_tamper_standby() {
         .unwrap()
         .into_inner();
     assert_eq!(pf.evaluations.len(), 1);
+    // A score carries the two figures a hold is decided on: the stress figure and the chance of
+    // a block, which is a probability the model's head gave.
+    let scored = &pf.evaluations[0];
+    assert!(scored.boundary_stress.is_finite() && scored.predicted_block_prob > 0.0 && scored.predicted_block_prob < 1.0, "{scored:?}");
 
     let cf = brain
         .query_cognitive_frame(CognitiveFrameRequest {

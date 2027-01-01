@@ -366,8 +366,16 @@ async fn dispatch_with(
             // A decision of a model nobody admitted decides nothing: embrad's record says
             // whether one is in use, and the answer says which model scored this call.
             let gate_in_force = gate_switched_on && resp.model_generation > 0;
-            let attributions = format_preflight_attributions(&ev.top_attributions);
-            match GateDecision::try_from(ev.decision).unwrap_or(GateDecision::Unspecified) {
+            // A score with a figure that is no number is no score: the service compares its
+            // figures with its bounds, and one that is no number passes every comparison as
+            // "to run". It decides nothing and is counted as no answer.
+            let scored = ev.boundary_stress.is_finite() && ev.hamiltonian_delta.is_finite() && ev.epistemic_surprise.is_finite() && ev.predicted_failure_prob.is_finite() && ev.predicted_block_prob.is_finite();
+            let decision = if scored { GateDecision::try_from(ev.decision).unwrap_or(GateDecision::Unspecified) } else { GateDecision::Unspecified };
+            match decision {
+                _ if !scored => {
+                    qnm_client.note_preflight_unavailable();
+                    qnm_preflight_word = Some("unavailable");
+                }
                 GateDecision::GateHardHold if !gate_in_force => {
                     qnm_client.note_preflight_hard_hold();
                     qnm_preflight_word = Some("would_hold");
@@ -392,12 +400,12 @@ async fn dispatch_with(
                         Some("hard_hold"),
                     );
                     span.finish(true);
-                    return Err(DispatchError::Handler(format!(
-                        "refused by QNM pre-flight (GATE_HARD_HOLD): '{name}' exceeded sealed \
-                         Casimir boundary stress (sigma_stress={:.4}, delta_H={:.4}; \
-                         {attributions}). Choose a lower-stress soul-consistent action or ask the \
-                         operator.",
-                        ev.boundary_stress, ev.hamiltonian_delta
+                    return Err(DispatchError::Handler(crate::guardian::gate_held(
+                        name,
+                        &format!(
+                            "The QNM service scored the call past a bound at which it holds one (its stress figure {:.2}, its predicted chance of a block {:.2}). The score is an estimate of the service's learned model and no finding about the call.",
+                            ev.boundary_stress, ev.predicted_block_prob
+                        ),
                     )));
                 }
                 GateDecision::GateEscalateReplicant => {
@@ -408,8 +416,6 @@ async fn dispatch_with(
                         ctx.config,
                         name,
                         &redacted_input,
-                        ev.boundary_stress,
-                        &attributions,
                     )
                     .await
                     {
@@ -493,25 +499,6 @@ async fn dispatch_with(
         (raw, _) => raw,
     };
     Ok(apply_caps(scrub_output(name, raw, secrets)?))
-}
-
-fn format_preflight_attributions(
-    attrs: &[embra_common::proto::qnm::v1::AttributionAnchor],
-) -> String {
-    if attrs.is_empty() {
-        return "attributions: none".to_string();
-    }
-    let parts: Vec<String> = attrs
-        .iter()
-        .take(3)
-        .map(|a| {
-            format!(
-                "{}->{}({:.2})",
-                a.identity_anchor_id, a.world_node_id, a.attention_weight
-            )
-        })
-        .collect();
-    format!("attributions: {}", parts.join(", "))
 }
 
 #[cfg(test)]

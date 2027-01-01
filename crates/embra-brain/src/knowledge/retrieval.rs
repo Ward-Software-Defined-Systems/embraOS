@@ -170,8 +170,6 @@ pub struct RetrievalStats {
     pub qnm_foresight_added: usize,
     /// Active QNM epoch ID when `embra-qnmd` answered this retrieval.
     pub qnm_epoch_id: Option<u64>,
-    /// Whether `embra-qnmd` reported an epoch boundary crossing on this frame.
-    pub qnm_epoch_boundary_crossed: bool,
     /// World-model epistemic surprise scalar returned by `QueryCognitiveFrame`.
     pub qnm_world_surprise: Option<f32>,
     /// Compact structured readout $\pi(x_t, Z_t)$ for per-turn conditioning.
@@ -180,6 +178,11 @@ pub struct RetrievalStats {
 
 /// `context` is the recent user turns, newest first, that a weak query may
 /// be expanded with in step 3c; `knowledge_query` passes none.
+///
+/// This is retrieval alone, as the page describes it. What embraOS-QNM's
+/// parts add (experimental) is asked by `retrieve_for_a_message` and by
+/// nothing else: a tool's result and a swarm turn's block are what they are
+/// without the QNM service.
 pub async fn retrieve_relevant_knowledge(
     db: &WardsonDbClient,
     session_name: &str,
@@ -188,6 +191,45 @@ pub async fn retrieve_relevant_knowledge(
     context: &[&str],
     max_results: usize,
     config: &SystemConfig,
+) -> Result<(Vec<RankedNode>, RetrievalStats)> {
+    retrieve(db, session_name, tags, query_text, context, max_results, config, Parts::None).await
+}
+
+/// Retrieval for a message the operator typed: what `retrieve_relevant_knowledge`
+/// finds, with what embraOS-QNM's parts add to it where they are in force
+/// (experimental). The readout's lines and the end of a stretch come back
+/// in the stats; memories the service predicts join the ranking.
+pub async fn retrieve_for_a_message(
+    db: &WardsonDbClient,
+    session_name: &str,
+    tags: &[String],
+    query_text: &str,
+    context: &[&str],
+    max_results: usize,
+    config: &SystemConfig,
+) -> Result<(Vec<RankedNode>, RetrievalStats)> {
+    retrieve(db, session_name, tags, query_text, context, max_results, config, Parts::InForce).await
+}
+
+/// Whether a retrieval asks the QNM service for a frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Parts {
+    /// It does not, whatever is switched on.
+    None,
+    /// It does where a part that reads a frame is in force.
+    InForce,
+}
+
+#[expect(clippy::too_many_arguments, reason = "the two entries above with which of them it is")]
+async fn retrieve(
+    db: &WardsonDbClient,
+    session_name: &str,
+    tags: &[String],
+    query_text: &str,
+    context: &[&str],
+    max_results: usize,
+    config: &SystemConfig,
+    parts: Parts,
 ) -> Result<(Vec<RankedNode>, RetrievalStats)> {
     let mut collected: HashMap<(String, String), Collected> = HashMap::new();
     let query_tokens = content_tokens(query_text);
@@ -486,6 +528,7 @@ pub async fn retrieve_relevant_knowledge(
     stats.top_cosine_expanded = top_cosine_expanded;
 
     // Step 3d, embraOS-QNM (experimental): the QNM service's frame for this turn, asked only
+    // for a message the operator typed (`retrieve_for_a_message`) and only
     // where the operator switched on a part that reads it. With none in force, which is how
     // every machine starts, nothing is asked and the ranking is the one above. The readout is
     // kept for the turn's message, the foresight nodes join the candidates by Reciprocal Rank
@@ -493,8 +536,9 @@ pub async fn retrieve_relevant_knowledge(
     // service that does not answer in its time leaves the ranking as it is.
     use embra_boot::qnm::Part;
     let qnm = crate::qnm::standing();
-    let (readout, foresight, upkeep) = (qnm.in_force(Part::Readout), qnm.in_force(Part::Foresight), qnm.in_force(Part::Upkeep));
-    let mut ranked = if (readout || foresight || upkeep)
+    let (readout, foresight) = (qnm.in_force(Part::Readout), qnm.in_force(Part::Foresight));
+    let mut ranked = if parts == Parts::InForce
+        && (readout || foresight)
         && let Some(qnm_client) = crate::qnm::current()
         && !query_text.trim().is_empty()
     {
@@ -520,7 +564,6 @@ pub async fn retrieve_relevant_knowledge(
             // By the frame's own word as well: embrad's record is a few seconds old, and a
             // service that just gave up its model answers with one nobody admitted.
             let admitted = frame.model_admitted && frame.model_generation > 0;
-            stats.qnm_epoch_boundary_crossed = upkeep && admitted && frame.epoch_boundary_crossed;
             stats.qnm_world_surprise = Some(frame.world_surprise);
             if readout && !frame.structured_readout_block.trim().is_empty() {
                 stats.qnm_readout_block = Some(frame.structured_readout_block);

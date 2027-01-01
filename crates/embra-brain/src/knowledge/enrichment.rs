@@ -115,7 +115,7 @@ pub async fn build_turn_context_with_qnm(
     config: &SystemConfig,
 ) -> (String, bool) {
     let (block, crossed) =
-        retrieved_block_with_qnm(db, user_message, session_name, history, config).await;
+        retrieved_block_with_qnm(db, user_message, session_name, history, config, true).await;
     let text = match block {
         Some(block) => format!("{block}{user_message}"),
         None => user_message.to_string(),
@@ -135,17 +135,23 @@ pub async fn retrieved_block(
     history: &[Message],
     config: &SystemConfig,
 ) -> Option<String> {
-    retrieved_block_with_qnm(db, query, session_name, history, config)
+    // A swarm turn's work is other instances' text: embraOS-QNM's parts act on a message the
+    // operator typed and on nothing else, so this block is retrieval's alone.
+    retrieved_block_with_qnm(db, query, session_name, history, config, false)
         .await
         .0
 }
 
+/// `own_message`: the query is a message the operator typed, which embraOS-QNM's parts act
+/// on where they are in force (experimental). For anything else the block is retrieval's
+/// alone and no end of a stretch is reported.
 async fn retrieved_block_with_qnm(
     db: &WardsonDbClient,
     query: &str,
     session_name: &str,
     history: &[Message],
     config: &SystemConfig,
+    own_message: bool,
 ) -> (Option<String>, bool) {
     let user_message = query;
     let trimmed = user_message.trim();
@@ -155,7 +161,9 @@ async fn retrieved_block_with_qnm(
     // the parser.
     if trimmed.len() < MIN_MESSAGE_LEN || is_chatty_filler(trimmed) {
         crate::qnm::emit_session_turn(session_name, history.len() / 2, trimmed, &[]);
-        return (None, crate::qnm::epoch_closed());
+        // Taken either way, so that it is not kept for a later turn.
+        let closed = crate::qnm::epoch_closed();
+        return (None, own_message && closed);
     }
 
     // Shared rule (knowledge/text.rs): punctuation-trimmed, deduped —
@@ -164,17 +172,12 @@ async fn retrieved_block_with_qnm(
     let query_tags: Vec<String> = super::text::query_tag_tokens(trimmed);
     let context = recent_user_turns(history);
 
-    let (results, stats) = match retrieve_relevant_knowledge(
-        db,
-        session_name,
-        &query_tags,
-        trimmed,
-        &context,
-        MAX_INJECTED,
-        config,
-    )
-    .await
-    {
+    let found = if own_message {
+        super::retrieval::retrieve_for_a_message(db, session_name, &query_tags, trimmed, &context, MAX_INJECTED, config).await
+    } else {
+        retrieve_relevant_knowledge(db, session_name, &query_tags, trimmed, &context, MAX_INJECTED, config).await
+    };
+    let (results, stats) = match found {
         Ok(r) => r,
         Err(e) => {
             tracing::debug!("auto-enrichment retrieval failed: {}", e);
@@ -201,7 +204,9 @@ async fn retrieved_block_with_qnm(
         .map(|r| (r.node.collection.clone(), r.node.id.clone()))
         .collect();
     crate::qnm::emit_session_turn(session_name, history.len() / 2, trimmed, &cited_pairs);
-    let epoch_crossed = stats.qnm_epoch_boundary_crossed || crate::qnm::epoch_closed();
+    // Taken either way, so that it is not kept for a later turn.
+    let closed = crate::qnm::epoch_closed();
+    let epoch_crossed = own_message && closed;
     let readout_block = stats.qnm_readout_block.as_deref().and_then(|raw| {
         crate::brain::render_cognitive_readout_block(
             raw,

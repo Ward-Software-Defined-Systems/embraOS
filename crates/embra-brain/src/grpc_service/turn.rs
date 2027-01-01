@@ -970,6 +970,9 @@ async fn run_request(
             }
 
             let mut qnm_epoch_crossed = false;
+            // A message with text that the operator typed as a turn: what the parts of
+            // embraOS-QNM act on (experimental).
+            let mut own_message = false;
             let qnm_counters_before = crate::qnm::current().map(|c| c.counters_snapshot());
             let enriched = if continuing {
                 // Never sent: the model gets the cut call's messages.
@@ -1031,6 +1034,7 @@ async fn run_request(
                 )
                 .await;
                 qnm_epoch_crossed = crossed;
+                own_message = true;
                 ctx_text
             };
 
@@ -2157,11 +2161,11 @@ async fn run_request(
                         // where the operator switched it on and a learned model is in
                         // use, which is what `epoch_closed` and the frame's own word
                         // (`build_turn_context_with_qnm`) go by.
-                        if !cut
-                            && !stopped
-                            && delete_exec.is_none()
-                            && (qnm_epoch_crossed || crate::qnm::epoch_closed())
-                        {
+                        // What the service said of a stretch's end is taken in every turn,
+                        // so that it is not kept for a later one, and acted on behind a turn
+                        // on the operator's own message alone (`upkeep_runs_behind`).
+                        let closed = crate::qnm::epoch_closed();
+                        if upkeep_runs_behind(own_message, ran_to_its_end(&current_turn), qnm_epoch_crossed || closed) {
                             crate::qnm::spawn_quiescent_epoch_hygiene(
                                 db.clone(),
                                 session_name.clone(),
@@ -2764,6 +2768,15 @@ pub(super) fn raise_stop(in_turn: &AtomicBool, stop: &watch::Sender<u64>) -> boo
         info!(target: "dispatch", "operator stop requested — signalling in-flight turn");
     }
     was_in_turn
+}
+
+/// Whether the upkeep of memories runs behind a turn (embraOS-QNM, experimental): a turn on a
+/// message with text that the operator typed, which the model ended itself, and by whose end
+/// the QNM service said that a stretch of the conversation ended. So not behind a briefing, a
+/// reminder's or a job's turn, `/continue`, the turn of a deletion or a swarm turn, and not
+/// behind one the operator stopped, a failed call cut or the provider ended early.
+pub(super) fn upkeep_runs_behind(own_message: bool, ran_to_its_end: bool, stretch_ended: bool) -> bool {
+    own_message && ran_to_its_end && stretch_ended
 }
 
 /// What a loop that starts turns of its own is handed: the gate every turn

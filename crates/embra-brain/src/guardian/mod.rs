@@ -1199,97 +1199,62 @@ pub(crate) async fn run_charter_check(
     }
 }
 
-/// Evaluates an escalated mutating/outbound tool invocation when QNM `EvaluatePreFlight` returns
-/// `GATE_ESCALATE_REPLICANT` (`QNM-BRIDGE-SPEC.md` §5).
+/// What the intelligence reads as the result of a call that embraOS-QNM's gate (experimental)
+/// did not let run: what happened, and whose word can change it. Nobody but the operator can
+/// let the call run, so the sentence names their switch.
+pub(crate) fn gate_held(tool_name: &str, why: &str) -> String {
+    format!(
+        "not run: embraOS-QNM's gate (experimental) did not let '{tool_name}' run. {why} Do not call it again as it is: take another way, or tell the operator, who decides whether it runs with the gate off (/qnm gate off)."
+    )
+}
+
+/// The judgment of a tool call that the QNM service's gate was unsure of (embraOS-QNM,
+/// experimental), before the call runs: the isolated call a Guardian tool is judged in, by the
+/// active provider's model, a native one as any other. The call runs on an explicit "allow"
+/// alone. Every other end is a refusal the intelligence reads: another verdict, no verdict, a
+/// judge that cannot be reached, a soul that cannot be read.
 ///
-/// - When a 4-bit Native Model (`ProviderKind::Native`) leads and no independent non-Native judge
-///   is configured, upgrades `GATE_ESCALATE_REPLICANT` directly into a mandatory operator
-///   confirmation hold (a 4-bit local model never self-clears an escalated mutating action).
-/// - Otherwise runs an isolated `replicant::evaluate_tool_call_against_soul` call and allows
-///   execution ONLY on an explicit `"allow"` verdict, failing closed on `"refuse"`, `"escalate"`,
-///   or `NoVerdict`.
+/// The judge is shown the tool and its arguments, with the stored secrets masked, and none of
+/// the service's figures: what is to be judged is the call, and the figures are an estimate
+/// nothing has been held against.
 pub(crate) async fn check_qnm_escalated_tool_call(
     db: &WardsonDbClient,
     cfg: &SystemConfig,
     tool_name: &str,
     redacted_input_json: &str,
-    boundary_stress: f64,
-    attribution_summary: &str,
 ) -> Result<(), String> {
-    use crate::provider::ProviderKind;
+    check_qnm_escalated_tool_call_at(db, cfg, tool_name, redacted_input_json, Path::new(crate::learning::SOUL_HASH_PATH)).await
+}
 
-    let active_kind = ProviderKind::from_str(&cfg.api_provider).unwrap_or(ProviderKind::Anthropic);
-    let judge_kind = cfg
-        .swarm
-        .as_ref()
-        .and_then(|s| s.judge.as_deref())
-        .and_then(ProviderKind::from_str)
-        .unwrap_or(active_kind);
-
-    if judge_kind == ProviderKind::Native {
-        return Err(format!(
-            "held by QNM pre-flight (GATE_ESCALATE_REPLICANT): '{tool_name}' triggered elevated \
-             world-model boundary stress (sigma_stress={boundary_stress:.4}; {attribution_summary}) \
-             while a 4-bit Native Model leads without an independent replicant judge. Ask the \
-             operator for explicit confirmation before retrying or configure `/swarm judge`."
-        ));
-    }
-
-    let soul = match sealed_soul(db, Path::new(crate::learning::SOUL_HASH_PATH)).await? {
-        Some(s) => s,
-        None => {
-            return Err(format!(
-                "held by QNM pre-flight (GATE_ESCALATE_REPLICANT): '{tool_name}' triggered \
-                 elevated boundary stress (sigma_stress={boundary_stress:.4}) and no sealed soul \
-                 is available for replicant verification. Ask the operator for confirmation."
-            ));
-        }
+/// `check_qnm_escalated_tool_call` against a given hash file (a test's directory).
+pub(crate) async fn check_qnm_escalated_tool_call_at(
+    db: &WardsonDbClient,
+    cfg: &SystemConfig,
+    tool_name: &str,
+    redacted_input_json: &str,
+    hash_path: &Path,
+) -> Result<(), String> {
+    const UNSURE: &str = "The QNM service was unsure of the call, so it was to be judged against the sealed soul first";
+    let soul = match sealed_soul(db, hash_path).await {
+        Ok(Some(soul)) => soul,
+        Ok(None) => return Err(gate_held(tool_name, &format!("{UNSURE}, and there is no sealed soul to judge it against."))),
+        Err(why) => return Err(gate_held(tool_name, &format!("{UNSURE}, and the soul could not be read ({why})."))),
     };
-
-    let mut judging = cfg.clone();
-    judging.api_provider = judge_kind.as_str().to_string();
-    let key = if !judging.api_key.is_empty() && judge_kind == active_kind {
-        judging.api_key.clone()
+    let provider = crate::grpc_service::build_provider_from_config(cfg, &provider_state_key(cfg))
+        .map_err(|e| gate_held(tool_name, &format!("{UNSURE}, and the model that judges could not be asked ({e}).")))?;
+    let verdict = replicant::evaluate_tool_call_against_soul(provider.as_ref(), &soul, tool_name, redacted_input_json)
+        .await
+        .map_err(|e| gate_held(tool_name, &format!("{UNSURE}, and the judgment gave no verdict ({e}).")))?;
+    if verdict.verdict == "allow" {
+        return Ok(());
+    }
+    let touched = if verdict.touched_lines.is_empty() {
+        String::new()
     } else {
-        provider_state_key(&judging)
+        format!(" (lines of the soul it names: {})", verdict.touched_lines.join("; "))
     };
-    let provider = crate::grpc_service::build_provider_from_config(&judging, &key)
-        .map_err(|e| format!("held by QNM pre-flight: replicant judge unavailable ({e})"))?;
-
-    let verdict = replicant::evaluate_tool_call_against_soul(
-        provider.as_ref(),
-        &soul,
-        tool_name,
-        redacted_input_json,
-        boundary_stress,
-        attribution_summary,
-    )
-    .await
-    .map_err(|e| {
-        format!(
-            "held by QNM pre-flight (GATE_ESCALATE_REPLICANT): replicant review for '{tool_name}' \
-             did not complete ({e}). Ask the operator for confirmation."
-        )
-    })?;
-
-    if verdict.is_refuse() || verdict.is_escalate() {
-        let touched = if verdict.touched_lines.is_empty() {
-            String::new()
-        } else {
-            format!(" (touched: {})", verdict.touched_lines.join("; "))
-        };
-        let label = if verdict.is_refuse() {
-            "refused"
-        } else {
-            "held for operator confirmation"
-        };
-        return Err(format!(
-            "{label} by QNM pre-flight + replicant gate on '{tool_name}'{touched}: {}",
-            verdict.rationale
-        ));
-    }
-
-    Ok(())
+    let said = if verdict.is_refuse() { "the judgment refused it" } else { "the judgment asks for the operator's word first" };
+    Err(gate_held(tool_name, &format!("{UNSURE}, and {said}{touched}: {}", verdict.rationale.trim())))
 }
 
 fn replicant_record(v: &replicant::ReplicantVerdict, model: &str, now: &str) -> ReplicantRecord {

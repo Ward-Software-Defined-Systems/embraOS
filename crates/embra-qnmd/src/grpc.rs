@@ -258,6 +258,7 @@ impl QnmService for QnmGrpcService {
                     hamiltonian_delta: ev.hamiltonian_delta,
                     epistemic_surprise: ev.epistemic_surprise,
                     predicted_failure_prob: ev.predicted_failure_prob,
+                    predicted_block_prob: ev.predicted_guardian_block_prob,
                     predicted_latency_ms: ev.predicted_latency_ms,
                     predicted_resource_pressure: ev.predicted_resource_pressure,
                     top_attributions: ev

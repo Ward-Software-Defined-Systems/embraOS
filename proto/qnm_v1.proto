@@ -98,6 +98,7 @@ message CandidateEvaluation {
   float predicted_latency_ms = 7;
   float predicted_resource_pressure = 8;
   repeated AttributionAnchor top_attributions = 9;
+  float predicted_block_prob = 10;   // with boundary_stress, what a hold is decided on
 }
 
 message PreFlightResponse {

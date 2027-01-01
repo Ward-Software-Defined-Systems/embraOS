@@ -740,7 +740,11 @@ pub async fn knowledge_unlink_node_at(params: &str, db: &WardsonDbClient, dry_ru
     // pointer would name a node that is gone.
     let mut cleared_entries: Vec<String> = Vec::new();
     for entry_id in &source_entries {
-        match db.patch_document("memory.entries", entry_id, &json!({"promoted_to": null})).await {
+        // The entry keeps the fact that its node was removed on purpose: without it, it reads
+        // like one whose node was never written, and embraOS-QNM's upkeep (experimental) would
+        // make the node again.
+        let cleared = json!({"promoted_to": null, "node_removed_at": chrono::Utc::now().to_rfc3339()});
+        match db.patch_document("memory.entries", entry_id, &cleared).await {
             Ok(_) => cleared_entries.push(entry_id.clone()),
             // An entry that went meanwhile points at nothing.
             Err(e) if crate::db::error::is_not_found(&e) => {}
@@ -1388,6 +1392,10 @@ mod unlink_tests {
         assert_eq!(stands(), (0, 0), "{out}");
         let pointers: Vec<_> = mem.docs("memory.entries").iter().map(|e| e["promoted_to"]["id"].clone()).collect();
         assert_eq!(pointers, [json!(null), json!("n2")]);
+        // The entry keeps the fact that its node was removed on purpose, and the other entry,
+        // whose node stands, has no such mark.
+        let marks: Vec<bool> = mem.docs("memory.entries").iter().map(|e| e["node_removed_at"].as_str().is_some_and(|at| chrono::DateTime::parse_from_rfc3339(at).is_ok())).collect();
+        assert_eq!(marks, [true, false]);
     }
 
     #[tokio::test]
