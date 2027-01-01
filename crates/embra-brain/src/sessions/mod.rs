@@ -795,8 +795,10 @@ impl SessionStore {
     /// too large with the turn is [`SessionError::Full`].
     ///
     /// `closes` names the record the turn left when it started
-    /// (`open_turn`): the meta write removes it, so a turn is on record as
-    /// open or as saved and never as both.
+    /// (`open_turn`): the meta write removes it. Where that write fails the
+    /// turn is on record as both until the next turn's does it: every record
+    /// goes whose turn the history holds. That of a turn which ended without
+    /// its save is written ahead of this one ([`Self::left_behind`]).
     ///
     /// `led_by` names the model that led the turn, as its provider is asked
     /// for it, and when this run of the turn began (a continued turn's own
@@ -842,6 +844,10 @@ impl SessionStore {
             return Err(SessionError::LegacyReadOnly(name.to_string()));
         }
 
+        if let Some(own) = closes {
+            let left = self.left_behind(name, own, &history.turns, messages).await;
+            history.turns.extend(left);
+        }
         history.turns.extend(messages.iter().cloned());
         let held = history.turns.len();
         write_history(&self.db, name, id.as_deref(), &history)
@@ -849,26 +855,63 @@ impl SessionStore {
             .map_err(|e| if crate::db::error::is_too_large(&e) { SessionError::Full(name.to_string()) } else { SessionError::Io(e) })?;
 
         // last_active, the turn-count mirror and the watermark, in one
-        // write. The history write is the source of truth for the turn.
-        self.rewrite_meta_locked(name, |meta| {
+        // write. The history write is the source of truth for the turn: with
+        // it the turn is saved, whatever becomes of this one. A turn that is
+        // told as not saved is sent again, and stands there twice. What this
+        // write would have set, the next turn's sets; the turn's own record
+        // stays open until then, and a boot that finds it finds the turn in
+        // the history (`open_turn::recover`).
+        let closed = |meta: &mut SessionMeta| meta.open_turns.retain(|open| Some(open.id.as_str()) != closes && !open_turn::is_saved_in(&history.turns, open));
+        let recorded = self.rewrite_meta_locked(name, |meta| {
             meta.last_active = Utc::now();
             meta.turn_count = Some(held as u32);
             if let Some(at) = events_seen_at {
                 meta.events_seen_at = Some(at);
             }
-            if let Some(id) = closes {
-                meta.open_turns.retain(|open| open.id != id);
-            }
+            closed(meta);
             if let Some(request) = led_by.and_then(|(model, began)| crate::provider::context::last_request(name, model, began)) {
                 meta.last_request = Some(request);
             }
         })
-        .await
-        .map_err(SessionError::Io)?;
+        .await;
+        if let Err(e) = recorded {
+            tracing::warn!(target: "sessions", session = %name, "the turn is in the history, and the session's record does not say so: {e}");
+            // An open turn is shown as one that runs: that is tried once more.
+            if closes.is_some() {
+                let _ = self.rewrite_meta_locked(name, closed).await;
+            }
+        }
 
         // The turn is saved once a power cut cannot take it (`durable`).
         crate::durable::sync_data().await;
         Ok(held)
+    }
+
+    /// What is on record of the turns that began before the turn `own` and
+    /// were not saved: one turn runs at a time, so they ended in a panic. They
+    /// are written as a start of the brain writes them, and at their place:
+    /// left to that start they stood behind all that was said since, and read
+    /// as the last thing that was asked for. One whose message `now` says
+    /// again was sent again.
+    async fn left_behind(&self, name: &str, own: &str, turns: &[Message], now: &[Message]) -> Vec<Message> {
+        let Ok(Some(meta)) = self.get_meta(name).await else { return Vec::new() };
+        let Some(began) = meta.open_turns.iter().find(|open| open.id == own).map(|open| open.started_at) else { return Vec::new() };
+        let sent_again = |open: &open_turn::OpenTurn| now.iter().any(|m| m.role == "user" && m.content == open.message.content);
+        let before = meta.open_turns.iter().filter(|open| open.started_at < began && !sent_again(open));
+        let unsaved = before.filter_map(|open| match open_turn::recover_record(turns, open) {
+            open_turn::Recovered::Turn(turn) => Some(*turn),
+            open_turn::Recovered::AlreadySaved => None,
+        });
+        unsaved.flatten().collect()
+    }
+
+    /// The provider and the model that lead a session from here on.
+    pub async fn led_by(&self, name: &str, provider: &str, model: &str) -> Result<bool> {
+        self.rewrite_meta(name, |meta| {
+            meta.provider = Some(provider.to_string());
+            meta.model = Some(model.to_string());
+        })
+        .await
     }
 
     /// Put a turn on record before its first model call: the operator's
@@ -1743,6 +1786,76 @@ mod append_turn_tests {
         assert!(matches!(err, SessionError::Io(_)), "{err}");
         let paths: Vec<String> = puts(&server).await.into_iter().map(|w| w.0).collect();
         assert_eq!(paths, ["PUT /sessions.s.history/docs/h1"], "no meta write after a failed history write");
+    }
+
+    /// The history is the truth of a turn. With the turn in it the turn is
+    /// saved, and a record that could not be written after it is no reason to
+    /// tell the operator otherwise: the message was sent again then, and
+    /// stood in the session twice. The next turn's write sets what this one
+    /// would have.
+    #[tokio::test]
+    async fn a_turn_whose_record_was_not_written_is_saved_all_the_same() {
+        let server = session_store().await;
+        Mock::given(method("PUT")).and(path("/sessions.s.meta/docs/m1")).respond_with(ResponseTemplate::new(503)).with_priority(1).mount(&server).await;
+        let mgr = SessionManager::new(WardsonDbClient::from_url(&server.uri()));
+
+        let held = mgr.append_turn("s", &[Message::user("q"), Message::assistant("a")], Some(Utc::now()), None, None).await.expect("the history has it");
+        let writes = puts(&server).await;
+        assert_eq!(writes.iter().map(|w| w.0.as_str()).collect::<Vec<_>>(), ["PUT /sessions.s.history/docs/h1", "PUT /sessions.s.meta/docs/m1"]);
+        assert_eq!(writes[0].1["turns"].as_array().map(Vec::len), Some(held));
+    }
+
+    /// The mark of a turn that its own save could not take off goes with the
+    /// next turn's: it stood until the brain started again, and a console that
+    /// attached was told that a turn runs. One whose turn the history does not
+    /// hold, since it ended in a panic, goes too, and the operator's message
+    /// with what there was of a reply stands ahead of the next turn.
+    #[tokio::test]
+    async fn an_earlier_turns_mark_goes_with_the_next_turns_save() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        mem.put("config.system", serde_json::json!({"_id": "config", "name": "Embra", "api_key": "", "timezone": "UTC", "deployment_mode": "", "created_at": "", "version": "", "api_provider": "anthropic"}));
+        let store = SessionManager::new(db).store();
+        store.create("s").await.unwrap();
+        let open = || -> Vec<String> { mem.docs("sessions.s.meta")[0]["open_turns"].as_array().into_iter().flatten().map(|open| open["message"]["content"].as_str().unwrap().to_string()).collect() };
+        let stale = store.open_turn("s", &Message::user("old"), 0).await.unwrap();
+        mem.fail_writes("sessions.s.meta", true);
+        store.append_turn("s", &[Message::user("old"), Message::assistant("a")], None, Some(&stale), None).await.unwrap();
+        mem.fail_writes("sessions.s.meta", false);
+        assert_eq!(open(), ["old"], "the turn is saved, and on record as open");
+        for ended_in_a_panic in ["lost", "q"] {
+            store.open_turn("s", &Message::user(ended_in_a_panic), 2).await.unwrap();
+        }
+        let own = store.open_turn("s", &Message::user("q"), 2).await.unwrap();
+        store.open_turn("s", &Message::user("later"), 2).await.unwrap();
+        store.append_turn("s", &[Message::user("q"), Message::assistant("a")], None, Some(&own), None).await.unwrap();
+        assert_eq!(open(), ["later"], "what began since is another turn's own");
+        let held: Vec<String> = store.load_history("s").await.unwrap().into_iter().map(|turn| turn.content).collect();
+        assert_eq!(held, ["old", "a", "lost", open_turn::restart_reply("").as_str(), "q", "a"], "and one that was sent again stands there once");
+    }
+
+    /// The provider a session is led by goes onto its record as everything
+    /// does: read and written under the session's lock. Written whole beside
+    /// it, the record lost what a turn had put there in between.
+    #[tokio::test]
+    async fn the_provider_goes_onto_a_sessions_record_under_its_lock() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        mem.put("config.system", serde_json::json!({"_id": "config", "name": "Embra", "api_key": "", "timezone": "UTC", "deployment_mode": "", "created_at": "", "version": "", "api_provider": "anthropic"}));
+        let mgr = SessionManager::new(db);
+        let store = mgr.store();
+        store.create("s").await.unwrap();
+        let lock = mgr.write_lock("s");
+        let held = lock.lock().await;
+        let writer = store.clone();
+        let task = tokio::spawn(async move { writer.led_by("s", "gemini", "gemini-x").await });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(mem.docs("sessions.s.meta")[0]["provider"], "anthropic", "it waits for the lock");
+        // What a turn puts on the record while it holds the lock.
+        store.rewrite_meta_locked("s", |meta| meta.turn_count = Some(7)).await.unwrap();
+        drop(held);
+        assert!(task.await.unwrap().unwrap());
+        let record = mem.docs("sessions.s.meta").remove(0);
+        assert_eq!((record["provider"].as_str(), record["model"].as_str(), record["turn_count"].as_u64()), (Some("gemini"), Some("gemini-x"), Some(7)));
+        assert!(!store.led_by("nowhere", "gemini", "gemini-x").await.unwrap_or(false));
     }
 
     /// A document of 16 MiB is the largest the database takes, and a history

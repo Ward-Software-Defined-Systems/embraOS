@@ -44,9 +44,10 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/build-paths.sh"
 # but a separate setting: the brain loads a Guardian tool only when it was
 # built by the version in /opt/rust/RUST_VERSION, so moving this pin leaves
 # every tool of the operator's unloaded on the next boot until they run
-# `/guardian rebuild --all`; the shipped ones the boot builds again. When it moves, the test fixture
-# crates/embra-guardian/tests/fixtures/probe.wasm is built again as well
-# (tests/fixture_roundtrip.rs says how).
+# `/guardian rebuild --all`; the shipped ones the boot builds again. When it moves, the four test
+# fixtures under crates/embra-guardian/tests/fixtures/ are built again as well: probe.wasm,
+# web_search.wasm, http_request.wasm and websocket.wasm (the head of each one's test, tests/*_roundtrip.rs,
+# says how). No test fails for one that was not.
 RUST_TOOLCHAIN_VERSION="${RUST_TOOLCHAIN_VERSION:-1.98.1}"
 # The pinned sha256 of each toolchain tarball, beside the scripts (#33).
 TOOLCHAIN_PINS="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/rust-toolchain.sha256"
@@ -747,7 +748,7 @@ assert_target_is_clean() {
         || reject_image "not reinstalled after the target directory was repopulated: ${stale% } (a stale target directory)"
     # One modules directory, the pinned kernel's: a second one is an earlier
     # kernel's install that outlived its configuration.
-    mods="$(ls "$tgt/lib/modules" 2>/dev/null | tr '\n' ' ')"
+    mods="$(ls "$tgt/lib/modules" 2>/dev/null | tr '\n' ' ' || true)"
     [ "$mods" = "$LINUX_KERNEL_VERSION " ] \
         || reject_image "lib/modules holds '${mods% }' in the rootfs, expected the pinned kernel $LINUX_KERNEL_VERSION alone (a stale target directory)"
     # udevd exactly when eudev is built (the display console's input).
@@ -865,7 +866,7 @@ assert_firmware_present() {
     [ -d "$fw" ] || reject_image "/lib/firmware is missing from the rootfs (BR2_PACKAGE_EMBRA_FIRMWARE_ALL)"
     [ -f "$tgt/usr/share/licenses/linux-firmware/WHENCE" ] \
         || reject_image "/usr/share/licenses/linux-firmware/WHENCE is missing from the rootfs: the firmware's licences travel beside the blobs (post_build.sh)"
-    modinfo="$(ls "$tgt"/lib/modules/*/modules.builtin.modinfo 2>/dev/null | head -n1)"
+    modinfo="$(ls "$tgt"/lib/modules/*/modules.builtin.modinfo 2>/dev/null | head -n1 || true)"
     [ -n "$modinfo" ] || reject_image "lib/modules/<version>/modules.builtin.modinfo is missing from the rootfs"
     drivers="$(tr '\0' '\n' < "$modinfo" | sed -n 's/^\([a-z0-9_]*\)\.firmware=.*/\1/p' | sort -u | tr '\n' ' ')"
     for drv in $drivers; do
@@ -1125,7 +1126,7 @@ assert_probe_firmware_archived() {
     drivers="$(sed -n 's/^PROBE_DRIVERS="\(.*\)"$/\1/p' "$post")"
     [ -n "$drivers" ] && [ "$(grep -c '^PROBE_DRIVERS=' "$post")" = 1 ] \
         || reject_image "no single PROBE_DRIVERS=\"...\" line in $post: the build cannot tell which drivers' firmware the boot archive is to carry"
-    modinfo="$(ls "$tgt"/lib/modules/*/modules.builtin.modinfo 2>/dev/null | head -n1)"
+    modinfo="$(ls "$tgt"/lib/modules/*/modules.builtin.modinfo 2>/dev/null | head -n1 || true)"
     [ -n "$modinfo" ] || reject_image "lib/modules/<version>/modules.builtin.modinfo is missing from the rootfs"
     members="$(mktemp)"
     gzip -dc "$tgt/boot/firmware.cpio.gz" | cpio -t --quiet 2>/dev/null > "$members"
@@ -1181,15 +1182,17 @@ assert_license_text() {
 # would say nothing. Each patch that leaves words in a program is looked for
 # by them: the action in the launcher, the reason of a renderer's end and the
 # launcher's end when its renderer cannot start (0012) in its core library,
-# the mode set again, the GLES renderer's software frames (0011), an
-# output nothing has lit (0013) and the GLES renderer's own word on the GL
-# it draws with (0014) in the DRM platform. An image without the launcher
-# has nothing to check.
+# the pointer without a cursor plane (0002), a card libdrm does not enumerate
+# (0004), the card that has a display (0006), the mode set again, the GLES
+# renderer's software frames (0011), an output nothing has lit (0013) and the
+# GLES renderer's own word on the GL it draws with (0014) in the DRM platform.
+# The other four leave no word of their own (0001, 0003, 0005, 0010). An image
+# without the launcher has nothing to check.
 assert_display_console_launcher() {
     local tgt="$1" cog core drm
     cog="$tgt/usr/bin/cog"
     [ -e "$cog" ] || return 0
-    core="$(ls "$tgt"/usr/lib/libcogcore.so.*.*.* 2>/dev/null | head -1)"
+    core="$(ls "$tgt"/usr/lib/libcogcore.so.*.*.* 2>/dev/null | head -1 || true)"
     drm="$tgt/usr/lib/cog/modules/libcogplatform-drm.so"
     grep -a -q -F -- 'restart-home' "$cog" \
         || reject_image "the display console's launcher (/usr/bin/cog) does not know the failure action embrad starts it with (restart-home, buildroot/patches/cog/0007): the display console would stop at its start on every machine"
@@ -1197,6 +1200,12 @@ assert_display_console_launcher() {
         || reject_image "the display console's launcher does not say why a renderer stopped (libcogcore, buildroot/patches/cog/0008): cog was built without this tree's patches"
     { [ -f "$drm" ] && grep -a -q -F -- 'the mode was set again' "$drm"; } \
         || reject_image "the display console's DRM platform does not set the mode again after a refused commit (libcogplatform-drm.so, buildroot/patches/cog/0009): cog was built without this tree's patches"
+    grep -a -q -F -- 'the pointer is drawn by the page' "$drm" \
+        || reject_image "the display console's DRM platform drops the pointer on a card without a cursor plane (libcogplatform-drm.so, buildroot/patches/cog/0002): on the firmware's framebuffer, bochs and Hyper-V's card the mouse would do nothing"
+    grep -a -q -F -- 'a card libdrm does not enumerate' "$drm" \
+        || reject_image "the display console's DRM platform does not open a card that libdrm leaves out (libcogplatform-drm.so, buildroot/patches/cog/0004): under Hyper-V the display would stay dark"
+    grep -a -q -F -- 'no card has a display connected, using the first card' "$drm" \
+        || reject_image "the display console's DRM platform does not look for the card that has a display (libcogplatform-drm.so, buildroot/patches/cog/0006): on a machine with two cards the console could come up on the one without"
     grep -a -q -F -- 'a shm buffer that is not 32-bit ARGB or XRGB is not drawn' "$drm" \
         || reject_image "the display console's GLES renderer does not draw a web process's software frames (libcogplatform-drm.so, buildroot/patches/cog/0011): on the GPU the launcher would end at the first such frame"
     grep -a -q -F -- 'no encoder drives a CRTC; the connector' "$drm" \
@@ -1205,7 +1214,7 @@ assert_display_console_launcher() {
         || reject_image "the display console's launcher does not end when its renderer cannot be started again (libcogcore, buildroot/patches/cog/0012): such a renderer would be started again without end"
     grep -a -q -F -- 'the GLES renderer draws with' "$drm" \
         || reject_image "the display console's GLES renderer does not say which GL it draws with (libcogplatform-drm.so, buildroot/patches/cog/0014): a console on a GPU could not be told from one that Mesa draws in software"
-    echo "display console: the launcher is built with this tree's patches (the failure action restart-home, the reason of a renderer's end, the mode set again, software frames on the GLES renderer, an output nothing has lit, the launcher's end when its renderer cannot start, the GL the GLES renderer draws with)"
+    echo "display console: the launcher is built with this tree's patches (the failure action restart-home, the reason of a renderer's end, the pointer without a cursor plane, a card libdrm does not enumerate, the card that has a display, the mode set again, software frames on the GLES renderer, an output nothing has lit, the launcher's end when its renderer cannot start, the GL the GLES renderer draws with)"
 }
 
 assert_rootfs_invariants() {
@@ -1336,7 +1345,7 @@ assert_rootfs_invariants() {
     # firmware, the repository's initramfs), the slot's menu line. Anything
     # else there is a leftover the squashfs would carry.
     local boot_files expected_boot
-    boot_files="$(cd "$tgt/boot" && ls -A | sort | tr '\n' ' ')"
+    boot_files="$(cd "$tgt/boot" 2>/dev/null && ls -A | sort | tr '\n' ' ' || true)"
     expected_boot="$(printf '%s\n' "$kernel" embraos-slot.cfg initramfs.cpio.gz firmware.cpio.gz ucode.cpio | sort | tr '\n' ' ')"
     [ "$boot_files" = "$expected_boot" ] \
         || reject_image "/boot holds '${boot_files% }' in the rootfs, expected exactly: ${expected_boot% }"
@@ -1499,7 +1508,7 @@ assert_native_model_runtime() {
     want="$(cd "$bin" && for f in libggml-cpu-*.so libggml-vulkan.so libggml-cuda.so; do
                 if [ -f "$f" ]; then printf '%s\n' "$f"; fi
             done | LC_ALL=C sort | tr '\n' ' ')"
-    have="$(cd "$tgt/usr/lib/llama-cpp" 2>/dev/null && ls | LC_ALL=C sort | tr '\n' ' ')"
+    have="$(cd "$tgt/usr/lib/llama-cpp" 2>/dev/null && ls | LC_ALL=C sort | tr '\n' ' ' || true)"
     { [ -n "$want" ] && [ "$have" = "$want" ]; } \
         || reject_image "/usr/lib/llama-cpp in the rootfs holds '${have% }'; the model server's build made '${want% }'"
     case "$triple" in
@@ -1578,7 +1587,7 @@ NEEDED
             || reject_image "/usr/share/licenses/llama.cpp/${lic##*:} in the rootfs is missing or is not ${lic%%:*} of llama.cpp $version: the licence texts travel with the binaries"
         count=$((count + 1))
     done
-    have="$(ls "$tgt/usr/share/licenses/llama.cpp" | wc -l)"
+    have="$(ls "$tgt/usr/share/licenses/llama.cpp" 2>/dev/null | wc -l || true)"
     [ "$have" -eq "$count" ] \
         || reject_image "/usr/share/licenses/llama.cpp in the rootfs holds $have files; the recipe installs $count"
     echo "native models (experimental): llama-server of llama.cpp $version, $(printf '%s\n' $want | grep -c 'libggml-cpu-') CPU backends${baseline:+ with $baseline}${gpu:+, GPU backends: $gpu}, every library it loads in the rootfs, no TLS library, no run path, the loader's line that names a backend, $count licence texts"

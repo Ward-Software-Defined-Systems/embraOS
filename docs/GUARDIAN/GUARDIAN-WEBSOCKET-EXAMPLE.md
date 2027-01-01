@@ -44,8 +44,8 @@ policy lives on the host:
    name is not resolved a second time.
 2. **The operator's secrets, on the handshake** — a header stored with
    `/guardian secret <host> <header> <value>` is added for that host and
-   port and no other. The input may not set `Authorization`, `Cookie` or
-   any other credential header, and the headers the handshake owns
+   port and no other. The input may not set `Authorization`,
+   `Proxy-Authorization` or `Cookie`, and the headers the handshake owns
    (`Host`, `Upgrade`, `Connection`, `Sec-WebSocket-*`) are dropped. A
    subprotocol is offered with `protocols`; no extension is offered. The
    handshake carries `User-Agent: embraOS/<version>`; a `User-Agent` in

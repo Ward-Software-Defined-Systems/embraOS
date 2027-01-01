@@ -417,6 +417,11 @@ pub struct Installed {
     pub fallback_lacks: Result<Vec<String>, String>,
     /// STATE and DATA are LUKS2 volumes (their first bytes say so).
     pub encrypted: bool,
+    /// Why DATA has no room for the snapshot that the first boot of a new
+    /// release takes. None where it has, and where it was not to be told: an
+    /// encrypted volume is not opened for the look, and a partition that did
+    /// not mount says nothing of its room.
+    pub no_room: Option<String>,
 }
 
 impl Installed {
@@ -471,7 +476,8 @@ pub enum Kind {
 /// what. `Err` is the reason it cannot, a clause that completes "an upgrade
 /// in place is not offered: ". The checks are the OS update's (`update.rs`):
 /// the architecture, the engine of the data over the release's, the slot's
-/// size, the version; and one of the installer's own, since it replaces the
+/// size, the version, and last the room for the trial's snapshot, which the
+/// operator can make; and one of the installer's own, since it replaces the
 /// boot menu: the default slot, the fallback, holds every file the medium's
 /// menu reads from a slot.
 pub fn offer(inst: &Installed, m: &InstallManifest, allow_downgrade: bool) -> Result<Kind, String> {
@@ -517,18 +523,24 @@ pub fn offer(inst: &Installed, m: &InstallManifest, allow_downgrade: bool) -> Re
         }
         Ok(_) => {}
     }
-    match manifest::version_verdict(&m.version, &m.build_id, &installed.version, &installed.build_id) {
-        Verdict::Newer => Ok(Kind::Newer),
-        Verdict::SameVersionOtherBuild => Ok(Kind::OtherBuild),
-        Verdict::Older if allow_downgrade => Ok(Kind::Downgrade),
-        Verdict::Older => Err(format!(
-            "the medium's {} is older than slot {}'s {}, and an older OS halts on a newer knowledge-graph schema (embra.downgrade=1 on the installer's kernel line allows it)",
-            m.version,
-            up(active),
-            installed.version
-        )),
-        Verdict::SameBuild => Err(format!("slot {} already holds this build ({}, {})", up(active), installed.version, installed.build_id)),
-        Verdict::Mismatch(why) => Err(why),
+    let kind = match manifest::version_verdict(&m.version, &m.build_id, &installed.version, &installed.build_id) {
+        Verdict::Newer => Kind::Newer,
+        Verdict::SameVersionOtherBuild => Kind::OtherBuild,
+        Verdict::Older if allow_downgrade => Kind::Downgrade,
+        Verdict::Older => {
+            return Err(format!(
+                "the medium's {} is older than slot {}'s {}, and an older OS halts on a newer knowledge-graph schema (embra.downgrade=1 on the installer's kernel line allows it)",
+                m.version,
+                up(active),
+                installed.version
+            ));
+        }
+        Verdict::SameBuild => return Err(format!("slot {} already holds this build ({}, {})", up(active), installed.version, installed.build_id)),
+        Verdict::Mismatch(why) => return Err(why),
+    };
+    match &inst.no_room {
+        Some(why) => Err(why.clone()),
+        None => Ok(kind),
     }
 }
 
@@ -767,31 +779,45 @@ fn probe(disk: &str, media: &Path) -> Found {
         }
         Err(e) => Err(format!("{}: {e}", menu_path.display())),
     };
-    let data_engine = data_engine_of(&format!("/dev/{}", layout::partition_dev(disk, 5)));
+    // What DATA gains at the next boot, before the snapshot that needs the room.
+    let grows_by = disks::geometry_in(Path::new("/sys/block"), &layout::partition_dev(disk, 5))
+        .ok()
+        .and_then(|geometry| crate::grow::plan(&geometry, crate::grow::MIN_GAIN_BYTES))
+        .map_or(0, |growth| growth.for_files());
+    let (data_engine, no_room) = look_at_state_and_data(Path::new("/run/embra/probe"), &dev(4), &dev(5), grows_by);
     let encrypted = [4, 5].iter().all(|n| luks::first_bytes(&dev(*n)).is_ok_and(|b| luks::classify(&b) == luks::VolumeKind::Luks2));
-    Found::Installed(Box::new(Installed { state, releases, slot_bytes, data_engine, fallback_lacks, encrypted }))
+    Found::Installed(Box::new(Installed { state, releases, slot_bytes, data_engine, fallback_lacks, encrypted, no_room }))
 }
 
-/// DATA's engine marker (`wardsondb/.engine`), through a read-only mount
-/// that replays no journal (`noload`): the marker is written once, at the
-/// first boot, and nothing on DATA is to change before the operator answers.
-fn data_engine_of(part: &str) -> Option<String> {
+/// DATA's engine marker (`wardsondb/.engine`) and whether DATA lacks the room
+/// for a trial's snapshot, through read-only mounts under `parent` that
+/// replay no journal (`noload`): nothing on either is to change before the
+/// operator answers. What did not mount is not judged.
+fn look_at_state_and_data(parent: &Path, state: &Path, data: &Path, grows_by: u64) -> (Option<String>, Option<String>) {
+    let roots = crate::snapshot::Roots { parent: parent.to_path_buf(), backups: parent.join("data/backups") };
+    if !look(data, &roots.data()) {
+        return (None, None);
+    }
+    let engine = std::fs::read_to_string(roots.data().join("wardsondb/.engine")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let no_room = if look(state, &roots.state()) {
+        let no_room = crate::snapshot::known_to_lack_room(&roots, grows_by);
+        unmount(&roots.state());
+        no_room
+    } else {
+        None
+    };
+    unmount(&roots.data());
+    (engine, no_room)
+}
+
+/// Mounts a partition to be looked at and not written, its journal included.
+fn look(part: &Path, mnt: &Path) -> bool {
     use std::ffi::CString;
-    let mnt = Path::new("/run/embra/data-probe");
-    std::fs::create_dir_all(mnt).ok()?;
-    let src = CString::new(part).ok()?;
-    let dst = CString::new(mnt.to_string_lossy().as_bytes()).ok()?;
-    let fstype = CString::new("ext4").expect("a literal");
-    let options = CString::new("noload").expect("a literal");
+    let named = |path: &Path| CString::new(path.to_string_lossy().as_bytes());
+    let (Ok(()), Ok(src), Ok(dst)) = (std::fs::create_dir_all(mnt), named(part), named(mnt)) else { return false };
     let flags = libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
     // SAFETY: the strings live for the call; the data pointer is ext4's option text, NUL-terminated.
-    let rc = unsafe { libc::mount(src.as_ptr(), dst.as_ptr(), fstype.as_ptr(), flags, options.as_ptr().cast()) };
-    if rc != 0 {
-        return None;
-    }
-    let engine = std::fs::read_to_string(mnt.join("wardsondb/.engine")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    unmount(mnt);
-    engine
+    unsafe { libc::mount(src.as_ptr(), dst.as_ptr(), c"ext4".as_ptr(), flags, c"noload".as_ptr().cast()) == 0 }
 }
 
 /// The command: preconditions, the disk, what it holds, the plan, the
@@ -1259,6 +1285,19 @@ mod tests {
         disks::Disk { name: name.into(), bytes: gib << 30, model: format!("{name} model"), bus: "ata".into(), removable: false, excluded: excluded.map(str::to_string), too_small: false }
     }
 
+    /// An upgrade is refused for a DATA that is known to lack the room, and the
+    /// room that the disk's growth brings is what it gives to files. Judged by
+    /// the plain look an upgrade was refused for what the look could not tell,
+    /// and counted with the whole gain it was offered and halted.
+    #[test]
+    fn an_upgrade_is_held_to_the_room_that_is_known() {
+        let code = include_str!("install.rs").split("#[cfg(test)]").next().unwrap();
+        let of = |name: &str| code.split(&format!("\nfn {name}(")).nth(1).unwrap().split("\n}\n").next().unwrap();
+        assert!(of("probe").contains("growth.for_files()") && !of("probe").contains("gain_"), "what the growth gives to files");
+        assert!(of("look_at_state_and_data").contains("snapshot::known_to_lack_room(&roots, grows_by)"));
+        assert_eq!(code.matches("lack_room").count() + code.matches("lacks_room").count(), 1, "and by nothing else");
+    }
+
     /// Records the phases; fails the one it is told to.
     struct Recording {
         phases: Vec<String>,
@@ -1319,7 +1358,7 @@ mod tests {
     fn installed(in_a: Release) -> Installed {
         let mut state = BootState::from_env(&GrubEnv::new());
         state.set_status(Slot::A, SlotStatus::Ok);
-        Installed { state, releases: [Some(in_a), None], slot_bytes: [2048 << 20; 2], data_engine: None, fallback_lacks: Ok(Vec::new()), encrypted: false }
+        Installed { state, releases: [Some(in_a), None], slot_bytes: [2048 << 20; 2], data_engine: None, fallback_lacks: Ok(Vec::new()), encrypted: false, no_room: None }
     }
 
     fn found(inst: Installed) -> Found {
@@ -1829,6 +1868,15 @@ mod tests {
         let mut exact = base();
         exact.slot_bytes = [0, 800 << 20];
         assert_eq!(offer(&exact, &medium(), false), Ok(Kind::Newer), "an image the size of the slot fits");
+
+        // DATA has no room for the snapshot of the new release's first boot, which would halt at each of its tries.
+        let mut full = base();
+        full.no_room = Some("the first boot of a new release takes a snapshot".into());
+        assert_eq!(refused(full.clone(), &medium(), false), "the first boot of a new release takes a snapshot");
+        // Room is what an operator can make, so it is asked for last: a medium that would be refused with it as well says that.
+        full.releases[0] = Some(release("0.24.0", "newer000000"));
+        let why = refused(full, &medium(), false);
+        assert!(why.contains("is older than slot A's 0.24.0"), "{why}");
 
         // The default slot could not be booted by the menu the medium installs.
         let mut lacks = base();

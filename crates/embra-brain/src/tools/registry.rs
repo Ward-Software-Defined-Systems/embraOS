@@ -253,6 +253,20 @@ fn scrub_output(
     }
 }
 
+/// A handler that panics is a tool that failed, and nothing more: let
+/// through, the panic ended the console's stream in the middle of its turn,
+/// and for a job the loop that runs the jobs, which began again with the same
+/// job and came to no other.
+async fn no_panic<T>(handler: impl std::future::Future<Output = Result<T, DispatchError>>, name: &str) -> Result<T, DispatchError> {
+    use futures::FutureExt;
+    std::panic::AssertUnwindSafe(handler).catch_unwind().await.unwrap_or_else(|panic| {
+        let said = panic.downcast_ref::<&str>().map(|said| said.to_string()).or_else(|| panic.downcast_ref::<String>().cloned());
+        let said = said.unwrap_or_else(|| "without a word".to_string());
+        tracing::error!("{name} panicked: {said}");
+        Err(DispatchError::Handler(format!("{name} broke off by a fault of its own ({said}). What it had done until then may stand.")))
+    })
+}
+
 /// Native-tool-use dispatcher.
 ///
 /// Looks up `name` in [`REGISTRY`], refuses an outbound input that carries
@@ -432,7 +446,7 @@ async fn dispatch_with(
     let qnm_session = ctx.session_name;
     let qnm_turn_index = ctx.turn_index;
     let qnm_is_swarm = ctx.swarm_turn.is_some();
-    let raw = enforce_timeout((desc.handler)(input, ctx), name, MAX_TOOL_DURATION).await;
+    let raw = enforce_timeout(no_panic((desc.handler)(input, ctx), name), name, MAX_TOOL_DURATION).await;
     span.finish(raw.is_err());
 
     if let Some(action_id) = qnm_action_id.as_deref() {
@@ -549,6 +563,25 @@ mod activity_tests {
 #[cfg(test)]
 mod timeout_tests {
     use super::*;
+
+    /// A handler that panics is an error of its tool: the turn that called
+    /// it goes on, and so does the loop that runs the jobs.
+    #[tokio::test]
+    async fn a_handler_that_panics_is_a_tool_that_failed() {
+        let broken = |with_words: bool| async move {
+            tokio::task::yield_now().await;
+            if with_words { panic!("no such day: {}", 31) } else { std::panic::panic_any(7u8) }
+            #[expect(unreachable_code, reason = "its type")]
+            Ok::<String, DispatchError>(String::new())
+        };
+        for (with_words, said) in [(true, "fake broke off by a fault of its own (no such day: 31). What it had done until then may stand."), (false, "fake broke off by a fault of its own (without a word). What it had done until then may stand.")] {
+            let res = enforce_timeout(no_panic(broken(with_words), "fake"), "fake", std::time::Duration::from_secs(60)).await;
+            assert!(matches!(&res, Err(DispatchError::Handler(m)) if m == said), "{res:?}");
+        }
+        // Every dispatch goes through it, by the code above the tests.
+        let code = include_str!("registry.rs").split("\nmod activity_tests").next().unwrap();
+        assert!(code.contains("enforce_timeout(no_panic((desc.handler)(input, ctx), name), name, MAX_TOOL_DURATION)"));
+    }
 
     #[tokio::test]
     async fn enforce_timeout_passes_through_fast_ok() {

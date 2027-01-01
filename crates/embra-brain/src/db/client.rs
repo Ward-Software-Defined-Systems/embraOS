@@ -63,12 +63,18 @@ pub fn segment_ok(seg: Segment<'_>) -> Result<()> {
 /// SEARCH_WINDOW_SATURATED when a collection outgrows it.
 pub const MEMORY_FETCH_WINDOW: usize = 10_000;
 
-/// Window for the collections a tool owns outright — tasks, plans, drafts,
-/// definitions, crons, Guardian tools, the migration ledger. They are small
-/// by nature, but "small" is not a limit: asked with an empty body the
-/// server answers with its default window, the first 100 documents in key
-/// order, and the 101st task was invisible to the tool that created it.
+/// The first read of the collections a tool owns outright — tasks, plans,
+/// drafts, definitions, crons, Guardian tools, the migration ledger
+/// (`fetch_collection`). They are small by nature, but "small" is not a
+/// limit: asked with an empty body the server answers with its default
+/// window, the first 100 documents in key order, and the 101st task was
+/// invisible to the tool that created it.
 pub const TOOL_COLLECTION_WINDOW: usize = 1_000;
+
+/// The most documents the database answers a query with: it cuts a larger
+/// `limit` to this without a word (its `--max-query-limit`, which embrad
+/// leaves at the default).
+const MOST_A_QUERY_GIVES: usize = 100_000;
 
 /// Body for reading the ONE document of a single-document collection
 /// (soul, identity, operator profile, config, a session's meta / history /
@@ -503,10 +509,15 @@ impl WardsonDbClient {
 
     /// Every document of a collection a tool owns, in creation order — the
     /// order an empty query body returned them in, without its silent limit
-    /// of 100. The window is the newest `TOOL_COLLECTION_WINDOW`; filling it
-    /// warns (`fetch_recent`).
+    /// of 100. A collection that fills `TOOL_COLLECTION_WINDOW` is read
+    /// again, as far as the database gives it: what lay behind the window
+    /// was not there for the tool that had written it, and an older draft or
+    /// definition was saved a second time.
     pub async fn fetch_collection(&self, collection: &str) -> Result<Vec<serde_json::Value>> {
-        let mut docs = self.fetch_recent(collection, TOOL_COLLECTION_WINDOW).await?;
+        let mut docs = self.query(collection, &recent_query_body(TOOL_COLLECTION_WINDOW, None)).await?;
+        if window_saturated(docs.len(), TOOL_COLLECTION_WINDOW) {
+            docs = self.fetch_recent(collection, MOST_A_QUERY_GIVES).await?;
+        }
         docs.reverse();
         Ok(docs)
     }
@@ -872,6 +883,28 @@ mod status_handler_tests {
         assert!(ensure_ok_or(answer(404, "gone").await, &[404]).await.expect("accepted").is_none());
         assert!(ensure_ok_or(answer(200, "fine").await, &[404]).await.expect("passes").is_some());
         assert!(ensure_ok_or(answer(500, "down").await, &[404]).await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod whole_collection_tests {
+    use super::*;
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// A tool's collection is read whole. Past its newest thousand a draft or
+    /// a definition was not there, and was saved a second time.
+    #[tokio::test]
+    async fn a_tools_collection_is_read_past_its_first_thousand() {
+        let server = MockServer::start().await;
+        let docs = |count: usize| -> Vec<serde_json::Value> { (0..count).rev().map(|n| serde_json::json!({"_id": format!("d{n:05}")})).collect() };
+        let asked = |limit: usize| Mock::given(method("POST")).and(path("/drafts/query")).and(body_partial_json(serde_json::json!({"limit": limit})));
+        let answer = |docs: Vec<serde_json::Value>| ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true, "data": docs, "meta": {}}));
+        asked(TOOL_COLLECTION_WINDOW).respond_with(answer(docs(TOOL_COLLECTION_WINDOW))).mount(&server).await;
+        asked(MOST_A_QUERY_GIVES).respond_with(answer(docs(1203))).mount(&server).await;
+        let found = WardsonDbClient::from_url(&server.uri()).fetch_collection("drafts").await.unwrap();
+        assert_eq!((found.len(), found[0]["_id"].as_str(), found[1202]["_id"].as_str()), (1203, Some("d00000"), Some("d01202")), "all of them, the oldest first");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
     }
 }
 

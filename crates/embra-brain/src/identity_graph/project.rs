@@ -271,6 +271,9 @@ async fn reconcile_graph(
     // An edge has no id of its own to conflict on: with a full window one
     // that was not seen may be there.
     let whole = !crate::db::client::window_saturated(edges_held.len(), crate::db::MEMORY_FETCH_WINDOW);
+    if !whole {
+        warn!(target: "wardsondb::window", limit = crate::db::MEMORY_FETCH_WINDOW, "reconcile[{label}]: the look at the projection's edges is full, so none is written: a missing one stays missing");
+    }
     for edge in graph.edges.iter().filter(|edge| whole && !held.contains(&[edge.src.as_str(), edge.dst.as_str(), edge.relation.as_str()])) {
         if db.write("memory.edges", &identity_edge_doc(edge, edge_origin, &now)).await.is_ok() {
             missing_edges += 1;

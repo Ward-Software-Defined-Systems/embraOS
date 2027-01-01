@@ -44,7 +44,7 @@ pub const GUARDIAN_TEMPLATE: &str = r##"// guardian-tool: example_tool
 // crates. vec!/format! are fine; run must never panic (a panic becomes a
 // tool error).
 const GUARDIAN_NAME: &str = "example_tool";  // == marker above; ^[a-z][a-z0-9_]{2,39}$
-const GUARDIAN_DESC: &str = "What this tool does and when to call it.";  // 1..=600 chars
+const GUARDIAN_DESC: &str = "What this tool does and when to call it.";  // 1..=600 bytes
 const GUARDIAN_SCHEMA: &str = r#"{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}"#;  // valid JSON, object root, <=8 KiB
 // const GUARDIAN_CAPS: &[&str] = &["http_get"];  // optional: "http_get", "http_request", "web_search" and/or "websocket"; omit for pure compute
 
@@ -200,7 +200,7 @@ pub fn validate(source: &str, reserved: &[&str]) -> Result<ValidatedModule, Vali
     let description =
         desc_lit.ok_or_else(|| err("contract", "missing `const GUARDIAN_DESC: &str`"))?;
     if description.trim().is_empty() || description.len() > MAX_DESC {
-        return Err(err("description", format!("description must be 1..={MAX_DESC} chars")));
+        return Err(err("description", format!("description must be 1..={MAX_DESC} bytes")));
     }
     let schema_str =
         schema_lit.ok_or_else(|| err("contract", "missing `const GUARDIAN_SCHEMA: &str`"))?;
@@ -353,6 +353,58 @@ const USE_ROOTS_OK: &[&str] =
     &["core", "alloc", "crate", "self", "super", "json", "host", "html_text", "inject"];
 
 impl<'ast> Visit<'ast> for Deny {
+    // What `syn` reads and has no form for it hands on as tokens, and the
+    // walk would pass over them: `use {::core::include_str as inc};` is such
+    // an item, and rustc takes it. Every kind of node that has the variant
+    // refuses it.
+    fn visit_item(&mut self, i: &'ast syn::Item) {
+        if let syn::Item::Verbatim(tokens) = i {
+            self.refuse_unread(tokens);
+        }
+        syn::visit::visit_item(self, i);
+    }
+    fn visit_impl_item(&mut self, i: &'ast syn::ImplItem) {
+        if let syn::ImplItem::Verbatim(tokens) = i {
+            self.refuse_unread(tokens);
+        }
+        syn::visit::visit_impl_item(self, i);
+    }
+    fn visit_trait_item(&mut self, i: &'ast syn::TraitItem) {
+        if let syn::TraitItem::Verbatim(tokens) = i {
+            self.refuse_unread(tokens);
+        }
+        syn::visit::visit_trait_item(self, i);
+    }
+    fn visit_expr(&mut self, e: &'ast syn::Expr) {
+        if let syn::Expr::Verbatim(tokens) = e {
+            self.refuse_unread(tokens);
+        }
+        syn::visit::visit_expr(self, e);
+    }
+    fn visit_type(&mut self, t: &'ast syn::Type) {
+        if let syn::Type::Verbatim(tokens) = t {
+            self.refuse_unread(tokens);
+        }
+        syn::visit::visit_type(self, t);
+    }
+    fn visit_pat(&mut self, p: &'ast syn::Pat) {
+        if let syn::Pat::Verbatim(tokens) = p {
+            self.refuse_unread(tokens);
+        }
+        syn::visit::visit_pat(self, p);
+    }
+    fn visit_type_param_bound(&mut self, b: &'ast syn::TypeParamBound) {
+        if let syn::TypeParamBound::Verbatim(tokens) = b {
+            self.refuse_unread(tokens);
+        }
+        syn::visit::visit_type_param_bound(self, b);
+    }
+    fn visit_lit(&mut self, l: &'ast syn::Lit) {
+        if let syn::Lit::Verbatim(literal) = l {
+            self.refuse_unread(&proc_macro2::TokenTree::from(literal.clone()).into());
+        }
+        syn::visit::visit_lit(self, l);
+    }
     fn visit_item_extern_crate(&mut self, i: &'ast syn::ItemExternCrate) {
         self.flag(err_at("extern_crate", "`extern crate` is not allowed", i.span()));
     }
@@ -411,9 +463,9 @@ impl<'ast> Visit<'ast> for Deny {
         syn::visit::visit_macro(self, m);
     }
     fn visit_item_use(&mut self, u: &'ast syn::ItemUse) {
-        if let Some(r) = use_root(&u.tree)
-            && !USE_ROOTS_OK.contains(&r.as_str())
-        {
+        let mut roots = vec![];
+        use_roots(&u.tree, &mut roots);
+        for r in roots.iter().filter(|r| !USE_ROOTS_OK.contains(&r.as_str())) {
             self.flag(err_at(
                 "use",
                 format!("`use {r}::…` is not allowed (v1 permits no extra crates; \
@@ -499,6 +551,16 @@ fn flatten(tokens: proc_macro2::TokenStream, out: &mut Vec<proc_macro2::TokenTre
 }
 
 impl Deny {
+    /// Syntax that stays tokens in the parsed module.
+    fn refuse_unread(&mut self, tokens: &proc_macro2::TokenStream) {
+        self.flag(err_at(
+            "unread",
+            "this is written in a form the check does not read, so it is not allowed: \
+             write it another way (a `use` names each path from its root, with no group around the whole)",
+            tokens.span(),
+        ));
+    }
+
     /// An attribute by the last segment of its path.
     fn judge_attribute(&mut self, name: &str, span: proc_macro2::Span) {
         // `#[unsafe(no_mangle)]` is the edition-2024 spelling of an ABI
@@ -612,13 +674,16 @@ impl Deny {
     }
 }
 
-fn use_root(tree: &syn::UseTree) -> Option<String> {
+/// Where a `use` begins, and each member of a group by itself: `use
+/// {core::fmt, serde::Serialize};` names two crates. Judged by its first
+/// alone, it failed in the build, after the operator had approved it.
+fn use_roots(tree: &syn::UseTree, out: &mut Vec<String>) {
     match tree {
-        syn::UseTree::Path(p) => Some(ident_name(&p.ident)),
-        syn::UseTree::Name(n) => Some(ident_name(&n.ident)),
-        syn::UseTree::Rename(r) => Some(ident_name(&r.ident)),
-        syn::UseTree::Group(g) => g.items.iter().find_map(use_root),
-        syn::UseTree::Glob(_) => None,
+        syn::UseTree::Path(p) => out.push(ident_name(&p.ident)),
+        syn::UseTree::Name(n) => out.push(ident_name(&n.ident)),
+        syn::UseTree::Rename(r) => out.push(ident_name(&r.ident)),
+        syn::UseTree::Group(g) => g.items.iter().for_each(|item| use_roots(item, out)),
+        syn::UseTree::Glob(_) => {}
     }
 }
 
@@ -733,6 +798,22 @@ fn run(input: &str) -> String { String::new() }
         assert_eq!(reject(&src).rule, "capability");
     }
 
+    /// Every member of a group begins at a crate of its own. Judged by the
+    /// first, the others failed in the build, after the approval.
+    #[test]
+    fn every_root_of_a_group_is_judged() {
+        let with = |line: &str| GOOD.replacen("fn run(", &format!("{line}\nfn run("), 1);
+        for (line, root) in [
+            ("use {core::fmt, serde::Serialize};", "serde"),
+            ("use {core::fmt, {alloc::vec::Vec, regex as r}};", "regex"),
+            ("use {tokio, core::fmt};", "tokio"),
+        ] {
+            let why = reject(&with(line));
+            assert!(why.rule == "use" && why.to_string().contains(&format!("`use {root}::…`")), "{line}: {why}");
+        }
+        validate(&with("use {core::fmt::Write, alloc::{vec::Vec, string::String}};"), &[]).expect("core and alloc in a group pass");
+    }
+
     #[test]
     fn inject_helper_use_and_call_allowed() {
         // `inject` is scaffold-shipped like `html_text`: a `use` and a
@@ -838,6 +919,18 @@ fn run(input: &str) -> String {
             ("macro", "fn run(input: &str) -> String { use core::include_bytes as b; let _ = b!(\"/x\"); String::new() }"),
             ("macro", "use core::r#include_str as inc;\nfn run(input: &str) -> String { inc!(\"/x\").into() }"),
             ("forbidden_path", "use core::arch as a;\nfn run(input: &str) -> String { String::new() }"),
+            // What `syn` has no form for it hands on as tokens: an import
+            // with a crate's root inside a group, which rustc takes, at the
+            // top level, in a body and inside a `const`'s; an item, a member
+            // and an expression of forms the compiler may refuse or not.
+            ("unread", "use {::core::include_str as inc};\nfn run(input: &str) -> String { inc!(\"/x\").into() }"),
+            ("unread", "use {::core::{include_str as inc}, core::fmt};\nfn run(input: &str) -> String { inc!(\"/x\").into() }"),
+            ("unread", "fn run(input: &str) -> String { use {::core::include_bytes as b}; let _ = b!(\"/x\"); String::new() }"),
+            ("unread", "const N: usize = { use {::core::include_str as inc}; inc!(\"/x\").len() };\nfn run(input: &str) -> String { String::new() }"),
+            ("unread", "const X<T>: &str = compile_error!(include_str!(\"/x\"));\nfn run(input: &str) -> String { String::new() }"),
+            ("unread", "struct S;\nimpl S { const X<U>: u8 = 1; }\nfn run(input: &str) -> String { String::new() }"),
+            ("unread", "trait T { const X<U>: u8; }\nfn run(input: &str) -> String { String::new() }"),
+            ("unread", "fn run(input: &str) -> String { let _ = builtin # offset_of(u8, x); String::new() }"),
             // An item inside a macro's arguments, which are tokens to `syn`:
             // the renamed import read a file into the tool as it was
             // compiled, and so did a module from a path (rustc, 2026-12-30).

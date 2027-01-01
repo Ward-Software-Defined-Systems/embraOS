@@ -3,31 +3,13 @@
 use super::*;
 
 /// A turn a slash command asks the stream to run: the text it is saved
-/// under as the operator's row, and whether it is `/continue`'s. That is
+/// under as the operator's row, and what the turn is handed with it. That is
 /// said with the request, never through a "next message" slot of the
 /// brain's: another console's message would take such a slot, and an armed
 /// key step would read the row as a key.
 pub(super) struct SlashTurn {
     pub(super) content: String,
-    pub(super) continues: bool,
-    /// `/switch`'s resume briefing, handed to the turn that runs it.
-    pub(super) briefing: Option<crate::sessions::ResumeBriefing>,
-}
-
-impl SlashTurn {
-    fn message(content: String) -> Self {
-        Self { content, continues: false, briefing: None }
-    }
-
-    /// What the turn is handed: that it is `/continue`'s, or the briefing
-    /// `/switch` asked for.
-    pub(super) fn handed(&mut self) -> Handed<'static> {
-        match self.briefing.take() {
-            _ if self.continues => Handed::Continue,
-            Some(briefing) => Handed::Briefing(briefing),
-            None => Handed::Nothing,
-        }
-    }
+    pub(super) handed: Handed<'static>,
 }
 
 /// The row a continued turn is saved under, in place of a message of the
@@ -136,7 +118,7 @@ pub(super) async fn send_thinking(tx: &mpsc::Sender<Result<ConversationResponse,
 /// What `/help` answers: every command the dispatcher below handles, a line
 /// or more each. The console's own `/help` (`embra-console`) lists the same
 /// commands with the four it answers itself.
-pub(super) const BRAIN_HELP: &str = "Available commands:\n  /sessions, /switch <name>, /new <name>, /close\n  /sessions delete <name>            Guided delete: summary + reason + memories, then soft delete (7-day grace)\n  /sessions restore <name>           Undo a soft delete during its grace period\n  /stop                              Stop a stuck in-flight turn (console: Esc; mobile: the \u{25a0} button)\n  /continue                          Send the last call of a turn that was cut once more, with everything the turn held\n  /status, /soul, /identity, /mode\n  /reboot                            Say what a reboot does; /reboot now reboots embraOS through the boot menu (sessions are kept); /reboot halt stops embraOS and powers the machine off\n  /backup create [label]             Schedule a snapshot of STATE and DATA for the next boot (before the database starts; the boot then continues)\n  /backup list | delete <name>       The backups under /embra/data/backups (each with its download route), or remove one\n  /backup restore <name>             Schedule a restore for the next boot, after you type its confirmation; /backup status shows what is scheduled, /backup upload says how a backup from another machine comes in\n  /ca                                The certificate authorities this machine trusts beside the public ones: the image's and STATE's\n  /ca import <url|uploads/file>      Read a certificate and show it; with sha256:<fingerprint>, import it: the brain trusts it at once, git and the OS updater after the next boot\n  /ca remove <file>                  Remove one of STATE's certificates\n  /network                           The network cards, their links and addresses, the default route, the resolvers and the machine's name\n  /network static <card> <address>/<prefix> [<gateway>] [dns <server> ...]   That card keeps this address; /network dhcp <card> goes back to DHCP\n  /network hostname <name>|auto      The machine's name; auto takes the one a DHCP server assigns, or embraos\n  /network time <server> ...|default|off   The time servers the clock is checked against, every hour and when the network returns; blank shows the clock\n  /network wifi [join <name> --key <passphrase>|join <name> --open|forget <name>|country <CC>]   Wi-Fi: blank shows the card, its network and the ones in range\n  /network mdns [on|off]             mDNS (experimental): the machine answers to its name under .local and announces its consoles; on issues the web console's CA again once to admit the name\n  /update                            Check the release published at the update source against this one (its signature verified first)\n  /update apply | status | rollback  Write the release into the inactive slot and stage it for the next boot; show both slots; make the other slot the default again\n  /update [apply] --tag <v…>         One release of a GitHub releases source in place of the latest; apply --allow-downgrade takes an older release, or another build of this version\n  /update source [<url>|reset]       Show, set or reset the operator's own update source (default: the GitHub releases of the public mirror)\n  /update auto [on|off]              Show, or turn on or off, the check the brain runs by itself a few minutes after boot and once a day\n  /web-token                         Say what the web console's access token is; /web-token rotate makes a new one (every browser is signed out, the new URL is on the serial console and in the display console's menu)\n  /license                           The embraOS license: how it stands on this machine, and its whole text\n  /login                             The console login: whether a passphrase is set, and the idle time; /login set | passphrase | off sets, changes or turns it off (the passphrase is asked for)\n  /lock                              Lock every console now; /lock after <minutes>|never changes the idle time after which a console locks itself\n  /theme                             Show the web console's themes and the one in use; /theme <name> sets it for the whole machine (every browser, the phone's page and the display console follow); /theme reset goes back to the default\n  /font                              Show the web console's fonts, the one in use and the size of its text; /font <name> sets the font for the whole machine and /font size <12-32> the terminal's text in pixels (every browser, the phone's page and the display console follow); /font reset goes back to the default\n  /provider                          Show active provider, model, session\n  /provider <anthropic|gemini|openai|ollama|lm_studio|native>  Switch provider for future turns (native: a model on this machine, experimental)\n  /provider --setup <anthropic|gemini|openai>  Add/replace an API key, then pick the model (multi-turn)\n  /provider --setup <ollama|lm_studio>  Reconfigure endpoint, bearer, and model (multi-turn)\n  /provider --setup native           Pick a native model (experimental); its file is downloaded first when it is not installed\n  /model                             Show the model; on Ollama / LM Studio, pick one from the models the server lists; on a native model, from the catalogue\n  /model <name>                      Switch the model (next message): opus-5.6|opus-5.5|opus-5|opus-4.8|fable-5.2|fable-5.1|fable-5 on Anthropic, gemini-3.1-pro|gemini-4-carbon on Gemini, gpt-6.3-astra on OpenAI, a listed model on Ollama / LM Studio, qwen3.8-27b|qwen3.8-27b-bf16|inkling-2-mini|qwen4-35b-a3b|bonsai-2.5-27b|muse-glimmer-1.5-30b|muse-glimmer-1.5-30b-bf16 on a native model (experimental)\n  /effort                            Show the active provider's effort level and what is sent\n  /effort <low|medium|high|xhigh|max>  Set effort for the active provider (Anthropic default max; Gemini high; OpenAI max; local presets: sent verbatim, model-validated); /effort reset clears\n  /effort <on|off>                   A native model (experimental): think first, or answer without thinking; Qwen3.8 27B and Ternary Bonsai 2.5 27B also take low|medium|xhigh, Qwen4 35B-A3B low|high|xhigh, Inkling 2 Mini minimal|low|medium|high|xhigh|max and Muse Glimmer 1.5 30B low|medium|high|xhigh (neither has a switch: off is its least)\n  /model-wait                        Show how long embraOS waits while Ollama, LM Studio or a native model sends nothing (default 120 minutes)\n  /model-wait <minutes>|reset        Set that wait for the three of them, or go back to the default; Esc ends a wait\n  /native                            Native models (experimental): the models' files, what is kept loaded, the model server and the job that runs\n  /native install <model>            Download a model's two files and check them (qwen3.8-27b|qwen3.8-27b-bf16|inkling-2-mini|qwen4-35b-a3b|bonsai-2.5-27b|muse-glimmer-1.5-30b|muse-glimmer-1.5-30b-bf16); /native cancel stops the job that runs\n  /native import                     How a model's files come in through the web console, for a machine that cannot reach the source\n  /native use <model> [<tokens>] | off  Keep a model loaded, installing it first when needed (tokens: with a context window of its own), whichever provider leads the session; or free its memory (refused while a native model leads)\n  /native context [<tokens>|reset]   The context window the loaded model is given\n  /native terms [<model>]            The licence each model keeps, and the policy on its use a model comes with\n  /native accept <model>             Accept such a policy on this machine: the model is installed, imported and loaded after that\n  /native remove <model>             Delete a model's files\n  /local-ai-gateway                  Show WSDS Local AI Gateway's URL and whether requests go through it\n  /local-ai-gateway <url>|on|off|reset  Route every provider request through its unified listener (http(s)://host:4000, which must answer with its x-local-ai-gateway header); off keeps the URL, reset forgets it\n  /embeddings                        Show the local semantic-similarity layer: model, index, how many nodes are embedded\n  /embeddings <on|off>               Enable or disable semantic similarity in retrieval (default on)\n  /embeddings backfill [--force]     Embed nodes that need it (local CPU, ~55ms/node); --force re-embeds all\n  /iter-cap                          Show the per-turn tool iteration cap\n  /iter-cap <N>                      Set the cap (1..=1000, default 100)\n  /iter-cap reset                    Restore the default cap\n  /show-reasoning                    Show whether reasoning streams to the panel\n  /show-reasoning <on|off>           Toggle live reasoning in the expression panel (default on)\n  /attach <id|path>                  Attach an image, a document or a text file (uploaded id, uploads/ path or any path file_read reaches) to your next message\n  /attach list | clear               Show or drop the staged attachments\n  /download <path>                   Hand a workspace file to your browser as a download (regular files up to 12 MiB)\n  /image-provider                    Show the image-generation backend, model, and key status\n  /image-provider gemini|higgsfield  Use Gemini's or Higgsfield's image models for image_generate\n  /image-provider model <id>         gemini-nano-banana-2.1 (default) | gemini-3-pro-image | gemini-3.1-flash-image | gemini-3.1-flash-lite-image | gemini-2.5-flash-image\n                                     on Higgsfield: xai/grok-imagine-image-2.0 (default) | higgsfield-ai/soul/v2/standard | ideogram/v4.0 | z-image/turbo\n  /image-provider key <token>        Set the selected provider's image-generation key (STATE, 0600; Higgsfield's is <key id>:<key secret>); `key remove` deletes it\n  /github-token <token>              Set GitHub token\n  /git-token <host> <token>          Set a token for a self-hosted git server (remove: /git-token <host> remove)\n  /ssh-keygen                        Generate the SSH key pair (its comment: the instance's name at embraos), or show the public key\n  /ssh-keygen remove|rotate          Delete the key pair after showing its public key and fingerprint, or replace it with a new one\n  /ssh-copy-id [<user@host>]         The line to run on a host to let the SSH key in\n  /git-setup <name> | <email>        Set git user config\n  /guardian-define                   Paste a Rust module to define a dynamic tool\n  /guardian list|status <name>|show <name>|delete <name>  Manage dynamic tools\n  /guardian approve <name>|reject <name>  Approve/reject a brain-proposed tool (replicant-checked)\n  /guardian rebuild <name>|--all     Rebuild tools an OS update left unloaded, or failed builds (validated + replicant-checked again)\n  /guardian key brave <token>        Set the Brave Search API key (enables web_search tools); `key brave remove` deletes it\n  /guardian secret <host> <header> <value>  Store a credential the host adds to every http_request and websocket handshake to that host on its port, 443 or the one in <host>:<port> (never in a tool's input); `secret` lists, `<host> remove` forgets\n  /guardian egress allow|deny <host>   The allowlist of private hosts the tools may reach (loopback is refused always); `egress` lists\n  /guardian connections [close <id>|all]   The WebSocket connections the tools hold open; close one, or all\n  /swarm                             embraOS-Epoch-Swarm (experimental): where the swarm stands on this instance; /swarm on | off switches it\n  /swarm peers | forget <machine> | open   The embraOS instances heard on the network; take a machine off the ones this one was paired with; take an invitation for five minutes\n  /swarm bound <n> | invite <machine>… | order [<machine>…] | form <name> <goal>   Form an epoch here: its bound in swarm turns an hour, its machines and the order the lead passes in, then its name and goal\n  /swarm code confirm|reject [<machine>]   The pairing code is the same on both machines' pages, or it is not\n  /swarm charter | frame | accept | decline | start   The charter before this instance and the epoch's frame; answer the charter; begin the epoch\n  /swarm pause | resume | leave      The leader: the epoch's work. A member: its own swarm turns; leave the epoch\n  /swarm promote confirm | expel <member> confirm | void confirm | dismiss   Take the lead; remove a member; end the epoch for all; put an ended epoch away\n  /swarm ledger | ledger grant <machine> [<epoch>] | ledger fetch <machine> <epoch>   The epoch's ledger: where it stands; let a paired machine read a sealed one; read one that machine granted\n  /swarm tools [read-only|all] | enrich [on|off] | judge [<provider>|none]   What a swarm turn's tools may do here; whether it is handed what memory holds of its work; who judges a charter, whichever model leads\n  /swarm roll [<turns>|auto [<share>]|off|now]  An epoch's session here goes on in a new one once it holds this many turns, as /sessions counts them, and with auto by how full the model's context window is (at 80% of it, or the share named, and when a local model server refuses a request for its size): at whichever comes first where both are set. off ends both; now moves it on at once\n  /feedback-loop                     (EXPERIMENTAL) trigger the Phase 2 Continuity Engine self-evaluation protocol\n  /help";
+pub(super) const BRAIN_HELP: &str = "Available commands:\n  /sessions, /switch <name>, /new <name>, /close\n  /sessions delete <name>            Guided delete: summary + reason + memories, then soft delete (7-day grace)\n  /sessions restore <name>           Undo a soft delete during its grace period\n  /stop                              Stop a stuck in-flight turn (console: Esc; mobile: the \u{25a0} button)\n  /continue                          Send the last call of a turn that was cut once more, with everything the turn held\n  /status, /soul, /identity, /mode\n  /reboot                            Say what a reboot does; /reboot now reboots embraOS through the boot menu (sessions are kept); /reboot halt stops embraOS and powers the machine off\n  /backup create [label]             Schedule a snapshot of STATE and DATA for the next boot (before the database starts; the boot then continues)\n  /backup list | delete <name>       The backups under /embra/data/backups (each with its download route), or remove one\n  /backup restore <name>             Schedule a restore for the next boot, after you type its confirmation; /backup status shows what is scheduled, /backup upload says how a backup from another machine comes in\n  /ca                                The certificate authorities this machine trusts beside the public ones: the image's and STATE's\n  /ca import <url|uploads/file>      Read a certificate and show it; with sha256:<fingerprint>, import it: the brain trusts it at once, git and the OS updater after the next boot\n  /ca remove <file>                  Remove one of STATE's certificates\n  /network                           The network cards, their links and addresses, the default route, the resolvers and the machine's name\n  /network static <card> <address>/<prefix> [<gateway>] [dns <server> ...]   That card keeps this address; /network dhcp <card> goes back to DHCP\n  /network hostname <name>|auto      The machine's name; auto takes the one a DHCP server assigns, or embraos\n  /network time <server> ...|default|off   The time servers the clock is checked against, every hour and when the network returns; blank shows the clock\n  /network wifi [join <name> --key <passphrase>|join <name> --open|forget <name>|country <CC>]   Wi-Fi: blank shows the card, its network and the ones in range\n  /network mdns [on|off]             mDNS (experimental): the machine answers to its name under .local and announces its consoles; on issues the web console's CA again once to admit the name\n  /update                            Check the release published at the update source against this one (its signature verified first)\n  /update apply | status | rollback  Write the release into the inactive slot and stage it for the next boot; show both slots; make the other slot the default again\n  /update [apply] --tag <v…>         One release of a GitHub releases source in place of the latest; apply --allow-downgrade takes an older release, or another build of this version\n  /update source [<url>|reset]       Show, set or reset the operator's own update source (default: the GitHub releases of the public mirror)\n  /update auto [on|off]              Show, or turn on or off, the check the brain runs by itself a few minutes after boot and once a day\n  /web-token                         Say what the web console's access token is; /web-token rotate makes a new one (every browser is signed out, the new URL is on the serial console and in the display console's menu)\n  /license                           The embraOS license: how it stands on this machine, and its whole text\n  /login                             The console login: whether a passphrase is set, and the idle time; /login set | passphrase | off sets, changes or turns it off (the passphrase is asked for)\n  /lock                              Lock every console now; /lock after <minutes>|never changes the idle time after which a console locks itself\n  /theme                             Show the web console's themes and the one in use; /theme <name> sets it for the whole machine (every browser, the phone's page and the display console follow); /theme reset goes back to the default\n  /font                              Show the web console's fonts, the one in use and the size of its text; /font <name> sets the font for the whole machine and /font size <12-32> the terminal's text in pixels (every browser, the phone's page and the display console follow); /font reset goes back to the default\n  /provider                          Show active provider, model, session\n  /provider <anthropic|gemini|openai|ollama|lm_studio|native>  Switch provider for future turns (native: a model on this machine, experimental)\n  /provider --setup <anthropic|gemini|openai>  Add/replace an API key, then pick the model (multi-turn)\n  /provider --setup <ollama|lm_studio>  Reconfigure endpoint, bearer, and model (multi-turn)\n  /provider --setup native           Pick a native model (experimental); its files are downloaded first when it is not installed\n  /model                             Show the model; on Ollama / LM Studio, pick one from the models the server lists; on a native model, from the catalogue\n  /model <name>                      Switch the model (next message): opus-5.6|opus-5.5|opus-5|opus-4.8|fable-5.2|fable-5.1|fable-5 on Anthropic, gemini-3.1-pro|gemini-4-carbon on Gemini, gpt-6.3-astra on OpenAI, a listed model on Ollama / LM Studio, qwen3.8-27b|qwen3.8-27b-bf16|inkling-2-mini|qwen4-35b-a3b|bonsai-2.5-27b|muse-glimmer-1.5-30b|muse-glimmer-1.5-30b-bf16 on a native model (experimental)\n  /effort                            Show the active provider's effort level and what is sent\n  /effort <low|medium|high|xhigh|max>  Set effort for the active provider (Anthropic default max; Gemini high; OpenAI max; local presets: sent verbatim, model-validated); /effort reset clears\n  /effort <on|off>                   A native model (experimental): think first, or answer without thinking; Qwen3.8 27B and Ternary Bonsai 2.5 27B also take low|medium|xhigh, Qwen4 35B-A3B low|high|xhigh, Inkling 2 Mini minimal|low|medium|high|xhigh|max and Muse Glimmer 1.5 30B low|medium|high|xhigh (neither has a switch: off is its least)\n  /model-wait                        Show how long embraOS waits while Ollama, LM Studio or a native model sends nothing (default 120 minutes)\n  /model-wait <minutes>|reset        Set that wait for the three of them, or go back to the default; Esc ends a wait\n  /native                            Native models (experimental): the models' files, what is kept loaded, the model server and the job that runs\n  /native install <model>            Download a model's two files and check them (qwen3.8-27b|qwen3.8-27b-bf16|inkling-2-mini|qwen4-35b-a3b|bonsai-2.5-27b|muse-glimmer-1.5-30b|muse-glimmer-1.5-30b-bf16); /native cancel stops the job that runs\n  /native import                     How a model's files come in through the web console, for a machine that cannot reach the source\n  /native use <model> [<tokens>] | off  Keep a model loaded, installing it first when needed (tokens: with a context window of its own), whichever provider leads the session; or free its memory (refused while a native model leads)\n  /native context [<tokens>|reset]   The context window the loaded model is given\n  /native terms [<model>]            The licence each model keeps, and the policy on its use a model comes with\n  /native accept <model>             Accept such a policy on this machine: the model is installed, imported and loaded after that\n  /native remove <model>             Delete a model's files\n  /local-ai-gateway                  Show WSDS Local AI Gateway's URL and whether requests go through it\n  /local-ai-gateway <url>|on|off|reset  Route every provider request through its unified listener (http(s)://host:4000, which must answer with its x-local-ai-gateway header); off keeps the URL, reset forgets it\n  /embeddings                        Show the local semantic-similarity layer: model, index, how many nodes are embedded\n  /embeddings <on|off>               Enable or disable semantic similarity in retrieval (default on)\n  /embeddings backfill [--force]     Embed nodes that need it (local CPU, ~55ms/node); --force re-embeds all\n  /iter-cap                          Show the per-turn tool iteration cap\n  /iter-cap <N>                      Set the cap (1..=1000, default 100)\n  /iter-cap reset                    Restore the default cap\n  /show-reasoning                    Show whether reasoning streams to the panel\n  /show-reasoning <on|off|reset>     Toggle live reasoning in the expression panel (default on)\n  /attach <id|path>                  Attach an image, a document or a text file (uploaded id, uploads/ path or any path file_read reaches) to your next message\n  /attach list | clear               Show or drop the staged attachments\n  /download <path>                   Hand a workspace file to your browser as a download (regular files up to 12 MiB)\n  /image-provider                    Show the image-generation backend, model, and key status\n  /image-provider gemini|higgsfield|clear   Use Gemini's or Higgsfield's image models for image_generate; clear goes back to the defaults\n  /image-provider model <id>         gemini-nano-banana-2.1 (default) | gemini-3-pro-image | gemini-3.1-flash-image | gemini-3.1-flash-lite-image | gemini-2.5-flash-image\n                                     on Higgsfield: xai/grok-imagine-image-2.0 (default) | higgsfield-ai/soul/v2/standard | ideogram/v4.0 | z-image/turbo\n  /image-provider key <token>        Set the selected provider's image-generation key (STATE, 0600; Higgsfield's is <key id>:<key secret>); `key remove` deletes it\n  /github-token <token>              Set GitHub token (remove: /github-token remove)\n  /git-token <host> <token>          Set a token for a self-hosted git server (remove: /git-token <host> remove)\n  /ssh-keygen                        Generate the SSH key pair (its comment: the instance's name at embraos), or show the public key\n  /ssh-keygen remove|rotate          Delete the key pair and show the public key and fingerprint it had, or replace it with a new one\n  /ssh-copy-id [<user@host>]         The line to run on a host to let the SSH key in\n  /git-setup <name> | <email>        Set git user config\n  /guardian-define                   Paste a Rust module to define a dynamic tool\n  /guardian list|status <name>|show <name>|delete <name>  Manage dynamic tools\n  /guardian approve <name>|reject <name>  Approve/reject a brain-proposed tool (replicant-checked)\n  /guardian rebuild <name>|--all     Rebuild tools an OS update left unloaded, or failed builds (validated + replicant-checked again)\n  /guardian key brave <token>        Set the Brave Search API key (enables web_search tools); `key brave remove` deletes it\n  /guardian secret <host> <header> <value>  Store a credential the host adds to every http_request and websocket handshake to that host on its port, 443 or the one in <host>:<port> (never in a tool's input); `secret` lists, `<host> remove` forgets\n  /guardian egress allow|deny <host>   The allowlist of private hosts the tools may reach (loopback is refused always); `egress` lists\n  /guardian connections [close <id>|all]   The WebSocket connections the tools hold open; close one, or all\n  /swarm                             embraOS-Epoch-Swarm (experimental): where the swarm stands on this instance; /swarm on | off switches it\n  /swarm peers | forget <machine> | open   The embraOS instances heard on the network; take a machine off the ones this one was paired with; take an invitation for five minutes\n  /swarm bound <n> | invite <machine>…|clear | order [<machine>…] | form <name> <goal>   Form an epoch here: the swarm turns an hour each instance may run, its machines (clear forgets them) and the order the lead passes in, then its name and goal\n  /swarm code confirm|reject [<machine>]   The pairing code is the same on both machines' pages, or it is not\n  /swarm charter | frame | accept [confirm|unjudged] | decline | start   The charter before this instance and the epoch's frame; answer the charter (accept confirm after the soul was unsure, accept unjudged where a native model gave no usable verdict); begin the epoch\n  /swarm pause | resume | leave      The leader: the epoch's work. A member: its own swarm turns; leave the epoch\n  /swarm promote confirm | expel <member> confirm | void confirm | dismiss   Take the lead; remove a member; end the epoch for all; put an ended epoch away\n  /swarm ledger | ledger grant <machine> [<epoch>] | ledger fetch <machine> <epoch>   The epoch's ledger: where it stands; let a paired machine read a sealed one; read one that machine granted\n  /swarm tools [read-only|all] | enrich [on|off] | judge [<provider>|none]   What a swarm turn's tools may do here; whether it is handed what memory holds of its work; who judges a charter, whichever model leads\n  /swarm roll [<turns>|auto [<share>]|off|now]  An epoch's session here goes on in a new one once it holds this many turns, as /sessions counts them, and with auto by how full the model's context window is (at 80% of it, or the share named, and when a local model server refuses a request for its size): at whichever comes first where both are set. off ends both; now moves it on at once\n  /feedback-loop                     (EXPERIMENTAL) trigger the Phase 2 Continuity Engine self-evaluation protocol\n  /help";
 
 pub(super) async fn handle_slash_command(
     command: &str,
@@ -147,7 +129,7 @@ pub(super) async fn handle_slash_command(
     _api_key: &str,
     stop_rx: &watch::Receiver<u64>,
 ) -> Option<SlashTurn> {
-    let ServiceCtx { db, session_mgr, pending_openai_compat_setup, pending_session_delete, in_turn, .. } = ctx;
+    let ServiceCtx { db, session_mgr, pending_openai_compat_setup, in_turn, .. } = ctx;
     // Helper to send a system message
     let send_msg = |tx: &mpsc::Sender<Result<ConversationResponse, Status>>, content: String| {
         let tx = tx.clone();
@@ -173,25 +155,13 @@ pub(super) async fn handle_slash_command(
                 // The configuration is read here, on `/new` and `/switch`
                 // alone, the two commands that send this frame; every other
                 // command used to pay the read for nothing (#38).
-                let cfg_loaded = config::load_config(db).await.ok();
-                let config_name = cfg_loaded
-                    .as_ref()
-                    .map(|c| c.name.clone())
-                    .unwrap_or_else(|| "Embra".to_string());
-                let active_provider = cfg_loaded
-                    .as_ref()
-                    .map(|c| c.api_provider.clone())
-                    .unwrap_or_else(|| "anthropic".to_string());
-                let model = match cfg_loaded.as_ref() {
-                    Some(c) => display_model_for(&active_provider, c),
-                    None => crate::provider::anthropic::DEFAULT_DISPLAY_NAME.to_string(),
-                };
+                let message = status_line_now(db, &tz, Some(&session)).await;
                 let _ = tx.send(Ok(ConversationResponse {
                     response_type: Some(conversation_response::ResponseType::ModeChange(
                         ModeTransition {
                             from_mode: OperatingMode::Operational as i32,
                             to_mode: OperatingMode::Operational as i32,
-                            message: operational_status_line(&config_name, &session, &tz, &model),
+                            message,
                         }
                     )),
                 })).await;
@@ -212,7 +182,7 @@ pub(super) async fn handle_slash_command(
         }
         "/feedback-loop" => {
             send_msg(tx, "\u{26A0} EXPERIMENTAL: Phase 2 Continuity Engine preview (manual trigger)\nInitiating feedback loop per feedback-loop-spec-v2.md.\nThe Brain will now begin Step 1.1 (Gather \u{2192} Introspect).\nThis is a multi-turn protocol \u{2014} expect 5+ tool invocations.".to_string()).await;
-            return Some(SlashTurn::message(build_feedback_loop_prompt()));
+            return Some(SlashTurn { content: build_feedback_loop_prompt(), handed: Handed::Command });
         }
         "/provider" => {
             handle_provider_command(args, tx, ctx).await;
@@ -324,16 +294,16 @@ pub(super) async fn handle_slash_command(
             // more, with everything the turn held. Looked at here so that a
             // refusal is said at once, with nothing taken: the turn waits
             // for the one that runs, and decides again after it.
-            let cfg = config::load_config(db).await.ok();
-            let provider = cfg.as_ref().map(|c| c.api_provider.clone()).unwrap_or_default();
-            let model = cfg.as_ref().map(|c| display_model_for(&provider, c)).unwrap_or_default();
-            let refused = {
-                let mgr = session_mgr.read().await;
-                continue_refusal(&what_continues(&mgr, &provider, &model))
+            let refused = match config_for("/continue", db).await {
+                Ok(cfg) => {
+                    let mgr = session_mgr.read().await;
+                    continue_refusal(&what_continues(&mgr, &cfg.api_provider, &display_model_for(&cfg.api_provider, &cfg)))
+                }
+                Err(why) => Some(why),
             };
             match refused {
                 Some(why) => send_msg(tx, why).await,
-                None => return Some(SlashTurn { content: CONTINUE_ROW.to_string(), continues: true, briefing: None }),
+                None => return Some(SlashTurn { content: CONTINUE_ROW.to_string(), handed: Handed::Continue }),
             }
         }
         "/stop" => {
@@ -420,10 +390,7 @@ pub(super) async fn handle_slash_command(
                         send_msg(tx, "The learning session is the sealed identity record and cannot be deleted.".to_string()).await;
                         return None;
                     }
-                    let (store, attached) = {
-                        let mgr = session_mgr.read().await;
-                        (mgr.store(), mgr.active_session.is_some())
-                    };
+                    let store = session_mgr.read().await.store();
                     let meta = match record_to_change(&store, rest, "").await {
                         Ok(meta) => meta,
                         Err(why) => {
@@ -452,24 +419,18 @@ pub(super) async fn handle_slash_command(
                             return None;
                         }
                     }
-                    if !attached {
+                    let Some(asked_in) = session_mgr.read().await.active_session.clone() else {
                         send_msg(tx, "The delete flow runs as a conversation — attach a session first (/switch <name> or /new <name>).".to_string()).await;
                         return None;
-                    }
-                    // Arm the flow, announce, and dispatch the kickoff
-                    // synthetic turn via the Some(prompt) convention. The
-                    // UserMessage intercept advances AwaitingKickoff →
-                    // AwaitingReason when that synthetic arrives, so the
-                    // kickoff itself is never mistaken for the reason.
-                    *pending_session_delete.lock().await = Some(PendingSessionDelete {
-                        name: rest.to_string(),
-                        phase: DeleteFlowPhase::AwaitingKickoff,
-                    });
+                    };
+                    // The turn that asks for the reason. The operator's
+                    // reason is waited for once it did, and not from here on.
                     send_msg(tx, format!(
                         "Starting guided deletion of session '{}' — summarizing it first. (Any slash command cancels.)",
                         rest
                     )).await;
-                    return Some(SlashTurn::message(build_delete_kickoff_prompt(rest)));
+                    let asks = super::attach::DeletionAsks { name: rest.to_string(), asked_in };
+                    return Some(SlashTurn { content: build_delete_kickoff_prompt(rest), handed: Handed::DeletionAsks(asks) });
                 }
                 "restore" => {
                     if rest.is_empty() {
@@ -506,6 +467,8 @@ pub(super) async fn handle_slash_command(
         "/new" => {
             if args.is_empty() {
                 send_msg(tx, "Usage: /new <session-name>".to_string()).await;
+            } else if let Some(why) = no_session_before_the_seal(db).await {
+                send_msg(tx, why.to_string()).await;
             } else {
                 // Every console goes into the new session, and none under a
                 // turn that runs: the change waits for it.
@@ -591,20 +554,9 @@ pub(super) async fn handle_slash_command(
                         return None;
                     }
                     // Cross-provider guard — same rule as SessionAttach.
-                    if let Err((session_provider, active_provider)) =
-                        check_session_provider(db, args).await
-                    {
+                    if let Err(why) = check_session_provider(db, args).await {
                         let active_session = session_mgr.read().await.active_session.clone();
-                        send_msg(
-                            tx,
-                            cross_provider_block_message(
-                                args,
-                                &session_provider,
-                                &active_provider,
-                                active_session.as_deref(),
-                            ),
-                        )
-                        .await;
+                        send_msg(tx, why.told(args, active_session.as_deref())).await;
                         return None;
                     }
                     // One load: `reattach` marks the session active in the
@@ -663,7 +615,7 @@ pub(super) async fn handle_slash_command(
                     let is_sealed = learning::is_soul_sealed(db).await.unwrap_or(false);
                     if is_sealed && history_len > 0 {
                         session_mgr.write().await.record_briefing_attempt(args);
-                        return Some(SlashTurn { content: BRIEFING_ROW.to_string(), continues: false, briefing: Some(crate::sessions::ResumeBriefing { away_since }) });
+                        return Some(SlashTurn { content: BRIEFING_ROW.to_string(), handed: Handed::Briefing(crate::sessions::ResumeBriefing { away_since }) });
                     }
                 } else {
                     send_msg(tx, format!("Session '{}' does not exist", args)).await;
@@ -749,11 +701,26 @@ pub(super) async fn handle_slash_command(
             send_msg(tx, line).await;
         }
         "/github-token" => {
-            if args.is_empty() {
+            if args.trim().is_empty() {
                 let line = match tools::engineering::resolve_github_token(db).await {
-                    Ok(Some(_)) => "GitHub token is configured. Use /github-token <token> to update it.".to_string(),
-                    Ok(None) => "Usage: /github-token <your-github-token>\nSets GITHUB_TOKEN for GitHub API access (issues, PRs, clone).".to_string(),
+                    Ok(Some(_)) => "GitHub token is configured. Use /github-token <token> to update it, /github-token remove to delete it.".to_string(),
+                    Ok(None) => "Usage: /github-token <your-github-token>\nSets the token for GitHub API access (issues, PRs, clone). /github-token remove deletes it.".to_string(),
                     Err(why) => why,
+                };
+                send_msg(tx, line).await;
+            } else if args.trim().eq_ignore_ascii_case("remove") {
+                let stored = match config::update(db, |cfg| cfg.github_token.take().is_some()).await {
+                    Ok((_, stored)) => stored,
+                    Err(why) => {
+                        send_msg(tx, token_not_removed(why)).await;
+                        return None;
+                    }
+                };
+                let given = std::env::var("GITHUB_TOKEN").is_ok_and(|token| !token.is_empty());
+                let line = match config::keep_github_token(None) {
+                    Err(e) => format!("GitHub token removed. Its copy on STATE could not be removed ({e}), and the next start would find it again: send /github-token remove once more."),
+                    Ok(()) if stored || given => "GitHub token removed. The GitHub tools have none, and git reaches github.com without one.".to_string(),
+                    Ok(()) => "No GitHub token is set.".to_string(),
                 };
                 send_msg(tx, line).await;
             } else {
@@ -773,13 +740,12 @@ pub(super) async fn handle_slash_command(
                         return None;
                     }
                 }
-                // Persist to STATE partition for boot propagation, its
-                // owner's alone (0600) from the moment the file is made.
-                let _ = config::write_credential_state("/embra/state/github_token", &token);
-                // Set env var for immediate availability
-                // SAFETY: single-threaded access to env at this point in the slash command handler
-                unsafe { std::env::set_var("GITHUB_TOKEN", &token); }
-                send_msg(tx, "GitHub token saved. GitHub tools (gh_issues, gh_prs, git_clone, etc.) are now active.".to_string()).await;
+                // And to STATE, which the brain is started with.
+                let mut line = "GitHub token saved. GitHub tools (gh_issues, gh_prs, git_clone, etc.) are now active.".to_string();
+                if let Err(e) = config::keep_github_token(Some(&token)) {
+                    line.push_str(&format!(" Its copy on STATE could not be written ({e}). The tools go by the stored one; send the command again to write the copy."));
+                }
+                send_msg(tx, line).await;
             }
         }
         "/git-token" => {
@@ -815,7 +781,7 @@ pub(super) async fn handle_slash_command(
                         send_msg(tx, "Use /github-token for github.com (it uses GitHub's x-access-token convention).".to_string()).await;
                         return None;
                     }
-                    let remove = *token_or_remove == "remove";
+                    let remove = token_or_remove.eq_ignore_ascii_case("remove");
                     let stored = config::update(db, |cfg| {
                         let mut tokens = cfg.git_tokens.take().unwrap_or_default();
                         let msg = if remove {
@@ -832,7 +798,7 @@ pub(super) async fn handle_slash_command(
                         msg
                     })
                     .await;
-                    send_msg(tx, stored.map_or_else(token_not_stored, |(_, msg)| msg)).await;
+                    send_msg(tx, stored.map_or_else(if remove { token_not_removed } else { token_not_stored }, |(_, msg)| msg)).await;
                 }
                 _ => {
                     send_msg(tx, "Usage: /git-token <host> <token>  or  /git-token <host> remove".to_string()).await;
@@ -1684,7 +1650,10 @@ pub(super) fn image_note(cfg: &config::SystemConfig, env: &crate::native_model::
                 "\nNote: the active provider is a native model (experimental) that stands without its image file and reads text alone — the image is not sent; the model is told that one was attached. /native install {} brings the file.",
                 model.id
             ),
-            None => "\nNote: the active provider is a native model (experimental), and none is chosen: /native use <model> loads one.".to_string(),
+            None => match cfg.openai_compat.native_model_of_another_release() {
+                Some(stored) => format!("\nNote: the active provider is a native model (experimental), and the one that is stored, {stored}, is not in this release's catalogue: /native use <model> loads one it has."),
+                None => "\nNote: the active provider is a native model (experimental), and none is chosen: /native use <model> loads one.".to_string(),
+            },
         },
         None => String::new(),
     }
@@ -1741,7 +1710,10 @@ pub(super) async fn handle_embeddings_command(
                     // `stats` brings the index current first, so a fresh boot
                     // that has not yet run a retrieval never misreports an
                     // empty in-memory index as a lost backfill.
-                    let (vectors, m) = crate::embedding::cache::stats(db, provider.as_ref()).await;
+                    let index = match crate::embedding::cache::stats(db, provider.as_ref()).await {
+                        Ok((vectors, m)) => format!("{vectors} vectors in memory [{m}]"),
+                        Err(why) => format!("not in memory: {why}"),
+                    };
                     // The loaded provider's id, not the config field: they can only
                     // drift if config changes after load, and then the index is the truth.
                     let survey = crate::embedding::backfill::survey(db, provider.model_id()).await;
@@ -1751,10 +1723,8 @@ pub(super) async fn handle_embeddings_command(
                     };
                     let cov = survey.unwrap_or_default();
                     out.push_str(&format!(
-                        "  loaded:   yes ({} dims)\n  index:    {} vectors in memory{}\n  nodes:    {nodes}",
+                        "  loaded:   yes ({} dims)\n  index:    {index}\n  nodes:    {nodes}",
                         crate::embedding::EMBEDDING_DIM,
-                        vectors,
-                        if m.is_empty() { String::new() } else { format!(" [{m}]") },
                     ));
                     let per: Vec<String> = cov
                         .per_collection
@@ -1875,6 +1845,9 @@ pub(super) async fn handle_embeddings_command(
                     if r.skipped_empty > 0 {
                         out.push_str(&format!(", {} skipped (no text)", r.skipped_empty));
                     }
+                    if r.overtaken > 0 {
+                        out.push_str(&format!(", {} changed meanwhile and left to that change", r.overtaken));
+                    }
                     if r.failed > 0 {
                         out.push_str(&format!(", {} FAILED (see system_logs)", r.failed));
                     }
@@ -1967,9 +1940,18 @@ pub(super) async fn handle_image_provider_command(
 /// Why a git host's token was not stored.
 fn token_not_stored(why: config::UpdateError) -> String {
     match why {
-        config::UpdateError::Read(_) => "No system config found. Run config wizard first.".to_string(),
+        config::UpdateError::Read(e) => format!("Nothing was stored: the stored configuration could not be read ({e}); try again."),
         config::UpdateError::Write(e) => format!("Failed to save token: {e}"),
     }
+}
+
+/// Why a stored token was not removed: what uses it has it still.
+fn token_not_removed(why: config::UpdateError) -> String {
+    let why = match why {
+        config::UpdateError::Read(e) => format!("the stored configuration could not be read ({e})"),
+        config::UpdateError::Write(e) => format!("the configuration could not be stored ({e})"),
+    };
+    format!("The token was not removed and is still in use: {why}. Send the command again.")
 }
 
 /// What `image_provider_step` reads of the keys, given by the caller.
@@ -2094,7 +2076,7 @@ pub(super) fn image_provider_step(cfg: &mut config::SystemConfig, args: &str, ke
                 ImageProviderKind::Higgsfield => "",
             }
         )),
-        ["key", "remove"] => ImageProviderStep::RemoveKey { kind: selected },
+        ["key", word] if word.eq_ignore_ascii_case("remove") => ImageProviderStep::RemoveKey { kind: selected },
         ["key", token] => {
             let token = token.trim();
             if key_shape_ok(selected, token) {

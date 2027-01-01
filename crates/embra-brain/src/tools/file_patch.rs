@@ -476,7 +476,7 @@ fn render_report(path: &str, plan: &PatchPlan, buffer: &[u8], before: usize, dry
 /// leaves the target byte-identical. Rename is last, so the target is never
 /// observable half-written — the failure the tool exists to prevent.
 pub(crate) async fn apply_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
-    apply_atomic_inner(target, bytes, false, true).await
+    apply_atomic_inner(target, bytes, false, true, super::file_copy::room_for).await
 }
 
 /// Create-capable variant for file_write (sprint-6): the same
@@ -487,7 +487,13 @@ pub(crate) async fn apply_atomic(target: &Path, bytes: &[u8]) -> Result<(), Stri
 /// never-creates-files guarantee even in the stat-to-write race window
 /// after `patch_at`'s own pre-stat.
 pub(crate) async fn write_atomic_create(target: &Path, bytes: &[u8]) -> Result<(), String> {
-    apply_atomic_inner(target, bytes, false, false).await
+    apply_atomic_inner(target, bytes, false, false, super::file_copy::room_for).await
+}
+
+/// [`write_atomic_create`] of what may take the room down to the databases'
+/// own floor ([`super::file_copy::room_to_the_floor`]).
+pub(crate) async fn write_atomic_to_the_floor(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    apply_atomic_inner(target, bytes, false, false, super::file_copy::room_to_the_floor).await
 }
 
 /// Temp-file tag of file_patch, file_write and the media store. The leak
@@ -571,6 +577,7 @@ async fn apply_atomic_inner(
     bytes: &[u8],
     fail_before_rename: bool,
     require_existing: bool,
+    room: fn(&Path, u64) -> Result<(), String>,
 ) -> Result<(), String> {
     // `None` = target legitimately absent on the create-capable path;
     // there is no metadata to restore and the rename creates the file.
@@ -579,6 +586,11 @@ async fn apply_atomic_inner(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && !require_existing => None,
         Err(e) => return Err(format!("failed to stat target: {e}")),
     };
+    // A file that grows needs the room; one that does not is how room is
+    // made, and needs it for its copy alone.
+    let grows = bytes.len() as u64 > prior.as_ref().map_or(0, std::fs::Metadata::len);
+    let room = if grows { room } else { super::file_copy::room_for_its_copy };
+    room(target, bytes.len() as u64)?;
     let (at, is_there) = (target.to_path_buf(), prior.is_some());
     let staged = change(move || Staged::beside(held_for(&at, is_there)?, TMP_TAG)).await?;
     let file = staged.file.try_clone().map_err(|e| format!("failed to open temp file: {e}"))?;
@@ -762,10 +774,11 @@ fn effective_edits(args: &FilePatchArgs) -> Result<Vec<Edit>, String> {
         };
         // Escape-looking text surviving into the replacement is the one
         // silent side of a mixup — surface it in the success report
-        // (shakedown D-5/D-6: the corruption printed a success line).
+        // (shakedown D-5/D-6: the corruption printed a success line). Under
+        // `raw` the caller has said that the text is meant as it stands.
         let note = {
             let written = String::from_utf8_lossy(&new);
-            let lingering = lingering_escapes(&written);
+            let lingering = if args.raw { Vec::new() } else { lingering_escapes(&written) };
             (!lingering.is_empty()).then(|| {
                 format!(
                     "writes literal backslash sequence(s) ({}) — decoded escapes arrive as real characters; if literal text is the intent this is fine (raw: true silences this note)",
@@ -1491,7 +1504,7 @@ mod file_patch_tests {
         let target = dir.0.join("f.md");
         std::fs::write(&target, "precious bytes").unwrap();
 
-        let err = apply_atomic_inner(&target, b"new bytes", true, true).await.unwrap_err();
+        let err = apply_atomic_inner(&target, b"new bytes", true, true, crate::tools::file_copy::room_for).await.unwrap_err();
         assert!(err.contains("injected failure"), "{err}");
         assert_eq!(std::fs::read(&target).unwrap(), b"precious bytes");
         let leftovers: Vec<_> = std::fs::read_dir(&dir.0)
@@ -1527,7 +1540,7 @@ mod file_patch_tests {
         let target = dir.0.join("f.md");
         write_atomic_create(&target, b"words").await.unwrap();
         assert!(patch_at(&target, vec![Edit::simple("words", "other words")], false).await.starts_with("Patched"));
-        assert!(apply_atomic_inner(&target, b"never", true, true).await.is_err());
+        assert!(apply_atomic_inner(&target, b"never", true, true, crate::tools::file_copy::room_for).await.is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"other words");
         assert!(!std::fs::symlink_metadata(&target).unwrap().is_symlink());
         assert_eq!(std::fs::read_dir(&outside.0).unwrap().count(), 0, "nothing is written through a link");
@@ -1570,13 +1583,38 @@ mod file_patch_tests {
     }
 
     #[tokio::test]
+    async fn a_file_that_grows_asks_for_room_and_one_that_shrinks_makes_it() {
+        let dir = TempDir::new("no-room");
+        let target = dir.0.join("there.md");
+        std::fs::write(&target, "0123456789").unwrap();
+        crate::tools::file_copy::full_disk::with(&dir.0, 11);
+        for (path, bytes) in [(target.clone(), "0123456789a"), (dir.0.join("new/file.md"), "x")] {
+            let err = write_atomic_create(&path, bytes.as_bytes()).await.unwrap_err();
+            assert!(err.starts_with("no room: ") && err.contains("kept for the databases. Room is made with "), "{err}");
+        }
+        assert_eq!(std::fs::read(&target).unwrap(), b"0123456789");
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1, "no directory was made for the file either");
+        write_atomic_create(&target, b"short").await.unwrap();
+        apply_atomic(&target, b"brief").await.unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"brief");
+        let said = crate::tools::engineering::files::append_at(&target, "more").await;
+        assert!(said.starts_with("Failed to append: no room: "), "{said}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"brief");
+        // The new text stands beside the old one until it takes its place: that copy takes half of what is free and no more.
+        std::fs::write(&target, "0123456789").unwrap();
+        let err = apply_atomic(&target, b"six...").await.unwrap_err();
+        assert!(err.starts_with("no room: the new text is written beside the old one first, 6 bytes, and 11 are free. Room is made with "), "{err}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"0123456789");
+    }
+
+    #[tokio::test]
     async fn write_atomic_create_failure_leaves_no_file_and_no_temp() {
         // t21's mirror for the create path: an injected pre-rename failure on
         // a nonexistent target must create nothing at all.
         let dir = TempDir::new("wac-fail");
         let target = dir.0.join("never.md");
 
-        let err = apply_atomic_inner(&target, b"bytes", true, false).await.unwrap_err();
+        let err = apply_atomic_inner(&target, b"bytes", true, false, crate::tools::file_copy::room_for).await.unwrap_err();
         assert!(err.contains("injected failure"), "{err}");
         assert!(!target.exists(), "failed create-write must not leave a target");
         let leftovers: Vec<_> = std::fs::read_dir(&dir.0)
@@ -1869,6 +1907,8 @@ mod file_patch_tests {
         let a = std::fs::read(&fa).unwrap();
         let b = std::fs::read(&fb).unwrap();
         assert_eq!(a, b, "batch and flat diverged under raw: true");
+        // The text was said to be meant as it stands: no note asks whether it was.
+        assert!(!out_a.contains("note:") && !out_b.contains("note:"), "{out_a}\n{out_b}");
         // raw preserved the literal backslash-n (two chars), not a real LF
         assert_eq!(a, b"alpha omega\\nEND tail".to_vec());
         assert!(!a.contains(&b'\n'));

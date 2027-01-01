@@ -192,15 +192,15 @@ impl StorageBackend for FjallBackend {
         &self,
         partition: &PartitionId,
         keys: &[&[u8]],
-    ) -> BackendResult<Vec<Option<Vec<u8>>>> {
+    ) -> BackendResult<Vec<BackendResult<Option<Vec<u8>>>>> {
         let handle = fjall_handle(partition)?;
         // fjall has no native multi-get; per-key gets match the read
         // semantics the hydration loops have always had.
         Ok(keys
             .iter()
             .map(|key| match handle.get(key) {
-                Ok(Some(v)) => Some(v.to_vec()),
-                _ => None,
+                Ok(found) => Ok(found.map(|v| v.to_vec())),
+                Err(e) => Err(BackendError::Internal(e.to_string())),
             })
             .collect())
     }

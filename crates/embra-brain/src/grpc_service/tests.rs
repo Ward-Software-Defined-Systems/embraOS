@@ -984,8 +984,9 @@ mod native_loop_tests {
         assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o600);
         let code = include_str!("slash.rs");
         let arm = code.split("\"/github-token\" => {").nth(1).unwrap().split("\"/git-token\" => {").next().unwrap();
-        assert!(arm.contains("config::write_credential_state(\"/embra/state/github_token\", &token)"), "the token is stored through it");
-        assert!(!arm.contains("std::fs::write("));
+        assert!(arm.contains("config::keep_github_token(Some(&token))") && !arm.contains("std::fs::write("));
+        let keeps = include_str!("../config/mod.rs").split("fn keep_credential(").nth(1).unwrap().split("\n}").next().unwrap();
+        assert!(keeps.contains("write_credential_state(path, token)") && !keeps.contains("std::fs::write("), "the token is stored through it");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1131,6 +1132,7 @@ mod setup_reconfigure_tests {
 
     #[test]
     fn bearer_env_var_mappings() {
+        use crate::provider::openai_compat::bearer_env_var;
         assert_eq!(
             bearer_env_var(OpenAiCompatPreset::Ollama),
             Some("EMBRA_OLLAMA_BEARER")
@@ -1188,8 +1190,9 @@ mod setup_reconfigure_tests {
         let (events, _) = run_step(&mut state, "http://localhost:1234").await;
         let prompt = last_setup_prompt(&events).expect("expected SetupPrompt");
         assert_eq!(prompt.options.len(), 2);
-        assert_eq!(prompt.options[0], BEARER_SET);
-        assert_eq!(prompt.options[1], BEARER_SKIP);
+        // The terminal console stands on the first option, and Enter sends it.
+        assert_eq!(prompt.options[0], BEARER_SKIP);
+        assert_eq!(prompt.options[1], BEARER_SET);
         assert_eq!(prompt.default_value, BEARER_SKIP);
     }
 
@@ -1282,7 +1285,7 @@ mod setup_reconfigure_tests {
         assert!(matches!(&state.step, OpenAiCompatSetupStep::AwaitingBearerToken { endpoint } if *endpoint == shown));
         let mut state = fresh();
         let (events, _) = run_step(&mut state, "http://studio.example:1234").await;
-        assert_eq!(last_setup_prompt(&events).expect("the token's step").options, [BEARER_SET, BEARER_SKIP]);
+        assert_eq!(last_setup_prompt(&events).expect("the token's step").options, [BEARER_SKIP, BEARER_SET]);
 
         // The pick stores the endpoint whole and names it without them.
         let (_server, mem, db) = crate::db::mem::MemDb::start().await;
@@ -1565,7 +1568,7 @@ mod setup_reconfigure_tests {
         let mut state = make_state(OpenAiCompatPreset::Ollama, Some("http://127.0.0.1:1"), None, None, OpenAiCompatSetupStep::AwaitingBearerChoice { endpoint: "http://127.0.0.1:1".into() });
         let (events, _) = run_step(&mut state, "a-made-up-token").await;
         assert!(events.iter().all(|e| !format!("{e:?}").contains("made-up")), "{events:?}");
-        assert_eq!(last_setup_prompt(&events).unwrap().options, [BEARER_SET, BEARER_SKIP], "and the choice is asked again");
+        assert_eq!(last_setup_prompt(&events).unwrap().options, [BEARER_SKIP, BEARER_SET], "and the choice is asked again");
     }
 
     /// Through the gateway nobody is sent the user and the password an old
@@ -3213,8 +3216,8 @@ mod key_setup_model_step_tests {
     /// itself (a Guardian check) end in `handle_turn`, the one caller of
     /// the request, which applies the queue on every way out once nothing
     /// runs; a charter's soul clearance is no request and applies it
-    /// itself; Learning Mode's two turns hold up no switch: before the seal
-    /// one is made at once.
+    /// itself; Learning Mode's turns hold up no switch: before the seal one is
+    /// made at once.
     #[test]
     fn every_holder_of_the_busy_mark_applies_a_queued_switch() {
         use std::path::Path;
@@ -3247,8 +3250,8 @@ mod key_setup_model_step_tests {
         assert_eq!(
             holders,
             [
-                // Learning Mode's two turns: before the seal no switch waits.
-                ("learning_loop.rs".to_string(), 2),
+                // Learning Mode's turns: before the seal no switch waits.
+                ("learning_loop.rs".to_string(), 1),
                 // A Guardian check: a command of a request, so `handle_turn` follows it.
                 ("slash.rs".to_string(), 1),
                 // A charter's soul clearance: it applies the queue itself.
@@ -3449,6 +3452,10 @@ mod key_setup_model_step_tests {
         assert_eq!(
             image_note(&cfg("native", ""), &env),
             "\nNote: the active provider is a native model (experimental), and none is chosen: /native use <model> loads one."
+        );
+        assert_eq!(
+            image_note(&cfg("native", "not-of-the-catalogue"), &env),
+            "\nNote: the active provider is a native model (experimental), and the one that is stored, not-of-the-catalogue, is not in this release's catalogue: /native use <model> loads one it has."
         );
     }
 
@@ -4039,28 +4046,6 @@ mod session_delete_flow_tests {
             crate::sessions::SESSION_DELETE_RETENTION_DAYS
         )));
     }
-
-    #[test]
-    fn phase_machine_advances_kickoff_then_consumes_reason() {
-        // The function the UserMessage arm calls: AwaitingKickoff advances
-        // in place (the kickoff synthetic must run as a normal turn);
-        // AwaitingReason is taken (the reason turn executes the delete).
-        let mut slot = Some(PendingSessionDelete {
-            name: "old-proj".into(),
-            phase: DeleteFlowPhase::AwaitingKickoff,
-        });
-        let first = advance_delete_flow(&mut slot);
-        assert!(first.is_none(), "kickoff message must not be consumed as the reason");
-        assert_eq!(
-            slot.as_ref().map(|s| s.phase),
-            Some(DeleteFlowPhase::AwaitingReason)
-        );
-        let second = advance_delete_flow(&mut slot);
-        assert_eq!(second.map(|s| s.name).as_deref(), Some("old-proj"));
-        assert!(slot.is_none(), "reason consumption must clear the flow state");
-        // No flow pending: a message is a message.
-        assert!(advance_delete_flow(&mut slot).is_none());
-    }
 }
 
 #[cfg(test)]
@@ -4141,6 +4126,7 @@ mod operator_stop_tests {
         begin_turn, final_assistant_text, learning_turn_outcome, stream_brain_to_grpc,
         terminal_outcome_notice, LearningAnswer, StopCheck,
     };
+    use crate::provider::ProviderKind;
     use crate::provider::ir::{EarlyStopReason, TurnOutcome};
     use crate::provider::StreamEvent;
     use embra_common::proto::brain::SystemMessageType;
@@ -4250,11 +4236,11 @@ mod operator_stop_tests {
         let (tx, mut rx) = mpsc::channel(8);
         let answer = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            stream_brain_to_grpc(&mut silent, &tx, "Embra", Some(&mut check)),
+            stream_brain_to_grpc(&mut silent, &tx, ProviderKind::Anthropic, false, Some(&mut check)),
         )
         .await
         .expect("a stop ends the wait for the provider");
-        assert!(answer.stopped);
+        assert_eq!(answer.ended, TurnOutcome::EarlyStop(EarlyStopReason::OperatorStop));
         assert_eq!(answer.text, "");
 
         drop(tx);
@@ -4346,11 +4332,11 @@ mod operator_stop_tests {
         let (tx, _rx) = mpsc::channel(8);
         let answer = tokio::time::timeout(
             std::time::Duration::from_secs(3600),
-            stream_brain_to_grpc(&mut events, &tx, "Embra", Some(&mut check)),
+            stream_brain_to_grpc(&mut events, &tx, ProviderKind::Anthropic, false, Some(&mut check)),
         )
         .await
         .expect("the answer ends at Complete");
-        assert!(!answer.stopped);
+        assert_eq!(answer.ended, TurnOutcome::EndTurn);
         assert_eq!(answer.text, "Noted.");
     }
 
@@ -4461,8 +4447,7 @@ mod operator_stop_tests {
     fn a_cut_learning_turn_ends_no_phase_and_is_marked() {
         let (entry, done) = learning_turn_outcome(&LearningAnswer {
             text: "Here is what I understood so far. [PHASE_COMPLETE]".into(),
-            stopped: false,
-            failed: true,
+            ended: TurnOutcome::EarlyStop(EarlyStopReason::CallFailed)
         });
         assert!(!done, "a cut answer ends no phase");
         assert_eq!(
@@ -4470,7 +4455,7 @@ mod operator_stop_tests {
             "Here is what I understood so far.\n\n(response interrupted by a failed model call)"
         );
         let (entry, done) =
-            learning_turn_outcome(&LearningAnswer { text: String::new(), stopped: false, failed: true });
+            learning_turn_outcome(&LearningAnswer { text: String::new(), ended: TurnOutcome::EarlyStop(EarlyStopReason::CallFailed) });
         assert!(!done);
         assert_eq!(entry, crate::sessions::model_view::CALL_FAILED_MARKER);
     }
@@ -4480,8 +4465,7 @@ mod operator_stop_tests {
         // Stopped after the marker had arrived: the phase is not over.
         let (entry, done) = learning_turn_outcome(&LearningAnswer {
             text: "Here is what I understood so far. [PHASE_COMPLETE]".into(),
-            stopped: true,
-            failed: false,
+            ended: TurnOutcome::EarlyStop(EarlyStopReason::OperatorStop)
         });
         assert!(!done);
         assert_eq!(
@@ -4490,7 +4474,7 @@ mod operator_stop_tests {
         );
 
         // Stopped before anything arrived.
-        let (entry, done) = learning_turn_outcome(&LearningAnswer { text: String::new(), stopped: true, failed: false });
+        let (entry, done) = learning_turn_outcome(&LearningAnswer { text: String::new(), ended: TurnOutcome::EarlyStop(EarlyStopReason::OperatorStop) });
         assert!(!done);
         assert_eq!(entry, "(turn stopped by operator)");
     }
@@ -4499,25 +4483,103 @@ mod operator_stop_tests {
     fn a_learning_turn_that_ran_to_its_end_is_written_as_before() {
         let (entry, done) = learning_turn_outcome(&LearningAnswer {
             text: "Tell me more about that.".into(),
-            stopped: false,
-            failed: false,
+            ended: TurnOutcome::EndTurn
         });
         assert_eq!((entry.as_str(), done), ("Tell me more about that.", false));
 
         let (entry, done) = learning_turn_outcome(&LearningAnswer {
             text: "That completes it.\n[PHASE_COMPLETE]".into(),
-            stopped: false,
-            failed: false,
+            ended: TurnOutcome::EndTurn
         });
         assert_eq!((entry.as_str(), done), ("That completes it.", true));
 
         // The marker alone: never an empty assistant message.
         let (entry, done) = learning_turn_outcome(&LearningAnswer {
             text: "[PHASE_COMPLETE]".into(),
-            stopped: false,
-            failed: false,
+            ended: TurnOutcome::EndTurn
         });
         assert_eq!((entry.as_str(), done), ("(phase complete)", true));
+    }
+
+    /// The marker counts from an answer the model ended itself. One that was
+    /// refused, blocked, or cut at its length or by the context window ends
+    /// no phase whatever stands in it, and neither does one without a word:
+    /// that was written into the history as a phase that is complete.
+    #[test]
+    fn an_answer_that_is_not_whole_ends_no_phase() {
+        use EarlyStopReason::*;
+        let text = "I have what I need. [PHASE_COMPLETE]";
+        for (ended, entry) in [
+            (TurnOutcome::MaxTokens, "I have what I need."),
+            (TurnOutcome::EarlyStop(ContextWindow), "I have what I need."),
+            (TurnOutcome::EarlyStop(Safety), "I have what I need."),
+            (TurnOutcome::EarlyStop(Other), "I have what I need."),
+            (TurnOutcome::EarlyStop(Refusal), "I have what I need.\n\n(response interrupted by provider refusal)"),
+        ] {
+            assert_eq!(learning_turn_outcome(&LearningAnswer { text: text.into(), ended }), (entry.to_string(), false), "{ended:?}");
+        }
+        for (ended, entry) in [
+            (TurnOutcome::EndTurn, "(no response)"),
+            (TurnOutcome::MaxTokens, "(no response)"),
+            (TurnOutcome::EarlyStop(Refusal), "(request declined by provider: refusal)"),
+            (TurnOutcome::EarlyStop(PromptBlocked), "(request declined by provider: refusal)"),
+        ] {
+            assert_eq!(learning_turn_outcome(&LearningAnswer { text: String::new(), ended }), (entry.to_string(), false), "{ended:?}");
+        }
+        assert_eq!(learning_turn_outcome(&LearningAnswer { text: "Done.[PHASE_COMPLETE]".into(), ended: TurnOutcome::EarlyStop(StopSequence) }), ("Done.".to_string(), true));
+    }
+
+    /// What the operator is told under such an answer: how it ended, and what
+    /// there is to do about it in Learning Mode. A turn's own notices name
+    /// commands that are not run there, and a message that is blocked stays in
+    /// the phase's conversation however the next one is worded. A whole answer
+    /// says nothing; one without a word says that.
+    #[tokio::test]
+    async fn an_answer_that_is_not_whole_is_said_to_the_operator() {
+        use crate::provider::StreamEvent;
+        use crate::provider::ir::{AssistantTurn, StopDetails};
+        let said_of = async |text: &str, outcome: TurnOutcome, sealed: bool| {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+            let turn = AssistantTurn { content: Vec::new(), outcome, stop_details: Some(StopDetails { category: Some("bio".into()), explanation: None }) };
+            let mut events: futures::stream::BoxStream<'static, StreamEvent> = Box::pin(futures::stream::iter(vec![StreamEvent::TextDelta(text.to_string()), StreamEvent::Complete(turn)]));
+            let answer = stream_brain_to_grpc(&mut events, &tx, ProviderKind::Anthropic, sealed, None).await;
+            assert_eq!((answer.text.as_str(), answer.ended), (text, outcome));
+            drop(tx);
+            let mut lines = Vec::new();
+            while let Some(frame) = rx.recv().await {
+                if let Some(embra_common::proto::brain::conversation_response::ResponseType::System(m)) = frame.unwrap().response_type {
+                    lines.push(m.content);
+                }
+            }
+            lines
+        };
+        let said = async |text: &str, outcome: TurnOutcome| said_of(text, outcome, false).await;
+        assert_eq!(said("Hello.", TurnOutcome::EndTurn).await, Vec::<String>::new());
+        assert_eq!(said("", TurnOutcome::EndTurn).await, ["The model answered without a word. The phase is where it was: write again to go on."]);
+        const GOES_ON: &str = "The phase is where it was: write again to go on.";
+        const ANEW: &str = "/provider sets Learning Mode aside, and your next message after it begins the phase anew, without what was said in it.";
+        use EarlyStopReason::*;
+        for (outcome, part, then) in [
+            (TurnOutcome::EarlyStop(Refusal), "declined to complete this response (refusal, category: bio)", GOES_ON),
+            (TurnOutcome::MaxTokens, "cut at a limit of its length. The phase is where it was: write again to go on. Where it is cut again, ", ANEW),
+            (TurnOutcome::EarlyStop(ContextWindow), "no longer fits the model's context window. ", ANEW),
+            (TurnOutcome::EarlyStop(PromptBlocked), "(block reason: bio). It stays in the phase's conversation", ANEW),
+            (TurnOutcome::EarlyStop(Safety), "", GOES_ON),
+            (TurnOutcome::EarlyStop(Recitation), "", GOES_ON),
+            (TurnOutcome::EarlyStop(Malformed), "", GOES_ON),
+            (TurnOutcome::EarlyStop(Other), "", GOES_ON),
+        ] {
+            let lines = said("I have what I need. [PHASE_COMPLETE]", outcome).await;
+            assert!(lines.len() == 1 && lines[0].contains(part) && lines[0].ends_with(then), "{outcome:?}: {lines:?}");
+            assert_eq!(crate::grpc_service::learning_loop::offers_to_begin_anew(outcome), then == ANEW, "what it says is what /provider does: {outcome:?}");
+            for not_here in ["/new", "/native", "/continue", "rephrase"] {
+                assert!(!lines[0].contains(not_here), "{outcome:?}: {lines:?}");
+            }
+            // Behind the seal no phase begins anew: the same command ends Learning Mode.
+            let lines = said_of("All is set.", outcome, true).await;
+            assert_eq!(lines.len() == 1 && lines[0].ends_with("/provider ends Learning Mode, since the soul is sealed, and your next message goes on in the session."), then == ANEW, "{outcome:?}: {lines:?}");
+            assert!(!lines[0].contains("anew"), "{outcome:?}: {lines:?}");
+        }
     }
 }
 
@@ -5009,122 +5071,6 @@ mod wizard_stage_tests {
         poke.await.unwrap();
         assert_eq!(ended, WizardEnd::ConsoleLeft);
         wizard.abort();
-    }
-}
-
-/// Session `main`, made when the consoles come out of Learning Mode.
-#[cfg(test)]
-mod main_session_tests {
-    use super::*;
-    use serde_json::{Value, json};
-    use std::sync::Mutex as StdMutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use wiremock::matchers::{method, path, path_regex};
-    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
-
-    /// A database that keeps what it is told, as far as a session's
-    /// creation goes: which collections exist, the documents written into
-    /// them, and how often it had to refuse a collection that was there.
-    #[derive(Clone, Default)]
-    struct Kept {
-        collections: Arc<StdMutex<Vec<String>>>,
-        docs: Arc<StdMutex<Vec<(String, Value)>>>,
-        refused: Arc<AtomicUsize>,
-    }
-
-    fn answer(status: u16, data: Value) -> ResponseTemplate {
-        ResponseTemplate::new(status).set_body_json(json!({"ok": status < 400, "data": data, "meta": {}}))
-    }
-
-    impl Respond for Kept {
-        fn respond(&self, request: &Request) -> ResponseTemplate {
-            let path = request.url.path().trim_start_matches('/').to_string();
-            let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
-            if request.method.as_str() == "GET" {
-                // `collection_exists`
-                let there = self.collections.lock().unwrap().contains(&path);
-                return if there { answer(200, json!({})) } else { ResponseTemplate::new(404) };
-            }
-            if path == "_collections" {
-                let name = body["name"].as_str().unwrap_or_default().to_string();
-                let mut collections = self.collections.lock().unwrap();
-                if collections.contains(&name) {
-                    self.refused.fetch_add(1, Ordering::SeqCst);
-                    return ResponseTemplate::new(409).set_body_json(
-                        json!({"error": {"code": "COLLECTION_EXISTS", "message": format!("Collection already exists: {name}")}}),
-                    );
-                }
-                collections.push(name);
-                return answer(201, json!({}));
-            }
-            match path.rsplit_once('/') {
-                Some((collection, "docs")) => {
-                    self.docs.lock().unwrap().push((collection.to_string(), body));
-                    answer(201, json!({"_id": "d1"}))
-                }
-                Some((collection, "query")) => {
-                    let docs: Vec<Value> =
-                        self.docs.lock().unwrap().iter().filter(|(c, _)| c == collection).map(|(_, d)| d.clone()).collect();
-                    answer(200, json!(docs))
-                }
-                _ => ResponseTemplate::new(404),
-            }
-        }
-    }
-
-    async fn database() -> (MockServer, Kept, crate::sessions::SessionStore) {
-        let server = MockServer::start().await;
-        let kept = Kept::default();
-        Mock::given(path_regex(r"^/(_collections|sessions\.main\.(meta|history)(/docs|/query)?)$"))
-            .respond_with(kept.clone())
-            .mount(&server)
-            .await;
-        let store = SessionManager::new(WardsonDbClient::from_url(&server.uri())).store();
-        (server, kept, store)
-    }
-
-    fn docs_in(kept: &Kept, collection: &str) -> usize {
-        kept.docs.lock().unwrap().iter().filter(|(c, _)| c == collection).count()
-    }
-
-    /// The web console's and the display console's come out of Learning
-    /// Mode in the same moment, and each looked for `main` and made it. On a
-    /// scratch VM the brain logged "Session 'main' not created: WardSONDB
-    /// returned error 409 ... COLLECTION_EXISTS" for the second, though the
-    /// session was there. One makes it and the other finds it.
-    #[tokio::test]
-    async fn two_consoles_that_come_out_of_learning_mode_together_make_main_once() {
-        let (_server, kept, store) = database().await;
-
-        let (first, second) = tokio::join!(ensure_main_session(&store), ensure_main_session(&store));
-
-        let mut ended = [first, second];
-        ended.sort_by_key(|e| format!("{e:?}"));
-        assert_eq!(ended, [MainSession::Created, MainSession::Existed]);
-        assert_eq!(kept.refused.load(Ordering::SeqCst), 0, "no collection was asked for twice");
-        assert_eq!(docs_in(&kept, "sessions.main.meta"), 1, "one meta document, and no second pair for the next boot to remove");
-        assert_eq!(docs_in(&kept, "sessions.main.history"), 1);
-    }
-
-    #[tokio::test]
-    async fn a_main_that_is_there_is_left_alone_and_a_failure_is_said_as_what_it_is() {
-        let (_server, kept, store) = database().await;
-        assert_eq!(ensure_main_session(&store).await, MainSession::Created);
-        assert_eq!(ensure_main_session(&store).await, MainSession::Existed);
-        assert_eq!(docs_in(&kept, "sessions.main.meta"), 1);
-
-        // A database that answers the probe with an error: not an absence.
-        let failing = MockServer::start().await;
-        Mock::given(method("POST")).and(path("/sessions.main.meta/query")).respond_with(ResponseTemplate::new(500)).mount(&failing).await;
-        let store = SessionManager::new(WardsonDbClient::from_url(&failing.uri())).store();
-        assert!(matches!(ensure_main_session(&store).await, MainSession::Unchecked(e) if e.contains("500")));
-
-        // One that says the session is absent and refuses to make it.
-        let refusing = MockServer::start().await;
-        Mock::given(method("GET")).respond_with(ResponseTemplate::new(404)).mount(&refusing).await;
-        Mock::given(method("POST")).and(path("/_collections")).respond_with(ResponseTemplate::new(507)).mount(&refusing).await;
-        let store = SessionManager::new(WardsonDbClient::from_url(&refusing.uri())).store();
-        assert!(matches!(ensure_main_session(&store).await, MainSession::NotCreated(e) if e.contains("DATA is nearly full")));
     }
 }
 

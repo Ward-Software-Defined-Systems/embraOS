@@ -4874,7 +4874,8 @@ mod display_console_tests {
 
     /// The failure action embrad names is one the launcher of this tree
     /// knows: a patch of the series adds it, and the image build looks for
-    /// it, and for the two other patches that leave words, in what it built.
+    /// it, and for the word of every other patch that leaves one, in what it
+    /// built.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_failure_action_is_one_the_patched_launcher_knows_and_the_image_build_looks_for_it() {
@@ -4923,30 +4924,46 @@ mod display_console_tests {
                 .unwrap();
             (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned(), root.join("output/images/embraos.img").exists())
         };
-        let (cog, core, drm) = (
-            format!("\0error-page\0exit\0restart\0{action}\0"),
-            "\0crashed\0exceeded the memory limit\0terminated by the API\0The launcher ends: its renderer cannot be started again\0",
-            "\0a page flip was refused (%s): the mode was set again\0%s: a shm buffer that is not 32-bit ARGB or XRGB is not drawn\0init_drm: no encoder drives a CRTC; the connector's encoder %u with CRTC %u\0drm: the GLES renderer draws with %s (%s; %s)\0",
-        );
-        let (ok, said, err, image) = check(&target("patched", Some(&cog), core, drm));
+        let (cog, core) = (format!("\0error-page\0exit\0restart\0{action}\0"), "\0crashed\0exceeded the memory limit\0terminated by the API\0The launcher ends: its renderer cannot be started again\0");
+        // What each patch leaves in the DRM platform, and what the build says of a launcher without it.
+        let words = [
+            ("Failed to initialize the hardware cursor; the pointer is drawn by the page", "drops the pointer on a card without a cursor plane"),
+            ("init_drm: using %s, a card libdrm does not enumerate", "does not open a card that libdrm leaves out"),
+            ("init_drm: no card has a display connected, using the first card", "does not look for the card that has a display"),
+            ("a page flip was refused (%s): the mode was set again", "does not set the mode again after a refused commit"),
+            ("%s: a shm buffer that is not 32-bit ARGB or XRGB is not drawn", "does not draw a web process's software frames"),
+            ("init_drm: no encoder drives a CRTC; the connector's encoder %u with CRTC %u", "gives up on an output nothing has lit"),
+            ("drm: the GLES renderer draws with %s (%s; %s)", "does not say which GL it draws with"),
+        ];
+        let platform = |without: Option<usize>| words.iter().enumerate().filter(|(i, _)| Some(*i) != without).map(|(_, (word, _))| format!("\0{word}\0")).collect::<String>();
+        let drm = platform(None);
+        let (ok, said, err, image) = check(&target("patched", Some(&cog), core, &drm));
         assert!(ok && image, "{err}");
         assert!(said.contains(&format!("the failure action {action}")), "{said}");
         // An image without the launcher has nothing to check.
         let (ok, said, err, image) = check(&target("none", None, "", ""));
         assert!(ok && image && said.is_empty(), "{said}{err}");
-        for (name, cog, core, drm, why) in [
-            ("no-action", "\0error-page\0exit\0restart\0", core, drm, "does not know the failure action embrad starts it with (restart-home"),
-            ("no-reason", cog.as_str(), "\0crashed\0", drm, "does not say why a renderer stopped"),
-            ("no-mode", cog.as_str(), core, "\0failed to schedule a page flip: %s\0%s: a shm buffer that is not 32-bit ARGB or XRGB is not drawn\0init_drm: no encoder drives a CRTC; the connector's encoder %u with CRTC %u\0drm: the GLES renderer draws with %s (%s; %s)\0", "does not set the mode again after a refused commit"),
-            ("no-shm", cog.as_str(), core, "\0a page flip was refused (%s): the mode was set again\0init_drm: no encoder drives a CRTC; the connector's encoder %u with CRTC %u\0drm: the GLES renderer draws with %s (%s; %s)\0", "does not draw a web process's software frames"),
-            ("no-crtc", cog.as_str(), core, "\0a page flip was refused (%s): the mode was set again\0%s: a shm buffer that is not 32-bit ARGB or XRGB is not drawn\0drm: the GLES renderer draws with %s (%s; %s)\0", "gives up on an output nothing has lit"),
-            ("no-gl-line", cog.as_str(), core, "\0a page flip was refused (%s): the mode was set again\0%s: a shm buffer that is not 32-bit ARGB or XRGB is not drawn\0init_drm: no encoder drives a CRTC; the connector's encoder %u with CRTC %u\0", "does not say which GL it draws with"),
-            ("no-end", cog.as_str(), "\0crashed\0exceeded the memory limit\0", drm, "does not end when its renderer cannot be started again"),
-        ] {
-            let (ok, _, err, image) = check(&target(name, Some(cog), core, drm));
+        let mut refused = vec![
+            ("no-action".to_string(), "\0error-page\0exit\0restart\0".to_string(), core, drm.clone(), "does not know the failure action embrad starts it with (restart-home"),
+            ("no-reason".to_string(), cog.clone(), "\0crashed\0", drm.clone(), "does not say why a renderer stopped"),
+            ("no-end".to_string(), cog.clone(), "\0crashed\0exceeded the memory limit\0", drm.clone(), "does not end when its renderer cannot be started again"),
+        ];
+        refused.extend(words.iter().enumerate().map(|(i, (_, why))| (format!("no-word-{i}"), cog.clone(), core, platform(Some(i)), *why)));
+        for (name, cog, core, drm, why) in refused {
+            let (ok, _, err, image) = check(&target(&name, Some(&cog), core, &drm));
             assert!(!ok, "{name} passed");
             assert!(err.contains(why), "{name}: {err}");
             assert!(!image, "{name}: the image this build wrote is left");
+        }
+        // A launcher whose library is not there is refused in the same words, not by a listing that finds nothing.
+        let bare = target("no-library", Some(&cog), core, &drm);
+        std::fs::remove_file(bare.join("output/target/usr/lib/libcogcore.so.9.2.8")).unwrap();
+        let (ok, _, err, _) = check(&bare);
+        assert!(!ok && err.contains("does not say why a renderer stopped"), "{err}");
+        // Each of those words is a patch's.
+        for (word, _) in words {
+            let adding = series.iter().filter(|n| std::fs::read_to_string(format!("{patches}/{n}")).unwrap().lines().any(|l| l.starts_with('+') && l.contains(word))).count();
+            assert_eq!(adding, 1, "one patch of the series adds {word:?}: {series:?}");
         }
         // The check is part of the root filesystem's checks.
         let script = std::fs::read_to_string(&common).unwrap();

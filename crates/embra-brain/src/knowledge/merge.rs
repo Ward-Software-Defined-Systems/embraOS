@@ -226,6 +226,9 @@ type ConflictKey = (bool, String, String, String);
 
 #[derive(Default)]
 struct EdgeDisposition {
+    /// Declarations that would stand against each other once the source is
+    /// the target ([`against_each_other`]).
+    against: Option<String>,
     /// (edge_id, endpoint patch) — winners to rewrite.
     redirects: Vec<(String, serde_json::Value)>,
     /// Target's existing edges that lost a conflict to a heavier redirect.
@@ -242,6 +245,35 @@ struct EdgeDisposition {
     warnings: Vec<String>,
 }
 
+/// A node that the source supersedes and that supersedes the target, or the
+/// other way round. Merged, each of the two declarations would say that the
+/// other's node is history, and both would be marked superseded: what
+/// `write_link` refuses for a new link. The sentence names the node and the
+/// two edges, since which of them holds is a judgement. A ring over more
+/// nodes is not looked for here, nor there: the audit names it
+/// (`audit::history_of`).
+fn against_each_other(src_edges: &[KnowledgeEdge], tgt_edges: &[KnowledgeEdge], src: (&str, &str), tgt: (&str, &str)) -> Option<String> {
+    let declares = |edge: &&KnowledgeEdge| edge.edge_type == EdgeType::Supersedes && edge.metadata.get(super::types::SUPERSESSION_KEY).and_then(|v| v.as_bool()) == Some(true);
+    // The node at the other end of a declaration, and whether `of` is the one that supersedes.
+    fn end<'a>(edge: &'a KnowledgeEdge, of: (&str, &str)) -> (bool, (&'a str, &'a str)) {
+        if (edge.source_collection.as_str(), edge.source_id.as_str()) == of {
+            (true, (&edge.target_collection, &edge.target_id))
+        } else {
+            (false, (&edge.source_collection, &edge.source_id))
+        }
+    }
+    src_edges.iter().filter(declares).find_map(|a| {
+        let (src_is_later, other) = end(a, src);
+        let b = tgt_edges.iter().filter(declares).find(|b| other != tgt && end(b, tgt) == (!src_is_later, other))?;
+        let (later, earlier) = if src_is_later { (src, tgt) } else { (tgt, src) };
+        let id = |edge: &KnowledgeEdge| edge._id.clone().unwrap_or_else(|| "?".to_string());
+        Some(format!(
+            "{}:{} supersedes {}:{}, which supersedes {}:{}. Merged, the two declarations would stand against each other, and both nodes would read as superseded. Take back the one that does not hold with knowledge_unlink_edge ({} or {}), then merge",
+            later.0, later.1, other.0, other.1, earlier.0, earlier.1, id(a), id(b)
+        ))
+    })
+}
+
 /// The heart of the merge: classify every edge doc touching the source and
 /// resolve conflicts against the target's existing edges. Pure — heavily
 /// tested. `src_edges`/`tgt_edges` come from the four arm fetches (deduped
@@ -253,7 +285,7 @@ fn classify_and_resolve(
     src: (&str, &str),
     tgt: (&str, &str),
 ) -> EdgeDisposition {
-    let mut disp = EdgeDisposition::default();
+    let mut disp = EdgeDisposition { against: against_each_other(src_edges, tgt_edges, src, tgt), ..Default::default() };
 
     let is = |coll: &str, id: &str, key: (&str, &str)| coll == key.0 && id == key.1;
 
@@ -459,6 +491,9 @@ async fn build_merge_plan(
     let src_edges = fetch_node_edges(db, coll, src_id).await?;
     let tgt_edges = fetch_node_edges(db, coll, tgt_id).await?;
     let mut disp = classify_and_resolve(&src_edges, &tgt_edges, (coll, src_id), (coll, tgt_id));
+    if let Some(why) = disp.against.take() {
+        return Err(format!("knowledge_merge refused: {why}. Nothing was changed."));
+    }
 
     // Promotion pointers: verify before planning writes. Pointer already at
     // the target → re-run convergence, skip silently; pointing elsewhere or
@@ -1323,6 +1358,49 @@ mod late_edge_tests {
             let why = run_knowledge_merge(&db, &config, args()).await.expect_err("not on a read that failed");
             assert!(why.contains(named) && why.contains("could not be read") && why.contains("Nothing was changed"), "{why}");
             assert_eq!(held(), before, "{failing}");
+        }
+    }
+
+    /// A node between the two: the source supersedes it, and it supersedes
+    /// the target. Merged, the two declarations stood against each other, and
+    /// both nodes were history for every check. Nothing is changed, and the
+    /// sentence names the edge to take back.
+    #[tokio::test]
+    async fn a_merge_that_would_set_two_declarations_against_each_other_is_refused() {
+        let between = (SEM, "between");
+        let declared = |id: &str, from: (&str, &str), to: (&str, &str)| {
+            let mut edge = edge(id, from, to, EdgeType::Supersedes);
+            edge.metadata = serde_json::json!({super::super::types::SUPERSESSION_KEY: true});
+            edge
+        };
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let config = crate::config::tests_support::minimal_cfg();
+        for id in ["src", "tgt", "between"] {
+            mem.put(SEM, serde_json::json!({"_id": id, "content": format!("the tide, {id}"), "category": "fact"}));
+        }
+        mem.put("memory.edges", serde_json::to_value(declared("later", SRC, between)).unwrap());
+        mem.put("memory.edges", serde_json::to_value(declared("earlier", between, TGT)).unwrap());
+        let held = || (mem.docs(SEM), mem.docs("memory.edges"));
+        let before = held();
+        for dry_run in [true, false] {
+            let args = serde_json::from_value::<KnowledgeMergeArgs>(serde_json::json!({"source_collection": SEM, "source_id": "src", "target_collection": SEM, "target_id": "tgt", "dry_run": dry_run})).unwrap();
+            let why = run_knowledge_merge(&db, &config, args).await.expect_err("refused");
+            assert_eq!(
+                why,
+                "knowledge_merge refused: memory.semantic:src supersedes memory.semantic:between, which supersedes memory.semantic:tgt. Merged, the two declarations would stand against each other, and both nodes would read as superseded. Take back the one that does not hold with knowledge_unlink_edge (later or earlier), then merge. Nothing was changed."
+            );
+            assert_eq!(held(), before);
+        }
+        // The other way round, and the shapes that are no such pair.
+        let said = against_each_other(&[declared("a", between, SRC)], &[declared("b", TGT, between)], SRC, TGT).unwrap();
+        assert!(said.starts_with("memory.semantic:tgt supersedes memory.semantic:between, which supersedes memory.semantic:src."), "{said}");
+        for (src_edge, tgt_edge) in [
+            (declared("a", SRC, between), declared("b", TGT, between)),
+            (declared("a", SRC, between), declared("b", (SEM, "another"), TGT)),
+            (declared("a", SRC, TGT), declared("a", SRC, TGT)),
+            (declared("a", SRC, between), edge("b", between, TGT, EdgeType::Supersedes)),
+        ] {
+            assert_eq!(against_each_other(std::slice::from_ref(&src_edge), &[tgt_edge], SRC, TGT), None, "{src_edge:?}");
         }
     }
 

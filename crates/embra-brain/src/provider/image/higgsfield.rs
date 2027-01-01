@@ -332,7 +332,7 @@ impl HiggsfieldImageProvider {
                 _ => tracing::warn!(
                     target: "media",
                     request_id,
-                    named = %net::url_shown(&reqwest::Url::parse(named).unwrap_or_else(|_| self.base.clone())),
+                    named = %reqwest::Url::parse(named).map_or_else(|_| "no whole URL".to_string(), |url| net::host_shown(&url)),
                     "Higgsfield named a {what} URL that is not under the API's base; the request's own is used"
                 ),
             }
@@ -473,26 +473,22 @@ impl HiggsfieldImageProvider {
 
     /// At the deadline: the request is asked to cancel, once, and the error
     /// says which it came to.
-    async fn cancel_at_deadline(&self, cancel_url: &reqwest::Url, request_id: &str, last: &str) -> ImageGenError {
-        let detail = self.cancel(cancel_url).await.at_the_deadline(last);
+    async fn cancel_at_deadline(&self, guard: &mut CancelOnDrop, request_id: &str, last: &str) -> ImageGenError {
+        let detail = guard.cancel().await.at_the_deadline(last);
         ImageGenError::StillRunning { request_id: request_id.to_string(), waited_secs: self.pacing.wait.as_secs(), detail }
     }
 
     /// The API refused to say how a request stands that it had taken: the
     /// request is asked to cancel, once, and the refusal says which it came
     /// to, since a request that goes on is charged.
-    async fn cancel_after_a_refusal(&self, refusal: ImageGenError, cancel_url: &reqwest::Url, request_id: &str, last: &str) -> ImageGenError {
-        let detail = self.cancel(cancel_url).await.at_the_deadline(last);
+    async fn cancel_after_a_refusal(&self, refusal: ImageGenError, guard: &mut CancelOnDrop, request_id: &str, last: &str) -> ImageGenError {
+        let detail = guard.cancel().await.at_the_deadline(last);
         let with = |said: String| format!("{said} Its request {request_id} had been taken: {detail}.");
         match refusal {
             ImageGenError::Api { status, body } => ImageGenError::Api { status, body: with(body) },
             ImageGenError::Gateway { status, body } => ImageGenError::Gateway { status, body: with(body) },
             other => ImageGenError::NoImage(with(format!("{other}."))),
         }
-    }
-
-    async fn cancel(&self, cancel_url: &reqwest::Url) -> Canceled {
-        Canceled::of(self.http.post(cancel_url.clone()).header(AUTHORIZATION, self.authorization.clone()).send().await)
     }
 
     /// The picture of a completed request, from the address the status
@@ -582,21 +578,15 @@ impl ImageProvider for HiggsfieldImageProvider {
             armed: Some(Armed {
                 http: self.http.clone(),
                 authorization: self.authorization.clone(),
-                cancel_url: cancel_url.clone(),
+                cancel_url,
                 request_id: request_id.to_string(),
                 tell: self.on_stop.clone(),
             }),
             sent: self.cancels_on_drop.clone(),
         };
         match self.wait(&status_url, deadline).await {
-            Waited::Deadline(last) => {
-                guard.armed = None;
-                Err(self.cancel_at_deadline(&cancel_url, request_id, &last).await)
-            }
-            Waited::Refused(refusal, last) => {
-                guard.armed = None;
-                Err(self.cancel_after_a_refusal(refusal, &cancel_url, request_id, &last).await)
-            }
+            Waited::Deadline(last) => Err(self.cancel_at_deadline(&mut guard, request_id, &last).await),
+            Waited::Refused(refusal, last) => Err(self.cancel_after_a_refusal(refusal, &mut guard, request_id, &last).await),
             Waited::Ended(status) => {
                 guard.armed = None;
                 match status {
@@ -633,10 +623,11 @@ enum Waited {
     Refused(ImageGenError, String),
 }
 
-/// Sends the cancel of a request when it is dropped armed: the call it
-/// belongs to was dropped before the request ended. One cancel at most, from
-/// a task of its own, when a runtime is there to run it; what the cancel
-/// came to goes to the log and, as a notice, to the operator.
+/// Sends the cancel of a request: when the call asks for it, or when it is
+/// dropped armed, since the call it belongs to was dropped before the
+/// request ended. One cancel at most, from a task of its own, when a runtime
+/// is there to run it. What it came to is the call's to say, and a dropped
+/// call's goes to the log and, as a notice, to the operator.
 struct CancelOnDrop {
     armed: Option<Armed>,
     sent: Arc<AtomicUsize>,
@@ -651,19 +642,45 @@ struct Armed {
     tell: StopNotice,
 }
 
+impl Armed {
+    /// The one cancel, whatever becomes of the call: to `call` goes what it
+    /// came to, and to the operator once the call is not there to say it.
+    async fn cancel(self, call: Option<tokio::sync::oneshot::Sender<Canceled>>) {
+        let Self { http, authorization, cancel_url, request_id, tell } = self;
+        let answer = http.post(cancel_url).header(AUTHORIZATION, authorization).send().await;
+        match &answer {
+            Ok(a) => tracing::info!(target: "media", request_id, status = a.status().as_u16(), "the Higgsfield request was asked to cancel"),
+            Err(e) => tracing::info!(target: "media", request_id, why = %net::error_chain(e), "the cancel of the Higgsfield request did not reach it"),
+        }
+        let came_to = Canceled::of(answer);
+        let untold = match call {
+            Some(call) => call.send(came_to).err(),
+            None => Some(came_to),
+        };
+        if let Some(came_to) = untold {
+            tell(came_to.after_a_stop(&request_id));
+        }
+    }
+}
+
+impl CancelOnDrop {
+    /// The call's own cancel. The operator can stop the call while it is on
+    /// its way: it goes on, and they are told what it came to.
+    async fn cancel(&mut self) -> Canceled {
+        let (tell_the_call, came_to) = tokio::sync::oneshot::channel();
+        if let Some(armed) = self.armed.take() {
+            tokio::spawn(armed.cancel(Some(tell_the_call)));
+        }
+        came_to.await.unwrap_or_else(|_| Canceled::Unreached("its cancel ended early".to_string()))
+    }
+}
+
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        let Some(Armed { http, authorization, cancel_url, request_id, tell }) = self.armed.take() else { return };
+        let Some(armed) = self.armed.take() else { return };
         let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
         self.sent.fetch_add(1, Ordering::SeqCst);
-        runtime.spawn(async move {
-            let answer = http.post(cancel_url).header(AUTHORIZATION, authorization).send().await;
-            match &answer {
-                Ok(a) => tracing::info!(target: "media", request_id, status = a.status().as_u16(), "the stopped call's Higgsfield request was asked to cancel"),
-                Err(e) => tracing::info!(target: "media", request_id, why = %net::error_chain(e), "the cancel of a stopped call's Higgsfield request did not reach it"),
-            }
-            tell(Canceled::of(answer).after_a_stop(&request_id));
-        });
+        runtime.spawn(armed.cancel(None));
     }
 }
 
@@ -1530,6 +1547,42 @@ mod tests {
             assert!(notice.act.is_none(), "a notice, and no turn of the intelligence's own");
             assert_eq!(p.cancels_on_drop.load(Ordering::SeqCst), 1);
             assert!(notices.try_recv().is_err(), "one cancel, one notice");
+        }
+    }
+
+    /// The operator stops the call while its own cancel is on the way, after
+    /// a refused status read or at the deadline. The cancel is the one there
+    /// is, and what it came to is told: the request may be charged.
+    #[tokio::test]
+    async fn a_stop_while_the_cancel_is_on_its_way_loses_no_word_of_what_it_came_to() {
+        for (pacing, refuses) in [(QUICK, true), (AT_ONCE, false)] {
+            let server = MockServer::start().await;
+            let (asked, mut cancel_asked) = tokio::sync::mpsc::unbounded_channel();
+            let (told, mut notices) = tokio::sync::mpsc::unbounded_channel();
+            mount_once(&server, "POST", "/xai/grok-imagine-image-2.0", queued(&server, "r-1")).await;
+            if refuses {
+                mount_once(&server, "GET", "/requests/r-1/status", ResponseTemplate::new(403).set_body_json(json!({"detail": "Insufficient balance"}))).await;
+            }
+            Mock::given(method("POST"))
+                .and(path("/requests/r-1/cancel"))
+                .respond_with(Told { tell: asked, answer: ResponseTemplate::new(202).set_delay(Duration::from_millis(300)) })
+                .expect(1)
+                .mount(&server)
+                .await;
+            let on_stop: StopNotice = Arc::new(move |notice| {
+                let _ = told.send(notice);
+            });
+            let p = Arc::new(HiggsfieldImageProvider::new(KEY, "xai/grok-imagine-image-2.0", &server.uri(), Route::StandIn, pacing, on_stop).expect("a provider"));
+            let call = tokio::spawn({
+                let p = p.clone();
+                async move { p.generate(&req("a lighthouse", None, None)).await }
+            });
+            cancel_asked.recv().await.expect("the cancel is asked for");
+            call.abort();
+            assert!(call.await.unwrap_err().is_cancelled());
+            let notice = tokio::time::timeout(Duration::from_secs(60), notices.recv()).await.expect("the operator is told").unwrap();
+            assert_eq!(notice.message, "The stopped image call's request r-1 is canceled at Higgsfield: nothing is charged.");
+            assert_eq!(p.cancels_on_drop.load(Ordering::SeqCst), 0, "the call's own cancel is the one");
         }
     }
 

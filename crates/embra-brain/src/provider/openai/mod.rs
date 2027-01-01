@@ -354,7 +354,7 @@ async fn send_with_retry(
                 }
             }
             Err(e) => {
-                let said = crate::net::error_chain(&e.without_url());
+                let said = crate::provider::gateway::no_answer(url, e);
                 warn!(target: "openai::http", attempt = attempt + 1, "network error: {said}");
                 last = Some(SendOutcome::Network(said));
             }

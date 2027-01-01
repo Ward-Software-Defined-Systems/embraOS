@@ -435,6 +435,9 @@ pub(super) fn apply_native_effort(args: &str, oc: &mut config::OpenAiCompatConfi
     let Some(model) = non_empty(&oc.native_model) else {
         return (false, config::PresetNotReady::NoModel(OpenAiCompatPreset::Native).to_string(), SystemMessageType::Error);
     };
+    if let Some(stored) = oc.native_model_of_another_release() {
+        return (false, native_model::not_of_this_release(stored), SystemMessageType::Error);
+    }
     native_effort(crate::provider::openai_compat::native::family_of(&model), &model, args, oc)
 }
 
@@ -1027,7 +1030,11 @@ async fn native_context(action: ContextAction, tx: &mpsc::Sender<Result<Conversa
         Err(e) => return say(tx, format!("/native context: {}. Nothing was changed.", not_changed(config::UpdateError::Read(e))), SystemMessageType::Error).await,
     };
     let Some(model) = cfg.openai_compat.chosen_native_model() else {
-        return say(tx, config::PresetNotReady::NoModel(OpenAiCompatPreset::Native).to_string(), SystemMessageType::Error).await;
+        let why = match cfg.openai_compat.native_model_of_another_release() {
+            Some(stored) => native_model::not_of_this_release(stored),
+            None => config::PresetNotReady::NoModel(OpenAiCompatPreset::Native).to_string(),
+        };
+        return say(tx, why, SystemMessageType::Error).await;
     };
     let current = cfg.openai_compat.native_context(model);
     let stored = cfg.openai_compat.native_context_by_model.get(model.id).copied();
@@ -1635,9 +1642,21 @@ mod tests {
         assert_eq!((changed, kind), (false, SystemMessageType::Error));
         assert_eq!(said, "No native model is chosen. /native lists the models, and /native use <model> loads one (experimental).");
 
-        // A name the catalogue does not have is shaped as the first family
-        // was, which has a switch and no levels.
+        // A model of another release's catalogue: it is not loaded, and
+        // neither thinks nor does not.
         oc.set_model(OpenAiCompatPreset::Native, "not-of-the-catalogue");
+        for args in ["", "off", "high", "reset"] {
+            let (changed, said, kind) = apply_native_effort(args, &mut oc);
+            assert_eq!((changed, kind), (false, SystemMessageType::Error), "{args}");
+            assert_eq!(
+                said,
+                "not-of-the-catalogue, the native model that is stored, is not in this release's catalogue, and none is loaded. /native use <model> loads one the catalogue has (experimental)."
+            );
+        }
+
+        // The first family had a switch and no levels: no model of the
+        // catalogue is of it, and its words are held here.
+        let apply_native_effort = |args: &str, oc: &mut config::OpenAiCompatConfig| native_effort(contract::Family::Qwen35, "not-of-the-catalogue", args, oc);
         let thinking = |oc: &config::OpenAiCompatConfig| crate::provider::openai_compat::native::thinks(contract::Family::Qwen35, oc.effort_for_preset(OpenAiCompatPreset::Native));
         assert!(thinking(&oc), "on by default");
         let (changed, said, kind) = apply_native_effort("", &mut oc);
@@ -1715,7 +1734,9 @@ mod tests {
         assert!(said("", &mut oc).ends_with("A change takes effect on your next message, which then reads the conversation again."));
         assert!(said("xhigh", &mut oc).ends_with(&format!("at xhigh. {READS_CONVERSATION}")));
         assert!(said("max", &mut oc).ends_with(&format!("at max. {plain}")), "its template writes max as xhigh");
-        oc.set_model(OpenAiCompatPreset::Native, "not-of-the-catalogue");
+        // The first family's, of which the catalogue has no model.
+        let said = |args: &str, oc: &mut config::OpenAiCompatConfig| native_effort(contract::Family::Qwen35, "a-switch-alone", args, oc).1;
+        oc.set_model(OpenAiCompatPreset::Native, "a-switch-alone");
         assert!(said("", &mut oc).ends_with("/effort on thinks first. A change takes effect on your next message."));
         assert!(said("off", &mut oc).ends_with(&format!("/effort on brings it back. {plain}")), "a switch at the prompt's end");
     }
@@ -1764,13 +1785,11 @@ mod tests {
         let (changed, said, kind) = run("sometimes", &mut oc);
         assert_eq!((changed, kind), (false, SystemMessageType::Error));
         assert!(said.starts_with("'sometimes' is not on, off or a level. "), "{said}");
-        // The command finds the family by the model the configuration names;
-        // a name the catalogue does not have is the first family's, with no levels.
+        // The command finds the family by the model the configuration names.
         let (changed, said, _) = apply_native_effort("medium", &mut oc);
         assert!(changed && said == format!("Thinking is on for qwen3.8-27b at medium. {READS_PROMPT}"), "{said}");
-        oc.set_model(OpenAiCompatPreset::Native, "not-of-the-catalogue");
-        let (_, said, _) = apply_native_effort("medium", &mut oc);
-        assert!(said.starts_with("Thinking is on for not-of-the-catalogue. A native model has no levels (experimental)"), "{said}");
+        let (_, said, _) = native_effort(contract::Family::Qwen35, "a-switch-alone", "medium", &mut oc);
+        assert!(said.starts_with("Thinking is on for a-switch-alone. A native model has no levels (experimental)"), "{said}");
     }
 
     /// The fourth family's levels are its own three, `high` the one it takes

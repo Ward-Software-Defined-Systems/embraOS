@@ -212,11 +212,16 @@ pub(crate) async fn refuse(headers: &HeaderMap, body: Body, status: StatusCode, 
 pub(crate) async fn take_what_is_sent(headers: &HeaderMap, body: Body) {
     let waits = headers.get(header::EXPECT).and_then(|v| v.to_str().ok()).is_some_and(|v| v.trim().eq_ignore_ascii_case("100-continue"));
     if !waits {
-        let mut frames = body.into_data_stream();
-        while let Some(frame) = frames.next().await {
-            if frame.is_err() {
-                break;
-            }
+        drop_the_rest(body).await;
+    }
+}
+
+/// Reads a body to its end and keeps nothing of it.
+pub(crate) async fn drop_the_rest(body: Body) {
+    let mut frames = body.into_data_stream();
+    while let Some(frame) = frames.next().await {
+        if frame.is_err() {
+            break;
         }
     }
 }
@@ -278,11 +283,14 @@ pub(crate) fn reason(stderr: &[u8]) -> String {
 /// whatever the updater says on the way: when it ends early (the file is not
 /// a backup) the rest is dropped, and the answer goes out after the last
 /// byte, where a browser that is still sending can read it.
-async fn receive(updater: &Path, root: &Path, name: &str, body: Body) -> Received {
+async fn receive(updater: &Path, root: &Path, name: &str, headers: &HeaderMap, body: Body) -> Received {
     let partial = root.join(format!("{name}{PARTIAL_SUFFIX}"));
     let mut child = match import_command(updater, name).spawn() {
         Ok(c) => c,
-        Err(e) => return Received::Failed(format!("{} could not be run: {e}", updater.display())),
+        Err(e) => {
+            take_what_is_sent(headers, body).await;
+            return Received::Failed(format!("{} could not be run: {e}", updater.display()));
+        }
     };
     let mut pipe = child.stdin.take();
     let mut frames = body.into_data_stream();
@@ -345,7 +353,7 @@ pub async fn api_backup_put(State(st): State<AppState>, UrlPath(name): UrlPath<S
         return refuse(&headers, body, r.status, r.error).await;
     }
     tracing::info!(backup = %name, bytes = bytes.unwrap_or(0), "backup upload: receiving");
-    match receive(&st.updater, &st.backups_root, &name, body).await {
+    match receive(&st.updater, &st.backups_root, &name, &headers, body).await {
         Received::Imported(taken) => {
             let record = tokio::fs::read_to_string(st.backups_root.join(&name).join(RECORD)).await.ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
             tracing::info!(backup = %name, bytes = taken, "backup upload: checked and listed");
@@ -370,7 +378,7 @@ pub async fn api_backup_put(State(st): State<AppState>, UrlPath(name): UrlPath<S
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
@@ -445,9 +453,30 @@ mod tests {
         st
     }
 
+    /// A body of so many KiB, a chunk each, and how many of them were read.
+    pub(crate) fn counted(chunks: usize) -> (Body, Arc<AtomicUsize>) {
+        let read = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&read);
+        let body = Body::from_stream(stream::iter(0..chunks).map(move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, std::io::Error>(Bytes::from_static(&[7u8; 1024]))
+        }));
+        (body, read)
+    }
+
     fn sized(len: usize) -> HeaderMap {
         let mut h = HeaderMap::new();
         h.insert(header::CONTENT_LENGTH, HeaderValue::from_str(&len.to_string()).unwrap());
+        h
+    }
+
+    /// The same, of a client that waits for the go-ahead or of one that does not.
+    pub(crate) fn sized_by(len: u64, waits: bool) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(header::CONTENT_LENGTH, HeaderValue::from_str(&len.to_string()).unwrap());
+        if waits {
+            h.insert(header::EXPECT, HeaderValue::from_static("100-continue"));
+        }
         h
     }
 
@@ -558,11 +587,15 @@ mod tests {
         let (status, body) = answer(api_backup_put(State(st.clone()), UrlPath("mine".into()), sized(3), Body::from("abc")).await).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert!(body["error"].as_str().unwrap().contains("code 1") && body["error"].as_str().unwrap().contains("No space left on device"), "{body}");
-        // And an updater that is not there says so.
+        // And an updater that is not there says so, once the client has sent all of it.
         let st = state(&root, Path::new("/nonexistent/embra-update"));
-        let (status, body) = answer(api_backup_put(State(st), UrlPath("mine".into()), sized(3), Body::from("abc")).await).await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(body["error"].as_str().unwrap().contains("could not be run"), "{body}");
+        for (waits, read) in [(false, 64), (true, 0)] {
+            let (sent, seen) = counted(64);
+            let (status, body) = answer(api_backup_put(State(st.clone()), UrlPath("mine".into()), sized_by(64 * 1024, waits), sent).await).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(body["error"].as_str().unwrap().contains("could not be run"), "{body}");
+            assert_eq!(seen.load(Ordering::SeqCst), read, "an answer before the last byte is lost to a browser; a client that waits for the go-ahead is given none");
+        }
         std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 
@@ -611,8 +644,7 @@ mod tests {
         assert_eq!(polled.load(Ordering::SeqCst), 64, "a client that is sending is read to its end first");
         assert!(st.backup_upload.try_lock().is_ok(), "and the door was not held meanwhile");
         let polled = Arc::new(AtomicUsize::new(0));
-        let mut waits = sized(64 * 4096);
-        waits.insert(header::EXPECT, HeaderValue::from_static("100-continue"));
+        let waits = sized_by(64 * 4096, true);
         let (status, body) = answer(api_backup_put(State(st.clone()), UrlPath("taken".into()), waits, counted(&polled)).await).await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(polled.load(Ordering::SeqCst), 0, "a client that waits for the go-ahead is answered before it sends");

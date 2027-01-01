@@ -212,7 +212,7 @@ impl Storage {
         source: Source<'_>,
         offered: Vec<Offered>,
     ) -> Result<Applied, AppError> {
-        self.check_can_add()?;
+        self.check_not_poisoned()?;
         let replicated = self.replicated(collection)?;
         if offered.len() > PAGE_CHANGES {
             return Err(AppError::InvalidReplication(format!(
@@ -250,7 +250,7 @@ impl Storage {
         let docs_partition = self.get_docs_partition(collection)?;
         let shards =
             self.lock_documents(collection, offered.iter().map(|one| one.change.id.as_str()));
-        let write = self.write_under_way();
+        let write = self.write_into(collection, Some(&replicated))?;
         let mut journal = replicated.write();
         if journal.state.sealed.is_some() {
             return Err(AppError::CollectionSealed(collection.to_string()));
@@ -277,6 +277,8 @@ impl Storage {
         // The hashes this batch journaled, for a change it meets twice.
         let mut taken: HashMap<(Origin, u64), Hash> = HashMap::new();
         let mut read_to = None;
+        // The bytes of the documents this batch brings.
+        let mut brought = 0u64;
 
         for (at, (one, bytes)) in offered.iter().zip(bytes_of).enumerate() {
             let change = &one.change;
@@ -383,6 +385,7 @@ impl Storage {
             let over = change.base == local_version
                 && (change.op == Op::Put || matches!(local, Local::Doc(_)));
             let size = bytes.as_ref().map_or(0, |bytes| bytes.len() as u64);
+            brought += size;
             let fits = replicated.document_max.is_none_or(|max| size <= max);
             if !allowed || !over || !fits {
                 journal.stage_conflict(
@@ -470,6 +473,15 @@ impl Storage {
             }
         };
         if staged {
+            // One batch: what it brings has to fit, and as much again for the
+            // change that is journaled. One that brings nothing (the place
+            // the source's journal is read to, a delete) is a change of what
+            // is there: an idle source says so with a page without a change.
+            if brought > 0 {
+                self.check_room_for(2 * brought)?;
+            } else {
+                self.check_can_change()?;
+            }
             journal.commit(self, batch)?;
         } else {
             drop(journal);

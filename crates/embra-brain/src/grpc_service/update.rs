@@ -74,7 +74,7 @@ pub(super) async fn handle_reboot_command(args: &str, tx: &mpsc::Sender<Result<C
         }
     };
     let comm = std::fs::read_to_string(PID_ONE_COMM).ok();
-    let scheduled = scheduled_job().map(|j| j.describe());
+    let scheduled = scheduled_words(&scheduled_job());
     match reboot_decision(args, comm.as_deref(), scheduled.as_deref(), update_running()) {
         RebootDecision::Refused(msg) => send(msg, SystemMessageType::Error).await,
         RebootDecision::Explain(msg) => send(msg, SystemMessageType::Info).await,
@@ -135,6 +135,10 @@ mod tests {
         assert_eq!(reboot_decision("now", Some("embrad\n"), None, false), RebootDecision::Reboot);
         assert_eq!(reboot_decision("  now ", Some("embrad"), None, false), RebootDecision::Reboot);
         assert!(matches!(reboot_decision("please", Some("embrad"), None, false), RebootDecision::Explain(m) if m.contains("please")));
+        // A marker that does not read is a job as well: the boot stops at it, and the operator is told before.
+        assert_eq!(scheduled_words(&Ok(None)), None);
+        let words = scheduled_words(&Err(std::io::Error::other("Input/output error"))).expect("it is no missing one");
+        assert!(matches!(reboot_decision("", Some("embrad"), Some(&words), false), RebootDecision::Explain(m) if m.contains("The next boot first runs a job that could not be read (/embra/state/next-boot: Input/output error), at which the boot stops; /backup create")));
     }
 
     /// Neither a reboot nor a power-off cuts an update that is being staged.
@@ -218,8 +222,17 @@ pub(super) fn valid_word(s: &str, max: usize) -> bool {
 }
 
 /// The job scheduled for the next boot, read from the marker.
-pub(super) fn scheduled_job() -> Option<Scheduled> {
+pub(super) fn scheduled_job() -> std::io::Result<Option<Scheduled>> {
     Scheduled::read_from(std::path::Path::new(MARKER_PATH))
+}
+
+/// What the next boot runs first, in words; none without a job. A marker that
+/// does not read is one that the boot stops at.
+pub(super) fn scheduled_words(job: &std::io::Result<Option<Scheduled>>) -> Option<String> {
+    match job {
+        Ok(job) => job.as_ref().map(Scheduled::describe),
+        Err(e) => Some(format!("a job that could not be read ({MARKER_PATH}: {e}), at which the boot stops; /backup create or /backup restore schedules one in its place")),
+    }
 }
 
 /// Write the marker, whole and onto the disk.
@@ -389,7 +402,9 @@ pub(super) async fn handle_backup_command(
     };
     match sub {
         "" | "status" => {
-            let scheduled = scheduled_job().map(|j| format!("Scheduled for the next boot: {}. /reboot now when ready.", j.describe()));
+            let job = scheduled_job();
+            let ready = if job.is_ok() { " /reboot now when ready." } else { "" };
+            let scheduled = scheduled_words(&job).map(|words| format!("Scheduled for the next boot: {words}.{ready}"));
             let count = match run_updater(&["list", "--names"]).await {
                 Ok(run) if run.code == Some(0) => format!("{} complete backup(s) under /embra/data/backups.", backup_names(&run.stdout).len()),
                 Ok(run) => format!("The backups could not be listed: {}", run.reason()),
@@ -426,7 +441,7 @@ pub(super) async fn handle_backup_command(
                 send(format!("Not scheduled: {why}{stop}"), SystemMessageType::Error).await;
                 return;
             }
-            let replaced = scheduled_job();
+            let replaced = scheduled_job().ok().flatten();
             match write_marker(&Scheduled::Snapshot { label: label.to_string() }).await {
                 Ok(()) => {
                     let mut msg = format!(
@@ -1451,6 +1466,23 @@ fn source_words(url: &str) -> String {
     if shown == url { shown } else { format!("{shown}, with a user or a password") }
 }
 
+/// What `/update source` says of the file that holds the operator's: the
+/// default is what the updater asks where there is none, and a file that
+/// does not read is no missing one (`source::resolve` in embra-update).
+fn source_shown(stored: std::io::Result<String>) -> (String, SystemMessageType) {
+    match stored {
+        Ok(t) if !t.trim().is_empty() => (format!("Update source: {} (the operator's own; /update source reset returns to the default).", source_words(t.trim())), SystemMessageType::Info),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => (
+            format!("The update source that is set on this machine could not be read ({e}), and /update asks nothing else in its place. /update source <url> stores it again; /update source reset returns to the default."),
+            SystemMessageType::Error,
+        ),
+        _ => (
+            "Update source: the default, the GitHub releases of the public mirror (https://github.com/Ward-Software-Defined-Systems/embraOS/releases/latest/download). /update source <url> sets your own.".to_string(),
+            SystemMessageType::Info,
+        ),
+    }
+}
+
 pub(super) fn source_action(arg: &str) -> SourceAction {
     let v = arg.trim().trim_end_matches('/');
     if v.is_empty() {
@@ -1774,11 +1806,8 @@ pub(super) async fn handle_update_command(args: &str, tx: &mpsc::Sender<Result<C
         },
         "source" => match source_action(rest) {
             SourceAction::Show => {
-                let text = match std::fs::read_to_string(UPDATE_SOURCE_FILE) {
-                    Ok(t) if !t.trim().is_empty() => format!("Update source: {} (the operator's own; /update source reset returns to the default).", source_words(t.trim())),
-                    _ => "Update source: the default, the GitHub releases of the public mirror (https://github.com/Ward-Software-Defined-Systems/embraOS/releases/latest/download). /update source <url> sets your own.".to_string(),
-                };
-                send(text, SystemMessageType::Info).await;
+                let (text, kind) = source_shown(std::fs::read_to_string(UPDATE_SOURCE_FILE));
+                send(text, kind).await;
             }
             SourceAction::Reset => match tokio::fs::remove_file(UPDATE_SOURCE_FILE).await {
                 Ok(()) => send("Update source reset to the default.".to_string(), SystemMessageType::Info).await,
@@ -1877,6 +1906,12 @@ mod update_tests {
         }
         assert_eq!(source_words("https://mirror.example/u"), "https://mirror.example/u");
         assert_eq!(source_words("https://deploy:s3cret@mirror.example/u"), "https://mirror.example/u, with a user or a password");
+        // Said as it stands: the operator's, none, or one that did not read, which is not the default.
+        let missing = || Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert!(source_shown(Ok("https://mirror.example/u\n".into())).0.starts_with("Update source: https://mirror.example/u (the operator's own;"));
+        assert!(source_shown(Ok(" \n".into())).0.starts_with("Update source: the default,") && source_shown(missing()).0.starts_with("Update source: the default,"));
+        let (said, kind) = source_shown(Err(std::io::Error::other("Input/output error")));
+        assert!(said.contains("could not be read (Input/output error)") && said.contains("asks nothing else in its place") && kind == SystemMessageType::Error, "{said}");
     }
 
     /// The source may carry the mirror's password: its file is its owner's

@@ -134,7 +134,7 @@ The charter of an epoch (embraOS-Epoch-Swarm, experimental) is judged in the sam
 |---|---|---|---|
 | `/embra/state/native-model/settings` | the brain | embrad; the updater, which refuses to remove the model it keeps loaded | the model to keep loaded and its window; absent or empty for none |
 | `/embra/state/native-model/terms/<name>` | the brain | the updater, embrad, the web console | the operator's acceptance of the policy a model comes with: the policy's name, the date of its text, when and where it was given; absent for a model that comes with its licence alone |
-| `/run/embra/native-model-status` | embrad | the brain | `off`, `disabled`, `unavailable`, `starting`, `loading`, `ready` or `halted`, with the model, the window, the process, whether the server was started with the image file, the backend its processor is given (`backend=`), the GPU it runs on (`device=`, `device_name=`, `device_mib=`, `device_shared=`), and the reason |
+| `/run/embra/native-model-status` | embrad | the brain | `off`, `disabled`, `unavailable`, `starting`, `loading`, `ready` or `halted`, with the model, the window, the process, whether the server was started with the image file, the backend its processor is given (`backend=`), the GPU it runs on (`device=`, `device_name=`, `device_mib=`, `device_shared=`), when the state began, in seconds of the boot (`since=`), how often the server ended since the settings changed (`exits=`), and the reason |
 | `/embra/data/models/<name>/verified` and `verified-images` | the updater | embrad, the brain (`/native`, the model question), the web console (its list, an upload's check) | each file's name, size, sha256 and modification time as they were when it was checked |
 
 embrad starts a model only from a file whose record still describes it; nothing is hashed at a start. A file changed since it was checked is not loaded, and `/native install <model>` checks it again.
@@ -143,4 +143,4 @@ embrad starts a model only from a file whose record still describes it; nothing 
 
 A release from before native models does not know the provider `native`. Started on a configuration that names it (its slot chosen in the boot menu after the newer release was configured), it takes the provider for Anthropic, and a turn is refused for the missing key until `/provider` there names a provider that release has. Nothing of the native settings is lost by that boot: the newer release finds the model, its window and its `/effort` as they were, and the model's file where it was.
 
-*Last updated: 2026-12-28.*
+*Last updated: 2026-12-31.*

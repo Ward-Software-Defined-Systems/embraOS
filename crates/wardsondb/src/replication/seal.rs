@@ -178,6 +178,7 @@ impl Storage {
         }
         let replicated = self.replicated(collection)?;
         {
+            let _write = self.write_into(collection, Some(&replicated))?;
             // Under the journal's lock: a write that holds it commits
             // before the collection is frozen, and none begins after.
             let mut state = replicated.state.lock();
@@ -215,6 +216,7 @@ impl Storage {
         self.check_not_poisoned()?;
         let replicated = self.replicated(collection)?;
         {
+            let _write = self.write_into(collection, Some(&replicated))?;
             let mut state = replicated.state.lock();
             if state.sealed.is_some() {
                 return Err(AppError::CollectionSealed(collection.to_string()));
@@ -251,6 +253,7 @@ impl Storage {
         self.check_not_poisoned()?;
         let replicated = self.replicated(collection)?;
         {
+            let _write = self.write_into(collection, Some(&replicated))?;
             let mut state = replicated.state.lock();
             if state.sealed.is_some() {
                 return Err(AppError::CollectionSealed(collection.to_string()));
@@ -331,6 +334,7 @@ impl Storage {
         let replicated = self.replicated(collection)?;
         let digest = digest_of(collection, &heads, &statement);
         {
+            let _write = self.write_into(collection, Some(&replicated))?;
             let mut state = replicated.state.lock();
             if let Some(with_this) = state.sealed.as_ref().map(|sealed| sealed.digest == digest) {
                 drop(state);
@@ -459,7 +463,7 @@ impl Storage {
             };
             let shards =
                 self.lock_documents(collection, past.iter().map(|one| one.change.id.as_str()));
-            let write = self.write_under_way();
+            let write = self.write_into(collection, Some(&replicated))?;
             let mut writer = replicated.write();
             // An apply, or a thaw and a seal, may have come between the two
             // looks.
@@ -690,7 +694,7 @@ impl Storage {
 
             let ids = piece.iter().map(|one| one.change.id.as_str());
             let shards = self.lock_documents(collection, ids);
-            let write = self.write_under_way();
+            let write = self.write_into(collection, Some(replicated))?;
             let mut writer = replicated.write();
             // A thaw may have come between, or another seal: the next look
             // says what is to be done.

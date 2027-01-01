@@ -457,7 +457,10 @@ fn stands(hub: &Hub, cards: &[Card]) -> String {
 }
 
 fn peers_text(deps: &Deps) -> String {
-    let known = known::read(&deps.paths.known).unwrap_or_default();
+    let (known, unread) = match known::read(&deps.paths.known) {
+        Ok(known) => (known, None),
+        Err(why) => (Vec::new(), Some(why)),
+    };
     let cards = deps.paths.cards();
     let found = deps.hub.with_view(|view| view.peers.clone()).unwrap_or_default();
     let mut text = String::new();
@@ -501,6 +504,9 @@ fn peers_text(deps: &Deps) -> String {
         for known in unheard {
             text.push_str(&format!("\n- {}  {}", known.name, &known.id[..8]));
         }
+    }
+    if let Some(why) = unread {
+        text.push_str(&format!("\nThe machines paired with this instance before are not listed: {}.", sentence(&why).trim_end_matches('.')));
     }
     text
 }

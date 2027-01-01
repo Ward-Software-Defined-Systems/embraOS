@@ -153,6 +153,18 @@ pub(crate) fn host_label(base: &str) -> String {
     }
 }
 
+/// What the operator reads of a request that got no answer: whom it was sent
+/// to, the gateway where it goes through one, and why. reqwest's own line
+/// names neither the cause nor the host alone: it is the whole URL.
+pub(crate) fn no_answer(url: &str, e: reqwest::Error) -> String {
+    let (host, reached) = (host_label(url), !e.is_connect());
+    let cause = crate::net::error_chain(&e.without_url());
+    match reached {
+        true => format!("{host} gave no answer: {cause}"),
+        false => format!("could not connect to {host}: {cause}"),
+    }
+}
+
 /// Whether a URL carries a user or a password, by the parser the client
 /// reads it with, which sends them as Basic authentication. One that does
 /// not parse is no server's: whatever stands in front of its last `@` is

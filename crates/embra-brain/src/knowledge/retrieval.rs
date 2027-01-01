@@ -159,8 +159,9 @@ pub struct RetrievalStats {
     pub top_cosine_expanded: Option<f32>,
     /// The candidate reads that failed this turn, by name (`memory.semantic`,
     /// `memory.procedural`, `memory.entries`, `session entries`, `session
-    /// edges`). An empty candidate set beside a name here is an outage, not
-    /// an empty graph, and every reader says so (#57).
+    /// edges`, `the vectors`, `nodes a link or a vector leads to`). An empty
+    /// candidate set beside a name here is an outage, not an empty graph, and
+    /// every reader says so (#57).
     pub failed_reads: Vec<&'static str>,
     /// Multi-hop foresight candidates hydrated from `embra-qnmd` (`QueryCognitiveFrame`).
     /// Candidates resolved from QNM foresight predictions (`QueryCognitiveFrame`).
@@ -373,8 +374,10 @@ pub async fn retrieve_relevant_knowledge(
         && let Some(provider) = crate::embedding::provider(config).await
     {
         {
-            crate::embedding::cache::ensure_current(db, provider.as_ref()).await;
-            match provider.embed_query(query_text).await {
+            // Without an index nothing is near anything, which is no answer.
+            let index = crate::embedding::cache::ensure_current(db, provider.as_ref()).await;
+            match if index.is_ok() { provider.embed_query(query_text).await } else { Ok(Vec::new()) } {
+                Ok(_) if index.is_err() => failed_reads.push("the vectors"),
                 Ok(raw_vector) => {
                     crate::activity::emit(crate::activity::Event::Embedding {
                         kind: crate::activity::EmbeddingKind::Query,
@@ -472,6 +475,9 @@ pub async fn retrieve_relevant_knowledge(
 
     // Funnel stats — pre-threshold, pre-truncation (the observability seam).
     let mut stats = funnel_stats(&collected);
+    if store.unread() > 0 {
+        failed_reads.push("nodes a link or a vector leads to");
+    }
     stats.failed_reads = failed_reads;
     stats.embedding = embedding_candidates;
     stats.query_expanded = !expansion_terms_used.is_empty();
@@ -1702,6 +1708,24 @@ mod failed_read_tests {
             .await
             .expect("read");
         assert!(stats.failed_reads.is_empty(), "{:?}", stats.failed_reads);
+    }
+
+    /// A node that a link of the session leads to and that could not be read
+    /// is missing from the answer, which says so; one that is gone is not.
+    #[tokio::test]
+    async fn a_linked_node_that_could_not_be_read_is_named_in_the_stats() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let mut cfg = crate::config::tests_support::minimal_cfg();
+        cfg.embedding_enabled = Some(false);
+        for collection in ["memory.semantic", "memory.procedural", "identity.graph"] {
+            mem.make(collection);
+        }
+        mem.put("memory.entries", json!({"_id": "e1", "content": "noted", "session": "ops"}));
+        mem.put("memory.edges", json!({"_id": "d1", "source_id": "e1", "source_collection": "memory.entries", "target_id": "t1", "target_collection": "identity.graph", "edge_type": "same_session", "weight": 1.0}));
+        let ask = async || retrieve_relevant_knowledge(&db, "ops", &[], "cert rotation", &[], 5, &cfg).await.expect("the turn goes on").1.failed_reads;
+        assert!(ask().await.is_empty(), "the node is not there, which was read");
+        mem.fail("identity.graph", true);
+        assert_eq!(ask().await, ["nodes a link or a vector leads to"]);
     }
 
     /// The round-2 verification of 2026-10-31 (GitHub #35): the token sets

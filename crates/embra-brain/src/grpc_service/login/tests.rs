@@ -123,6 +123,104 @@ async fn a_passphrase_set_at_another_console_is_not_replaced_by_a_late_answer() 
     assert!(here.take(&message("first console's one"), &tx).await);
     assert_eq!(drain(&mut rx), [Seen::Said(KEPT.to_string())]);
     assert_eq!(login.check(PASS).await, crate::login::Checked::Right);
+    // "No login" is such an answer too, where nothing was settled when this
+    // console was asked: at the question, and at `/login set`.
+    for by_command in [false, true] {
+        let (login, _root) = scratch("late-off");
+        let flow = Flow::of(login.clone());
+        if by_command {
+            flow.command("/login", "set", &tx).await;
+        } else {
+            flow.after_attach(&tx, false).await;
+            assert!(flow.take(&message(SET_ONE), &tx).await);
+        }
+        assert!(flow.take(&message("first console's one"), &tx).await);
+        login.turn_off().unwrap();
+        let _ = drain(&mut rx);
+        assert!(flow.take(&message("first console's one"), &tx).await);
+        assert_eq!(drain(&mut rx), [Seen::Said(KEPT.to_string())], "by the command: {by_command}");
+        assert!(matches!(login.standing(), Standing::Off { .. }));
+        // Asked where there is none, `/login set` sets one.
+        flow.command("/login", "set", &tx).await;
+        for _ in 0..2 {
+            assert!(flow.take(&message(PASS), &tx).await);
+        }
+        assert_eq!(login.check(PASS).await, crate::login::Checked::Right);
+        let _ = drain(&mut rx);
+    }
+    // A change of the passphrase is a change of the login that stands: one
+    // that was turned off at another console in between stays off, and the
+    // idle time is the one that was set there.
+    for turned_off in [true, false] {
+        let (login, _root) = scratch("late-change");
+        login.set(PASS, Idle::After(30)).await.unwrap();
+        let flow = Flow::of(login.clone());
+        flow.command("/login", "passphrase", &tx).await;
+        for typed in [PASS, "another one entirely"] {
+            assert!(flow.take(&message(typed), &tx).await);
+        }
+        if turned_off { login.turn_off().unwrap() } else { login.set_idle(Idle::After(5)).unwrap() }
+        let _ = drain(&mut rx);
+        assert!(flow.take(&message("another one entirely"), &tx).await);
+        let told = drain(&mut rx);
+        match login.standing() {
+            Standing::Off { .. } => assert!(turned_off && told == [Seen::Said(KEPT.to_string())], "{told:?}"),
+            Standing::Set { idle, .. } => assert!(!turned_off && idle == Idle::After(5), "{told:?}"),
+            _ => panic!("{told:?}"),
+        }
+    }
+    // A passphrase that another console changed since the current one was typed here is that one's, and is kept.
+    let (login, _root) = scratch("late-other");
+    login.set(PASS, Idle::After(30)).await.unwrap();
+    let flow = Flow::of(login.clone());
+    flow.command("/login", "passphrase", &tx).await;
+    for typed in [PASS, "the one typed here"] {
+        assert!(flow.take(&message(typed), &tx).await);
+    }
+    login.set("the other console's", Idle::After(5)).await.unwrap();
+    let _ = drain(&mut rx);
+    assert!(flow.take(&message("the one typed here"), &tx).await);
+    assert_eq!(drain(&mut rx), [Seen::Said(KEPT.to_string())]);
+    assert_eq!(login.check("the other console's").await, crate::login::Checked::Right);
+    // So is one that was set while the current one typed here was being looked at, whatever it was typed for.
+    for what in ["off", "passphrase"] {
+        let mut set_in_it = false;
+        for _ in 0..50 {
+            let (login, _root) = scratch("late-current");
+            login.set(PASS, Idle::After(30)).await.unwrap();
+            let flow = Flow::of(login.clone());
+            flow.command("/login", what, &tx).await;
+            let typed = message(PASS);
+            let mut taking = std::pin::pin!(flow.take(&typed, &tx));
+            let there_at_once = std::future::poll_fn(|cx| std::task::Poll::Ready(taking.as_mut().poll(cx).is_ready())).await;
+            if there_at_once {
+                continue;
+            }
+            login.set("the other console's", Idle::After(5)).await.unwrap();
+            let _ = drain(&mut rx);
+            assert!(taking.await);
+            assert_eq!(drain(&mut rx), [Seen::Said(KEPT.to_string())], "{what}");
+            assert_eq!(login.check("the other console's").await, crate::login::Checked::Right, "{what}");
+            set_in_it = true;
+            break;
+        }
+        assert!(set_in_it, "the look was over at once each time");
+    }
+    // What stands is looked at behind the hash, which takes its time: what is settled while it is made is kept.
+    let mut settled_in_it = false;
+    for _ in 0..50 {
+        let (login, _root) = scratch("late-hash");
+        let mut setting = std::pin::pin!(login.set_over(PASS, |now| matches!(now, Standing::Unset).then_some(Idle::After(5))));
+        let there_at_once = std::future::poll_fn(|cx| std::task::Poll::Ready(setting.as_mut().poll(cx).is_ready())).await;
+        if !there_at_once {
+            login.turn_off().unwrap();
+            assert_eq!(setting.await, Ok(false));
+            assert!(matches!(login.standing(), Standing::Off { .. }));
+            settled_in_it = true;
+            break;
+        }
+    }
+    assert!(settled_in_it, "the hash was there at once each time");
     // So does the choice of a question asked before the record was there.
     let (login, _root) = scratch("late-choice");
     let flow = Flow::of(login.clone());

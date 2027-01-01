@@ -101,7 +101,7 @@
 <text x="892" y="572.0" font-family="DejaVu Sans, sans-serif" font-size="9.8" font-weight="normal" fill="#aaa8b3" text-anchor="start">a time server · SNTP, asked by embrad</text>
 <text x="892" y="583.6" font-family="DejaVu Sans, sans-serif" font-size="9.8" font-weight="normal" fill="#aaa8b3" text-anchor="start">Guardian egress: https and wss only,</text>
 <text x="892" y="595.2" font-family="DejaVu Sans, sans-serif" font-size="9.8" font-weight="normal" fill="#aaa8b3" text-anchor="start">address classes, egress allow &lt;host&gt;</text>
-<text x="892" y="606.8" font-family="DejaVu Sans, sans-serif" font-size="9.8" font-weight="normal" fill="#aaa8b3" text-anchor="start">the swarm: other instances on the segment</text>
+<text x="892" y="606.8" font-family="DejaVu Sans, sans-serif" font-size="9.8" font-weight="normal" fill="#aaa8b3" text-anchor="start">the swarm: other instances on the network</text>
 <rect x="60" y="572" width="320" height="98" rx="8" fill="#14131a" stroke="#b8860b" stroke-width="1.2"/>
 <circle cx="74" cy="587" r="7.5" fill="#0a0a0f" stroke="#b8860b" stroke-width="1.2"/>
 <text x="74" y="590.4" font-family="DejaVu Sans, sans-serif" font-size="9" font-weight="bold" fill="#b8860b" text-anchor="middle">2</text>
@@ -136,7 +136,7 @@
 <text x="892" y="337.0" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">the boot status, the network's and clock's records,</text>
 <text x="892" y="347.2" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">the web token, the console login, disk encryption,</text>
 <text x="892" y="357.4" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">native models, the PDF readers' paths, the licence,</text>
-<text x="892" y="367.6" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">the GPUs, the swarm's and mDNS's contracts</text>
+<text x="892" y="367.6" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">the seal, the GPUs, the swarm's and mDNS's contracts</text>
 <text x="892" y="377.79999999999995" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">embra-update · backups, restores, signed releases,</text>
 <text x="892" y="388.0" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">the installer, disk encryption, DATA's growth, models</text>
 <text x="892" y="398.2" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">wardsondb · vendored fork, over HTTPS with a key</text>
@@ -181,7 +181,7 @@
 <text x="415" y="638" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#bdbac4" text-anchor="middle">HTTPS :8090</text>
 <text x="415" y="661" font-family="DejaVu Sans, sans-serif" font-size="9.0" font-weight="normal" fill="#bdbac4" text-anchor="middle">reads the soul</text>
 <polyline points="60,250 48,250 48,687 560,687 560,671" fill="none" stroke="#8d8a96" stroke-width="1.3" marker-end="url(#head)"/>
-<text x="304" y="679" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#bdbac4" text-anchor="middle">GenerateCertificate :50001 at every start, again when a name, an address or the clock changes</text>
+<text x="304" y="679" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#bdbac4" text-anchor="middle">GenerateCertificate :50001 at every start, again for a new name, address or clock, and near its end</text>
 <polyline points="740,455 879,455" fill="none" stroke="#8d8a96" stroke-width="1.3" marker-end="url(#head)" stroke-dasharray="2 3"/>
 <text x="810" y="446" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#bdbac4" text-anchor="middle">HTTPS · WSS out</text>
 <text x="810" y="467" font-family="DejaVu Sans, sans-serif" font-size="9.0" font-weight="normal" fill="#bdbac4" text-anchor="middle">providers · tools · Guardian</text>
@@ -215,7 +215,7 @@
 <text x="72" y="1091.4" font-family="DejaVu Sans, sans-serif" font-size="10" font-weight="normal" fill="#aaa8b3" text-anchor="start">the network: a udhcpc for every card on DHCP, started and stopped as the cards come and go, the wired cards first · Wi-Fi: the card's driver loaded as a module, a wpa_supplicant with the stored networks</text>
 <text x="72" y="1104.0" font-family="DejaVu Sans, sans-serif" font-size="10" font-weight="normal" fill="#aaa8b3" text-anchor="start">/network: a card's own address, the machine's name, the time servers, the Wi-Fi networks and mDNS, kept on STATE · the clock: never before the image's build time, set by SNTP at boot, checked every hour</text>
 <text x="72" y="1116.6" font-family="DejaVu Sans, sans-serif" font-size="10" font-weight="normal" fill="#aaa8b3" text-anchor="start">GPUs: embrad loads a card's module (xe, vmwgfx, NVIDIA's, amdgpu on aarch64; embra.gpu=0: none) · the display console on the card's GL, a VM's too, or in software · a native model on a GPU or the processor</text>
-<text x="72" y="1129.2" font-family="DejaVu Sans, sans-serif" font-size="10" font-weight="normal" fill="#aaa8b3" text-anchor="start">native models (experimental): one llama-server on a socket of root's while a model is kept loaded, for one checked file on DATA · never awaited, started again when it ends, the first the kernel ends for memory</text>
+<text x="72" y="1129.2" font-family="DejaVu Sans, sans-serif" font-size="10" font-weight="normal" fill="#aaa8b3" text-anchor="start">native models (experimental): one llama-server on a socket of root's while a model is kept loaded, for one model's checked files · never awaited, started again when it ends, the first the kernel ends for memory</text>
 <text x="72" y="1141.8" font-family="DejaVu Sans, sans-serif" font-size="10" font-weight="normal" fill="#aaa8b3" text-anchor="start">the swarm service (experimental) under its own user, kept while the swarm or mDNS is on · while the swarm is on, the ledger's database too: a second wardsondb, started before it as the same user</text>
 <text x="72" y="1154.4" font-family="DejaVu Sans, sans-serif" font-size="10" font-weight="normal" fill="#aaa8b3" text-anchor="start">the QNM co-processor (experimental, phase2-qnm): embra-qnmd (:50004) after VerifySoul · 5 s GetHealthAndInvariants + Somatic deltas · rolls active checkpoint back to previous (or pure H₀) on ψ drift</text>
 <text x="72" y="1167.0" font-family="DejaVu Sans, sans-serif" font-size="10" font-weight="normal" fill="#aaa8b3" text-anchor="start">before any service: a token for each, made at every boot · the database's and the backups' directories root's alone · the ledger's database ended if it answers a request without its key</text>

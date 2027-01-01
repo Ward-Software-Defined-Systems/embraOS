@@ -12,9 +12,15 @@ pub async fn express(db: &WardsonDbClient, param: &str) -> String {
         Ok(s) => s,
         Err(e) => return format!("express rejected ({e})"),
     };
-    let sanitized = sanitize(&decoded_payload);
+    let (sanitized, left_out) = sanitize(&decoded_payload);
 
-    let current = db.read("ui", "expression").await.ok();
+    // None was shown yet, or it could not be read: taken for none, clearing
+    // one that stands was answered as "unchanged".
+    let current = match db.read("ui", "expression").await {
+        Ok(doc) => Some(doc),
+        Err(e) if crate::db::error::is_not_found(&e) => None,
+        Err(e) => return format!("express failed: what is shown now could not be read: {e}"),
+    };
     let current_content = current
         .as_ref()
         .and_then(|doc| doc.get("content").and_then(|v| v.as_str()))
@@ -55,6 +61,8 @@ pub async fn express(db: &WardsonDbClient, param: &str) -> String {
         Ok(_) => {
             if sanitized.is_empty() {
                 "expression cleared".into()
+            } else if left_out > 0 {
+                format!("expression updated (v{new_version}), cut to the {MAX_EXPRESSION_BYTES} bytes an expression takes: its last {left_out} bytes are not shown")
             } else {
                 format!("expression updated (v{new_version})")
             }
@@ -77,7 +85,8 @@ fn decode_payload(param: &str) -> Result<String, String> {
     }
 }
 
-fn sanitize(input: &str) -> String {
+/// The text as it is shown, and how many bytes of it are left out at its end.
+fn sanitize(input: &str) -> (String, usize) {
     let no_csi = strip_ansi(input);
 
     let mut out = String::with_capacity(no_csi.len());
@@ -91,6 +100,7 @@ fn sanitize(input: &str) -> String {
         }
     }
 
+    let whole = out.len();
     if out.len() > MAX_EXPRESSION_BYTES {
         let mut cut = MAX_EXPRESSION_BYTES;
         while cut > 0 && !out.is_char_boundary(cut) {
@@ -98,7 +108,8 @@ fn sanitize(input: &str) -> String {
         }
         out.truncate(cut);
     }
-    out
+    let left_out = whole - out.len();
+    (out, left_out)
 }
 
 fn strip_ansi(s: &str) -> String {
@@ -138,6 +149,28 @@ fn strip_ansi(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is shown of it.
+    fn sanitize(input: &str) -> String {
+        super::sanitize(input).0
+    }
+
+    /// Clearing the panel was answered as "unchanged" where what it shows
+    /// could not be read. And an expression that was cut says so.
+    #[tokio::test]
+    async fn what_is_shown_is_not_taken_for_nothing_and_a_cut_is_said() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        mem.put("ui", serde_json::json!({"_id": "expression", "content": "( ^_^ )", "version": 3}));
+        mem.fail("ui", true);
+        let said = express(&db, "").await;
+        assert!(said.starts_with("express failed: what is shown now could not be read"), "{said}");
+        mem.fail("ui", false);
+        assert_eq!(mem.docs("ui")[0]["content"], "( ^_^ )");
+        let long = "=".repeat(MAX_EXPRESSION_BYTES + 7);
+        assert_eq!(express(&db, &long).await, "expression updated (v4), cut to the 2048 bytes an expression takes: its last 7 bytes are not shown");
+        assert_eq!(express(&db, "").await, "expression cleared");
+        assert_eq!(express(&db, "").await, "expression unchanged (no-op)");
+    }
 
     #[test]
     fn strips_ansi_csi() {

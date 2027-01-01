@@ -18,11 +18,13 @@ use super::types::{content_preview, GraphNode, NodeType, SemanticCategory};
 /// In-memory `(collection, _id) → doc` join table for one KG call.
 pub(crate) struct NodeStore {
     docs: HashMap<(String, String), serde_json::Value>,
+    /// Nodes a lookup could not read. One that is not there is none of them.
+    unread: usize,
 }
 
 impl NodeStore {
     pub(crate) fn new() -> Self {
-        Self { docs: HashMap::new() }
+        Self { docs: HashMap::new(), unread: 0 }
     }
 
     /// Windowed prefetch of the promoted-node collections (semantic +
@@ -44,6 +46,12 @@ impl NodeStore {
             }
         }
         store
+    }
+
+    /// How many nodes could not be read so far: the caller's answer lacks
+    /// them, and says so.
+    pub(crate) fn unread(&self) -> usize {
+        self.unread
     }
 
     /// Bulk-index fetched docs by `(collection, _id)`. Docs without a string
@@ -73,14 +81,16 @@ impl NodeStore {
             return Some(doc.clone());
         }
         // A document that is not there is an absence; any other failure is
-        // logged, so a redirect target that could not be read never passes
-        // as one that does not exist in silence (the round-2 verification of
-        // 2026-10-31). The caller goes on without it either way.
+        // logged and counted, so a redirect target that could not be read
+        // never passes as one that does not exist in silence (the round-2
+        // verification of 2026-10-31). The caller goes on without it either
+        // way, and names what its answer lacks (`unread`).
         let doc = match db.read(collection, id).await {
             Ok(doc) => doc,
             Err(e) => {
                 if !crate::db::error::is_not_found(&e) {
                     tracing::warn!("point read of {collection}/{id} failed: {e}");
+                    self.unread += 1;
                 }
                 return None;
             }

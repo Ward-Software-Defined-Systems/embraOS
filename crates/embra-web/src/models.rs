@@ -243,10 +243,13 @@ enum Received {
 /// whatever the updater says on the way: when it ends early the rest is
 /// dropped, and the answer goes out after the last byte, where a browser
 /// that is still sending can read it.
-async fn receive(updater: &Path, models: &Path, model: &'static NativeModel, part: Part, body: Body) -> Received {
+async fn receive(updater: &Path, models: &Path, model: &'static NativeModel, part: Part, headers: &HeaderMap, body: Body) -> Received {
     let mut child = match import_command(updater, model, part).spawn() {
         Ok(c) => c,
-        Err(e) => return Received::Failed(format!("{} could not be run: {e}", updater.display())),
+        Err(e) => {
+            crate::backups::take_what_is_sent(headers, body).await;
+            return Received::Failed(format!("{} could not be run: {e}", updater.display()));
+        }
     };
     let mut pipe = child.stdin.take();
     let mut frames = body.into_data_stream();
@@ -310,7 +313,7 @@ async fn put_model(st: &AppState, id: &str, headers: &HeaderMap, body: Body, fre
     };
     let file = model.part(part);
     tracing::info!(model = model.id, part = part.words(), bytes = file.bytes, "model upload: receiving");
-    match receive(&st.updater, &st.models_root, model, part, body).await {
+    match receive(&st.updater, &st.models_root, model, part, headers, body).await {
         Received::Installed(taken) => {
             tracing::info!(model = model.id, part = part.words(), bytes = taken, "model upload: checked and installed");
             (StatusCode::CREATED, Json(json!({ "model": model.id, "part": part.words(), "file": file.file, "bytes": taken }))).into_response()
@@ -558,11 +561,15 @@ mod tests {
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert!(said["error"].as_str().unwrap().starts_with("the updater ended with code 1: writing /embra/data/models/"), "{said}");
 
-        // No updater on this machine.
+        // No updater on this machine: said once the client has sent all of it.
         let st = state(&root, Path::new("/nonexistent/embra-update"));
-        let (status, said) = answer(put_model(&st, FIRST, &sized(first().bytes), Body::from(vec![1u8; 10]), ROOMY()).await).await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(said["error"].as_str().unwrap().contains("could not be run"), "{said}");
+        for (waits, read) in [(false, 64), (true, 0)] {
+            let (sent, seen) = crate::backups::tests::counted(64);
+            let (status, said) = answer(put_model(&st, FIRST, &crate::backups::tests::sized_by(first().bytes, waits), sent, ROOMY()).await).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(said["error"].as_str().unwrap().contains("could not be run"), "{said}");
+            assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), read, "one that waits for the go-ahead sends nothing");
+        }
 
         // A refusal known beforehand: no updater is run for it.
         let (root, script) = scratch("known", TAKES_IT_IN);

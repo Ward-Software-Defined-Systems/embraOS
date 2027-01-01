@@ -495,15 +495,13 @@ async fn stored_field(db: &WardsonDbClient, field: &str) -> Result<Option<serde_
     }
 }
 
-/// Resolve GITHUB_TOKEN: env var first, then WardSONDB config.system.github_token.
+/// The GitHub token: the stored one (`/github-token`), else the brain's own
+/// GITHUB_TOKEN, a development host's. In the OS that variable is the copy on
+/// STATE, which is the token before this one where it could not be written.
 pub async fn resolve_github_token(db: &WardsonDbClient) -> Result<Option<String>, String> {
-    if let Ok(t) = std::env::var("GITHUB_TOKEN")
-        && !t.is_empty()
-    {
-        return Ok(Some(t));
-    }
     let stored = stored_field(db, "github_token").await?;
-    Ok(stored.and_then(|v| v.as_str().filter(|t| !t.is_empty()).map(str::to_string)))
+    let stored = stored.and_then(|v| v.as_str().filter(|t| !t.is_empty()).map(str::to_string));
+    Ok(stored.or_else(|| std::env::var("GITHUB_TOKEN").ok().filter(|t| !t.is_empty())))
 }
 
 /// The configuration pair that injects GITHUB_TOKEN for HTTPS GitHub
@@ -1167,18 +1165,26 @@ async fn git_branch_list(dir: &str) -> String {
     }
 }
 
-/// Run `git checkout`. Write operation — workspace restricted.
+/// Run `git checkout`. Write operation — workspace restricted. The `--`
+/// behind the name says that it is no path: of a name that is a file's or a
+/// directory's (`README.md`, `.`) git would restore those files, and what
+/// was changed in them and not staged would be gone.
 pub async fn git_checkout(path: &str, branch: &str) -> String {
+    git_checkout_in(WORKSPACE_ROOT, path, branch).await
+}
+
+/// [`git_checkout`] against any root, for a test under a temporary directory.
+async fn git_checkout_in(root: &str, path: &str, branch: &str) -> String {
     let branch = match positional(branch, "branch") {
         Ok(b) => b,
         Err(e) => return e,
     };
-    let dir = match git_dir(path).await {
+    let dir = match git_dir_in(root, path).await {
         Ok(d) => d,
         Err(e) => return e,
     };
 
-    match run_git(git_command().args(["-C", &dir, "checkout", branch]), "git").await {
+    match run_git(git_command().args(["-C", &dir, "checkout", branch, "--"]), "git").await {
         Ok(run) => {
             if !run.status.success() {
                 return format!("git checkout failed: {}", run.failure());
@@ -1471,7 +1477,7 @@ impl GitPullArgs {
 #[embra_tool(
     name = "git_fetch",
     is_side_effectful = true,
-    description = "Fetch from a remote into a workspace repository without merging: updates the remote-tracking branches (and tags with tags=true) and leaves the working tree and the current branch untouched. Use it before git_log or git_diff against origin/<branch> to review incoming work, before git_push to learn whether the remote moved, or with prune=true to drop remote-tracking branches the remote has deleted. remote defaults to origin; branch narrows the fetch to one branch. path may be absolute (`/embra/workspace/repo`) or relative (`repo`)."
+    description = "Fetch from a remote into a workspace repository without merging: updates the remote-tracking branches (and tags with tags=true) and leaves the working tree and the current branch untouched. Use it before git_log with a revision like main..origin/main to review incoming work, before git_push to learn whether the remote moved, or with prune=true to drop remote-tracking branches the remote has deleted. remote defaults to origin; branch narrows the fetch to one branch. path may be absolute (`/embra/workspace/repo`) or relative (`repo`)."
 )]
 pub struct GitFetchArgs {
     pub path: String,
@@ -2288,6 +2294,50 @@ mod argument_tests {
         std::fs::write(repo.join("new.txt"), "n\n").unwrap();
         assert_eq!(status().await, format!("=== git status ({shown}) ===\nOn branch main, 1 commit ahead of other and 2 behind it (as of the last fetch).\n?? new.txt"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A name that is a file's is no branch: git restored the file, and what
+    /// was changed in it and not staged was gone. A branch is switched to, one
+    /// that the remote alone has as well.
+    #[tokio::test]
+    async fn a_checkout_of_a_files_name_leaves_the_file_as_it_is() {
+        let root = scratch_repo("checkout", 1);
+        let (repo, at) = (root.join("repo"), root.to_str().unwrap().to_string());
+        git_in(&repo, &["branch", "other"]);
+        let file = repo.join("file 0.txt");
+        std::fs::write(&file, "not staged\n").unwrap();
+        for name in ["file 0.txt", "."] {
+            let said = git_checkout_in(&at, "repo", name).await;
+            assert!(said.starts_with("git checkout failed: "), "{name}: {said}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "not staged\n", "{name}");
+        }
+        let said = git_checkout_in(&at, "repo", "other").await;
+        assert!(said.starts_with("Checked out 'other'"), "{said}");
+        assert_eq!(git_in(&repo, &["branch", "--show-current"]).trim(), "other");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "not staged\n", "a switch keeps what is not in its way");
+        // A clone has the other branches as the remote's.
+        git_in(&root, &["clone", "-q", repo.to_str().unwrap(), "copy"]);
+        let said = git_checkout_in(&at, "copy", "main").await;
+        assert!(said.starts_with("Checked out 'main'"), "{said}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The stored token goes before the brain's variable, which is the copy
+    /// on STATE: where that could not be written it is the token before. One
+    /// that is removed is gone from both.
+    #[tokio::test]
+    async fn the_stored_github_token_goes_first() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let config = |token: serde_json::Value| serde_json::json!({"_id": "config", "name": "Embra", "api_key": "", "timezone": "UTC", "deployment_mode": "", "created_at": "", "version": "", "github_token": token});
+        mem.put("config.system", config(serde_json::json!("the-stored-one")));
+        // SAFETY: no other test reads this variable for its value.
+        unsafe { std::env::set_var("GITHUB_TOKEN", "the-one-before") };
+        assert_eq!(resolve_github_token(&db).await.unwrap().as_deref(), Some("the-stored-one"));
+        mem.put("config.system", config(serde_json::Value::Null));
+        assert_eq!(resolve_github_token(&db).await.unwrap().as_deref(), Some("the-one-before"), "a development host's");
+        mem.fail("config.system", true);
+        assert!(resolve_github_token(&db).await.is_err());
+        unsafe { std::env::remove_var("GITHUB_TOKEN") };
     }
 
     /// The first line of a short status, said in words, in each of its

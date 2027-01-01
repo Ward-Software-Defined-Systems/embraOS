@@ -26,6 +26,7 @@ use crate::media::offer::FILE_DOWNLOAD_MAX;
 use crate::media::store::MediaStore;
 use crate::media::MEDIA_UPLOAD_MAX;
 use crate::tools::engineering::{resolve_in, WORKSPACE_ROOT};
+use crate::tools::file_copy::room_for;
 use crate::tools::file_patch::write_atomic_create;
 use crate::tools::jail;
 
@@ -144,11 +145,13 @@ impl WorkspaceSink {
 }
 
 impl FileSink for WorkspaceSink {
+    /// Room is asked for with the rest, before the request is made and for
+    /// the largest body a save takes: an order is placed once, whether its
+    /// answer could be kept or not.
     fn check(&self, path: &str) -> Result<(), String> {
         let resolved = resolve_save_target(&self.root, &self.media_dir, path)?;
-        self.handle
-            .block_on(plan_save(Path::new(&self.root), &self.media_dir, &resolved))
-            .map(|_| ())
+        let at = self.handle.block_on(plan_save(Path::new(&self.root), &self.media_dir, &resolved))?;
+        room_for(&at, HTTP_SAVE_MAX_BYTES as u64)
     }
 
     fn save(&self, path: &str, bytes: &[u8], _content_type: &str) -> Result<SavedFile, String> {
@@ -295,6 +298,24 @@ mod tests {
         assert!(why("shots/").contains("names no file"), "{}", why("shots/"));
         // A name that merely starts with the store's name is not the store.
         assert!(resolve_save_target(WORKSPACE_ROOT, media, "MEDIAx/a.png").is_ok());
+    }
+
+    /// The room is asked for before the request goes out, for the largest
+    /// body there can be: a request that is made and whose answer cannot be
+    /// kept may have done its work all the same.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_save_asks_for_room_before_the_request_is_made() {
+        let t = TempDir::new("sink-room");
+        let sink = Arc::new(WorkspaceSink::at(tokio::runtime::Handle::current(), &t.root_str(), t.media()));
+        let asked = || {
+            let sink = sink.clone();
+            tokio::task::spawn_blocking(move || sink.check("shots/a.png"))
+        };
+        let reserve = crate::tools::file_copy::FILE_COPY_FREE_RESERVE;
+        crate::tools::file_copy::full_disk::with(t.root(), reserve + HTTP_SAVE_MAX_BYTES as u64);
+        assert_eq!(asked().await.unwrap(), Ok(()));
+        crate::tools::file_copy::full_disk::with(t.root(), reserve + HTTP_SAVE_MAX_BYTES as u64 - 1);
+        assert!(asked().await.unwrap().is_err_and(|why| why.starts_with("no room: ") && why.contains("Room is made with ")));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

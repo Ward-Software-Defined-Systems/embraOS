@@ -551,9 +551,13 @@ async fn read_on(
                     }
                 }
                 // The checkpoint is another one, or the collection was
-                // sealed meanwhile: the next look says where the reading
-                // stands.
-                Err(AppError::CheckpointMoved(_) | AppError::CollectionSealed(_)) => {}
+                // sealed, or dropped and made again, meanwhile: the next
+                // look says where the reading stands.
+                Err(
+                    AppError::CheckpointMoved(_)
+                    | AppError::CollectionSealed(_)
+                    | AppError::CollectionChanged(_),
+                ) => {}
                 Err(e) => return Err(e.to_string()),
             }
         }

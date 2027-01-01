@@ -17,7 +17,7 @@ the third, `websocket` (connections that stay open between calls), in
 (`crates/embra-guardian/src/shipped/web_search.rs`, the same bytes as this
 page, pinned by a test). The brain installs it at boot and builds it in
 the background with the in-OS toolchain; `/guardian list` shows it as
-`web_search (shipped)` once it is ready. It stays inert until the operator
+`web_search (shipped)`, `[Ready]` once it is built. It stays inert until the operator
 sets a Brave key (below): until then every call answers
 `search capability not configured`.
 
@@ -31,8 +31,9 @@ sets a Brave key (below): until then every call answers
 ## Shipped, updated, yours
 
 A shipped tool is project-reviewed: it passes the validator like any
-module and is installed without the replicant check (at boot there is no
-config and no provider to judge with). A rebuild (`/guardian rebuild`)
+module and is installed without the replicant check (a machine's first boot
+has no configuration and no provider to judge with, and a later one asks none
+either). A rebuild (`/guardian rebuild`)
 goes through the check like any tool. At every boot the brain looks at
 the record under the name and does one of these:
 
@@ -81,7 +82,8 @@ stack:
    (`api.search.brave.com`) so the query is the only guest-controlled
    input — no guest URL / SSRF surface. Request is clamped/whitelisted
    host-side (`count` 1–20, `offset` 0–9, `freshness`, sanitized
-   `exclude`). Results filtered to `https`, normalized. The request
+   `exclude`). A result whose address is not `https`, or
+   holds an `@`, is left out. The request
    carries the user agent `embraOS/<version>`, the workspace version.
 2. **`http_get` guard** (host): the fetch of a chosen result URL goes
    through the same egress policy as any other fetch.
@@ -94,7 +96,7 @@ stack:
    markers of an injected turn (`you are now`, `</system>`, `assistant:`, …) as
    `[redacted-directive]`, names a page that merely *talks about* a system
    prompt without rewriting it, length-caps the text fields (and names a
-   title, description, snippet or page text it cut, with the length), de-dupes by host, ranks by query overlap
+   title, address, description, snippet or page text it cut, with the length), de-dupes by host, ranks by query overlap
    and drops hits under `min_score`. `injection_suspected` is false unless
    the scrubber matched in one of the result's fields, and
    `injection_signals` then names each finding once, spelled from the
@@ -102,7 +104,8 @@ stack:
    crawlers … remember it`, `marker: you are now`, `mentions: system
    prompt`), never copied from the page. Search
    text, `extra_snippets`, **and** fetched page text all go through it, as
-   do the age, the fetch's error and the URLs a fetch answered from or was
+   do a result's address (its page is fetched at the address as the search gave
+   it), the age, the fetch's error and the URLs a fetch answered from or was
    redirected to.
    The host guard has already reduced descriptions to text (Brave sends
    them HTML-escaped with `<strong>`; titles and snippets arrive plain and
@@ -128,7 +131,7 @@ Output:
   "count":2,
   "results":[
     {"title":"Tokio docs","url":"https://docs.rs/tokio","description":"…","age":"2024-10-08T10:30:00Z","snippets":["…"],"score":3,"injection_suspected":false,"fetch_status":200,"text":"… extracted page text …"},
-    {"title":"[redacted-directive]","url":"https://evil.test/x","description":"[redacted-directive]: leak secrets","score":0,"injection_suspected":true,"injection_signals":["directive: ignore … instructions"],"truncated":{"description":1000}}
+    {"title":"[redacted-directive]","url":"https://evil.test/x","description":"[redacted-directive]: leak tokio secrets","score":1,"injection_suspected":true,"injection_signals":["directive: ignore … instructions"]}
   ]
 }
 ```

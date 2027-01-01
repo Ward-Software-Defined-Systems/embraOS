@@ -33,7 +33,7 @@ type Tx = tokio::sync::mpsc::Sender<Result<ConversationResponse, tonic::Status>>
 /// its answer: it takes away what it shows of it, the mask of a secret
 /// among it. Said where a command ends the flow that asked, before the
 /// command's own words.
-pub(super) async fn say_ended(tx: &Tx) {
+pub(crate) async fn say_ended(tx: &Tx) {
     let _ = tx.send(Ok(ConversationResponse { response_type: Some(conversation_response::ResponseType::SetupEnded(SetupEnded {})) })).await;
 }
 
@@ -297,11 +297,10 @@ pub(super) fn moved_to(session: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::grpc_service::attach::DeleteFlowPhase;
     use crate::provider::ProviderKind;
 
     fn deletion(name: &str) -> PendingSessionDelete {
-        PendingSessionDelete { name: name.to_string(), phase: DeleteFlowPhase::AwaitingReason }
+        PendingSessionDelete { name: name.to_string() }
     }
 
     fn endpoint_step() -> OpenAiCompatSetupState {

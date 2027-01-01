@@ -225,18 +225,24 @@ async fn live_counts(db: &WardsonDbClient) -> anyhow::Result<HashMap<String, u64
 /// Load, or reload when the corpus changed underneath us. Cheap in the steady
 /// state: two server-side counts, no document transfer. A read that fails
 /// changes nothing: what is loaded serves on, and the next call tries again.
-pub async fn ensure_current(db: &WardsonDbClient, provider: &dyn EmbeddingProvider) {
+/// Where nothing of this model is loaded there is no index to ask: that is
+/// the error, and no answer of "nothing is near".
+pub async fn ensure_current(db: &WardsonDbClient, provider: &dyn EmbeddingProvider) -> Result<(), String> {
+    let serves_on = async |why: String| {
+        let idx = index().await.read().await;
+        if idx.loaded && idx.model == provider.model_id() { Ok(()) } else { Err(format!("the vectors could not be read ({why})")) }
+    };
     let counts = match live_counts(db).await {
         Ok(counts) => counts,
         Err(e) => {
             tracing::warn!(target: "kg::embedding", "whether the vector index is current could not be told, and it stays as it is: {e:#}");
-            return;
+            return serves_on(format!("{e:#}")).await;
         }
     };
     {
         let idx = index().await.read().await;
         if idx.loaded && idx.model == provider.model_id() && idx.counts == counts {
-            return;
+            return Ok(());
         }
     }
     // The fetch below runs with no lock held; the write-throughs that land
@@ -256,7 +262,7 @@ pub async fn ensure_current(db: &WardsonDbClient, provider: &dyn EmbeddingProvid
             Err(e) => {
                 tracing::warn!(target: "kg::embedding", "vector load of {coll} failed, and the index stays as it is: {e}");
                 index().await.write().await.abandon_reload();
-                return;
+                return serves_on(e.to_string()).await;
             }
         };
         for doc in &docs {
@@ -289,6 +295,7 @@ pub async fn ensure_current(db: &WardsonDbClient, provider: &dyn EmbeddingProvid
         "vector index loaded"
     );
     index().await.write().await.commit_reload(Loaded { vecs, model, counts });
+    Ok(())
 }
 
 /// Cosine search over the whole index. Returns `(collection, id, score)`
@@ -411,11 +418,12 @@ pub async fn score_keys(
 /// current. The index loads lazily on first retrieval, so a status read taken
 /// before any turn on a fresh boot would otherwise honestly report an empty
 /// index as "0 vectors" and look like a lost backfill. Taking the loader here
-/// makes that misreport impossible to reintroduce.
-pub async fn stats(db: &WardsonDbClient, provider: &dyn EmbeddingProvider) -> (usize, String) {
-    ensure_current(db, provider).await;
+/// makes that misreport impossible to reintroduce, and an index that could
+/// not be loaded is an error.
+pub async fn stats(db: &WardsonDbClient, provider: &dyn EmbeddingProvider) -> Result<(usize, String), String> {
+    ensure_current(db, provider).await?;
     let idx = index().await.read().await;
-    (idx.vecs.len(), idx.model.clone())
+    Ok((idx.vecs.len(), idx.model.clone()))
 }
 
 #[cfg(test)]
@@ -526,17 +534,17 @@ pub(crate) mod tests {
         let vectors = async || index().await.read().await.vecs.len();
         // Counted, and then not read; then not even counted.
         mem.fail_calls("memory.procedural", 1, 1);
-        ensure_current(&db, &OneVector).await;
+        let why = ensure_current(&db, &OneVector).await.unwrap_err();
+        assert!(why.starts_with("the vectors could not be read ("), "{why}");
         assert_eq!(vectors().await, 0);
         mem.fail_calls("memory.semantic", 0, 1);
-        ensure_current(&db, &OneVector).await;
+        assert!(stats(&db, &OneVector).await.is_err(), "no index is not an index without a vector");
         assert_eq!(vectors().await, 0);
-        ensure_current(&db, &OneVector).await;
-        assert_eq!(vectors().await, 2, "the next call reads it");
+        assert_eq!(stats(&db, &OneVector).await, Ok((2, "one-vector".to_string())), "the next call reads it");
         // And one that is loaded serves on while a reload fails.
         mem.put("memory.semantic", serde_json::json!({"_id": "b"}));
         mem.fail_calls("memory.semantic", 1, 1);
-        ensure_current(&db, &OneVector).await;
+        assert_eq!(ensure_current(&db, &OneVector).await, Ok(()));
         assert_eq!(vectors().await, 2);
         *index().await.write().await = VectorIndex::default();
     }

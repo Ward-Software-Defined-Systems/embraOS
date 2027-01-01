@@ -184,11 +184,13 @@ async fn gl_send(
 
 /// Render GitLab discussion notes (`/notes`), skipping system notes — the
 /// "changed the description" churn GitLab records alongside real comments.
-/// The comments of an issue or a merge request. Those that could not be
-/// read are no "(no comments)", which a merge would be decided by.
-fn render_gl_notes(notes: &Result<serde_json::Value, String>) -> String {
-    let arr = match notes {
-        Ok(serde_json::Value::Array(arr)) => arr,
+/// The comments of an issue or a merge request, the newest page of them:
+/// GitLab lists the newest first, and the answer says when it has older
+/// ones. Those that could not be read are no "(no comments)", which a merge
+/// would be decided by, and neither is a page of system notes alone.
+fn render_gl_notes(notes: &Result<GlPage, String>) -> String {
+    let (arr, more) = match notes {
+        Ok(GlPage { body: serde_json::Value::Array(arr), more, .. }) => (arr, *more),
         Ok(_) => return "\n(the comments could not be read: the server's answer is no list)\n".to_string(),
         Err(why) => return format!("\n(the comments could not be read: {why})\n"),
     };
@@ -197,9 +199,17 @@ fn render_gl_notes(notes: &Result<serde_json::Value, String>) -> String {
         .filter(|n| !n.get("system").and_then(|v| v.as_bool()).unwrap_or(false))
         .collect();
     if human.is_empty() {
-        return "\n(no comments)\n".to_string();
+        return if more {
+            format!("\n(no comments among the newest {} notes: GitLab has older ones, which are not shown)\n", arr.len())
+        } else {
+            "\n(no comments)\n".to_string()
+        };
     }
-    let mut out = format!("\n--- Comments ({}) ---\n", human.len());
+    let mut out = if more {
+        format!("\n--- Comments ({} among the newest {} notes: GitLab has older ones, which are not shown) ---\n", human.len(), arr.len())
+    } else {
+        format!("\n--- Comments ({}) ---\n", human.len())
+    };
     for n in human {
         let author = n
             .get("author")
@@ -211,6 +221,13 @@ fn render_gl_notes(notes: &Result<serde_json::Value, String>) -> String {
         out.push_str(&format!("\n[{} at {}]\n{}\n", author, created, body));
     }
     out
+}
+
+/// The path of the newest notes of an issue or a merge request: one full
+/// page. The order is GitLab's default, and is asked for all the same, since
+/// what the answer says of the rest rests on it.
+fn notes_path(project: &str, kind: &str, iid: u64) -> String {
+    format!("projects/{project}/{kind}/{iid}/notes?per_page=100&order_by=created_at&sort=desc")
 }
 
 /// The path of a project's open issues or merge requests: one full page.
@@ -437,7 +454,7 @@ pub async fn gl_issue_view(
         Ok(v) => v,
         Err(e) => return e,
     };
-    let notes = gl_get(&host, &token, &format!("projects/{}/issues/{}/notes?per_page=100", proj, iid)).await;
+    let notes = gl_get_page(&host, &token, &notes_path(&proj, "issues", iid)).await;
     let labels: Vec<&str> = issue
         .get("labels")
         .and_then(|v| v.as_array())
@@ -478,12 +495,7 @@ pub async fn gl_mr_view(
         Ok(v) => v,
         Err(e) => return e,
     };
-    let notes = gl_get(
-        &host,
-        &token,
-        &format!("projects/{}/merge_requests/{}/notes?per_page=100", proj, iid),
-    )
-    .await;
+    let notes = gl_get_page(&host, &token, &notes_path(&proj, "merge_requests", iid)).await;
     let s = |k: &str| mr.get(k).and_then(|v| v.as_str()).unwrap_or("?").to_string();
     format!(
         "=== MR !{}: {} ===\nState: {} (merge_status: {}, draft: {})\nAuthor: {}\nBranches: {} \u{2192} {}\nHead: {}\nCreated: {}\nURL: {}\n\n{}\n{}",
@@ -909,7 +921,7 @@ impl GlMrCreateArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "gl_issue_view",
-    description = "View one issue on a self-hosted GitLab instance, with its full description and comment thread (system notes are filtered out). iid is the per-project issue number shown as #N. host/token via /git-token, project is the full path e.g. `group/repo`."
+    description = "View one issue on a self-hosted GitLab instance, with its full description and the comments among its newest 100 notes (system notes are left out). iid is the per-project issue number shown as #N. host/token via /git-token, project is the full path e.g. `group/repo`."
 )]
 pub struct GlIssueViewArgs {
     /// GitLab hostname, e.g. `gitlab.example.com`. Optional when exactly one
@@ -931,7 +943,7 @@ impl GlIssueViewArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "gl_mr_view",
-    description = "View one merge request on a self-hosted GitLab instance, with branches, head commit, merge status, description, and comment thread. iid is the per-project MR number shown as !N. host/token via /git-token, project is the full path e.g. `group/repo`."
+    description = "View one merge request on a self-hosted GitLab instance, with branches, head commit, merge status, description, and the comments among its newest 100 notes (system notes are left out). iid is the per-project MR number shown as !N. host/token via /git-token, project is the full path e.g. `group/repo`."
 )]
 pub struct GlMrViewArgs {
     /// GitLab hostname, e.g. `gitlab.example.com`. Optional when exactly one
@@ -1219,7 +1231,11 @@ mod git_token_tests {
             {"system": false, "body": "looks good to me",
              "author": {"username": "will"}, "created_at": "2026-01-02T00:00:00Z"},
         ]);
-        let out = render_gl_notes(&Ok(notes));
+        let page = |body: serde_json::Value, more: bool| Ok(GlPage { body, total: None, more });
+        // GitLab gives the newest page first, and says that there are more.
+        let first_of_many = render_gl_notes(&page(notes.clone(), true));
+        assert!(first_of_many.contains("--- Comments (1 among the newest 2 notes: GitLab has older ones, which are not shown) ---"), "{first_of_many}");
+        let out = render_gl_notes(&page(notes, false));
         assert!(out.contains("Comments (1)"), "{out}");
         assert!(out.contains("looks good to me"), "{out}");
         assert!(!out.contains("changed the description"), "{out}");
@@ -1228,11 +1244,15 @@ mod git_token_tests {
 
     #[test]
     fn render_gl_notes_handles_empty_and_all_system() {
-        assert!(render_gl_notes(&Ok(serde_json::json!([]))).contains("(no comments)"));
+        let page = |body: serde_json::Value, more: bool| Ok(GlPage { body, total: None, more });
+        assert!(render_gl_notes(&page(serde_json::json!([]), false)).contains("(no comments)"));
         let all_system = serde_json::json!([{"system": true, "body": "x"}]);
-        assert!(render_gl_notes(&Ok(all_system)).contains("(no comments)"));
+        assert!(render_gl_notes(&page(all_system.clone(), false)).contains("(no comments)"));
+        // A page of system notes with more behind it says nothing of the comments.
+        assert_eq!(render_gl_notes(&page(all_system, true)), "\n(no comments among the newest 1 notes: GitLab has older ones, which are not shown)\n");
+        assert_eq!(notes_path("group%2Frepo", "issues", 7), "projects/group%2Frepo/issues/7/notes?per_page=100&order_by=created_at&sort=desc");
         // Comments that could not be read are said to be there or not by nobody.
-        for unread in [Ok(serde_json::Value::Null), Err("GitLab API error 503".to_string())] {
+        for unread in [page(serde_json::Value::Null, false), Err("GitLab API error 503".to_string())] {
             let out = render_gl_notes(&unread);
             assert!(out.contains("could not be read") && !out.contains("(no comments)"), "{out}");
         }

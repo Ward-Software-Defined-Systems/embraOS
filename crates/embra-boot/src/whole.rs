@@ -53,6 +53,22 @@ pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
 }
 
+/// [`write`], and the new file's name on the disk behind it: a power cut
+/// right after it finds the new file and not the old one. For what an
+/// operator was told is stored, and what the next boot goes by.
+pub fn write_through(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write(path, bytes)?;
+    sync_name(path)
+}
+
+/// What became of `path` as a name (made, replaced, removed), on the disk.
+pub fn sync_name(path: &Path) -> io::Result<()> {
+    match path.parent() {
+        Some(dir) => std::fs::File::open(if dir.as_os_str().is_empty() { Path::new(".") } else { dir })?.sync_all(),
+        None => Ok(()),
+    }
+}
+
 /// The file at `path` kept under a second name beside it (`<name>.unread`),
 /// in the place of one kept earlier: for a writer that could not read it, or
 /// not all of it, and is about to write a new one. It is a second name for

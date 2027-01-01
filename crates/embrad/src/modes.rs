@@ -91,6 +91,9 @@ pub enum Decision {
     /// A restore that an earlier boot began and did not end: it is run
     /// again, then a reboot; a halt when it fails.
     FinishRestore { name: String },
+    /// The marker is there and could not be read: a halt with the reason.
+    /// It may be that of a restore that has begun.
+    Unread { why: String },
     /// A menu entry's job, then a reboot.
     Maintenance(BootMode),
 }
@@ -98,35 +101,37 @@ pub enum Decision {
 /// Read the marker and remove it, so it is acted on once whatever the
 /// outcome. That of a restore that has begun stays: the updater takes it
 /// away when the restore has ended. `None` without one (a development host
-/// has none).
-pub fn take_marker() -> Option<Scheduled> {
+/// has none). One that is there and cannot be read is an error, and stays.
+pub fn take_marker() -> std::io::Result<Option<Scheduled>> {
     take_marker_at(Path::new(MARKER_PATH))
 }
 
-pub fn take_marker_at(path: &Path) -> Option<Scheduled> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let job = Scheduled::parse(&text);
+pub fn take_marker_at(path: &Path) -> std::io::Result<Option<Scheduled>> {
+    let job = Scheduled::read_from(path)?;
     if let Some(Scheduled::BegunRestore { .. }) = job {
-        return job;
+        return Ok(job);
     }
-    if let Err(e) = std::fs::remove_file(path) {
-        error!("the next-boot marker {} could not be removed ({e}); it is not acted on", path.display());
-        return None;
+    match std::fs::remove_file(path) {
+        Ok(()) if job.is_none() => warn!("the next-boot marker {} named no job", path.display()),
+        Ok(()) => {}
+        Err(e) if job.is_none() && e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            error!("the next-boot marker {} could not be removed ({e}); it is not acted on", path.display());
+            return Ok(None);
+        }
     }
-    if job.is_none() {
-        warn!("the next-boot marker {} named no job: {text:?}", path.display());
-    }
-    job
+    Ok(job)
 }
 
 /// Pure: the kernel line's mode against what a session scheduled. A menu
 /// entry wins; the caller leaves the marker in place then.
-pub fn resolve(mode: BootMode, scheduled: Option<Scheduled>) -> Decision {
+pub fn resolve(mode: BootMode, scheduled: std::io::Result<Option<Scheduled>>) -> Decision {
     match (mode, scheduled) {
-        (BootMode::Normal, None) => Decision::Services,
-        (BootMode::Normal, Some(Scheduled::Snapshot { label })) => Decision::SnapshotThenServices { label },
-        (BootMode::Normal, Some(Scheduled::Restore { name })) => Decision::RestoreThenReboot { name },
-        (BootMode::Normal, Some(Scheduled::BegunRestore { name })) => Decision::FinishRestore { name },
+        (BootMode::Normal, Ok(None)) => Decision::Services,
+        (BootMode::Normal, Ok(Some(Scheduled::Snapshot { label }))) => Decision::SnapshotThenServices { label },
+        (BootMode::Normal, Ok(Some(Scheduled::Restore { name }))) => Decision::RestoreThenReboot { name },
+        (BootMode::Normal, Ok(Some(Scheduled::BegunRestore { name }))) => Decision::FinishRestore { name },
+        (BootMode::Normal, Err(e)) => Decision::Unread { why: e.to_string() },
         (other, _) => Decision::Maintenance(other),
     }
 }
@@ -437,6 +442,13 @@ pub fn finish_restore(name: &str) -> Result<(), String> {
     Err(ran.reason)
 }
 
+/// Why a boot stops at a marker that is there and does not read.
+pub fn unread_marker_reason(why: &str) -> String {
+    format!(
+        "what is scheduled for this boot could not be read ({MARKER_PATH}: {why}). It may be a restore that has begun and has not finished, with STATE and DATA partly replaced, so nothing starts on them. The boot menu's Backup and restore entry restores a backup, or starts the machine with what is there"
+    )
+}
+
 /// Why a boot stops at a restore that could not be finished.
 pub fn unfinished_restore_reason(name: &str, why: &str) -> String {
     // A refusal says that nothing was changed by it: true, and no word for
@@ -539,7 +551,7 @@ mod tests {
         assert_eq!(updater_args(BootMode::Restore, none).unwrap()[0], "restore");
         assert_eq!(updater_args(BootMode::Install, none), Some(install_args(none)));
         assert_eq!(updater_args(BootMode::Normal, none), None);
-        assert_eq!(resolve(BootMode::Encrypt, Some(Scheduled::Snapshot { label: "nightly".into() })), Decision::Maintenance(BootMode::Encrypt), "the marker waits");
+        assert_eq!(resolve(BootMode::Encrypt, Ok(Some(Scheduled::Snapshot { label: "nightly".into() }))), Decision::Maintenance(BootMode::Encrypt), "the marker waits");
         // The dispatch halts after an unfinished encryption the volumes
         // asked for, and reboots after every other job.
         let main = include_str!("main.rs");
@@ -553,36 +565,60 @@ mod tests {
     #[test]
     fn a_menu_entry_on_the_cmdline_wins_over_the_marker() {
         let snap = Some(Scheduled::Snapshot { label: "nightly".into() });
-        assert_eq!(resolve(BootMode::Update, snap.clone()), Decision::Maintenance(BootMode::Update));
-        assert_eq!(resolve(BootMode::Install, snap.clone()), Decision::Maintenance(BootMode::Install), "an install boot is a maintenance boot: the marker waits");
-        assert_eq!(resolve(BootMode::Restore, None), Decision::Maintenance(BootMode::Restore));
-        assert_eq!(resolve(BootMode::Normal, snap), Decision::SnapshotThenServices { label: "nightly".into() });
-        assert_eq!(resolve(BootMode::Normal, Some(Scheduled::Restore { name: "x".into() })), Decision::RestoreThenReboot { name: "x".into() });
+        assert_eq!(resolve(BootMode::Update, Ok(snap.clone())), Decision::Maintenance(BootMode::Update));
+        assert_eq!(resolve(BootMode::Install, Ok(snap.clone())), Decision::Maintenance(BootMode::Install), "an install boot is a maintenance boot: the marker waits");
+        assert_eq!(resolve(BootMode::Restore, Ok(None)), Decision::Maintenance(BootMode::Restore));
+        assert_eq!(resolve(BootMode::Normal, Ok(snap)), Decision::SnapshotThenServices { label: "nightly".into() });
+        assert_eq!(resolve(BootMode::Normal, Ok(Some(Scheduled::Restore { name: "x".into() }))), Decision::RestoreThenReboot { name: "x".into() });
         let begun = Some(Scheduled::BegunRestore { name: "x".into() });
-        assert_eq!(resolve(BootMode::Normal, begun.clone()), Decision::FinishRestore { name: "x".into() });
-        assert_eq!(resolve(BootMode::Restore, begun), Decision::Maintenance(BootMode::Restore), "the operator's way out of a restore that cannot be finished");
-        assert_eq!(resolve(BootMode::Normal, None), Decision::Services);
+        assert_eq!(resolve(BootMode::Normal, Ok(begun.clone())), Decision::FinishRestore { name: "x".into() });
+        assert_eq!(resolve(BootMode::Restore, Ok(begun)), Decision::Maintenance(BootMode::Restore), "the operator's way out of a restore that cannot be finished");
+        assert_eq!(resolve(BootMode::Normal, Ok(None)), Decision::Services);
+    }
+
+    /// A marker that is there and does not read may be that of a restore that
+    /// has begun: no service starts on what it left. The marker stays where
+    /// it is, and the menu's entries are the way on.
+    #[test]
+    fn a_marker_that_does_not_read_starts_no_services() {
+        let dir = std::env::temp_dir().join(format!("embrad-unread-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("next-boot");
+        assert_eq!(resolve(BootMode::Normal, take_marker_at(&path)), Decision::Services, "none is there");
+        // A directory in its place: it is there, and no read of it succeeds, root's either.
+        std::fs::create_dir(&path).unwrap();
+        for _ in 0..2 {
+            let Decision::Unread { why } = resolve(BootMode::Normal, take_marker_at(&path)) else { panic!("it is not none") };
+            let reason = unread_marker_reason(&why);
+            assert!(reason.contains(&why) && reason.contains("nothing starts on them") && reason.contains("Backup and restore"), "{reason}");
+        }
+        assert_eq!(resolve(BootMode::Restore, take_marker_at(&path)), Decision::Maintenance(BootMode::Restore));
+        std::fs::remove_dir_all(&dir).unwrap();
+        let main = include_str!("main.rs");
+        let arm = &main[main.find("modes::Decision::Unread { why } => {").expect("the dispatch has the arm")..];
+        assert!(arm.find("halt_system(&modes::unread_marker_reason(&why));").unwrap() < arm.find("return Ok(());").unwrap());
     }
 
     #[test]
     fn a_marker_is_consumed_before_it_is_acted_on() {
         let path = std::env::temp_dir().join(format!("embrad-next-boot-{}", std::process::id()));
         std::fs::write(&path, "mode=snapshot\nlabel=nightly\n").unwrap();
-        assert_eq!(take_marker_at(&path), Some(Scheduled::Snapshot { label: "nightly".into() }));
+        assert_eq!(take_marker_at(&path).unwrap(), Some(Scheduled::Snapshot { label: "nightly".into() }));
         assert!(!path.exists(), "the marker is gone before the job runs");
-        assert_eq!(take_marker_at(&path), None);
+        assert_eq!(take_marker_at(&path).unwrap(), None);
         std::fs::write(&path, "mode=restore\nname=2026-11-05_101200_manual\n").unwrap();
-        assert_eq!(take_marker_at(&path), Some(Scheduled::Restore { name: "2026-11-05_101200_manual".into() }));
+        assert_eq!(take_marker_at(&path).unwrap(), Some(Scheduled::Restore { name: "2026-11-05_101200_manual".into() }));
         assert!(!path.exists());
         // The marker of a restore that has begun is the updater's to take
         // away: a power cut during its second run finds it again.
         let begun = Scheduled::BegunRestore { name: "2026-11-05_101200_manual".into() };
         std::fs::write(&path, begun.text()).unwrap();
         for _ in 0..2 {
-            assert_eq!(take_marker_at(&path), Some(begun.clone()));
+            assert_eq!(take_marker_at(&path).unwrap(), Some(begun.clone()));
         }
         std::fs::write(&path, "mode=dance\n").unwrap();
-        assert_eq!(take_marker_at(&path), None);
+        assert_eq!(take_marker_at(&path).unwrap(), None);
         assert!(!path.exists(), "a marker that names no job is taken away as well");
     }
 }

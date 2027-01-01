@@ -41,6 +41,30 @@ pub fn render_user_graph(inner: &Value) -> String {
 }
 
 fn render_grouped(graph: &IdentityGraph, anchor_type: &str) -> String {
+    let mut out = render_nodes(graph, anchor_type);
+    if !graph.edges.is_empty() {
+        out.push_str(&format!(
+            "\n({} sealed relations connect these nodes — traverse them with the knowledge tools; the nodes above are the complete sealed set.)\n",
+            graph.edges.len()
+        ));
+    }
+
+    if out.is_empty() {
+        "(empty graph)".to_string()
+    } else {
+        out
+    }
+}
+
+/// An IDENTITY+SOUL graph that is not sealed yet, for the operator who is asked
+/// about its seal: under the headings `/soul` has for it afterwards, each list
+/// in the order it was written in.
+pub fn render_before_the_seal(graph: &IdentityGraph) -> String {
+    render_nodes(graph, "self")
+}
+
+/// Every node's text, by type.
+fn render_nodes(graph: &IdentityGraph, anchor_type: &str) -> String {
     let mut out = String::new();
 
     // Anchor first: `Self:` / `Operator:` with indented text.
@@ -98,18 +122,7 @@ fn render_grouped(graph: &IdentityGraph, anchor_type: &str) -> String {
         }
     }
 
-    if !graph.edges.is_empty() {
-        out.push_str(&format!(
-            "\n({} sealed relations connect these nodes — traverse them with the knowledge tools; the nodes above are the complete sealed set.)\n",
-            graph.edges.len()
-        ));
-    }
-
-    if out.is_empty() {
-        "(empty graph)".to_string()
-    } else {
-        out
-    }
+    out
 }
 
 /// `anti_pattern` → `Anti pattern`; `self` → `Self`.

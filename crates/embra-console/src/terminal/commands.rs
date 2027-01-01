@@ -42,7 +42,7 @@ Model:
   /provider --setup <anthropic|gemini|openai>
                                          Add/replace an API key, then pick the model (multi-turn)
   /provider --setup <ollama|lm_studio>   Reconfigure endpoint, bearer, model (multi-turn)
-  /provider --setup native               Pick a native model (experimental); its file is downloaded first when it is not installed
+  /provider --setup native               Pick a native model (experimental); its files are downloaded first when it is not installed
   /model                                 Show the model; Ollama / LM Studio: pick from the server's list; native: from the catalogue
   /model <name>                          Switch the model (next message): opus-5.6|opus-5.5|opus-5|opus-4.8|
                                          fable-5.2|fable-5.1|fable-5, gemini-3.1-pro|gemini-4-carbon, gpt-6.3-astra,
@@ -76,17 +76,17 @@ Media:
   /media                         Show the last image in the media pane (console-local)
   /media off | <id>              Hide the pane, or fetch a specific media id
   /image-provider                Show the image-generation backend, model, key status
-  /image-provider gemini|higgsfield  Use Gemini's or Higgsfield's image models for image_generate
+  /image-provider gemini|higgsfield  Use Gemini's or Higgsfield's image models for image_generate; `clear` goes back to the defaults
   /image-provider model <id>     gemini-nano-banana-2.1 (default) | gemini-3-pro-image | …
                                  on Higgsfield: xai/grok-imagine-image-2.0 (default) | z-image/turbo | …
   /image-provider key <token>    Set the selected provider's key (STATE, 0600; Higgsfield's is <key id>:<key secret>); `key remove` deletes it
 
 Git & SSH:
   /git-setup <name> | <email>    Set git user config
-  /github-token <token>          Set GitHub token
+  /github-token <token>          Set GitHub token (remove: /github-token remove)
   /git-token <host> <token>      Set a token for a self-hosted git server (remove: /git-token <host> remove)
   /ssh-keygen                    Generate the SSH key pair (comment: the instance's name at embraos), or show the public key
-  /ssh-keygen remove|rotate      Delete the key pair after showing it, or replace it with a new one
+  /ssh-keygen remove|rotate      Delete the key pair and show the public key and fingerprint it had, or replace it with a new one
   /ssh-copy-id [<user@host>]     The line to run on a host to let the SSH key in
 
 Guardian:
@@ -119,9 +119,10 @@ System:
                                  ones in range; the passphrase is masked while typed), mdns [on|off] (experimental: the
                                  machine's name under .local); applied within a few seconds
   /swarm                         embraOS-Epoch-Swarm (experimental): where the swarm stands here; on | off; peers, forget
-                                 <machine> (one this instance was paired with); open; bound <n>, invite <machine>…,
+                                 <machine> (one this instance was paired with); open; bound <n>, invite <machine>…|clear,
                                  order [<machine>…], form <name> <goal>; code confirm|reject [<machine>];
-                                 charter, frame, accept, decline, start; pause, resume, leave; promote confirm,
+                                 charter, frame, accept [confirm|unjudged] (the soul was unsure, or a native model gave no
+                                 usable verdict), decline, start; pause, resume, leave; promote confirm,
                                  expel <member> confirm, void confirm, dismiss; ledger, ledger grant <machine> [<epoch>],
                                  ledger fetch <machine> <epoch> (the epoch's ledger; a sealed one shared with a paired machine);
                                  tools [read-only|all], enrich [on|off], judge [<provider>|none];

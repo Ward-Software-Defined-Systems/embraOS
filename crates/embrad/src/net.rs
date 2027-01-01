@@ -165,7 +165,9 @@ pub(crate) struct Summary {
     pub leases: Vec<Lease>,
     /// Whether any card has a link.
     pub any_link: bool,
-    /// Whether every card is known to have none.
+    /// Whether every card is known to have none. A lease came over the wire,
+    /// so its card had a link when it came, whatever the kernel says of the
+    /// link yet: its word on it is a moment behind.
     pub no_link: bool,
     /// Whether a wired card has a link.
     pub wired_link: bool,
@@ -524,7 +526,7 @@ impl Net {
         Summary {
             cards: self.slots.len(),
             any_link: self.slots.iter().any(|s| s.link == Some(true)),
-            no_link: self.slots.iter().all(|s| s.link == Some(false)),
+            no_link: self.slots.iter().all(|s| s.link == Some(false) && (s.fixed.is_some() || s.lease.is_none())),
             wired_link: self.slots.iter().any(|s| s.card.kind == Kind::Wired && s.link == Some(true)),
             leases,
         }
@@ -1357,6 +1359,25 @@ mod tests {
         assert_eq!(host.started.iter().map(|(c, h, _)| (c.as_str(), h.as_str())).collect::<Vec<_>>(), [("eth0", "embraos"), ("eth1", "embraos")]);
         assert_eq!(host.resolver.last().map(String::as_str), Some("nameserver 192.168.1.1\n"));
         assert!(host.stopped.is_empty(), "the card without a lease goes on asking");
+    }
+
+    /// A lease came over the wire: its card had a link when it came. The
+    /// kernel's own word on the link can be a moment behind it, and the boot
+    /// does not wait for that word before it asks a time server (`main.rs`
+    /// waits where every card is known to have none).
+    #[test]
+    fn a_lease_is_proof_of_a_link_that_the_kernel_does_not_name_yet() {
+        let mut host = Fake { cards: vec![card("eth0", 2)], arrives: Some((3, lease("eth0", "192.168.1.42", "192.168.1.1", 103))), ..Fake::default() };
+        host.link("eth0", Some(false));
+        let mut net = Net::new("embraos");
+        let mut pace = Stepped::new();
+        let summary = boot(&mut net, &mut host, &mut pace);
+        assert_eq!((summary.leases.len(), summary.any_link, summary.no_link), (1, false, false));
+        assert_eq!(crate::clock::network_missing(summary.cards, summary.leases.len(), summary.any_link, summary.no_link), None);
+        // Without one, every card known to have no link is no network.
+        let mut host = Fake { cards: vec![card("eth0", 2)], ..Fake::default() };
+        host.link("eth0", Some(false));
+        assert!(Net::new("embraos").tick(&mut host, Instant::now()).no_link);
     }
 
     #[test]

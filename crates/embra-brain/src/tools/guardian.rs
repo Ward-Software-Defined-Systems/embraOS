@@ -17,7 +17,7 @@ use crate::tools::registry::DispatchContext;
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "guardian_list",
-    description = "List the dynamically-defined Guardian tools available to call: name, description, declared capabilities, build status, and input schema. Call this before guardian_call to discover what dynamic tools exist."
+    description = "List the dynamically-defined Guardian tools: name, description, declared capabilities, build status, input schema, whether the image ships it, and `callable`, whether it can be called now, with a `note` that says why not. Call this before guardian_call to discover what dynamic tools exist."
 )]
 pub struct GuardianListArgs {}
 
@@ -268,7 +268,7 @@ impl GuardianCallArgs {
 // crates. vec!/format! are fine; run must never panic (a panic becomes a
 // tool error).
 const GUARDIAN_NAME: &str = "example_tool";  // == marker above; ^[a-z][a-z0-9_]{2,39}$
-const GUARDIAN_DESC: &str = "What this tool does and when to call it.";  // 1..=600 chars
+const GUARDIAN_DESC: &str = "What this tool does and when to call it.";  // 1..=600 bytes
 const GUARDIAN_SCHEMA: &str = r#"{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}"#;  // valid JSON, object root, <=8 KiB
 // const GUARDIAN_CAPS: &[&str] = &["http_get"];  // optional: "http_get", "http_request", "web_search" and/or "websocket"; omit for pure compute
 

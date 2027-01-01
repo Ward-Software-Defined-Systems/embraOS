@@ -23,6 +23,10 @@ struct CollectionMeta {
 impl Storage {
     pub fn create_collection(&self, name: &str) -> Result<CollectionInfo, AppError> {
         self.check_not_poisoned()?;
+        // Of two that make one name at once the second finds it there. Both
+        // made it, and the second's count took the place of what had been
+        // counted meanwhile.
+        let _alone = self.changing_collections.lock();
         let meta_key = format!("collection:{name}");
         if self.engine.get(&self.meta, meta_key.as_bytes())?.is_some() {
             return Err(AppError::CollectionExists(name.to_string()));
@@ -92,6 +96,10 @@ impl Storage {
         let names = self.collection_names()?;
         let mut collections = Vec::new();
         for col_name in names {
+            // One that is being dropped is no more, here as in each request.
+            if !self.collection_exists(&col_name)? {
+                continue;
+            }
             let doc_count = self.doc_counts.get(&col_name).max(0) as u64;
             let indexes = self
                 .index_manager
@@ -110,10 +118,7 @@ impl Storage {
     }
 
     pub fn get_collection_info(&self, name: &str) -> Result<CollectionInfo, AppError> {
-        let meta_key = format!("collection:{name}");
-        if self.engine.get(&self.meta, meta_key.as_bytes())?.is_none() {
-            return Err(AppError::CollectionNotFound(name.to_string()));
-        }
+        self.ensure_collection_exists(name)?;
 
         let doc_count = self.doc_counts.get(name).max(0) as u64;
         let indexes = self
@@ -130,15 +135,33 @@ impl Storage {
         })
     }
 
+    /// Drop a collection. From the first step on it is no more for whoever
+    /// asks: no write begins in it, and the writes that are under way are
+    /// waited for, so that what its documents are read to be is all of them.
+    /// A document that was written between that reading and the commit stayed,
+    /// and the next collection of the name held it.
     pub fn drop_collection(&self, name: &str) -> Result<(), AppError> {
         self.check_not_poisoned()?;
+        let _alone = self.changing_collections.lock();
         // An index that is being made of it is made to its end first.
-        let _alone = self.making_indexes.lock();
+        let _index = self.making_indexes.lock();
         let meta_key = format!("collection:{name}");
         if self.engine.get(&self.meta, meta_key.as_bytes())?.is_none() {
             return Err(AppError::CollectionNotFound(name.to_string()));
         }
+        {
+            let mut dropping = self.dropping.write();
+            dropping.insert(name.to_string());
+            self.collections.write().remove(name);
+        }
+        drop(self.between_writes());
+        let dropped = self.drop_what_it_holds(name, &meta_key);
+        // Dropped, or there again as it was.
+        self.dropping.write().remove(name);
+        dropped
+    }
 
+    fn drop_what_it_holds(&self, name: &str, meta_key: &str) -> Result<(), AppError> {
         let docs_partition = self.get_docs_partition(name)?;
 
         // Collect all doc keys (owned, before starting the batch) — keys
@@ -178,37 +201,37 @@ impl Storage {
         // stream's key. A collection of this name that is made again is
         // one that was never replicated.
         let replicated = self.stage_replication_drop(name, &mut batch)?;
-        // Uncache BEFORE the commit (re-cache if it fails): once the commit
-        // lands, no writer may slip a doc into the dropped collection via a
-        // stale existence hit. NOTE the partition itself is never dropped —
-        // only emptied — which is what keeps Storage::partitions and every
-        // cached PartitionId valid across drops; a re-created collection
-        // reuses the same partition.
-        self.collections.write().remove(name);
+        // NOTE the partition itself is never dropped — only emptied — which
+        // is what keeps Storage::partitions and every cached PartitionId
+        // valid across drops; a re-created collection reuses the same
+        // partition.
+        //
+        // The commit, the count and the accelerator are one write for whoever
+        // counts on an instant between two: a group by an index goes on in a
+        // collection that is dropped under it.
         let write = self.write_under_way();
         if let Err(e) = self.commit_batch(batch) {
-            self.collections.write().insert(name.to_string());
             if let Some(replicated) = replicated {
                 self.replication.put_back(replicated);
             }
             return Err(e);
         }
 
+        #[cfg(test)]
+        self.drop_committed.here();
+
         for idx_def in &index_defs {
             self.index_manager.unregister(name, &idx_def.name);
         }
 
         self.doc_counts.remove(name);
-        drop(write);
-        // Behind the hooks of the writes that came before the drop: one that
-        // ran after this one's would bring its document back.
-        drop(self.between_writes());
         // Surgical: only this collection's positions and bits leave the
         // accelerator — every other collection stays accelerated (this used
         // to clear() the whole thing and delete the persisted snapshot,
         // leaving bitmaps off until restart). The snapshot on disk is of a
         // state before this write, and no start takes it.
         self.scan_accelerator.on_drop_collection(name);
+        drop(write);
 
         self.persist()?;
         Ok(())
@@ -218,10 +241,15 @@ impl Storage {
         // Read-mostly cache: this runs on EVERY document op and query, and
         // used to be an engine point read each time. Misses still consult
         // `_meta` (and self-heal the cache), so a false negative is
-        // impossible; a false positive is prevented by the drop path
-        // removing the entry BEFORE its commit.
+        // impossible; a false positive is prevented by the drop path, which
+        // takes the entry out and names the collection in `dropping` before
+        // it looks at it.
         if self.collections.read().contains(name) {
             return Ok(true);
+        }
+        let dropping = self.dropping.read();
+        if dropping.contains(name) {
+            return Ok(false);
         }
         let meta_key = format!("collection:{name}");
         let exists = self.engine.get(&self.meta, meta_key.as_bytes())?.is_some();

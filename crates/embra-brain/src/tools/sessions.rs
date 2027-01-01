@@ -258,6 +258,20 @@ mod unread_tests {
         assert!(session_search(&db, "tide.txt", None, true).await.contains("one turn #1-2 [tool/file_read]"));
         mem.put(CALLS, json!({"session": "one", "tool_name": "calculate", "input_preview": "low water", "result_preview": "", "turn_index": 2}));
         assert!(session_search(&db, "low water", None, true).await.contains("one turn #5-6 [tool/calculate]"), "the third exchange's");
+        // The search ends at the last match it shows, and says that there can be more.
+        let all: Vec<crate::brain::Message> = (0..12).flat_map(|n| [crate::brain::Message::user(format!("ebb {n}")), crate::brain::Message::assistant("ebb")]).collect();
+        store.append_turn("two", &all, None, None, None).await.unwrap();
+        let found = session_search(&db, "ebb", None, false).await;
+        assert!(found.starts_with("Search results for 'ebb' (the first 20 matches, and there can be more: ") && found.matches("\ntwo turn #").count() == 20, "{found}");
+        // Of a session with more calls than the search takes the older ones were not looked at.
+        for n in 0..TRACE_SEARCH_WINDOW {
+            mem.put(CALLS, json!({"_id": format!("c{n}"), "session": "two", "tool_name": "time", "input_preview": "", "result_preview": "", "turn_index": 0}));
+        }
+        assert!(!session_search(&db, "low water", None, true).await.contains("not the older ones"), "all of them were searched");
+        mem.put(CALLS, json!({"_id": "one-more", "session": "two", "tool_name": "time", "input_preview": "", "result_preview": "", "turn_index": 0}));
+        let found = session_search(&db, "low water", None, true).await;
+        assert!(found.contains("(1 matches)") && found.contains(&format!("Of the tool calls of two the newest {TRACE_SEARCH_WINDOW} were searched, and not the older ones.")), "{found}");
+
         mem.fail(CALLS, true);
         said(session_search(&db, "tide.txt", None, true).await.split_once("phrase.").unwrap().1);
 
@@ -893,7 +907,7 @@ const TRACE_SEARCH_WINDOW: usize = 500;
 /// answered in key order, oldest first: a session with more traces than the
 /// window would never have its recent tool calls searched.
 pub(crate) fn trace_search_body(session: &str) -> serde_json::Value {
-    let mut body = crate::db::client::recent_query_body(TRACE_SEARCH_WINDOW, None);
+    let mut body = crate::db::client::recent_query_body(TRACE_SEARCH_WINDOW + 1, None);
     body["filter"] = serde_json::json!({"session": session});
     body
 }
@@ -906,7 +920,7 @@ mod trace_search_body_tests {
     fn the_trace_pass_reads_the_newest_traces_of_one_session() {
         let body = trace_search_body("ops");
         assert_eq!(body["filter"], serde_json::json!({"session": "ops"}));
-        assert_eq!(body["limit"], TRACE_SEARCH_WINDOW);
+        assert_eq!(body["limit"], TRACE_SEARCH_WINDOW + 1, "the one more says that there are older ones");
         assert_eq!(
             body["sort"],
             serde_json::json!([{"_created_at": "desc"}, {"_id": "desc"}]),
@@ -914,6 +928,9 @@ mod trace_search_body_tests {
         );
     }
 }
+
+/// How many matches `session_search` shows. It looks no further.
+const SEARCH_SHOWN: usize = 20;
 
 /// Full-text search across sessions.
 ///
@@ -947,6 +964,8 @@ pub async fn session_search(
     let mut results = Vec::new();
     // What the search did not see: a session's history, or its tool calls.
     let mut unread: Vec<String> = Vec::new();
+    // The sessions with more tool calls than the search takes.
+    let mut in_part: Vec<&str> = Vec::new();
 
     // The histories a few at a time, in order (#48): each is let go once it
     // was searched, and only those few can be read past the last find.
@@ -978,11 +997,11 @@ pub async fn session_search(
                 ));
             }
 
-            if results.len() >= 20 {
+            if results.len() >= SEARCH_SHOWN {
                 break;
             }
         }
-        if results.len() >= 20 {
+        if results.len() >= SEARCH_SHOWN {
             break;
         }
 
@@ -992,7 +1011,7 @@ pub async fn session_search(
         // concatenation and tag the result line with [tool/<name>] so
         // the caller can distinguish it from a content match.
         if include_tool_metadata {
-            let trace_docs = match db.query(CALLS, &trace_search_body(name)).await {
+            let mut trace_docs = match db.query(CALLS, &trace_search_body(name)).await {
                 Ok(docs) => docs,
                 // No tool has run on this instance.
                 Err(e) if is_not_found(&e) => Vec::new(),
@@ -1001,13 +1020,17 @@ pub async fn session_search(
                     Vec::new()
                 }
             };
-            if crate::db::client::window_saturated(trace_docs.len(), TRACE_SEARCH_WINDOW) {
+            // One more than are searched is asked for, which says whether
+            // there are older ones.
+            if trace_docs.len() > TRACE_SEARCH_WINDOW {
+                trace_docs.truncate(TRACE_SEARCH_WINDOW);
                 tracing::warn!(
                     target: "wardsondb::window",
                     session = %name,
                     limit = TRACE_SEARCH_WINDOW,
                     "session_search trace window saturated — the session's older tool calls were not searched"
                 );
+                in_part.push(name);
             }
             for doc in trace_docs {
                 let tool_name = doc.get("tool_name").and_then(|v| v.as_str()).unwrap_or("?");
@@ -1045,17 +1068,20 @@ pub async fn session_search(
                     ));
                 }
 
-                if results.len() >= 20 {
+                if results.len() >= SEARCH_SHOWN {
                     break;
                 }
             }
-            if results.len() >= 20 {
+            if results.len() >= SEARCH_SHOWN {
                 break;
             }
         }
     }
 
-    let not_searched = if unread.is_empty() { String::new() } else { format!("\nNot searched, since it could not be read: {}.", unread.join("; ")) };
+    let mut not_searched = if unread.is_empty() { String::new() } else { format!("\nNot searched, since it could not be read: {}.", unread.join("; ")) };
+    if !in_part.is_empty() {
+        not_searched.push_str(&format!("\nOf the tool calls of {} the newest {TRACE_SEARCH_WINDOW} were searched, and not the older ones.", in_part.join(", ")));
+    }
     if results.is_empty() {
         return format!(
             "No matches found for '{}'. Unquoted terms AND-match (all must appear in the same turn); wrap in double quotes for literal phrase.{not_searched}",
@@ -1063,11 +1089,13 @@ pub async fn session_search(
         );
     }
 
-    let mut output = format!(
-        "Search results for '{}' ({} matches):\n\n",
-        plan.display,
-        results.len()
-    );
+    // The search ends at the last match it shows, and does not know of more.
+    let count = if results.len() >= SEARCH_SHOWN {
+        format!("the first {SEARCH_SHOWN} matches, and there can be more: name a session, or look for more words at once")
+    } else {
+        format!("{} matches", results.len())
+    };
+    let mut output = format!("Search results for '{}' ({count}):\n\n", plan.display);
     for r in &results {
         output.push_str(r);
         output.push('\n');
@@ -1444,9 +1472,12 @@ pub async fn memory_scan(db: &WardsonDbClient, param: &str) -> String {
 
     output.push_str("\nTag frequency:\n");
     let mut tags_sorted: Vec<_> = tag_counts.iter().collect();
-    tags_sorted.sort_by(|a, b| b.1.cmp(a.1));
-    for (tag, count) in tags_sorted.iter().take(20) {
+    tags_sorted.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+    for (tag, count) in tags_sorted.iter().take(TAGS_SHOWN) {
         output.push_str(&format!("  #{}: {}\n", tag, count));
+    }
+    if tags_sorted.len() > TAGS_SHOWN {
+        output.push_str(&format!("  … and {} more tags\n", tags_sorted.len() - TAGS_SHOWN));
     }
     if tag_counts.is_empty() {
         output.push_str("  (no tags)\n");
@@ -1485,6 +1516,9 @@ pub async fn memory_scan(db: &WardsonDbClient, param: &str) -> String {
     output
 }
 
+/// How many tags `memory_scan` names, the most used first.
+const TAGS_SHOWN: usize = 20;
+
 /// One entry as `memory_dedup` compares it.
 struct NormalizedEntry {
     id: String,
@@ -1496,11 +1530,41 @@ struct NormalizedEntry {
     node: Option<(&'static str, String)>,
 }
 
+/// Each superseded node with what supersedes it (`supersession::declarations`).
+type Declared = Vec<(crate::knowledge::supersession::NodeKey, crate::knowledge::supersession::NodeKey)>;
+
+/// The entries whose nodes a declaration joins, each pair both ways round.
+fn joined_entries(normalized: &[NormalizedEntry], declared: &Declared) -> std::collections::HashSet<(usize, usize)> {
+    let mut of_node: std::collections::HashMap<(&str, &str), Vec<usize>> = std::collections::HashMap::new();
+    for (at, entry) in normalized.iter().enumerate() {
+        if let Some((collection, id)) = &entry.node {
+            of_node.entry((collection, id)).or_default().push(at);
+        }
+    }
+    let entries = |node: &crate::knowledge::supersession::NodeKey| of_node.get(&(node.0.as_str(), node.1.as_str())).cloned().unwrap_or_default();
+    let mut out = std::collections::HashSet::new();
+    for (earlier, later) in declared {
+        for (a, b) in entries(earlier).into_iter().flat_map(|a| entries(later).into_iter().map(move |b| (a, b))) {
+            out.extend([(a, b), (b, a)]);
+        }
+    }
+    out
+}
+
 /// The duplicate groups among `normalized`, each with its strategy: the
 /// first entry of a group and every later one whose normalized text is the
 /// same (Identical) or contains or is contained in it (Subset). An entry
-/// joins one group at most.
-fn duplicate_groups(normalized: &[NormalizedEntry]) -> Vec<(String, Vec<usize>)> {
+/// joins one group at most. Beside them, how many pairs say the same and are
+/// in no group together for a declaration.
+///
+/// Two entries whose nodes a declaration joins are no duplicates: the one
+/// is kept as the history of the other, and a merge would take the
+/// declaration away. So they are in no group together, whichever entry the
+/// group began with (`declared`).
+fn duplicate_groups(normalized: &[NormalizedEntry], declared: &Declared) -> (Vec<(String, Vec<usize>)>, usize) {
+    let joined = joined_entries(normalized, declared);
+    let same = |a: usize, b: usize| is_subset_match(&normalized[a].normalized, &normalized[b].normalized);
+    let kept_apart = joined.iter().filter(|&&(a, b)| a < b && same(a, b)).count();
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     let mut used = vec![false; normalized.len()];
     for i in 0..normalized.len() {
@@ -1511,19 +1575,14 @@ fn duplicate_groups(normalized: &[NormalizedEntry]) -> Vec<(String, Vec<usize>)>
         let mut strategy = String::new();
 
         for j in (i + 1)..normalized.len() {
-            if used[j] || normalized[j].normalized.is_empty() {
+            if used[j] || normalized[j].normalized.is_empty() || !same(i, j) {
                 continue;
             }
-
-            if normalized[i].normalized == normalized[j].normalized {
-                group.push(j);
-                strategy = "Identical".into();
-            } else {
-                if is_subset_match(&normalized[i].normalized, &normalized[j].normalized) {
-                    group.push(j);
-                    strategy = "Subset".into();
-                }
+            if !joined.is_empty() && group.iter().any(|&member| joined.contains(&(member, j))) {
+                continue;
             }
+            strategy = if normalized[i].normalized == normalized[j].normalized { "Identical" } else { "Subset" }.into();
+            group.push(j);
         }
 
         if group.len() > 1 {
@@ -1536,7 +1595,21 @@ fn duplicate_groups(normalized: &[NormalizedEntry]) -> Vec<(String, Vec<usize>)>
             groups.push((strategy, group));
         }
     }
-    groups
+    (groups, kept_apart)
+}
+
+/// What the plan says of the pairs it leaves alone, and of declarations that
+/// could not be read: a merge would take one away without a word.
+fn kept_apart_note(kept_apart: usize, unread: Option<&str>) -> String {
+    let mut out = match kept_apart {
+        0 => String::new(),
+        1 => "\n1 pair that says the same is left alone: a supersedes link keeps the one as the history of the other.".to_string(),
+        n => format!("\n{n} pairs that say the same are left alone: a supersedes link keeps the one as the history of the other."),
+    };
+    if let Some(why) = unread {
+        out.push_str(&format!("\n[!] which nodes a supersedes link keeps as history could not be read ({why}): look at a pair with knowledge_traverse before it is merged."));
+    }
+    out
 }
 
 /// The entry a duplicate group keeps: one that has a node before one that
@@ -1551,25 +1624,26 @@ fn keep_index(entries: &[NormalizedEntry], group: &[usize]) -> usize {
         .unwrap_or(group[0])
 }
 
-/// Entries whose text repeats a semantic node's, or the reverse: at most ten
-/// lines. A promoted entry is left out — its own node carries its text, and
+/// How many overlaps of an entry and a node `memory_dedup` lists.
+const OVERLAPS_SHOWN: usize = 10;
+
+/// Entries whose text repeats a semantic node's, or the reverse, a line
+/// each. A promoted entry is left out — its own node carries its text, and
 /// its duplicates among the nodes are `knowledge_audit`'s to find.
 fn cross_collection_overlaps(entries: &[NormalizedEntry], semantic: &[serde_json::Value]) -> Vec<String> {
+    let text = |node: &serde_json::Value, field: &str| node.get(field).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let nodes: Vec<(String, String)> = semantic.iter().map(|node| (text(node, "_id"), normalize_content(&text(node, "content")))).collect();
     let mut cross_dupes: Vec<String> = Vec::new();
     for entry in entries {
         if entry.node.is_some() || entry.normalized.is_empty() {
             continue;
         }
-        for sem in semantic {
-            let sem_id = sem.get("_id").and_then(|v| v.as_str()).unwrap_or("");
-            let sem_content = sem.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            let sem_norm = normalize_content(sem_content);
-            if is_subset_match(&entry.normalized, &sem_norm) {
+        for (sem_id, sem_norm) in &nodes {
+            if is_subset_match(&entry.normalized, sem_norm) {
                 cross_dupes.push(format!(
                     "  Potential cross-collection duplicate: entry {} ≈ semantic node {}",
                     entry.id, sem_id
                 ));
-                if cross_dupes.len() >= 10 { return cross_dupes; }
             }
         }
     }
@@ -1663,9 +1737,13 @@ pub async fn memory_dedup(db: &WardsonDbClient, param: &str) -> String {
         .collect();
 
     // Find duplicate groups, on the blocking pool: the pass is quadratic.
-    let (normalized, groups) = match tokio::task::spawn_blocking(move || {
-        let groups = duplicate_groups(&normalized);
-        (normalized, groups)
+    let (declared, unread) = match crate::knowledge::supersession::declarations(db).await {
+        Ok(declared) => (declared, None),
+        Err(e) => (Declared::new(), Some(e.to_string())),
+    };
+    let (normalized, declared, (groups, kept_apart)) = match tokio::task::spawn_blocking(move || {
+        let groups = duplicate_groups(&normalized, &declared);
+        (normalized, declared, groups)
     })
     .await
     {
@@ -1680,10 +1758,8 @@ pub async fn memory_dedup(db: &WardsonDbClient, param: &str) -> String {
     };
 
     if groups.is_empty() {
-        return format!(
-            "No duplicates found. Memory entries appear unique.{}",
-            scan_note
-        );
+        let found = if kept_apart > 0 { "No duplicates to settle." } else { "No duplicates found. Memory entries appear unique." };
+        return format!("{found}{scan_note}{}", kept_apart_note(kept_apart, unread.as_deref()));
     }
 
     let mut output = format!(
@@ -1703,7 +1779,11 @@ pub async fn memory_dedup(db: &WardsonDbClient, param: &str) -> String {
             let node = e
                 .node
                 .as_ref()
-                .map(|(collection, id)| format!(" [node {}:{}]", collection, id))
+                .map(|(collection, id)| {
+                    let successor = declared.iter().find(|((of, node), _)| of == collection && node == id).map(|(_, later)| later);
+                    let note = crate::knowledge::supersession::superseded_note(successor);
+                    format!(" [node {collection}:{id}{note}]")
+                })
                 .unwrap_or_default();
             let preview = if e.content.len() > 80 {
                 format!("{}...", truncate_str(&e.content, 80))
@@ -1719,6 +1799,7 @@ pub async fn memory_dedup(db: &WardsonDbClient, param: &str) -> String {
     }
 
     output.push_str(DEDUP_EXECUTION_NOTE);
+    output.push_str(kept_apart_note(kept_apart, unread.as_deref()).trim_start());
 
     // Cross-collection duplicate detection (Sprint 2): flag unpromoted entries whose
     // normalized content is a subset/superset of an existing semantic node's content.
@@ -1732,12 +1813,18 @@ pub async fn memory_dedup(db: &WardsonDbClient, param: &str) -> String {
         Err(e) => return format!("Failed to load semantic nodes from the database: {}", e),
     };
     if !semantic.is_empty() {
-        let cross_dupes = cross_collection_overlaps(&normalized, &semantic);
+        let cross_dupes = match tokio::task::spawn_blocking(move || cross_collection_overlaps(&normalized, &semantic)).await {
+            Ok(found) => found,
+            Err(e) => return format!("memory_dedup failed while comparing entries with nodes: {e}"),
+        };
         if !cross_dupes.is_empty() {
             output.push_str(&format!("\nCross-collection overlap ({}):\n", cross_dupes.len()));
-            for line in &cross_dupes {
+            for line in cross_dupes.iter().take(OVERLAPS_SHOWN) {
                 output.push_str(line);
                 output.push('\n');
+            }
+            if cross_dupes.len() > OVERLAPS_SHOWN {
+                output.push_str(&format!("  … and {} more, which a later run lists once these are settled\n", cross_dupes.len() - OVERLAPS_SHOWN));
             }
         }
     }
@@ -1775,10 +1862,57 @@ mod memory_dedup_tests {
         out
     }
 
+    /// Two entries whose nodes a declaration joins say the same and are no
+    /// duplicates: one is the history of the other. The plan proposed to
+    /// merge the node away that the declaration keeps.
+    #[test]
+    fn a_pair_that_a_declaration_joins_is_no_duplicate() {
+        let node = |id: &str| ("memory.semantic".to_string(), id.to_string());
+        let text = "the tide table is kept in the blue folder";
+        let pair = || vec![entry("new", text, "2026-12-02T00:00:00Z", Some("n-new")), entry("old", text, "2026-12-01T00:00:00Z", Some("n-old"))];
+        let declared: super::Declared = vec![(node("n-old"), node("n-new"))];
+        assert_eq!(duplicate_groups(&pair(), &declared), (Vec::new(), 1));
+        assert_eq!(duplicate_groups(&pair(), &Default::default()).0.len(), 1, "without one they are a pair");
+        // A third that says it too is a duplicate of one of them, wherever it
+        // stands: the newest, as a memory that is saved again is, had both
+        // in its group, and the plan deleted the history.
+        let again = || entry("again", text, "2026-12-03T00:00:00Z", Some("n-again"));
+        for at in [0, 1, 2] {
+            let mut three = pair();
+            three.insert(at, again());
+            let (groups, kept_apart) = duplicate_groups(&three, &declared);
+            let ids = |group: &[usize]| group.iter().map(|&i| three[i].id.clone()).collect::<Vec<_>>();
+            assert!(groups.len() == 1 && groups[0].1.len() == 2 && kept_apart == 1, "{at}: {groups:?}");
+            assert!(ids(&groups[0].1).contains(&"again".to_string()), "{at}: {groups:?}");
+        }
+        // Each of two declarations of one node holds.
+        let other = || entry("other", text, "2026-12-04T00:00:00Z", Some("n-other"));
+        let two: super::Declared = vec![(node("n-old"), node("n-new")), (node("n-old"), node("n-other"))];
+        let (groups, kept_apart) = duplicate_groups(&[other(), pair().remove(1)], &two);
+        assert!(groups.is_empty() && kept_apart == 1, "{groups:?}");
+    }
+
+    /// The pairs that are left alone are said, and so are declarations that
+    /// could not be read: without them the plan offers such a pair.
+    #[tokio::test]
+    async fn a_pair_that_is_left_alone_is_said_and_so_are_declarations_that_did_not_read() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        for (at, id) in [("2026-12-02T00:00:00Z", "new"), ("2026-12-01T00:00:00Z", "old")] {
+            mem.put("memory.entries", json!({"_id": id, "content": "the tide table is kept in the blue folder", "created_at": at, "promoted_to": {"collection": "memory.semantic", "id": format!("n-{id}")}}));
+        }
+        mem.put("memory.edges", json!({"_id": "e1", "edge_type": "supersedes", "source_collection": "memory.semantic", "source_id": "n-new", "target_collection": "memory.semantic", "target_id": "n-old", "metadata": {crate::knowledge::types::SUPERSESSION_KEY: true}}));
+        let plan = super::memory_dedup(&db, "").await;
+        assert_eq!(plan, "No duplicates to settle.\n1 pair that says the same is left alone: a supersedes link keeps the one as the history of the other.");
+        mem.put("memory.semantic", json!({"_id": "n-new", "content": "the tide table is kept in the blue folder"}));
+        mem.fail("memory.edges", true);
+        let plan = super::memory_dedup(&db, "").await;
+        assert!(plan.contains("Found 1 duplicate group(s)") && plan.contains("[!] which nodes a supersedes link keeps as history could not be read ("), "{plan}");
+    }
+
     #[test]
     fn every_entry_is_compared_the_oldest_included() {
         let entries = entries_with_an_old_pair();
-        let groups = duplicate_groups(&entries);
+        let (groups, _) = duplicate_groups(&entries, &Default::default());
         assert_eq!(groups.len(), 1, "{groups:?}");
         assert_eq!(groups[0].0, "Identical");
         assert_eq!(groups[0].1, vec![600, 601]);
@@ -1829,6 +1963,30 @@ mod memory_dedup_tests {
             cross_collection_overlaps(&unpromoted, &nodes),
             ["  Potential cross-collection duplicate: entry e2 ≈ semantic node n1"]
         );
+    }
+
+    /// A list that is not whole says how much of it is not shown: the tags
+    /// of the scan, and the overlaps of the plan.
+    #[tokio::test]
+    async fn a_shortened_list_says_how_much_is_left_out() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        mem.make("memory.edges");
+        for n in 0..23 {
+            mem.put("memory.entries", json!({"_id": format!("e{n}"), "content": format!("an entry of its own, number {n} of many"), "tags": [format!("tag{n:02}")], "created_at": "2026-12-01T00:00:00Z"}));
+        }
+        let scan = super::memory_scan(&db, "").await;
+        assert!(scan.contains("  #tag19: 1\n  … and 3 more tags\n") && !scan.contains("#tag20"), "{scan}");
+
+        for n in 0..13 {
+            mem.put("memory.semantic", json!({"_id": format!("n{n}"), "content": format!("an entry of its own, number {n} of many"), "category": "fact"}));
+        }
+        mem.put("memory.entries", json!({"_id": "twice", "content": "an entry of its own, number 0 of many", "created_at": "2026-12-02T00:00:00Z"}));
+        let plan = super::memory_dedup(&db, "").await;
+        let overlaps = plan.split_once("Cross-collection overlap (").expect("there are some").1;
+        let count: usize = overlaps.split_once(')').unwrap().0.parse().unwrap();
+        assert!(count > super::OVERLAPS_SHOWN, "{plan}");
+        assert_eq!(overlaps.matches("Potential cross-collection duplicate").count(), super::OVERLAPS_SHOWN);
+        assert!(overlaps.contains(&format!("… and {} more", count - super::OVERLAPS_SHOWN)), "{plan}");
     }
 
     #[test]
@@ -2260,7 +2418,7 @@ use crate::tools::registry::DispatchContext;
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "session_list",
-    description = "List all sessions with turn counts, status, and dates."
+    description = "List all sessions, the last active first: each with its status, its provider, its turn count, when it was last active and when it was created."
 )]
 pub struct SessionListArgs {}
 
@@ -2324,7 +2482,7 @@ impl SessionSearchArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "session_meta",
-    description = "Structured metadata for a session: turn count, created-at, last activity."
+    description = "A session's record: its status, its provider, when it was created and last active, its turn count with the operator's messages and yours counted apart, and whether a summary is saved."
 )]
 pub struct SessionMetaArgs {
     pub name: String,
@@ -2389,7 +2547,7 @@ impl MemoryDedupArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "session_summarize",
-    description = "Generate or retrieve a structured summary for a session."
+    description = "Return a session's saved summary while it is current. Otherwise return the session's transcript (of more than 50 turns the first 5 and the last 10; session_read shows the rest) for you to write one, which session_summary_save stores."
 )]
 pub struct SessionSummarizeArgs {
     pub name: String,
@@ -2422,7 +2580,7 @@ impl SessionSummarySaveArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "session_extract",
-    description = "Extract durable learnings from a session into memory. range (optional) narrows to a specific turn range like \"10-30\"."
+    description = "Return a session's transcript for you to draw durable learnings from; of more than 50 turns the first 5 and the last 10, so ask for a long session in ranges. It saves nothing itself: its answer says whether the operator approves the learnings first, and each is saved with remember. range (optional) narrows to a specific turn range like \"10-30\"."
 )]
 pub struct SessionExtractArgs {
     pub name: String,
@@ -2471,23 +2629,25 @@ pub struct TurnTraceArgs {
 
 impl TurnTraceArgs {
     pub async fn run(self, ctx: DispatchContext<'_>) -> Result<String, DispatchError> {
-        let n = self.limit.unwrap_or(20).min(100);
+        let n = self.limit.unwrap_or(20).min(TRACE_LIMIT_MAX);
         let back = self.turn_index_back.unwrap_or(0);
 
         if back == 0 && self.session.is_none() {
             // Current turn — read the in-memory trace (cheap, no DB round-trip).
-            let entries: Vec<embra_tools_core::TraceEntry> = match ctx.trace.lock() {
-                Ok(g) => g.iter().rev().take(n).cloned().collect(),
-                Err(_) => Vec::new(),
+            let (entries, made): (Vec<embra_tools_core::TraceEntry>, usize) = match ctx.trace.lock() {
+                Ok(g) => (g.iter().rev().take(n).cloned().collect(), g.len()),
+                Err(_) => (Vec::new(), 0),
             };
-            if entries.is_empty() {
+            if made == 0 {
                 return Ok(
                     "turn_trace (current turn): no tool calls dispatched yet this turn.".into(),
                 );
             }
-            return Ok(
-                serde_json::to_string_pretty(&entries).unwrap_or_else(|_| "[]".into()),
-            );
+            let mut out = serde_json::to_string_pretty(&entries).unwrap_or_else(|_| "[]".into());
+            if made > entries.len() {
+                out.push_str(&more_calls("newest", n));
+            }
+            return Ok(out);
         }
 
         // Prior turn or cross-session — query persistence. WardSONDB's sort
@@ -2523,8 +2683,9 @@ impl TurnTraceArgs {
             Some(own) => (own, ctx.turn_index.saturating_sub(back)),
             None => (ctx.session_name.to_string(), ctx.turn_index.saturating_sub(back)),
         };
-        let filter = crate::tool_calls::turn_query_body(&sess, target_index, n);
-        let docs = match ctx.db.query(CALLS, &filter).await {
+        // One more than is shown says whether there are more.
+        let filter = crate::tool_calls::turn_query_body(&sess, target_index, n + 1);
+        let mut docs = match ctx.db.query(CALLS, &filter).await {
             Ok(d) => d,
             Err(e) => {
                 return Ok(format!(
@@ -2539,8 +2700,23 @@ impl TurnTraceArgs {
                 sess, target_index
             ));
         }
-        Ok(serde_json::to_string_pretty(&docs).unwrap_or_else(|_| "[]".into()))
+        let more = docs.len() > n;
+        docs.truncate(n);
+        let mut out = serde_json::to_string_pretty(&docs).unwrap_or_else(|_| "[]".into());
+        if more {
+            out.push_str(&more_calls("first", n));
+        }
+        Ok(out)
     }
+}
+
+/// The most calls `turn_trace` gives.
+const TRACE_LIMIT_MAX: usize = 100;
+
+/// The line under a trace that does not hold every call of its turn.
+fn more_calls(which: &str, shown: usize) -> String {
+    let way = if shown < TRACE_LIMIT_MAX { format!(": limit takes up to {TRACE_LIMIT_MAX}") } else { String::new() };
+    format!("\n(the {which} {shown} calls of the turn, which made more{way})")
 }
 
 #[cfg(test)]
@@ -2594,6 +2770,9 @@ mod turn_trace_tests {
         let names = |out: &str| -> Vec<String> {
             serde_json::from_str::<Vec<serde_json::Value>>(out).unwrap_or_default().iter().map(|doc| doc["name"].as_str().unwrap_or("?").to_string()).collect()
         };
+        // More calls than the trace gives are named, and no more than there are.
+        assert_eq!(super::more_calls("first", 20), "\n(the first 20 calls of the turn, which made more: limit takes up to 100)");
+        assert_eq!(super::more_calls("first", 100), "\n(the first 100 calls of the turn, which made more)");
         // The other session's newest turn, and the ones before it by its own numbers.
         assert_eq!(names(&ask(Some("ops"), 0).await), ["file_read", "file_write"], "its turn 9, not this session's turn 4");
         assert_eq!(names(&ask(Some("ops"), 2).await), ["git_status"], "its turn 7");

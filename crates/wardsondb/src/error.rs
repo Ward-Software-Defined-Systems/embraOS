@@ -14,6 +14,13 @@ pub enum AppError {
     #[error("Collection already exists: {0}")]
     CollectionExists(String),
 
+    /// The collection was dropped and made again, or its replication was
+    /// enabled, between a write's look at it and the write.
+    #[error(
+        "Collection changed while this write began: {0}. It was not written, or not to its end where it goes by a filter: send it again"
+    )]
+    CollectionChanged(String),
+
     #[error("Index already exists: {0}")]
     IndexExists(String),
 
@@ -99,6 +106,7 @@ impl AppError {
             AppError::CollectionNotFound(_) => (StatusCode::NOT_FOUND, "COLLECTION_NOT_FOUND"),
             AppError::DocumentNotFound(_) => (StatusCode::NOT_FOUND, "DOCUMENT_NOT_FOUND"),
             AppError::CollectionExists(_) => (StatusCode::CONFLICT, "COLLECTION_EXISTS"),
+            AppError::CollectionChanged(_) => (StatusCode::CONFLICT, "COLLECTION_CHANGED"),
             AppError::IndexExists(_) => (StatusCode::CONFLICT, "INDEX_EXISTS"),
             AppError::InvalidDocument(_) => (StatusCode::BAD_REQUEST, "INVALID_DOCUMENT"),
             AppError::InvalidQuery(_) => (StatusCode::BAD_REQUEST, "INVALID_QUERY"),

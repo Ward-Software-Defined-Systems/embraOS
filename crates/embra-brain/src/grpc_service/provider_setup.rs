@@ -137,14 +137,10 @@ pub(super) async fn handle_provider_command(
     // missing (see the auto-target match below). OpenAI-compat presets
     // must be specified explicitly.
     if let Some(rest) = action.strip_prefix("--setup") {
-        let cfg = match config::load_config(db).await {
+        let cfg = match config_for("/provider --setup", db).await {
             Ok(c) => c,
-            Err(_) => {
-                send_msg(
-                    "No system config found — run setup wizard first.".to_string(),
-                    SystemMessageType::Error,
-                )
-                .await;
+            Err(why) => {
+                send_msg(why, SystemMessageType::Error).await;
                 return;
             }
         };
@@ -237,35 +233,27 @@ pub(super) async fn handle_provider_command(
 
     match (action, ProviderKind::from_str(action)) {
         ("" | "status", _) => {
-            let cfg = config::load_config(db).await.ok();
-            let provider = cfg
-                .as_ref()
-                .map(|c| c.api_provider.clone())
-                .unwrap_or_else(|| "anthropic".to_string());
-            let model = match cfg.as_ref() {
-                Some(c) => display_model_for(&provider, c),
-                None => crate::provider::anthropic::DEFAULT_DISPLAY_NAME.to_string(),
+            let cfg = match config_for("/provider", db).await {
+                Ok(c) => c,
+                Err(why) => {
+                    send_msg(why, SystemMessageType::Error).await;
+                    return;
+                }
             };
+            let provider = cfg.api_provider.clone();
+            let model = display_model_for(&provider, &cfg);
             let session = session_mgr
                 .read()
                 .await
                 .active_session
                 .clone()
                 .unwrap_or_else(|| "<none>".to_string());
-            let gateway = cfg
-                .as_ref()
-                .map(crate::provider::gateway::provider_line_suffix)
-                .unwrap_or_default();
+            let gateway = crate::provider::gateway::provider_line_suffix(&cfg);
             // The model wait is a local preset's matter: said while one
             // is the active provider.
-            let wait = cfg
-                .as_ref()
-                .filter(|_| {
-                    ProviderKind::from_str(&provider)
-                        .and_then(crate::provider::openai_compat::OpenAiCompatPreset::of)
-                        .is_some()
-                })
-                .map(|c| format!(" Model wait: {}.", super::slash::model_wait_words(&c.openai_compat)))
+            let wait = ProviderKind::from_str(&provider)
+                .and_then(crate::provider::openai_compat::OpenAiCompatPreset::of)
+                .map(|_| format!(" Model wait: {}.", super::slash::model_wait_words(&cfg.openai_compat)))
                 .unwrap_or_default();
             // A native model's server is embrad's: what it is doing is said
             // with the provider (`/native` says more).
@@ -290,14 +278,10 @@ pub(super) async fn handle_provider_command(
             // Surface a missing-config error early so the operator gets
             // a useful hint instead of a per-call failure on the next
             // turn.
-            let cfg = match config::load_config(db).await {
+            let cfg = match config_for("/provider", db).await {
                 Ok(c) => c,
-                Err(_) => {
-                    send_msg(
-                        "No system config found — re-run setup wizard first.".to_string(),
-                        SystemMessageType::Error,
-                    )
-                    .await;
+                Err(why) => {
+                    send_msg(why, SystemMessageType::Error).await;
                     return;
                 }
             };
@@ -330,6 +314,11 @@ pub(super) async fn handle_provider_command(
                             target.as_str()
                         )
                     }),
+                // A native model that is stored and not in this release's
+                // catalogue would refuse the first turn.
+                Wire::OpenAiCompat(crate::provider::openai_compat::OpenAiCompatPreset::Native) if cfg.openai_compat.native_model_of_another_release().is_some() => {
+                    cfg.openai_compat.native_model_of_another_release().map(|model| format!("Not switched: {}", crate::native_model::not_of_this_release(model)))
+                }
                 Wire::OpenAiCompat(preset) => {
                     cfg.openai_compat
                         .for_preset_routed(preset, cfg.provider_gateway.as_ref())
@@ -514,37 +503,16 @@ pub(super) async fn perform_provider_swap(
     //    swaps while a session is active, this block is defensive —
     //    `active_session` should be `None` at this point. Kept in
     //    place so the meta stays correct if the guard is ever bypassed.
-    //    Uses query (not `db.read(_, name)`) because session-meta docs
-    //    have auto-generated `_id`s, not the session name.
-    let active_session = session_mgr.read().await.active_session.clone();
-    if let Some(ref name) = active_session {
-        let collection = format!("sessions.{}.meta", name);
-        if let Ok(results) = db.query(&collection, &crate::sessions::history_query_body()).await
-            && let Some(mut doc) = results.into_iter().next()
-        {
-            let id = doc
-                .get("_id")
-                .or_else(|| doc.get("id"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            if let Some(id) = id {
-                let model_str = match config::load_config(db).await {
-                    Ok(c) => display_model_for(target.as_str(), &c),
-                    Err(_) => target.as_str().to_string(),
-                };
-                if let Some(obj) = doc.as_object_mut() {
-                    obj.insert(
-                        "provider".into(),
-                        serde_json::Value::String(target.as_str().to_string()),
-                    );
-                    obj.insert(
-                        "model".into(),
-                        serde_json::Value::String(model_str),
-                    );
-                }
-                let _ = db.update(&collection, &id, &doc).await;
-            }
-        }
+    //    Under the session's lock, as every write of its record: a turn that
+    //    began or ended between a read and a write here lost its mark.
+    let (store, active_session) = {
+        let mgr = session_mgr.read().await;
+        (mgr.store(), mgr.active_session.clone())
+    };
+    if let Some(name) = &active_session
+        && let Err(e) = store.led_by(name, target.as_str(), &display_model_for(target.as_str(), &cfg)).await
+    {
+        warn!("the record of session '{name}' does not name the provider it is led by now: {e}");
     }
 
     // 3. Persist to STATE so embrad picks the right provider on the
@@ -554,11 +522,7 @@ pub(super) async fn perform_provider_swap(
     // 5-minute tick.
     crate::provider::health::request_probe();
 
-    let cfg_after = config::load_config(db).await.ok();
-    let model_for_swap_msg = match cfg_after.as_ref() {
-        Some(c) => display_model_for(target.as_str(), c),
-        None => target.as_str().to_string(),
-    };
+    let model_for_swap_msg = display_model_for(target.as_str(), &cfg);
     let _ = tx
         .send(Ok(ConversationResponse {
             response_type: Some(conversation_response::ResponseType::System(
@@ -586,16 +550,7 @@ pub(super) async fn perform_provider_swap(
     //    extracts Name / Session / TZ / Brain tokens regardless of
     //    other prose; we use the same delimited format the rest of
     //    the codebase emits.
-    let name = cfg_after
-        .as_ref()
-        .map(|c| c.name.clone())
-        .unwrap_or_else(|| "Embra".to_string());
-    let tz = cfg_after
-        .as_ref()
-        .map(|c| c.timezone.clone())
-        .unwrap_or_else(|| "Etc/UTC".to_string());
-    let model = model_for_swap_msg.clone();
-    let _ = tx.send(Ok(status_after_a_change(db, &name, active_session.as_deref(), &tz, &model).await)).await;
+    let _ = tx.send(Ok(status_after_a_change(db, &cfg.name, active_session.as_deref(), &cfg.timezone, &model_for_swap_msg).await)).await;
 }
 
 /// What a switch away from a native model adds: the model stays loaded,
@@ -817,22 +772,19 @@ pub(super) async fn enter_openai_compat_setup(
     db: &Arc<WardsonDbClient>,
     pending: &Arc<Mutex<Option<OpenAiCompatSetupState>>>,
 ) {
-    let cfg = config::load_config(db).await.ok();
-    let (current_endpoint, current_model) = cfg
-        .as_ref()
-        .map(|c| {
-            let (endpoint, model) = c.openai_compat.fields(preset);
-            (non_empty(endpoint), non_empty(model))
-        })
-        .unwrap_or((None, None));
+    // What is stored is shown with the question, and the gateway says where
+    // the models are listed: without either nothing is asked.
+    let cfg = match config_for("/provider --setup", db).await {
+        Ok(cfg) => cfg,
+        Err(why) => return super::send_system(tx, why, SystemMessageType::Error).await,
+    };
+    let (endpoint, model) = cfg.openai_compat.fields(preset);
+    let (current_endpoint, current_model) = (non_empty(endpoint), non_empty(model));
     let current_bearer = crate::provider::openai_compat::bearer_for(preset);
 
     // The gateway while it is on: the models are listed through it, and
     // the endpoint typed is the direct path for when it is off.
-    let gateway = cfg
-        .as_ref()
-        .and_then(|c| c.provider_gateway.clone())
-        .filter(|g| g.enabled);
+    let gateway = cfg.provider_gateway.clone().filter(|g| g.enabled);
     let state = OpenAiCompatSetupState {
         preset,
         current_endpoint,
@@ -1127,7 +1079,7 @@ async fn ask_for_the_bearer(
     let (options, default_value) = if current.is_some() {
         (vec![BEARER_KEEP, BEARER_CHANGE, BEARER_REMOVE], BEARER_KEEP)
     } else {
-        (vec![BEARER_SET, BEARER_SKIP], BEARER_SKIP)
+        (vec![BEARER_SKIP, BEARER_SET], BEARER_SKIP)
     };
     let _ = tx
         .send(Ok(ConversationResponse {
@@ -1333,7 +1285,7 @@ pub(super) async fn complete_openai_compat_setup(
         Ok((cfg, ())) => cfg,
         Err(why) => {
             let why = match why {
-                config::UpdateError::Read(_) => "No system config — re-run setup wizard first.".to_string(),
+                config::UpdateError::Read(e) => format!("Nothing was stored: the stored configuration could not be read ({e}); try again with /provider --setup."),
                 config::UpdateError::Write(e) => format!("Failed to persist config: {e}"),
             };
             send_system(tx, why, SystemMessageType::Error).await;
@@ -1356,38 +1308,8 @@ pub(super) async fn complete_openai_compat_setup(
         (None, None) if carries_credentials(&endpoint) => "in the endpoint's URL",
         (None, None) => "none",
     };
-    // Every preset this flow sets up has a bearer's file and variable; a
-    // native model has neither and never comes this way.
-    let stores = bearer_state_path(state.preset).zip(bearer_env_var(state.preset));
-    match (&bearer, stores) {
-        (_, None) => {}
-        (Some(token), Some((bearer_path, env_var))) if !token.is_empty() => {
-            if let Err(e) = config::write_credential_state(bearer_path, token) {
-                let _ = tx
-                    .send(Ok(ConversationResponse {
-                        response_type: Some(conversation_response::ResponseType::System(
-                            SystemMessage {
-                                content: format!("Could not write bearer to STATE: {e}"),
-                                msg_type: SystemMessageType::Error as i32,
-                            },
-                        )),
-                    }))
-                    .await;
-            }
-            // SAFETY: slash-command handler context, single-threaded
-            // env access at this point. Hot-reload so the next
-            // build_openai_compat_provider call picks up the new
-            // bearer without a brain restart.
-            unsafe {
-                std::env::set_var(env_var, token);
-            }
-        }
-        (_, Some((bearer_path, env_var))) => {
-            let _ = std::fs::remove_file(bearer_path);
-            unsafe {
-                std::env::remove_var(env_var);
-            }
-        }
+    if let Err(e) = config::keep_bearer(state.preset, bearer.as_deref()) {
+        send_system(tx, config::bearer_not_kept(state.preset, bearer.is_some(), &e), SystemMessageType::Error).await;
     }
 
     // The preset's endpoint / model / bearer changed: re-probe the active
@@ -1480,15 +1402,11 @@ pub(super) async fn handle_pending_key_setup(
 
     // The config first: the check goes where the next turn would (through
     // the provider gateway when on).
-    let gateway = match config::load_config(db).await {
+    let gateway = match config_for("/provider --setup", db).await {
         Ok(cfg) => cfg.provider_gateway,
-        Err(_) => {
-            send_msg(
-                "No system config found — re-run setup wizard first.".to_string(),
-                SystemMessageType::Error,
-            )
-            .await;
-            // Clear flag — config is broken, bailing entirely.
+        Err(why) => {
+            send_msg(why, SystemMessageType::Error).await;
+            // Nothing could be checked or stored: the setup ends.
             *pending_key_setup.lock().await = None;
             return;
         }

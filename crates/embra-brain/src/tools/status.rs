@@ -116,7 +116,11 @@ pub struct MemoryCollectionStatus {
 #[derive(Debug, Serialize)]
 pub struct WardsondbSection {
     pub healthy: bool,
-    pub collections: Vec<String>,
+    /// The collections by name; null where they could not be listed, with
+    /// the reason beside it.
+    pub collections: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collections_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage_poisoned: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -228,6 +232,15 @@ pub fn clock_report() -> Option<ClockReport> {
     embra_boot::ClockStatus::read().map(ClockReport::from)
 }
 
+/// The provider gateway in the report: as it is stored, or why that is not
+/// known. Left out for a read that failed, it read as no gateway.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum GatewayReport {
+    Stored(crate::config::ProviderGateway),
+    Unread { error: String },
+}
+
 #[derive(Debug, Serialize)]
 pub struct SystemStatus {
     pub version: String,
@@ -262,7 +275,7 @@ pub struct SystemStatus {
     /// The provider gateway as configured (`/local-ai-gateway`): its URL
     /// and whether requests go through it; omitted while none is stored.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub provider_gateway: Option<crate::config::ProviderGateway>,
+    pub provider_gateway: Option<GatewayReport>,
     /// The brain's update check (`update_check`): whether a newer release
     /// is published, as the updater last answered, and whether the brain
     /// asks by itself; omitted on a machine without the updater.
@@ -753,10 +766,18 @@ pub(crate) async fn system_status_of(db: &WardsonDbClient, machine: &Machine) ->
         db.list_collections(),
         crate::learning::seal_state(db),
         db.stats(),
-        crate::config::load_config(db),
+        crate::config::config_if_set_up(db),
     );
     let healthy = healthy.unwrap_or(false);
-    let collections = collections.unwrap_or_default();
+    let (collections, collections_error) = match collections {
+        Ok(names) => (Some(names), None),
+        Err(e) => (None, Some(format!("the collections could not be listed: {e}"))),
+    };
+    // Before the setup none is stored.
+    let provider_gateway = match cfg {
+        Ok(cfg) => cfg.and_then(|cfg| cfg.provider_gateway).map(GatewayReport::Stored),
+        Err(e) => Some(GatewayReport::Unread { error: format!("the stored configuration could not be read: {e}") }),
+    };
     // #15: the seal re-verified now, not the presence of a document.
     let soul_status = seal.status_word();
 
@@ -813,12 +834,13 @@ pub(crate) async fn system_status_of(db: &WardsonDbClient, machine: &Machine) ->
         wardsondb: WardsondbSection {
             healthy,
             collections,
+            collections_error,
             storage_poisoned,
             lifetime: lifetime_block,
             memory_collections,
         },
         provider: crate::provider::health::latest().map(ProviderStatus::from),
-        provider_gateway: cfg.ok().and_then(|c| c.provider_gateway),
+        provider_gateway,
         update: crate::update_check::status_for_report(),
         // Off the runtime's threads: a Wi-Fi card's supplicant is asked
         // on a socket which network the card is on.
@@ -1513,6 +1535,24 @@ impl ChangelogArgs {
 mod native_args_tests {
     use super::*;
 
+    /// What could not be read is said as that: an empty list of collections
+    /// and a gateway that is left out read as a fresh machine without one.
+    #[tokio::test]
+    async fn what_the_report_could_not_read_is_named_in_it() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        mem.put("memory.entries", serde_json::json!({"_id": "e1"}));
+        let of = async || serde_json::to_value(system_status(&db).await).unwrap();
+        let whole = of().await;
+        assert_eq!(whole["wardsondb"]["collections"], serde_json::json!(["memory.entries"]));
+        assert!(whole.get("provider_gateway").is_none() && whole["wardsondb"].get("collections_error").is_none(), "before the setup no configuration is stored, and that is no failure: {whole}");
+        mem.fail("config.system", true);
+        mem.fail("_collections", true);
+        let part = of().await;
+        assert!(part["wardsondb"]["collections"].is_null(), "{part}");
+        assert!(part["wardsondb"]["collections_error"].as_str().is_some_and(|why| why.starts_with("the collections could not be listed: ")), "{part}");
+        assert!(part["provider_gateway"]["error"].as_str().is_some_and(|why| why.starts_with("the stored configuration could not be read: ")), "{part}");
+    }
+
     /// The embedding failure counters ride `system_status` under
     /// `embedding`, with the last failure only when there is one.
     #[test]
@@ -1549,7 +1589,8 @@ mod native_args_tests {
             search_window_saturated: false,
             wardsondb: WardsondbSection {
                 healthy: true,
-                collections: vec!["memory.entries".into()],
+                collections: Some(vec!["memory.entries".into()]),
+                collections_error: None,
                 storage_poisoned: None,
                 lifetime: Some(WardsondbLifetime {
                     requests: Some(7),
@@ -2162,7 +2203,7 @@ mod slot_report_tests {
             machine_memory: None,
             soul_status: "unsealed".into(),
             search_window_saturated: false,
-            wardsondb: WardsondbSection { healthy: true, collections: vec![], storage_poisoned: None, lifetime: None, memory_collections: vec![] },
+            wardsondb: WardsondbSection { healthy: true, collections: Some(vec![]), collections_error: None, storage_poisoned: None, lifetime: None, memory_collections: vec![] },
             provider: None,
             provider_gateway: None,
             update: None,

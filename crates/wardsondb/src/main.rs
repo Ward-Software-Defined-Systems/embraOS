@@ -471,8 +471,10 @@ fn rebuild_all_accelerators(storage: &Storage) {
     storage.scan_accelerator.begin_rebuild();
 
     // Listed behind that: a collection that is made from here on has all of
-    // its writes in the queue.
-    let collections = match storage.list_collections() {
+    // its writes in the queue. One that is being dropped is listed too, as
+    // `_meta` has it: its drop is in the queue, or fails, and it is there
+    // again with its documents.
+    let collections = match storage.collection_names() {
         Ok(c) => c,
         Err(e) => return give_up_the_rebuild(storage, "", &e.to_string()),
     };
@@ -490,22 +492,30 @@ fn rebuild_all_accelerators(storage: &Storage) {
         if storage.scan_accelerator.is_over_budget() {
             break; // it holds nothing any more, and says so itself
         }
-        let docs_partition = match storage.get_docs_partition(&col.name) {
+        let docs_partition = match storage.get_docs_partition(col) {
             Ok(p) => p,
-            Err(e) => return give_up_the_rebuild(storage, &col.name, &e.to_string()),
+            Err(e) => return give_up_the_rebuild(storage, col, &e.to_string()),
         };
         use engine::backend::StorageBackend;
         let mut batch: Vec<(String, serde_json::Value)> = Vec::with_capacity(BATCH_SIZE);
 
+        // One that is there and does not parse would be in no column, and the
+        // answers by them would lack it.
+        let mut unread: Option<error::AppError> = None;
         let scan = storage.engine.scan_full(&docs_partition, &mut |_, value| {
-            if let Ok(doc) = serde_json::from_slice::<serde_json::Value>(value)
-                && let Some(id) = doc.get("_id").and_then(|v| v.as_str())
-            {
+            let doc = match engine::document::read_stored(value) {
+                Ok(doc) => doc,
+                Err(e) => {
+                    unread = Some(e);
+                    return std::ops::ControlFlow::Break(());
+                }
+            };
+            if let Some(id) = doc.get("_id").and_then(|v| v.as_str()) {
                 batch.push((id.to_string(), doc));
             }
             if batch.len() >= BATCH_SIZE {
                 total_docs += batch.len();
-                storage.scan_accelerator.rebuild_batch(&col.name, &batch);
+                storage.scan_accelerator.rebuild_batch(col, &batch);
                 batch.clear();
                 if storage.scan_accelerator.is_over_budget() {
                     return std::ops::ControlFlow::Break(());
@@ -513,12 +523,12 @@ fn rebuild_all_accelerators(storage: &Storage) {
             }
             std::ops::ControlFlow::Continue(())
         });
-        if let Err(e) = scan {
-            return give_up_the_rebuild(storage, &col.name, &e.to_string());
+        if let Some(e) = scan.err().map(error::AppError::from).or(unread) {
+            return give_up_the_rebuild(storage, col, &e.to_string());
         }
         if !batch.is_empty() {
             total_docs += batch.len();
-            storage.scan_accelerator.rebuild_batch(&col.name, &batch);
+            storage.scan_accelerator.rebuild_batch(col, &batch);
         }
     }
 
@@ -709,6 +719,65 @@ mod tests {
             let held = accelerator.count_by_field(collection, "kind", None);
             assert_eq!(held, Some(vec![("sx".to_string(), 1)]), "{collection}");
         }
+    }
+
+    /// A collection whose drop is under way is read for the rebuild as well.
+    /// Where the drop fails the collection is there again, and the
+    /// accelerator, which answers for the whole of it, held none of its
+    /// documents.
+    #[test]
+    fn a_rebuild_holds_a_collection_whose_drop_fails_beside_it() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let storage =
+            Storage::open_with_config(tmp.path(), "fjall", MemoryConfig::default()).unwrap();
+        let accelerator = &storage.scan_accelerator;
+        accelerator.configure_fields(vec!["kind".to_string()]);
+        accelerator.set_ready(true);
+        for name in ["kept", "goes"] {
+            storage.create_collection(name).unwrap();
+            let doc = serde_json::json!({"kind": "x"});
+            storage.insert_document(name, doc).unwrap();
+        }
+        // As a drop has it until its commit.
+        storage.dropping.write().insert("kept".to_string());
+        storage.collections.write().remove("kept");
+        rebuild_all_accelerators(&storage);
+        storage.dropping.write().remove("kept");
+        let held = |name: &str| accelerator.count_by_field(name, "kind", None);
+        assert_eq!(held("kept"), Some(vec![("sx".to_string(), 1)]));
+        // One whose drop goes through is taken out behind the rebuild.
+        storage.drop_collection("goes").unwrap();
+        assert_eq!(held("goes"), Some(vec![]));
+    }
+
+    /// A document that does not parse is in no column. A rebuild that passed
+    /// over it left an accelerator that answered without it, and for the whole
+    /// of its collection: it is off, and a scan says what does not read.
+    #[test]
+    fn a_rebuild_that_cannot_read_a_document_leaves_the_accelerator_off() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let storage =
+            Storage::open_with_config(tmp.path(), "fjall", MemoryConfig::default()).unwrap();
+        let accelerator = &storage.scan_accelerator;
+        accelerator.configure_fields(vec!["kind".to_string()]);
+        storage.create_collection("c").unwrap();
+        for id in ["d0", "d1"] {
+            let doc = serde_json::json!({"_id": id, "kind": "x"});
+            storage.insert_document("c", doc).unwrap();
+        }
+        rebuild_all_accelerators(&storage);
+        assert!(accelerator.is_ready());
+        let mut batch = storage.write_batch();
+        let docs = storage.get_docs_partition("c").unwrap();
+        batch.insert(&docs, b"d1", b"{\"kind\": \"x").unwrap();
+        storage.commit_batch(batch).unwrap();
+        rebuild_all_accelerators(&storage);
+        assert!(!accelerator.is_ready());
+        let by_kind = serde_json::json!({"filter": {"kind": "x"}});
+        let by_kind = serde_json::from_value(by_kind).unwrap();
+        let by_kind = query::parser::parse_query(by_kind, 100, "c").unwrap();
+        let answer = query::executor::execute_query(&storage, "c", &by_kind);
+        assert!(matches!(answer, Err(error::AppError::Internal(_))));
     }
 
     /// The self-signed certificate's window ends a year from the day it is

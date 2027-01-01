@@ -264,7 +264,7 @@ backfilled (see `docs/BUILD/QUICK-START.md`).
 
 > **Backup & restore:** macOS can't loop-mount the image natively, so
 > `embraos-backup-mac.sh` runs the Linux backup script inside a privileged Docker
-> container. Stop the VM first (`Ctrl-A X`).
+> container. Stop the VM first (`/reboot halt` in a session).
 > ```bash
 > ./scripts/embraos-backup-mac.sh backup --label pre-rebuild
 > ./scripts/embraos-backup-mac.sh restore            # latest; restore <name> for a specific one (asks y/N, then replaces STATE + DATA)
@@ -499,7 +499,7 @@ container as root.
 
 #### Usage
 
-Same interface as the original — all commands work identically:
+Same commands as the original; each of them, `list` and `self-test` too, needs Docker running, and `backup`, `restore` and `verify` refuse while a VM has the image open:
 
 ```bash
 ./scripts/embraos-backup-mac.sh backup --label pre-rebuild
@@ -534,7 +534,7 @@ interchangeable.
 #### Workflow
 
 ```bash
-# 1. Stop the VM (Ctrl-A X in QEMU console)
+# 1. Stop the VM (/reboot halt in a session)
 
 # 2. Backup
 ./scripts/embraos-backup-mac.sh backup --label pre-rebuild
@@ -596,9 +596,10 @@ Unlike the backup wrapper, this one installs **no apt packages**: partition geom
 from `partx` and mounting from `mount`, both in `ubuntu:24.04`'s base image. It runs offline.
 
 The QEMU-running check happens on the host side before Docker starts, since the container
-can't see host processes. It compares every drive of each running VM, and the image under
-an instance's overlay (`EMBRA_INSTANCE`), against the one being seeded, so a VM running a
-*different* image doesn't block the seed, and an embraOS VM whose drives can't be told does.
+can't see host processes. It asks each running VM which files it has open, and goes by the
+drives its command line names, with the image under an instance's overlay (`EMBRA_INSTANCE`),
+where that can't be read (another user's VM). So a VM running a *different* image doesn't
+block the seed, and an embraOS VM whose drives can't be told does.
 
 #### Workflow
 

@@ -48,19 +48,22 @@ pub(crate) enum Surface {
     FirstBoot,
     /// A console of a configured machine.
     Console,
+    /// One of a configured machine without a soul, ahead of Learning Mode:
+    /// the commands answered there are those of the first boot.
+    BeforeLearning,
 }
 
 impl Surface {
     fn by(self) -> &'static str {
         match self {
             Surface::FirstBoot => license::AT_THE_WIZARD,
-            Surface::Console => license::AT_A_SESSION,
+            Surface::Console | Surface::BeforeLearning => license::AT_A_SESSION,
         }
     }
 
     fn not_accepted(self) -> &'static str {
         match self {
-            Surface::FirstBoot => license::NOT_ACCEPTED_AT_FIRST_BOOT,
+            Surface::FirstBoot | Surface::BeforeLearning => license::NOT_ACCEPTED_AT_FIRST_BOOT,
             Surface::Console => license::NOT_ACCEPTED,
         }
     }
@@ -71,7 +74,7 @@ impl Surface {
     fn no_answer(self) -> Option<&'static str> {
         match self {
             Surface::FirstBoot => None,
-            Surface::Console => Some(NOT_SENT_ON),
+            Surface::Console | Surface::BeforeLearning => Some(NOT_SENT_ON),
         }
     }
 }
@@ -200,6 +203,10 @@ impl Gate {
         Gate::of(Arc::new(License::at("/nonexistent/embra-license-text", "/nonexistent/embra-license-acceptance")))
     }
 
+    pub(super) fn license(&self) -> &License {
+        &self.license
+    }
+
     /// Whether the licence waits for its answer. An attach starts no
     /// briefing then (`turn.rs`): the question is what a console is shown
     /// first, and a briefing is a turn that may run for minutes before it.
@@ -307,6 +314,110 @@ mod tests {
     }
 
     const QUESTION: &str = "? I do not accept | Show the full text | I accept the license";
+
+    /// A restore is the way back to the release before, and it is answered
+    /// while the licence is open. What it asks is confirmed by a message, and
+    /// that message is not taken for an answer to the licence's question: no
+    /// restore could be confirmed then. Any other message is.
+    #[tokio::test]
+    async fn a_restore_is_confirmed_while_the_license_waits() {
+        use super::super::session_move_tests::{Brain, typed, word};
+        let (root, license) = machine("restore-over-the-license", true);
+        let brain = Brain::new().await;
+        let mut console = brain.console();
+        let ctx = Arc::get_mut(&mut console.ctx).expect("its one owner");
+        ctx.license = Gate::of(Arc::new(license));
+        let ctx = console.ctx.clone();
+        let stop = ctx.turns.stop.subscribe();
+        let say = async |request: conversation_request::RequestType| {
+            let (tx, mut rx) = mpsc::channel(64);
+            let _ = super::super::console_request(ConversationRequest { request_type: Some(request) }, &tx, &ctx, "UTC", "", &stop).await;
+            drop(tx);
+            let mut words = Vec::new();
+            while let Some(frame) = rx.recv().await {
+                words.push(word(frame.unwrap()));
+            }
+            words
+        };
+        let told = say(message("I do not accept").request_type.unwrap()).await;
+        assert_eq!(told, [format!("info:{}", license::NOT_ACCEPTED)]);
+        *ctx.pending_backup_restore.lock().await = Some(super::super::update::PendingBackupRestore { name: "nightly".to_string() });
+        let told = say(message("not this one").request_type.unwrap()).await;
+        assert!(ctx.pending_backup_restore.lock().await.is_none(), "the restore's question has its answer: {told:?}");
+        assert!(!told.iter().any(|word| word.contains("license")), "{told:?}");
+        // Nothing waits any more: the next message is the licence's again, and no model is asked.
+        let told = say(message("good morning").request_type.unwrap()).await;
+        assert!(told.iter().any(|word| word.contains(NOT_SENT_ON)), "{told:?}");
+        // A command that is not among the few waits all the same while a restore is asked about.
+        *ctx.pending_backup_restore.lock().await = Some(super::super::update::PendingBackupRestore { name: "nightly".to_string() });
+        let told = say(typed("/new", "work")).await;
+        assert_eq!(told, [format!("info:{}", license::command_waits("/new"))]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A machine that is set up, has no soul, and carries another text than
+    /// the one accepted on it: Learning Mode asks a model with the first
+    /// thing it does, so the licence is asked before it. The question is the
+    /// stage's: a command is answered over it, an answer that is none brings
+    /// it again, and the one that accepts lets the stage go on. A console
+    /// whose licence is settled at another one goes on by itself, and one
+    /// that leaves has left.
+    #[tokio::test]
+    async fn learning_mode_waits_for_the_license() {
+        use super::super::{SetupCommands, settle_the_license};
+        use tokio_stream::wrappers::ReceiverStream;
+        let (root, license) = machine("before-learning", true);
+        let license = Arc::new(license);
+        let stage = Arc::new(tokio::sync::watch::channel(0).0);
+        let console = |license: Arc<License>| {
+            let (say, said) = mpsc::channel::<Result<ConversationRequest, Status>>(8);
+            let (tx, rx) = mpsc::channel(64);
+            let stage = stage.clone();
+            let task = tokio::spawn(async move {
+                let commands = SetupCommands::for_a_test(&tx);
+                settle_the_license(&mut ReceiverStream::new(said), &commands, &license, &stage).await
+            });
+            (say, rx, task)
+        };
+        async fn until(rx: &mut mpsc::Receiver<Result<ConversationResponse, Status>>, part: &str) -> Vec<String> {
+            let mut seen = Vec::new();
+            while !seen.last().is_some_and(|one: &String| one.contains(part)) {
+                let frame = tokio::time::timeout(std::time::Duration::from_secs(60), rx.recv()).await.expect("it comes").expect("the console is there").unwrap();
+                seen.push(match frame.response_type {
+                    Some(conversation_response::ResponseType::Setup(p)) => format!("? {}", p.options.join(" | ")),
+                    Some(conversation_response::ResponseType::System(m)) => m.content,
+                    other => format!("{other:?}"),
+                });
+            }
+            seen
+        }
+        let (say, mut shown, task) = console(license.clone());
+        let (other, mut others, waits) = console(license.clone());
+        let (gone, mut left, leaves) = console(license.clone());
+        for rx in [&mut shown, &mut others, &mut left] {
+            assert_eq!(until(rx, "?").await, [QUESTION], "the first thing it is shown");
+        }
+        drop(gone);
+        assert!(!leaves.await.unwrap(), "a console that left goes into no stage");
+        say.send(Ok(message("who are you?"))).await.unwrap();
+        assert_eq!(until(&mut shown, "? ").await, [NOT_SENT_ON, QUESTION], "no model is asked");
+        say.send(Ok(command("/new", "work"))).await.unwrap();
+        assert!(until(&mut shown, "Not run: /new").await.len() == 1);
+        say.send(Ok(message("I accept the license"))).await.unwrap();
+        assert!(task.await.unwrap());
+        assert!(!license.open());
+        let record = std::fs::read_to_string(root.join("state/license-acceptance")).unwrap();
+        assert!(record.ends_with("\nby=session\n"), "the machine is set up: this is no first boot: {record}");
+        // The other console is woken by the stage the first one went through.
+        stage.send_replace(3);
+        assert!(waits.await.unwrap());
+        drop(other);
+        // Nothing is asked where it is settled.
+        let (_say, mut shown, task) = console(license);
+        assert!(task.await.unwrap());
+        assert!(shown.recv().await.is_none(), "not a word");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     /// While the licence is open the operator's input waits. A message that
     /// is no answer is not sent on and brings the question; the refusing

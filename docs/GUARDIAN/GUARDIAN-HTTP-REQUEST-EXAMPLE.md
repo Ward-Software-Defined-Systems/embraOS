@@ -36,9 +36,13 @@ lives on the host:
    history. A header a tool sets itself is sent as given; the record of the
    call (the turn trace, the Tools tab, the `ToolExecution` frame, and the
    turn as the session keeps it, which the model reads again at later turns)
-   masks, in an input that is an object, the value of a credential-shaped one (`Authorization`, `Proxy-Authorization`, `Cookie`, `X-API-Key`,
-   `Api-Key`, `X-Auth-Token`, `Private-Token`) as `[masked]`, and a stored
-   secret anywhere in an input is replaced by its kind.
+   masks as `[masked]` the value of a credential-shaped one (`Authorization`,
+   `Proxy-Authorization`, `Cookie`, `X-API-Key`, `Api-Key`, `X-Auth-Token`,
+   `Private-Token`, and any other whose name ends in `apikey`, `-key`,
+   `-token`, `-authorization` or `-secret`, but for the keys that open nothing:
+   `Idempotency-Key`, `Cache-Key`, `Surrogate-Key` and `Sec-WebSocket-Key`),
+   whether the input came as an object or as JSON text, and a stored secret
+   anywhere in an input is replaced by its kind.
    What the operator takes away while a call runs, the host's entry on the
    allowlist, a secret of it or the tool, holds for the call's next request
    to that host as well, a redirect's included: it is not sent, and the call
@@ -163,7 +167,8 @@ admit it, and a credential header in the input names `/guardian secret`. A
 request that carries one of the operator's stored secrets — in its URL, a
 header or its body, as stored or encoded — is refused before any network,
 naming the kind (`the GitHub token`) and never the value; a credential
-reaches a host through `/guardian secret` alone.
+reaches a host through `/guardian secret` alone. A stored value shorter than
+eight bytes is not searched for: it would match ordinary text.
 
 ### `save_to`
 
@@ -193,7 +198,9 @@ download. A body over the cap answers `{"error": "the body is
 larger than the save cap of 12582912 bytes; nothing written"}` (or names
 `max_bytes`, where the call set a smaller one); an existing
 target, a path outside the workspace, `MEDIA/…`, `.guardian/…`, a `.git`
-directory, `.ssh/…`, `.config/git/…` and a path that names no file are refused in the sink's words before any request is
+directory, `.ssh/…`, `.config/git/…`, a path that names no file and a
+DATA without room for the largest save beside what it keeps for the
+databases are refused in the sink's words before any request is
 sent; HEAD with `save_to` is refused. A non-2xx answer is not saved: it
 comes back as text under the response cap, the way an error page should.
 

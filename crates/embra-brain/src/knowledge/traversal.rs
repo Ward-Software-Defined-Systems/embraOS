@@ -96,6 +96,8 @@ pub async fn traverse_multi(
     let mut result_edges = Vec::new();
     let mut depth_reached: u32 = 0;
     let mut truncated = false;
+    let mut unread_hops = 0usize;
+    let unread_before = store.unread();
 
     // Include the start nodes in the result set for downstream rendering.
     for (coll, id) in &level {
@@ -175,6 +177,7 @@ pub async fn traverse_multi(
                 | (_, _, Err(e), _)
                 | (_, _, _, Err(e)) => {
                     warn!("traversal arm query failed: {}", e);
+                    unread_hops += 1;
                     continue;
                 }
             };
@@ -251,6 +254,8 @@ pub async fn traverse_multi(
         depth_reached,
         nodes_visited: visited.len(),
         truncated,
+        unread_hops,
+        unread_nodes: store.unread() - unread_before,
     })
 }
 

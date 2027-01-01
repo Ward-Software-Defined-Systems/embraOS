@@ -273,6 +273,14 @@ mod write_link_tests {
         let out = super::knowledge_traverse(ask("a"), &db, &config).await;
         assert!(out.contains("could not read the node memory.semantic:a") && !out.contains("not found"), "{out}");
         assert!(super::knowledge_traverse(ask("c"), &db, &config).await.contains("Node memory.semantic:c not found"));
+
+        // The walk itself: links and nodes that could not be read are named,
+        // or the node reads as one that nothing is linked to.
+        let whole = super::knowledge_traverse(ask("a"), &db, &config).await;
+        assert!(whole.contains("memory.semantic:b via ") && !whole.contains("not read"), "{whole}");
+        mem.fail_calls("memory.edges", 0, 1);
+        let out = super::knowledge_traverse(ask("a"), &db, &config).await;
+        assert!(out.contains("edges: none") && out.ends_with("[!] not read, since the database did not answer: 1 node's links. The graph may hold more than this."), "{out}");
     }
 
     /// The checks of `knowledge_link` hold for the brain's own links too: an
@@ -658,9 +666,9 @@ pub async fn knowledge_unlink_edge(params: &str, db: &WardsonDbClient) -> String
 /// episodic `memory.entries` cleanup.
 /// `knowledge_unlink_node`: `dry_run` and the directory of its removal
 /// record are parameters, so a test runs it under a temporary one. The
-/// edges are read whole first (`node_edges`); a real run writes the record,
-/// clears the pointers of the entries the node came from, deletes the edges
-/// by id, then the node.
+/// edges are read whole first (`node_edges`), and the entries that point at
+/// the node; a real run writes the record, clears those pointers, deletes the
+/// edges by id, then the node.
 pub async fn knowledge_unlink_node_at(params: &str, db: &WardsonDbClient, dry_run: bool, dumps_dir: &str) -> String {
     let trimmed = params.trim();
     if trimmed.is_empty() {
@@ -701,17 +709,13 @@ pub async fn knowledge_unlink_node_at(params: &str, db: &WardsonDbClient, dry_ru
         Err(e) => return format!("Error: the edges of {coll}:{id} could not be read ({e}); nothing was removed."),
     };
     let summary = RemovalSummary::of(&edges).with_nodes(vec![format!("{coll}:{id}")]);
-    // The entries the node was promoted from: the `derived_from` edges
-    // from the node into `memory.entries`.
-    let source_entries: Vec<String> = edges
-        .iter()
-        .filter(|e| {
-            e.get("edge_type").and_then(|v| v.as_str()) == Some("derived_from")
-                && e.get("source_id").and_then(|v| v.as_str()) == Some(id)
-                && e.get("target_collection").and_then(|v| v.as_str()) == Some("memory.entries")
-        })
-        .filter_map(|e| e.get("target_id").and_then(|v| v.as_str()).map(str::to_string))
-        .collect();
+    // The entries the node was promoted from, by their pointers, as `forget`
+    // finds them: the `derived_from` edges drift, and nothing looks for a
+    // pointer that names a node which is gone.
+    let source_entries = match crate::tools::memory::entries_of_node(db, coll, id).await {
+        Ok(entries) => entries,
+        Err(e) => return format!("Error: the entries promoted to {coll}:{id} could not be read ({e}); nothing was removed."),
+    };
     if dry_run {
         return format!(
             "Would remove node {}:{} (\"{}\"), {} referencing edge(s), and clear promoted_to on {} source entry(ies){}{}",
@@ -730,13 +734,21 @@ pub async fn knowledge_unlink_node_at(params: &str, db: &WardsonDbClient, dry_ru
         Err(e) => return format!("Error: the removal record could not be written ({e}); nothing was removed."),
     };
 
-    // Clear promoted_to on the entries that point at this node. Done before
-    // the edge deletes so a partial failure leaves the system retryable
-    // rather than with a stale pointer to a missing node.
+    // Clear promoted_to on the entries that point at this node, before the
+    // first delete: one that cannot be cleared keeps the node. The database
+    // refuses a change while a delete still goes (DATA nearly full), and the
+    // pointer would name a node that is gone.
     let mut cleared_entries: Vec<String> = Vec::new();
     for entry_id in &source_entries {
-        if db.patch_document("memory.entries", entry_id, &json!({"promoted_to": null})).await.is_ok() {
-            cleared_entries.push(entry_id.clone());
+        match db.patch_document("memory.entries", entry_id, &json!({"promoted_to": null})).await {
+            Ok(_) => cleared_entries.push(entry_id.clone()),
+            // An entry that went meanwhile points at nothing.
+            Err(e) if crate::db::error::is_not_found(&e) => {}
+            Err(e) => {
+                return format!(
+                    "Error: entry {entry_id} still points at {coll}:{id}, since its promoted_to could not be cleared ({e}). The node and its edges were not removed. Run knowledge_unlink_node again."
+                )
+            }
         }
     }
 
@@ -988,6 +1000,20 @@ mod dump_file_tests {
         let one = run_knowledge_dump_at(&db, Some(vec!["semantic".into()]), None, true, None, Some(0), root.path(), dumps.to_str().unwrap()).await.expect("dumped");
         assert!(one.lines().next().unwrap().ends_with(".jsonl") && !one.contains("-part0001"), "{one}");
         assert!(!one.contains("\n  parts: "), "{one}");
+    }
+
+    /// A dump can be as large as the graph. It leaves the databases their
+    /// share of the partition, and what it had written goes with it.
+    #[tokio::test]
+    async fn a_dump_leaves_the_databases_their_room() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        mem.put("memory.semantic", json!({"_id": "n1", "content": "one"}));
+        let root = TempDir::new("dump-no-room");
+        let dumps = root.0.join("KG_DUMPS");
+        crate::tools::file_copy::full_disk::at(&root.0);
+        let failed = run_knowledge_dump_at(&db, Some(vec!["semantic".into()]), None, true, None, None, root.path(), dumps.to_str().unwrap()).await.unwrap_err();
+        assert!(failed.contains("no room: ") && failed.contains("kept for the databases"), "{failed}");
+        assert_eq!(std::fs::read_dir(&dumps).map_or(0, |files| files.count()), 0);
     }
 
     /// A dump whose call ends before it, by `/stop` or by the time a call
@@ -1251,6 +1277,12 @@ mod unlink_tests {
             .respond_with(data(in_edges))
             .mount(&server)
             .await;
+        Mock::given(method("POST"))
+            .and(path("/memory.entries/query"))
+            .and(|req: &Request| body(req)["filter"] == json!({"promoted_to.collection": "memory.semantic", "promoted_to.id": "n1"}))
+            .respond_with(data(json!([{"_id": "e1", "promoted_to": {"collection": "memory.semantic", "id": "n1"}}])))
+            .mount(&server)
+            .await;
         Mock::given(method("PATCH")).and(path("/memory.entries/docs/e1")).respond_with(data(json!({}))).mount(&server).await;
         Mock::given(method("DELETE")).respond_with(data(json!({}))).mount(&server).await;
         server
@@ -1322,6 +1354,40 @@ mod unlink_tests {
         assert!(out.starts_with("Error: the removal record could not be written ("), "{out}");
         assert!(out.ends_with("nothing was removed."), "{out}");
         assert!(writes_seen(&server).await.is_empty());
+    }
+
+    /// An entry is found by its pointer, whatever its edges say. A pointer
+    /// that cannot be read or cleared keeps the node: a delete goes where
+    /// DATA is nearly full, and a change does not.
+    #[tokio::test]
+    async fn an_unlink_that_cannot_clear_a_pointer_deletes_nothing() {
+        use crate::db::mem::MemDb;
+        let (_server, mem, db) = MemDb::start().await;
+        let dir = TempDir::new("unlink-pointer");
+        let pointer = json!({"collection": "memory.semantic", "id": "n1"});
+        mem.put("memory.semantic", json!({"_id": "n1", "content": "the cert refresh works"}));
+        mem.put("memory.edges", json!({"_id": "a1", "edge_type": "tag_overlap", "weight": 0.4, "source_collection": "memory.semantic", "source_id": "n1", "target_collection": "memory.semantic", "target_id": "n2"}));
+        mem.put("memory.entries", json!({"_id": "e1", "content": "one", "promoted_to": pointer}));
+        mem.put("memory.entries", json!({"_id": "e2", "content": "two", "promoted_to": {"collection": "memory.semantic", "id": "n2"}}));
+        let unlink = || knowledge_unlink_node_at("memory.semantic:n1", &db, false, dir.path());
+        let stands = || (mem.docs("memory.semantic").len(), mem.docs("memory.edges").len());
+
+        mem.fail_writes("memory.entries", true);
+        let out = unlink().await;
+        assert!(out.starts_with("Error: entry e1 still points at memory.semantic:n1, since its promoted_to could not be cleared ("), "{out}");
+        assert_eq!(stands(), (1, 1), "{out}");
+        mem.fail_writes("memory.entries", false);
+        mem.fail_calls("memory.entries", 0, 1);
+        let out = unlink().await;
+        assert!(out.starts_with("Error: the entries promoted to memory.semantic:n1 could not be read (") && out.ends_with("nothing was removed."), "{out}");
+        assert_eq!(stands(), (1, 1), "{out}");
+        mem.fail_calls("", 0, 0);
+
+        let out = unlink().await;
+        assert!(out.contains("cleared promoted_to on 1 source entry(ies): e1"), "{out}");
+        assert_eq!(stands(), (0, 0), "{out}");
+        let pointers: Vec<_> = mem.docs("memory.entries").iter().map(|e| e["promoted_to"]["id"].clone()).collect();
+        assert_eq!(pointers, [json!(null), json!("n2")]);
     }
 
     #[tokio::test]
@@ -1562,6 +1628,9 @@ pub async fn knowledge_traverse(ask: TraverseAsk, db: &WardsonDbClient, config: 
     if result.truncated {
         out.push_str("\n[!] traversal truncated: node budget reached (kg_traversal_node_budget)");
     }
+    if let Some(unread) = unread_line(&result) {
+        out.push_str(&unread);
+    }
     // Access-touch the RETURNED node set (2026-07-04 returned-only
     // semantics) in one background task — BFS visiting no longer touches.
     spawn_access_touches(
@@ -1570,6 +1639,18 @@ pub async fn knowledge_traverse(ask: TraverseAsk, db: &WardsonDbClient, config: 
     );
     let _ = max_seen;
     out
+}
+
+/// What a traversal could not read, where there is any: without it a walk
+/// that failed at its first step reads as a node without an edge.
+fn unread_line(result: &TraversalResult) -> Option<String> {
+    let of = |count: usize, one: &str, more: &str| match count {
+        0 => None,
+        1 => Some(format!("1 {one}")),
+        n => Some(format!("{n} {more}")),
+    };
+    let unread: Vec<String> = [of(result.unread_hops, "node's links", "nodes' links"), of(result.unread_nodes, "linked node", "linked nodes")].into_iter().flatten().collect();
+    (!unread.is_empty()).then(|| format!("\n[!] not read, since the database did not answer: {}. The graph may hold more than this.", unread.join(", ")))
 }
 
 /// The edge each node of a traversal was reached by, and whether it points
@@ -1651,6 +1732,26 @@ pub(crate) fn candidates_line(stats: &RetrievalStats) -> String {
     line
 }
 
+/// The categories a filter names. A word that is none is refused, with the
+/// five there are: passed over, the answer was of another question, and with
+/// no word left it was of every category. `null` and `all` are no filter: a
+/// model that fills every argument by reflex writes the one, and means the
+/// other.
+fn categories_of(csv: &str) -> Result<Vec<SemanticCategory>, String> {
+    if ["null", "all"].iter().any(|word| csv.trim().eq_ignore_ascii_case(word)) {
+        return Ok(Vec::new());
+    }
+    let words = csv.split(',').map(str::trim).filter(|word| !word.is_empty());
+    words
+        .map(|word| {
+            SemanticCategory::from_str(word).ok_or_else(|| {
+                let known: Vec<&str> = SemanticCategory::ALL.iter().map(SemanticCategory::as_str).collect();
+                format!("Error: '{word}' is no category of the knowledge graph. categories takes: {}", known.join(", "))
+            })
+        })
+        .collect()
+}
+
 /// `knowledge_query`: the text is looked for whole, whatever it holds;
 /// `max_results` and `categories` are each taken as given, with or without
 /// the other.
@@ -1678,12 +1779,10 @@ pub async fn knowledge_query(
         max_results
     };
 
-    let category_filter: Option<Vec<SemanticCategory>> = categories.and_then(|csv| {
-        let cats: Vec<SemanticCategory> = csv.split(',')
-            .filter_map(|c| SemanticCategory::from_str(c.trim()))
-            .collect();
-        if cats.is_empty() { None } else { Some(cats) }
-    });
+    let category_filter = match categories.map(categories_of).transpose() {
+        Ok(named) => named.filter(|categories| !categories.is_empty()),
+        Err(why) => return why,
+    };
 
     // Derive tags from the query text — shared rule (knowledge/text.rs):
     // punctuation-trimmed, deduped, same as auto-enrichment's derivation.
@@ -3788,7 +3887,7 @@ pub(crate) async fn run_knowledge_dump_at(
         }
         None => (dump_meta_record(&selected, edge_types.as_deref(), include_payload, None), None),
     };
-    let mut writer = PartWriter::open(dumps_dir, &stem, meta, part_bytes).await?;
+    let mut writer = PartWriter::open(dumps_dir, &stem, meta, part_bytes).await?.leaves_room()?;
     let result = match (&source, &info) {
         (Some(set), Some(info)) => {
             let effective = include_payload && !info.slim;
@@ -4130,7 +4229,7 @@ impl KnowledgeUnlinkNodeArgs {
 #[embra_tool(
     name = "knowledge_update",
     is_side_effectful = true,
-    description = "Update fields on a semantic or procedural node in place while preserving all referencing edges. Immutable fields (provenance, timestamps, access counters) are rejected. patch_json is a JSON object of the fields to patch. Prefer this over unlink + re-promote when node identity and provenance should stay intact. If you substantially change tags, auto-derived tag_overlap edges may be stale — clean specific ones with knowledge_unlink_edge."
+    description = "Update fields on a semantic or procedural node in place while preserving all referencing edges. The fields the OS keeps (the id, the entry and the session it came from, timestamps, access counters, the embedding) are rejected, and so is superseded_by: a supersession is declared with knowledge_link. patch_json is a JSON object of the fields to patch. Prefer this over unlink + re-promote when node identity and provenance should stay intact. If you substantially change tags, auto-derived tag_overlap edges may be stale — clean specific ones with knowledge_unlink_edge."
 )]
 pub struct KnowledgeUpdateArgs {
     pub collection: String,
@@ -4204,7 +4303,7 @@ impl KnowledgeQueryArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "knowledge_graph_stats",
-    description = "Return summary statistics of the knowledge graph: node counts by collection, edge counts by type, total density, the orphan-edge count and the promotion nodes no entry's pointer names, listed."
+    description = "Return statistics of the knowledge graph: the nodes of each collection, with the categories of the semantic ones, those edited in place and those a seed pack brought, with the ids of the ones edited here; the edges by type and by who wrote them; the entries that are in the graph and those that are not; the density; the orphan-edge count; and the promotion nodes no entry's pointer names, listed."
 )]
 pub struct KnowledgeGraphStatsArgs {}
 
@@ -5279,6 +5378,26 @@ mod argument_tests {
         .ask()
     }
 
+    /// A category that is none is refused with those there are: left out of
+    /// the filter, the answer was of another question than the one asked.
+    #[tokio::test]
+    async fn a_category_that_is_none_is_refused() {
+        use super::{categories_of, SemanticCategory};
+        let db = WardsonDbClient::from_url("http://127.0.0.1:1");
+        let config = crate::config::tests_support::minimal_cfg();
+        for named in ["fact,opinion", "opinion"] {
+            let said = knowledge_query("tide", None, Some(named), &db, "main", &config).await;
+            assert_eq!(said, "Error: 'opinion' is no category of the knowledge graph. categories takes: fact, preference, decision, observation, pattern");
+        }
+        assert_eq!(categories_of(" Fact, pattern ,").unwrap(), [SemanticCategory::Fact, SemanticCategory::Pattern]);
+        assert!(categories_of(" , ").unwrap().is_empty());
+        // What a model writes that fills every argument, and the word for no filter.
+        for none in ["null", " NULL", "all"] {
+            assert!(categories_of(none).unwrap().is_empty(), "{none}");
+        }
+        assert!(categories_of("fact,null").is_err());
+    }
+
     #[test]
     fn knowledge_traverse_takes_each_argument_as_given_whatever_the_others_are() {
         let both = Some(vec![EdgeType::TagOverlap, EdgeType::DerivedFrom]);
@@ -5365,6 +5484,8 @@ mod traverse_render_tests {
             depth_reached: 2,
             nodes_visited: 4,
             truncated: false,
+            unread_hops: 0,
+            unread_nodes: 0,
         };
         let (out, deepest) = depth_blocks(&result, &|_, _| String::new());
         assert_eq!(deepest, 2);
@@ -5381,7 +5502,11 @@ mod traverse_render_tests {
             depth_reached: 1,
             nodes_visited: 3,
             truncated: false,
+            unread_hops: 2,
+            unread_nodes: 1,
         };
+        assert_eq!(super::unread_line(&odd).as_deref(), Some("\n[!] not read, since the database did not answer: 2 nodes' links, 1 linked node. The graph may hold more than this."));
+        assert_eq!(super::unread_line(&result), None);
         let (out, _) = depth_blocks(&odd, &|_, _| String::new());
         assert!(out.contains("  ← memory.semantic:a via refines (w=0.60)") && out.contains("  → memory.semantic:z via ? (w=0.00)"), "{out}");
     }

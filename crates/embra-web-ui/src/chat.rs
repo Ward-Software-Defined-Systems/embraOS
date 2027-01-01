@@ -690,7 +690,7 @@ const SLASH_GROUPS: &[(&str, &[(&str, &str)])] = &[
     ]),
     ("Git & SSH", &[
         ("/git-setup", "show git identity"),
-        ("/github-token", "set / show GitHub token"),
+        ("/github-token", "set / show / remove GitHub token"),
         ("/git-token", "set token for a self-hosted git server"),
         ("/ssh-keygen", "SSH key: generate or show / remove / rotate"),
         ("/ssh-copy-id", "the line that lets the SSH key in on a host"),
@@ -703,7 +703,7 @@ const SLASH_GROUPS: &[(&str, &[(&str, &str)])] = &[
         ("/guardian reject", "reject a proposed tool (needs name)"),
         ("/guardian rebuild", "rebuild unloaded or failed tools (needs name or --all)"),
         ("/guardian delete", "remove tool (needs name)"),
-        ("/guardian key brave", "set / show Brave Search API key"),
+        ("/guardian key brave", "set / remove the Brave Search API key; blank says whether one is set"),
         ("/guardian secret", "a credential the host adds to http_request calls and websocket handshakes to a host (needs host, header, value)"),
         ("/guardian egress", "private hosts the tools may reach: allow / deny <host>, blank lists"),
         ("/guardian connections", "WebSocket connections the tools hold open: blank lists, close <id> | all"),
@@ -720,7 +720,7 @@ const SLASH_GROUPS: &[(&str, &[(&str, &str)])] = &[
         ("/backup", "snapshots of STATE and DATA: create, list, restore, delete, upload, status"),
         ("/ca", "certificate authorities: list, import <url|uploads/file> [sha256:…], remove"),
         ("/network", "network cards, the machine's name, the clock and Wi-Fi: static <card> <address>/<prefix> [gateway], dhcp <card>, hostname <name>, time <server>, wifi [join <name> --key <passphrase>], mdns on|off"),
-        ("/swarm", "embraOS-Epoch-Swarm (experimental): where the swarm stands; on, off, peers, forget <machine>, open, bound <n>, invite <machine>, order <machine>, form <name> <goal>, code confirm|reject, charter, frame, accept, decline, start, pause, resume, leave, promote, expel <member>, void, dismiss, ledger, ledger grant <machine> [<epoch>], ledger fetch <machine> <epoch>, tools, enrich, judge, roll <turns>|auto [<share>]|off|now"),
+        ("/swarm", "embraOS-Epoch-Swarm (experimental): where the swarm stands; on, off, peers, forget <machine>, open, bound <n>, invite <machine>…|clear, order <machine>…, form <name> <goal>, code confirm|reject, charter, frame, accept [confirm|unjudged], decline, start, pause, resume, leave, promote, expel <member>, void, dismiss, ledger, ledger grant <machine> [<epoch>], ledger fetch <machine> <epoch>, tools, enrich, judge, roll <turns>|auto [<share>]|off|now"),
         ("/update", "check the published release; apply, status, rollback, source, auto"),
         ("/web-token", "the web console's access token (/web-token rotate makes a new one and signs every browser out)"),
         ("/theme", "the look of the web console, this page and the display: pick one for the whole machine"),
@@ -865,6 +865,21 @@ enum SendStep {
     AskForControl,
 }
 
+/// Whether a text in the composer is the answer to a masked question: the
+/// brain takes the page's next text for it, wherever it was typed. A command
+/// is one there too.
+fn answers_a_mask(asked: Option<&SetupData>, text: &str) -> bool {
+    asked.is_some_and(|asked| asked.field_type == "secret") && !text.is_empty() && !text.starts_with('/')
+}
+
+/// The command that was typed into a question's own field, where it is one as in
+/// the message box. What is typed under a mask is never one, since a passphrase
+/// can begin with a slash, and the buttons of a list are not asked: a model
+/// server can name a model by its path.
+fn command_in_a_form(text: &str, secret: bool) -> Option<(String, String)> {
+    (!secret && text.starts_with('/')).then(|| parse_slash(text))
+}
+
 fn send_step(writes: bool) -> SendStep {
     if writes { SendStep::Send } else { SendStep::AskForControl }
 }
@@ -1000,7 +1015,7 @@ impl Chat {
     /// a command when it starts with a slash. While this page observes it
     /// first asks for control.
     fn send_msg(self) {
-        let Chat { messages, input, reasoning, writes, held, takeover_open, pending, outbound, catchup, .. } = self;
+        let Chat { messages, input, reasoning, current_setup, writes, held, takeover_open, pending, outbound, catchup, .. } = self;
         if send_step(writes.get_untracked()) == SendStep::AskForControl {
             held.set(Some(Held::Composer));
             takeover_open.set(true);
@@ -1008,6 +1023,14 @@ impl Chat {
         }
         let text = input.get();
         let trimmed = text.trim();
+        // A key or a passphrase is marked on the wire and masked in the
+        // timeline whether the form or the composer sends it. What was
+        // picked waits for the next message.
+        if current_setup.with_untracked(|asked| answers_a_mask(asked.as_ref(), trimmed)) {
+            input.set(String::new());
+            self.send_text(trimmed.to_string(), true);
+            return;
+        }
         // Uploaded images and text files ride with this message; a failed
         // or still-uploading pick blocks the send until removed/finished.
         let ready: Vec<MediaCard> = pending.with_untracked(|p| {
@@ -1089,7 +1112,8 @@ impl Chat {
 
     /// A wizard's answer: a plain message on the wire, as if it had been
     /// typed into the composer. Echoed beside the wizard's prompt, a secret
-    /// as its mask, and marked as one on the wire.
+    /// as its mask, and marked as one on the wire. The form goes with the
+    /// answer: one that is held back leaves it, since the question stands.
     fn send_text(self, text: String, secret: bool) {
         let Chat { messages, reasoning, writes, held, takeover_open, outbound, .. } = self;
         if text.is_empty() {
@@ -1107,6 +1131,18 @@ impl Chat {
             let _ = tx.unbounded_send(ClientMsg::Msg { text, attachment_ids: Vec::new(), file_paths: Vec::new(), secret });
         }
         reasoning.set(String::new());
+        self.end_question();
+    }
+
+    /// The question this page was asked is over, or was answered by its
+    /// form. What stands in the composer under its mask goes with it, as at
+    /// the terminal: the next Send would carry it as a message, in clear.
+    fn end_question(self) {
+        let Chat { input, current_setup, .. } = self;
+        if current_setup.with_untracked(|asked| input.with_untracked(|text| answers_a_mask(asked.as_ref(), text.trim()))) {
+            input.set(String::new());
+        }
+        current_setup.set(None);
     }
 
     /// "Take control": the takeover goes out first, then what was held, in
@@ -1186,7 +1222,7 @@ pub fn ChatApp() -> impl IntoView {
                 reasoning_open
             />
             <ChatScroll messages streaming />
-            <SetupOverlay current_setup on_submit=send_text />
+            <SetupOverlay current_setup on_submit=send_text on_command=dispatch_slash />
             <ChatInput input connected slashes_open pending next_local_id session_name messages
                 busy=Signal::derive(move || !streaming.with(|s| s.is_empty()) || thinking.get())
                 on_send=send_msg />
@@ -1556,7 +1592,8 @@ fn PaneBody(reading: bool) -> impl IntoView {
                             <button type="button" class="btn ghost" on:click=move |_| chat.keep_observing()>"Not now"</button>
                         </div>
                     })}
-                    <SetupOverlay current_setup on_submit=move |text: String, secret: bool| chat.send_text(text, secret) />
+                    <SetupOverlay current_setup on_submit=move |text: String, secret: bool| chat.send_text(text, secret)
+                        on_command=move |command: String, args: String| chat.dispatch_slash(command, args) />
                     <ChatInput input connected slashes_open pending next_local_id session_name messages
                         busy=Signal::derive(move || !streaming.with(|s| s.is_empty()) || thinking.get())
                         on_send=move || chat.send_msg()
@@ -1583,7 +1620,7 @@ fn PaneBody(reading: bool) -> impl IntoView {
 /// page. The reasoning text stays its own signal so it can never reach the
 /// timeline.
 async fn run_ws_forever(chat: Chat, seat: Seat, mut stop: Stop) {
-    let Chat { outbound, connected, thinking, streaming, reasoning, current_setup, mode, .. } = chat;
+    let Chat { outbound, connected, thinking, streaming, reasoning, mode, .. } = chat;
     let mut backoff_ms: u32 = 1000;
     loop {
         if stop.is_set() {
@@ -1609,7 +1646,7 @@ async fn run_ws_forever(chat: Chat, seat: Seat, mut stop: Stop) {
         streaming.set(String::new());
         // A stale in-flight wizard step belongs to the dead connection, and
         // so does the mode it named: the next connection names its own.
-        current_setup.set(None);
+        chat.end_question();
         mode.set_value(String::new());
 
         match exit {
@@ -1881,7 +1918,7 @@ fn handle_server_msg(srv: ServerMsg, chat: Chat) {
             // the page's next message as its answer.
             reasoning.set(String::new());
             if mode.with_value(|was| moves_the_mode(was, &to)) {
-                current_setup.set(None);
+                chat.end_question();
             }
             mode.set_value(to);
             messages.update(|m| {
@@ -1897,6 +1934,11 @@ fn handle_server_msg(srv: ServerMsg, chat: Chat) {
             options,
             default_value,
         } => {
+            // What was typed for a masked question is no answer to an open
+            // one that takes its place.
+            if field_type != "secret" {
+                chat.end_question();
+            }
             current_setup.set(Some(SetupData {
                 field_type,
                 prompt: prompt.clone(),
@@ -1905,7 +1947,7 @@ fn handle_server_msg(srv: ServerMsg, chat: Chat) {
             }));
             messages.update(|m| m.push(Arc::new(Bubble::Setup { prompt })));
         }
-        ServerMsg::SetupEnded => current_setup.set(None),
+        ServerMsg::SetupEnded => chat.end_question(),
         // Into its own signal, for the side sheet. Never a `Bubble` in
         // `messages`, and never sent back over the socket.
         ServerMsg::Reasoning { text } => {
@@ -2293,13 +2335,17 @@ fn BubbleView(idx: usize, bubble: Arc<Bubble>) -> impl IntoView {
 
 // ── Setup overlay (wizard step inline form) ─────────────────────────
 
+/// `on_submit` takes the form away once the answer went out
+/// (`Chat::send_text`).
 #[component]
-fn SetupOverlay<F>(
+fn SetupOverlay<F, G>(
     current_setup: RwSignal<Option<SetupData>>,
     on_submit: F,
+    on_command: G,
 ) -> impl IntoView
 where
     F: Fn(String, bool) + 'static + Copy + Send + Sync,
+    G: Fn(String, String) + 'static + Copy + Send + Sync,
 {
     view! {
         {move || current_setup.get().map(|setup| {
@@ -2318,10 +2364,7 @@ where
                                 let opt_value = opt.clone();
                                 view! {
                                     <button class="setup-opt"
-                                        on:click=move |_| {
-                                            on_submit(opt_value.clone(), false);
-                                            current_setup.set(None);
-                                        }>{opt}</button>
+                                        on:click=move |_| on_submit(opt_value.clone(), false)>{opt}</button>
                                 }
                             }).collect_view()}
                         </div>
@@ -2331,15 +2374,9 @@ where
                     view! {
                         <div class="setup-options">
                             <button class="setup-opt yes"
-                                on:click=move |_| {
-                                    on_submit("yes".to_string(), false);
-                                    current_setup.set(None);
-                                }>"Yes"</button>
+                                on:click=move |_| on_submit("yes".to_string(), false)>"Yes"</button>
                             <button class="setup-opt no"
-                                on:click=move |_| {
-                                    on_submit("no".to_string(), false);
-                                    current_setup.set(None);
-                                }>"No"</button>
+                                on:click=move |_| on_submit("no".to_string(), false)>"No"</button>
                         </div>
                     }.into_any()
                 }
@@ -2350,8 +2387,10 @@ where
                         if val.is_empty() {
                             return;
                         }
-                        on_submit(val, secret);
-                        current_setup.set(None);
+                        match command_in_a_form(&val, secret) {
+                            Some((command, args)) => on_command(command, args),
+                            None => on_submit(val, secret),
+                        }
                     };
                     let input_type = if secret { "password" } else { "text" };
                     view! {
@@ -2646,6 +2685,104 @@ mod secret_tests {
         assert_eq!(msg(true), r#"{"t":"msg","text":"x","attachment_ids":[],"file_paths":[],"secret":true}"#);
         assert_eq!(msg(false), r#"{"t":"msg","text":"x","attachment_ids":[],"file_paths":[],"secret":false}"#);
         assert!(matches!(serde_json::from_str::<ServerMsg>(r#"{"t":"setup_ended"}"#).unwrap(), ServerMsg::SetupEnded));
+    }
+
+    /// Under a masked question the composer's text is the answer: it goes
+    /// out marked and stands in the timeline as its mask, and the form goes
+    /// with it. A command there is a command, and under any other question
+    /// a text is as it was typed. An answer that is held back, on a page
+    /// that observes, leaves the form: the question stands.
+    #[test]
+    fn a_text_under_a_masked_question_is_a_secret_whichever_field_it_was_typed_in() {
+        let owner = Owner::new();
+        owner.set();
+        let asked = |field_type: &str| SetupData { field_type: field_type.into(), prompt: "?".into(), options: vec![], default_value: String::new() };
+        let sent = |writes: bool, field_type: &str, by: &dyn Fn(Chat)| {
+            let chat = Chat::new(writes);
+            let (tx, mut rx) = mpsc::unbounded();
+            chat.outbound.set(Some(tx));
+            chat.current_setup.set(Some(asked(field_type)));
+            by(chat);
+            let went = rx.try_recv().ok().map(|msg| serde_json::to_string(&msg).unwrap());
+            let shown = chat.messages.with_untracked(|m| m.iter().map(|b| format!("{b:?}")).collect::<Vec<_>>().join(" "));
+            (went, shown, chat)
+        };
+        let typed = |text: &'static str| move |chat: Chat| {
+            chat.input.set(text.to_string());
+            chat.send_msg();
+        };
+
+        let (went, shown, chat) = sent(true, "secret", &typed(" made-up-key "));
+        assert_eq!(went.unwrap(), r#"{"t":"msg","text":"made-up-key","attachment_ids":[],"file_paths":[],"secret":true}"#);
+        assert!(shown.contains(SECRET_ECHO) && !shown.contains("made-up-key"), "{shown}");
+        assert!(chat.current_setup.get_untracked().is_none() && chat.input.get_untracked().is_empty());
+
+        let (went, _, chat) = sent(true, "secret", &typed("/status"));
+        assert!(went.unwrap().starts_with(r#"{"t":"slash""#) && chat.current_setup.get_untracked().is_some());
+        let (went, shown, _) = sent(true, "text", &typed("Embra"));
+        assert!(went.unwrap().ends_with(r#""secret":false}"#) && shown.contains("Embra"), "{shown}");
+
+        let (went, shown, chat) = sent(false, "secret", &|chat: Chat| chat.send_text("made-up-key".into(), true));
+        assert!(went.is_none() && shown.is_empty() && chat.takeover_open.get_untracked());
+        assert!(chat.current_setup.get_untracked().is_some(), "the form stands while its answer waits");
+        chat.keep_observing();
+        assert!(chat.current_setup.get_untracked().is_some(), "and once it was not sent");
+    }
+
+    /// A command typed into a question's own field went out as its answer: the
+    /// setup took it for a name, and Learning Mode handed it to the model. A
+    /// passphrase that begins with a slash is an answer.
+    #[test]
+    fn a_command_in_a_questions_field_is_a_command() {
+        assert_eq!(command_in_a_form("/backup create before", false), Some(("/backup".into(), "create before".into())));
+        assert_eq!(command_in_a_form("seal 0427", false), None);
+        assert_eq!(command_in_a_form("/a made-up passphrase", true), None);
+        // A model that its server names by a path is picked, and runs nothing.
+        let owner = Owner::new();
+        owner.set();
+        let chat = Chat::new(true);
+        let (tx, mut rx) = mpsc::unbounded();
+        chat.outbound.set(Some(tx));
+        chat.send_text("/models/made-up-27b".into(), false);
+        assert!(matches!(rx.try_recv(), Ok(ClientMsg::Msg { text, .. }) if text == "/models/made-up-27b"));
+    }
+
+    /// What was typed into the composer under a mask goes with the question,
+    /// however that ends: the next Send carried a key as a message of the
+    /// conversation, once the phone had slept or the brain had ended the
+    /// setup. Under an open question, and with a command, the text stays.
+    #[test]
+    fn what_was_typed_under_a_mask_goes_with_its_question() {
+        let owner = Owner::new();
+        owner.set();
+        let left = |field_type: &str, text: &str, end: &dyn Fn(Chat)| {
+            let chat = Chat::new(true);
+            chat.mode.set_value("setup".into());
+            chat.current_setup.set(Some(SetupData { field_type: field_type.into(), prompt: "?".into(), options: vec![], default_value: String::new() }));
+            chat.input.set(text.to_string());
+            end(chat);
+            (chat.input.get_untracked(), chat.current_setup.get_untracked().map(|asked| asked.field_type))
+        };
+        let asks = |field_type: &'static str| move |chat: Chat| handle_server_msg(ServerMsg::Setup { field_type: field_type.into(), prompt: "next".into(), options: vec![], default_value: String::new() }, chat);
+        let ends: [(&str, &dyn Fn(Chat)); 4] = [
+            ("the brain ended it", &|chat| handle_server_msg(ServerMsg::SetupEnded, chat)),
+            ("another console finished the setup", &|chat| handle_server_msg(ServerMsg::Mode { from: "setup".into(), to: "operational".into(), message: String::new() }, chat)),
+            ("it was answered in the form", &|chat| chat.send_text("made-up-key".into(), true)),
+            ("the connection went", &|chat| chat.end_question()),
+        ];
+        for (how, end) in ends {
+            assert_eq!(left("secret", " made-up-key", end), (String::new(), None), "{how}");
+            assert_eq!(left("text", "a sentence begun", end), ("a sentence begun".to_string(), None), "{how}");
+            assert_eq!(left("secret", "/status", end), ("/status".to_string(), None), "{how}");
+        }
+        assert_eq!(left("secret", "made-up-key", &asks("text")), (String::new(), Some("text".to_string())));
+        assert_eq!(left("secret", "made-up-key", &asks("secret")), ("made-up-key".to_string(), Some("secret".to_string())), "asked again, it is still the answer");
+        // The loop around the socket runs in a browser alone.
+        let source = include_str!("chat.rs");
+        let gone = source.split("// A stale in-flight wizard step belongs to the dead connection").nth(1).and_then(|rest| rest.split("match exit").next()).expect("what a lost connection takes with it");
+        assert!(gone.contains("chat.end_question();"), "{gone}");
+        let set = ["current_setup", ".set(None)"].concat();
+        assert_eq!(source.matches(&set).count(), 1, "and no other place ends a question past it");
     }
 
     /// Enter is a line break in the composer: a command ends there as it

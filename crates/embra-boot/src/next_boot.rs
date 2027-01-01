@@ -58,18 +58,20 @@ impl Scheduled {
         }
     }
 
-    /// The job the marker at `path` names; none without a marker.
-    pub fn read_from(path: &Path) -> Option<Scheduled> {
-        std::fs::read_to_string(path).ok().and_then(|text| Scheduled::parse(&text))
+    /// The job the marker at `path` names; none without a marker. One that is
+    /// there and cannot be read is an error and never none: it may be the
+    /// mark of a restore that has begun, whose machine starts no service.
+    pub fn read_from(path: &Path) -> io::Result<Option<Scheduled>> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Ok(Scheduled::parse(&text)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Write the marker whole, and see it on the disk.
     pub fn write_to(&self, path: &Path) -> io::Result<()> {
-        crate::whole::write(path, self.text().as_bytes())?;
-        match path.parent() {
-            Some(dir) => std::fs::File::open(dir)?.sync_all(),
-            None => Ok(()),
-        }
+        crate::whole::write_through(path, self.text().as_bytes())
     }
 
     /// One phrase for the operator.
@@ -106,11 +108,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(MARKER_NAME);
-        assert_eq!(Scheduled::read_from(&path), None);
+        assert_eq!(Scheduled::read_from(&path).unwrap(), None);
         for job in [Scheduled::Restore { name: name.into() }, Scheduled::BegunRestore { name: name.into() }] {
             job.write_to(&path).unwrap();
-            assert_eq!(Scheduled::read_from(&path), Some(job), "the later one takes the earlier one's place");
+            assert_eq!(Scheduled::read_from(&path).unwrap(), Some(job), "the later one takes the earlier one's place");
         }
+        // One that is there and does not read is not none.
+        std::fs::write(&path, b"mode=restore\nname=\xff\nbegun=1\n").unwrap();
+        assert!(Scheduled::read_from(&path).is_err());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing is left beside it");
         assert!(Path::new(MARKER_PATH).ends_with(MARKER_NAME));
         std::fs::remove_dir_all(&dir).unwrap();

@@ -491,7 +491,8 @@ fn open(caps: &Capabilities, broker: &dyn WebSocketBroker, op: &Op) -> Result<Va
             return Err(format!("at most {WS_PROTOCOLS_MAX} subprotocols"));
         }
     }
-    let mut sent: Vec<&str> = vec![url];
+    let as_sent = crate::caps::as_it_is_sent(url);
+    let mut sent: Vec<&str> = vec![url, &as_sent];
     sent.append(&mut names);
     sent.extend(headers.iter().map(|(_, value)| value.as_str()));
     sent.extend(protocols.iter().map(String::as_str));
@@ -883,6 +884,7 @@ mod tests {
         caps.outbound_secrets = Arc::new(secrets);
         for op in [
             json!({"op": "open", "url": "wss://1.1.1.1/?token=tok-0123456789abcdef"}),
+            json!({"op": "open", "url": "wss://1.1.1.1/?token=tok-01234\n56789abcdef"}),
             json!({"op": "open", "url": "wss://1.1.1.1/", "headers": {"x-token": "tok-0123456789abcdef"}}),
             json!({"op": "open", "url": "wss://1.1.1.1/", "headers": {"tok-0123456789abcdef": "x"}}),
             json!({"op": "open", "url": "wss://1.1.1.1/", "protocols": ["tok-0123456789abcdef"]}),

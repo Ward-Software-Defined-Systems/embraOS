@@ -100,13 +100,39 @@ enum Step {
     Idle,
     /// Set one, none on this machine, or (a configured machine's) later.
     Choice { first_boot: bool },
-    /// A new passphrase; `change` is the idle time a change keeps.
-    New { first_boot: bool, change: Option<Idle> },
+    /// A new passphrase, and what it is set over.
+    New { first_boot: bool, over: Over },
     /// The same again.
-    Again { first_boot: bool, change: Option<Idle>, first: String },
+    Again { first_boot: bool, over: Over, first: String },
     /// The current passphrase, before a change, a longer idle time or
     /// turning the login off.
     Current { then: Then },
+}
+
+/// How the login stood when a new passphrase was asked for.
+#[derive(PartialEq)]
+enum Over {
+    /// Nothing was settled. What is settled by the time the passphrase is
+    /// typed, "no login" too, is another console's answer, and is kept.
+    Unset,
+    /// No login on this machine, which `/login set` is there to change.
+    Off,
+    /// The passphrase that was typed first, by its record: its idle time
+    /// stays, and another one that was set since is kept.
+    Passphrase { idle: Idle, hash: Option<String> },
+}
+
+impl Over {
+    /// The passphrase `standing` holds.
+    fn the_one_that_stands(standing: &Standing) -> Over {
+        let hash = if let Standing::Set { hash, .. } = standing { Some(hash.clone()) } else { None };
+        Over::Passphrase { idle: standing.idle().unwrap_or(Idle::After(DEFAULT_IDLE_MINUTES)), hash }
+    }
+
+    /// Whether that one stands still.
+    fn stands(&self, now: &Standing) -> bool {
+        matches!((self, now), (Over::Passphrase { hash: Some(was), .. }, Standing::Set { hash, .. }) if was == hash)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -139,7 +165,7 @@ async fn answer(step: Step, text: &str, login: &Login, tx: &Tx) -> Step {
             match text.trim() {
                 SET_ONE => {
                     ask_secret(tx, NEW_PROMPT).await;
-                    Step::New { first_boot, change: None }
+                    Step::New { first_boot, over: Over::Unset }
                 }
                 NO_LOGIN => {
                     match login.turn_off() {
@@ -158,9 +184,9 @@ async fn answer(step: Step, text: &str, login: &Login, tx: &Tx) -> Step {
                 }
             }
         }
-        Step::New { first_boot, change } => {
+        Step::New { first_boot, over } => {
             if text.trim().is_empty() || text.trim().eq_ignore_ascii_case(BACK) {
-                if change.is_none() && login.standing() == Standing::Unset {
+                if over == Over::Unset && login.standing() == Standing::Unset {
                     ask_choice(tx, first_boot).await;
                     return Step::Choice { first_boot };
                 }
@@ -170,26 +196,29 @@ async fn answer(step: Step, text: &str, login: &Login, tx: &Tx) -> Step {
             if let Some(why) = passphrase::refusal(text) {
                 say(tx, format!("Not set: {why}."), SystemMessageType::Error).await;
                 ask_secret(tx, NEW_PROMPT).await;
-                return Step::New { first_boot, change };
+                return Step::New { first_boot, over };
             }
             ask_secret(tx, AGAIN_PROMPT).await;
-            Step::Again { first_boot, change, first: text.to_string() }
+            Step::Again { first_boot, over, first: text.to_string() }
         }
-        Step::Again { first_boot, change, first } => {
+        Step::Again { first_boot, over, first } => {
             if passphrase::trimmed(text) != passphrase::trimmed(&first) {
                 say(tx, DIFFER.to_string(), SystemMessageType::Error).await;
                 ask_secret(tx, NEW_PROMPT).await;
-                return Step::New { first_boot, change };
+                return Step::New { first_boot, over };
             }
-            match change {
-                None => {
-                    if matches!(login.standing(), Standing::Set { .. } | Standing::Unreadable(_)) {
-                        say(tx, KEPT.to_string(), SystemMessageType::Info).await;
-                        return Step::Idle;
-                    }
+            let was_off = over == Over::Off;
+            match over {
+                Over::Unset | Over::Off => {
                     let idle = Idle::After(DEFAULT_IDLE_MINUTES);
-                    match login.set(&first, idle).await {
-                        Ok(()) => {
+                    let as_it_was = |now: &Standing| match now {
+                        Standing::Unset => true,
+                        Standing::Off { .. } => was_off,
+                        Standing::Set { .. } | Standing::Unreadable(_) => false,
+                    };
+                    match login.set_over(&first, |now| as_it_was(now).then_some(idle)).await {
+                        Ok(false) => say(tx, KEPT.to_string(), SystemMessageType::Info).await,
+                        Ok(true) => {
                             say(
                                 tx,
                                 format!(
@@ -203,19 +232,36 @@ async fn answer(step: Step, text: &str, login: &Login, tx: &Tx) -> Step {
                         Err(why) => say(tx, format!("Not set: {why}."), SystemMessageType::Error).await,
                     }
                 }
-                Some(idle) => match login.set(&first, idle).await {
-                    Ok(()) => say(tx, "The console passphrase is changed: every console asks for the new one.".to_string(), SystemMessageType::Info).await,
+                // The idle time is the one that stands by then. A login that
+                // was turned off at another console in between stays off, and
+                // a passphrase that was set there is kept; over a record that
+                // does not read this one is written, as the current one was
+                // right a moment ago.
+                Over::Passphrase { idle, hash: was } => match login
+                    .set_over(&first, |now| match now {
+                        Standing::Off { .. } => None,
+                        Standing::Set { hash, .. } if was.as_ref().is_some_and(|was| was != hash) => None,
+                        now => Some(now.idle().unwrap_or(idle)),
+                    })
+                    .await
+                {
+                    Ok(true) => say(tx, "The console passphrase is changed: every console asks for the new one.".to_string(), SystemMessageType::Info).await,
+                    Ok(false) => say(tx, KEPT.to_string(), SystemMessageType::Info).await,
                     Err(why) => say(tx, format!("Not changed: {why}."), SystemMessageType::Error).await,
                 },
             }
             Step::Idle
         }
-        Step::Current { then } => match login.check(text).await {
-            Checked::Right => match then {
+        Step::Current { then } => match current(text, login).await {
+            // Right a moment ago: another console set one, or turned the login off, while the hash was made.
+            (Checked::Right, over) if !over.stands(&login.standing()) => {
+                say(tx, KEPT.to_string(), SystemMessageType::Info).await;
+                Step::Idle
+            }
+            (Checked::Right, over) => match then {
                 Then::Change => {
-                    let idle = login.standing().idle().unwrap_or(Idle::After(DEFAULT_IDLE_MINUTES));
                     ask_secret(tx, NEW_PROMPT).await;
-                    Step::New { first_boot: false, change: Some(idle) }
+                    Step::New { first_boot: false, over }
                 }
                 Then::Longer(idle) => {
                     set_idle(login, idle, tx).await;
@@ -232,17 +278,24 @@ async fn answer(step: Step, text: &str, login: &Login, tx: &Tx) -> Step {
             // Asked for again, as every refused secret is: the console masks
             // the answer to a question and nothing else, and a second try
             // without one would go to the model.
-            Checked::Wrong => {
+            (Checked::Wrong, _) => {
                 say(tx, WRONG.to_string(), SystemMessageType::Error).await;
                 ask_secret(tx, CURRENT_PROMPT).await;
                 Step::Current { then }
             }
-            Checked::NoneSet => {
+            (Checked::NoneSet, _) => {
                 say(tx, format!("Nothing was changed: {}.", summary(&login.standing())), SystemMessageType::Info).await;
                 Step::Idle
             }
         },
     }
+}
+
+/// Whether `text` is the passphrase, and the one it was held against. That one
+/// is read first: what is set while the hash is made is another.
+async fn current(text: &str, login: &Login) -> (Checked, Over) {
+    let over = Over::the_one_that_stands(&login.standing());
+    (login.check(text).await, over)
 }
 
 /// The first boot's question, after the licence and before the name, on
@@ -358,7 +411,8 @@ impl Flow {
                     say(tx, format!("Not set: {}.", summary(&standing)), SystemMessageType::Error).await;
                 } else {
                     ask_secret(tx, NEW_PROMPT).await;
-                    *self.step.lock().await = Step::New { first_boot: false, change: None };
+                    let over = if standing == Standing::Unset { Over::Unset } else { Over::Off };
+                    *self.step.lock().await = Step::New { first_boot: false, over };
                 }
             }
             ("/login", "passphrase") | ("/login", "off") => {

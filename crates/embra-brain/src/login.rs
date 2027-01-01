@@ -69,8 +69,11 @@ impl Login {
     }
 
     /// A new passphrase, held to the rules (`passphrase::refusal`) and
-    /// hashed on the blocking pool, with this idle time.
-    pub(crate) async fn set(&self, typed: &str, idle: Idle) -> Result<(), String> {
+    /// hashed on the blocking pool, with the idle time that `over` gives for
+    /// what stands as it is written: none where that is no longer what the
+    /// passphrase was asked for over. The hash takes its time, and another
+    /// console can settle the login in it. `Ok(false)`: not written.
+    pub(crate) async fn set_over(&self, typed: &str, over: impl FnOnce(&Standing) -> Option<Idle>) -> Result<bool, String> {
         if let Some(why) = passphrase::refusal(typed) {
             return Err(why);
         }
@@ -87,8 +90,16 @@ impl Login {
         let hash = tokio::task::spawn_blocking(move || passphrase::hash_with(&typed, &salt, cost))
             .await
             .map_err(|e| format!("the hash did not finish: {e}"))??;
+        let Some(idle) = over(&self.standing()) else { return Ok(false) };
         console_login::write(&self.dir, &Standing::Set { hash, idle, at: Login::now() })
-            .map_err(|e| format!("the record could not be written: {e}"))
+            .map_err(|e| format!("the record could not be written: {e}"))?;
+        Ok(true)
+    }
+
+    /// The same whatever stands.
+    #[cfg(test)]
+    pub(crate) async fn set(&self, typed: &str, idle: Idle) -> Result<(), String> {
+        self.set_over(typed, |_| Some(idle)).await.map(drop)
     }
 
     /// No login on this machine.

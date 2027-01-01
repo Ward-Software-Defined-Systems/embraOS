@@ -5,10 +5,11 @@ use chrono::Utc;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::engine::backend::{PartitionId, StorageBackend, WriteBatchWrapper};
+use crate::engine::backend::{BackendResult, PartitionId, StorageBackend, WriteBatchWrapper};
 use crate::error::AppError;
 use crate::query::cancel;
 use crate::query::filter::FilterNode;
+use crate::replication::Replicated;
 use crate::replication::change::Version;
 use crate::replication::journal::{JournalWriter, version_of_doc};
 
@@ -111,6 +112,18 @@ fn stored_version(id: &str, doc: &Value) -> Result<Version, AppError> {
     })
 }
 
+/// Why a document of a bulk insert under an id the client chose is not
+/// written, by what the collection was read to hold under it: one that is
+/// there, or one that could not be read. That one may be there, and taken
+/// for none it was written over.
+fn why_not_new(id: &str, held: BackendResult<Option<Vec<u8>>>) -> Option<String> {
+    match held {
+        Ok(None) => None,
+        Ok(Some(_)) => Some(format!("document already exists: {id}")),
+        Err(e) => Some(format!("whether {id} exists could not be read: {e}")),
+    }
+}
+
 /// A document's bytes as they are stored, within the size a document has.
 fn stored_bytes(doc: &Value) -> Result<Vec<u8>, AppError> {
     let bytes = serde_json::to_vec(doc)?;
@@ -118,6 +131,14 @@ fn stored_bytes(doc: &Value) -> Result<Vec<u8>, AppError> {
         return Err(AppError::DocumentTooLarge);
     }
     Ok(bytes)
+}
+
+/// A document as it is stored. One that does not parse is the server's fault
+/// and not the request's: 500, where the conversion from serde gives the 400 of
+/// a body that does not read.
+pub(crate) fn read_stored(bytes: &[u8]) -> Result<Value, AppError> {
+    serde_json::from_slice(bytes)
+        .map_err(|e| AppError::Internal(format!("a stored document does not parse: {e}")))
 }
 
 impl Storage {
@@ -197,7 +218,7 @@ impl Storage {
         obj.insert("_received_at".to_string(), Value::String(now));
 
         // Behind the shards and before the journal, to the end of the hook.
-        let _write = self.write_under_way();
+        let _write = self.write_into(collection, replicated.as_deref())?;
         let mut batch = self.write_batch();
         let (bytes, journal) = match &replicated {
             Some(replicated) => {
@@ -231,10 +252,7 @@ impl Storage {
 
         let docs_partition = self.get_docs_partition(collection)?;
         match self.engine.get(&docs_partition, id.as_bytes())? {
-            Some(bytes) => {
-                let doc: Value = serde_json::from_slice(&bytes)?;
-                Ok(doc)
-            }
+            Some(bytes) => read_stored(&bytes),
             None => Err(AppError::DocumentNotFound(id.to_string())),
         }
     }
@@ -250,29 +268,44 @@ impl Storage {
 
         let docs_partition = self.get_docs_partition(collection)?;
         let _shard = self.lock_document(collection, id);
+        let replicated = self.journal_of(collection)?;
+        // Behind the shard and before the journal, to the end of the hook.
+        let _write = self.write_into(collection, replicated.as_deref())?;
         let existing_doc = self.read_existing(&docs_partition, id)?;
-        self.replace_loaded(collection, id, &docs_partition, existing_doc, doc)
+        self.replace_loaded(
+            collection,
+            id,
+            &docs_partition,
+            replicated.as_deref(),
+            existing_doc,
+            doc,
+        )
     }
 
-    /// The stored document, for a write that is about to replace it.
+    /// The stored document, for a write that is about to replace it or to
+    /// remove it. Read once the write has begun ([`Self::write_into`]): read
+    /// before, it could be of a collection that was dropped and made again
+    /// since, and its next revision was written into the new one, where
+    /// nobody had put it and nothing counted it.
     fn read_existing(&self, docs_partition: &PartitionId, id: &str) -> Result<Value, AppError> {
         let existing_bytes = self
             .engine
             .get(docs_partition, id.as_bytes())?
             .ok_or_else(|| AppError::DocumentNotFound(id.to_string()))?;
-        Ok(serde_json::from_slice(&existing_bytes)?)
+        read_stored(&existing_bytes)
     }
 
     /// Replace `existing_doc` with `doc`: the revision check, the stamps,
     /// one batch that swaps the index entries with the document, the
-    /// accelerator hook. The caller holds the document's shard and read
-    /// `existing_doc` under it, which is what makes the revision it carries
-    /// the one the commit supersedes.
+    /// accelerator hook. The caller holds the document's shard and the write
+    /// that has begun, and read `existing_doc` under both, which is what
+    /// makes the revision it carries the one the commit supersedes.
     fn replace_loaded(
         &self,
         collection: &str,
         id: &str,
         docs_partition: &PartitionId,
+        replicated: Option<&Replicated>,
         existing_doc: Value,
         mut doc: Value,
     ) -> Result<Value, AppError> {
@@ -311,11 +344,8 @@ impl Storage {
         obj.insert("_updated_at".to_string(), Value::String(now));
         obj.insert("_received_at".to_string(), Value::String(received_at));
 
-        let replicated = self.journal_of(collection)?;
-        // Behind the shards and before the journal, to the end of the hook.
-        let _write = self.write_under_way();
         let mut batch = self.write_batch();
-        let (bytes, journal) = match &replicated {
+        let (bytes, journal) = match replicated {
             Some(replicated) => {
                 let base = stored_version(id, &existing_doc)?;
                 let mut journal = replicated.local_rewrite()?;
@@ -356,10 +386,19 @@ impl Storage {
 
         let docs_partition = self.get_docs_partition(collection)?;
         let _shard = self.lock_document(collection, id);
+        let replicated = self.journal_of(collection)?;
+        let _write = self.write_into(collection, replicated.as_deref())?;
         let existing_doc = self.read_existing(&docs_partition, id)?;
         let mut merged = existing_doc.clone();
         json_merge_patch(&mut merged, &patch);
-        self.replace_loaded(collection, id, &docs_partition, existing_doc, merged)
+        self.replace_loaded(
+            collection,
+            id,
+            &docs_partition,
+            replicated.as_deref(),
+            existing_doc,
+            merged,
+        )
     }
 
     pub fn delete_document(&self, collection: &str, id: &str) -> Result<(), AppError> {
@@ -368,11 +407,10 @@ impl Storage {
 
         let docs_partition = self.get_docs_partition(collection)?;
         let _shard = self.lock_document(collection, id);
-        let existing_doc = self.read_existing(&docs_partition, id)?;
-
         let replicated = self.journal_of(collection)?;
-        // Behind the shards and before the journal, to the end of the hook.
-        let _write = self.write_under_way();
+        // Behind the shard and before the journal, to the end of the hook.
+        let _write = self.write_into(collection, replicated.as_deref())?;
+        let existing_doc = self.read_existing(&docs_partition, id)?;
         let mut batch = self.write_batch();
         let journal = match &replicated {
             Some(replicated) => {
@@ -409,7 +447,7 @@ impl Storage {
                 "Bulk insert limited to {MAX_BULK_INSERT} documents per request"
             )));
         }
-        self.check_can_add()?;
+        self.check_not_poisoned()?;
         self.ensure_collection_exists(collection)?;
         let replicated = self.journal_of(collection)?;
 
@@ -482,11 +520,6 @@ impl Storage {
             }
         }
 
-        // The batch is one, whatever it holds: its documents have to fit, and
-        // as much again for their entries and a replicated one's changes.
-        let bytes: u64 = to_write.iter().map(|(_, _, b, _, _)| b.len() as u64).sum();
-        self.check_room_for(2 * bytes)?;
-
         // Pass two, under the shards of the custom ids (taken in index order,
         // each once): the existence checks and the one commit, so an insert
         // of one of these ids on another thread sees the batch or is seen by
@@ -504,10 +537,10 @@ impl Storage {
             );
             // Behind the shards and before the journal, to the end of the
             // hooks.
-            let _write = self.write_under_way();
+            let _write = self.write_into(collection, replicated.as_deref())?;
             // One multi-get for the custom ids: an id the collection holds
-            // leaves the batch with its error, as does every custom id when
-            // the read itself fails. The set keeps the retain linear — a
+            // leaves the batch with its error, as does one that could not be
+            // read, and every custom id when the read itself fails. The set keeps the retain linear — a
             // re-sent 10,000-id batch of existing ids is the retry pattern
             // of a client that chooses its own ids.
             let mut existing: HashSet<usize> = HashSet::new();
@@ -521,12 +554,9 @@ impl Storage {
                     let keys: Vec<&[u8]> = custom.iter().map(|(_, id)| id.as_bytes()).collect();
                     match self.engine.get_many(&docs_partition, &keys) {
                         Ok(found) => {
-                            for ((i, id), value) in custom.iter().zip(found) {
-                                if value.is_some() {
-                                    errors.push((
-                                        *i,
-                                        format!("Document {i}: document already exists: {id}"),
-                                    ));
+                            for ((i, id), held) in custom.iter().zip(found) {
+                                if let Some(why) = why_not_new(id, held) {
+                                    errors.push((*i, format!("Document {i}: {why}")));
                                     existing.insert(*i);
                                 }
                             }
@@ -541,6 +571,15 @@ impl Storage {
                 }
             }
             to_write.retain(|(i, ..)| !existing.contains(i));
+
+            // The batch is one, whatever it holds: its documents have to fit,
+            // and as much again for their entries and a replicated one's
+            // changes. A document that is there is said to be there, as an
+            // insert of it alone is.
+            if !to_write.is_empty() {
+                let bytes: u64 = to_write.iter().map(|(_, _, b, _, _)| b.len() as u64).sum();
+                self.check_room_for(2 * bytes)?;
+            }
 
             let mut batch = self.write_batch();
             let mut journal = None;
@@ -623,10 +662,10 @@ impl Storage {
                 scan_err = Some(e);
                 return ControlFlow::Break(());
             }
-            match serde_json::from_slice::<Value>(v) {
+            match read_stored(v) {
                 Ok(doc) => visit(doc),
                 Err(e) => {
-                    scan_err = Some(e.into());
+                    scan_err = Some(e);
                     ControlFlow::Break(())
                 }
             }
@@ -656,6 +695,18 @@ impl Storage {
     /// its index entries are removed from the revision that is stored, never
     /// from the scan's stale copy. One batch commits each chunk.
     pub fn delete_by_query(&self, collection: &str, filter: &FilterNode) -> Result<u64, AppError> {
+        self.delete_while(collection, filter, || Ok(true))
+    }
+
+    /// [`Self::delete_by_query`] for as long as `stands` says so: it is asked
+    /// once the write of each chunk has begun, and what it goes by changes
+    /// between two writes alone (`between_writes`).
+    pub(crate) fn delete_while(
+        &self,
+        collection: &str,
+        filter: &FilterNode,
+        stands: impl Fn() -> Result<bool, AppError>,
+    ) -> Result<u64, AppError> {
         self.check_not_poisoned()?;
 
         let ids = self.matching_ids(collection, filter)?;
@@ -668,7 +719,10 @@ impl Storage {
         let mut deleted = 0u64;
         for chunk in ids.chunks(BULK_MUTATION_CHUNK) {
             let _shards = self.lock_documents(collection, chunk.iter().map(String::as_str));
-            let _write = self.write_under_way();
+            let _write = self.write_into(collection, replicated.as_deref())?;
+            if !stands()? {
+                break;
+            }
             let mut batch = self.write_batch();
             let mut journal = match &replicated {
                 Some(replicated) => Some(replicated.local_rewrite()?),
@@ -679,7 +733,7 @@ impl Storage {
                 let Some(bytes) = self.engine.get(&docs_partition, id.as_bytes())? else {
                     continue;
                 };
-                let doc: Value = serde_json::from_slice(&bytes)?;
+                let doc = read_stored(&bytes)?;
                 if !filter.matches(&doc) {
                     continue;
                 }
@@ -750,7 +804,7 @@ impl Storage {
         for chunk in ids.chunks(BULK_MUTATION_CHUNK) {
             self.check_can_change()?;
             let _shards = self.lock_documents(collection, chunk.iter().map(String::as_str));
-            let _write = self.write_under_way();
+            let _write = self.write_into(collection, replicated.as_deref())?;
             let mut batch = self.write_batch();
             let mut journal = match &replicated {
                 Some(replicated) => Some(replicated.local_rewrite()?),
@@ -763,7 +817,7 @@ impl Storage {
                 let Some(bytes) = self.engine.get(&docs_partition, id.as_bytes())? else {
                     continue;
                 };
-                let old_doc: Value = serde_json::from_slice(&bytes)?;
+                let old_doc = read_stored(&bytes)?;
                 if !filter.matches(&old_doc) {
                     continue;
                 }
@@ -922,14 +976,8 @@ impl Storage {
                 .iter()
                 .zip(self.engine.get_many(&docs_partition, &keys)?)
             {
-                // That call says of one that did not read what it says of one
-                // that is gone: asked once more by itself.
-                let bytes = match bytes {
-                    Some(bytes) => Some(bytes),
-                    None => self.engine.get(&docs_partition, id.as_bytes())?,
-                };
-                let Some(bytes) = bytes else { continue }; // deleted since
-                let doc: Value = serde_json::from_slice(&bytes)?;
+                let Some(bytes) = bytes? else { continue }; // deleted since
+                let doc = read_stored(&bytes)?;
                 self.index_manager
                     .add_entry_of_index_to_batch(&mut batch, collection, name, id, &doc)?;
             }
@@ -1118,6 +1166,25 @@ mod tests {
             Storage::open_with_config(tmp.path(), "fjall", MemoryConfig::default()).unwrap();
         storage.create_collection("c").unwrap();
         (tmp, storage)
+    }
+
+    /// A document of a bulk insert whose id could not be looked up is not
+    /// written: taken for one that is not there, it went over the one that
+    /// was.
+    #[test]
+    fn an_id_that_could_not_be_looked_up_is_not_written_over() {
+        use crate::engine::backend::BackendError;
+        assert_eq!(why_not_new("d1", Ok(None)), None);
+        assert_eq!(
+            why_not_new("d1", Ok(Some(b"{}".to_vec()))).as_deref(),
+            Some("document already exists: d1")
+        );
+        let unread = why_not_new("d1", Err(BackendError::Internal("bad block".to_string())));
+        let said = unread.expect("it may be there");
+        assert!(
+            said.starts_with("whether d1 exists could not be read: ") && said.contains("bad block"),
+            "{said}"
+        );
     }
 
     fn patch(field: &str, value: u64) -> Value {

@@ -660,7 +660,7 @@ async fn send_with_retry(
                 }
             }
             Err(e) => {
-                let said = crate::net::error_chain(&e.without_url());
+                let said = crate::provider::gateway::no_answer(url, e);
                 warn!(target: "anthropic::http", attempt = attempt + 1, "network error: {said}");
                 last_err = SendError::Network {
                     msg: said,
@@ -1008,9 +1008,10 @@ mod tests {
             SendError::Network { attempts, .. } => assert_eq!(*attempts, 2),
             other => panic!("expected Network, got {other:?}"),
         }
-        // The cause, and neither reqwest's own line nor the address.
+        // Whom it was sent to and the cause, without reqwest's own line and
+        // the rest of the URL: with a gateway on, that says which is down.
         let said = err.into_wire_message();
-        assert!(said.starts_with("network error after 2 attempts: ") && said.contains("Connection refused"), "{said}");
+        assert!(said.starts_with("network error after 2 attempts: could not connect to 127.0.0.1:1: ") && said.contains("Connection refused"), "{said}");
         assert!(!said.contains("error sending request") && !said.contains("http"), "{said}");
     }
 

@@ -305,6 +305,7 @@ fn may_go_back(booted: Slot, block: Result<&BootState, String>) -> Result<(), St
 
 /// `apply`: check, the preconditions, the write, the staging.
 pub fn apply_command(
+    roots: &crate::snapshot::Roots,
     source_flag: Option<&str>,
     tag: Option<&str>,
     yes: bool,
@@ -344,6 +345,9 @@ pub fn apply_command(
     };
     if checked.manifest.rootfs.size > slot_bytes {
         return Outcome::Refused(format!("refused: {}", too_large_for_slot(checked.manifest.rootfs.size, target.other, slot_bytes)));
+    }
+    if let Some(why) = crate::snapshot::no_room_for_a_trial(roots, 0) {
+        return Outcome::Refused(format!("refused: {why}"));
     }
     if !yes && !console {
         return Outcome::Refused(format!(
@@ -700,7 +704,7 @@ mod tests {
         let apply = &src[src.find("pub fn apply_command(").unwrap()..];
         let apply = &apply[..apply.find("\n}\n").unwrap()];
         let at = |what: &str| apply.find(what).unwrap_or_else(|| panic!("{what} in the apply"));
-        let steps = ["fetch::open(", "slot_io::begin(", "slot_io::open_alone(&target.dev)", "st.before_writing(other)", "slot_io::write_image("].map(at);
+        let steps = ["snapshot::no_room_for_a_trial(roots, 0)", "fetch::open(", "slot_io::begin(", "slot_io::open_alone(&target.dev)", "st.before_writing(other)", "slot_io::write_image("].map(at);
         assert!(steps.is_sorted(), "{steps:?}");
         assert!(!apply[at("slot_io::write_image(")..].contains("Outcome::Refused"), "refused after the slot was written over");
         // Alone: the kernel refuses a second writer, and a mounted slot. (A

@@ -205,6 +205,12 @@ fn short(origin: &[u8]) -> String {
     hex::encode(origin).chars().take(12).collect()
 }
 
+/// What keeps this machine's ledger database from its work, in the
+/// service's words: it does not answer, or it takes nothing new.
+fn databases_word(status: &wire::LedgerStatus) -> Option<&str> {
+    [&status.database, &status.no_room].into_iter().map(String::as_str).find(|said| !said.is_empty())
+}
+
 /// The ledger itself, as a tool's result holds it.
 pub(crate) fn status_json(status: &wire::LedgerStatus, view: Option<&View>) -> Value {
     if !status.kept {
@@ -223,8 +229,8 @@ pub(crate) fn status_json(status: &wire::LedgerStatus, view: Option<&View>) -> V
             })
             .collect();
     }
-    if !status.database.is_empty() {
-        out["database"] = json!(format!("the ledger's database does not answer: {}", status.database));
+    if let Some(said) = databases_word(status) {
+        out["database"] = json!(said);
     }
     if status.epoch_id.is_empty() {
         return out;
@@ -271,8 +277,8 @@ pub(crate) fn status_text(status: &wire::LedgerStatus, view: Option<&View>) -> S
     }
     let name = |member: u32| view.map_or_else(|| format!("member {member}"), |view| view.name_of(member));
     let mut lines = Vec::new();
-    if !status.database.is_empty() {
-        lines.push(format!("The ledger's database does not answer: {}", status.database));
+    if let Some(said) = databases_word(status) {
+        lines.push(super::act::sentence(said));
     }
     if status.epoch_id.is_empty() {
         lines.push("This instance is in no epoch.".to_string());
@@ -420,6 +426,7 @@ mod tests {
         wire::LedgerStatus {
             kept: true,
             database: String::new(),
+            no_room: String::new(),
             epoch_id: vec![0x6e; 16],
             collection: format!("epoch_{}", "6e".repeat(16)),
             frozen: "pause 1.5".to_string(),
@@ -468,8 +475,13 @@ mod tests {
         let waits = wire::LedgerStatus { seal_digest: "d1".repeat(32), sealed: false, peers: Vec::new(), streams: Vec::new(), held: Vec::new(), ..status() };
         assert!(status_text(&waits, Some(&over)).contains("Its seal waits for records this machine does not hold yet (digest d1d1"), "{}", status_text(&waits, Some(&over)));
         assert_eq!(status_text(&wire::LedgerStatus::default(), None), "This instance's swarm service keeps no ledger.");
-        let idle = wire::LedgerStatus { kept: true, held: vec![vec![0x32; 16]], database: "no answer".to_string(), ..Default::default() };
-        assert!(status_text(&idle, None).starts_with("The ledger's database does not answer: no answer\nThis instance is in no epoch.\nLedgers of other epochs this machine holds: 3232"));
+        let idle = wire::LedgerStatus { kept: true, held: vec![vec![0x32; 16]], database: "the ledger's database does not answer (refused)".to_string(), ..Default::default() };
+        assert!(status_text(&idle, None).starts_with("The ledger's database does not answer (refused).\nThis instance is in no epoch.\nLedgers of other epochs this machine holds: 3232"));
+        assert_eq!(status_json(&idle, None)["database"], json!("the ledger's database does not answer (refused)"));
+        // One that answers and takes nothing new.
+        let full = wire::LedgerStatus { no_room: "DATA is nearly full on this machine".to_string(), ..status() };
+        assert!(status_text(&full, Some(&view)).starts_with("DATA is nearly full on this machine.\nThe ledger of epoch "));
+        assert_eq!(status_json(&full, Some(&view))["database"], json!("DATA is nearly full on this machine"));
 
         let said = status_json(&status(), Some(&view));
         assert_eq!(said["ledger"], json!("paused"));

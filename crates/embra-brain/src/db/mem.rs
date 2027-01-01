@@ -62,6 +62,7 @@ fn wanted(held: Option<&Value>, want: &Value) -> bool {
     operators.iter().all(|(operator, other)| match (operator.as_str(), order(other)) {
         ("$ne", _) => held != other,
         ("$in", _) => other.as_array().is_some_and(|list| list.contains(held)),
+        ("$nin", _) => other.as_array().is_some_and(|list| !list.contains(held)),
         ("$gt", Some(order)) => order.is_gt(),
         ("$gte", Some(order)) => order.is_ge(),
         ("$lt", Some(order)) => order.is_lt(),

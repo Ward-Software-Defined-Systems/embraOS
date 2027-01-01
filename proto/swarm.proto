@@ -559,6 +559,7 @@ message LedgerStatus {
   repeated LedgerPeer peers = 10;
   repeated bytes held = 11;     // the epochs whose ledgers this machine's database holds
   repeated HeldLedger held_ledgers = 12; // where each of them stands, but the epoch this instance is in
+  string no_room = 13;          // why the ledger's database takes nothing new, when it answers and does not
 }
 // A ledger this machine holds of an epoch it is not in, as its database
 // says it now: the stand of the epoch this instance is in is the protocol's.

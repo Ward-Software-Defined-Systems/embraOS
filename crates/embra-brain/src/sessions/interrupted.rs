@@ -193,6 +193,22 @@ mod tests {
         );
     }
 
+    /// A clock that is set back in the middle of a turn gives its calls an
+    /// earlier time than its start. Looked for from the start, the cut turn
+    /// had called nothing; the turn keeps the earliest moment of the two on
+    /// the session's record.
+    #[test]
+    fn a_cut_turns_calls_are_found_from_its_earliest_moment() {
+        let start: DateTime<Utc> = "2026-12-31T12:00:00Z".parse().unwrap();
+        let set_back: DateTime<Utc> = "2026-12-31T11:05:00Z".parse().unwrap();
+        let docs = [json!({"session_name": "main", "turn_index": 3, "tool_name": "file_read", "started_at": set_back.to_rfc3339(), "duration_ms": 4, "status": "ok", "args": {}, "result": ""})];
+        assert!(calls_since(&docs, start).is_empty(), "the watermark of a turn that forgot the step");
+        assert_eq!(calls_since(&docs, start.min(set_back)).len(), 1);
+        let turn = include_str!("../grpc_service/turn.rs");
+        let at = |what: &str| turn.find(what).unwrap_or_else(|| panic!("{what}"));
+        assert!(at("let mut earliest = turn_started;") < at("earliest = earliest.min(started_at);") && at("earliest = earliest.min(started_at);") < at("first_call_completed.then_some(earliest)"));
+    }
+
     #[test]
     fn a_reply_written_at_boot_for_a_turn_the_process_did_not_finish_is_a_restart() {
         assert_eq!(cut_of(&history(RESTART_MARKER)), Some(Cut::Restart));

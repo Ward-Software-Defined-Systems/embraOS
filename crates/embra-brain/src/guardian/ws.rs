@@ -173,6 +173,8 @@ enum Taken {
     Secret(String),
     /// A tool: deleted, or built again.
     Tool(String),
+    /// The key that searches are sent with.
+    SearchKey,
 }
 
 impl Taken {
@@ -186,6 +188,7 @@ impl Taken {
             Self::Entry { entry, still } => host_matches(&host, entry) && !still.iter().any(|other| host_matches(&host, other)),
             Self::Secret(of) => (host.as_str(), port) == secret_place(of),
             Self::Tool(name) => name == tool,
+            Self::SearchKey => false,
         }
     }
 
@@ -194,6 +197,7 @@ impl Taken {
             Self::Entry { entry, .. } => format!("{entry} was taken off the egress allowlist"),
             Self::Secret(of) => format!("a secret of {of} was removed or replaced"),
             Self::Tool(name) => format!("{name} was deleted or built again"),
+            Self::SearchKey => "the Brave Search key was removed or replaced".to_string(),
         }
     }
 }
@@ -303,6 +307,12 @@ impl Registry {
         self.take_away(Taken::Secret(host.to_ascii_lowercase()), why)
     }
 
+    /// The operator removed the key that searches are sent with, or stored
+    /// another. No connection was opened by it.
+    pub(crate) fn search_key_changed(&self) {
+        self.take_away(Taken::SearchKey, "");
+    }
+
     pub(crate) fn close_all(&self, why: &str) -> usize {
         self.close_where(why, |_| true)
     }
@@ -348,10 +358,10 @@ impl Standing {
         self.still(|what| what.is_gone_by(&self.tool, host, port), &format!("opens nothing more to {host}"))
     }
 
-    /// A search goes by the tool alone: no entry and no host's secret stands
-    /// for it.
+    /// A search goes by the tool and by the operator's key for it: no entry
+    /// and no host's secret stands for it.
     fn may_search(&self) -> Result<(), String> {
-        self.still(|what| matches!(what, Taken::Tool(name) if *name == self.tool), "searches no more")
+        self.still(|what| matches!(what, Taken::SearchKey) || matches!(what, Taken::Tool(name) if *name == self.tool), "searches no more")
     }
 }
 
@@ -1587,8 +1597,9 @@ mod tests {
         assert_eq!(went, ["first", "second", "", "another-port", "next-call", "still"]);
     }
 
-    /// A search goes by its tool: the key it is sent with is the
-    /// operator's, and no host's secret or entry stands for it.
+    /// A search goes by its tool and by the operator's key for it
+    /// (`the_search_key_can_be_removed`): no host's secret or entry stands
+    /// for it.
     #[test]
     fn a_running_call_searches_no_more_once_its_tool_is_gone() {
         struct Asked(Arc<Mutex<Vec<String>>>);

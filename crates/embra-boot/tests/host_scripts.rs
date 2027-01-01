@@ -6,7 +6,7 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
@@ -47,6 +47,10 @@ impl Host {
         let file = self.root.join("bin").join(name);
         std::fs::write(&file, format!("#!/bin/bash\n{body}\n")).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn without_program(&self, name: &str) {
+        std::fs::remove_file(self.root.join("bin").join(name)).unwrap();
     }
 
     fn write(&self, path: &str, bytes: &[u8]) -> String {
@@ -97,9 +101,50 @@ impl Host {
         found
     }
 
+    /// Gives the disk's STATE the two bytes an ext4 filesystem is known by.
+    fn state_is_ext4(&self) {
+        use std::os::unix::fs::FileExt;
+        std::fs::OpenOptions::new().write(true).open(self.root.join("disk.img")).unwrap().write_all_at(&[0x53, 0xef], 12288 * 512 + 1080).unwrap();
+    }
+
     fn empty_tmp(&self) {
         let _ = std::fs::remove_dir_all(self.root.join("tmp"));
         std::fs::create_dir_all(self.root.join("tmp")).unwrap();
+    }
+
+    /// A VM of this host that has `file` open, whose command line says
+    /// nothing of it, and `pgrep` names it. It ends with what is returned.
+    fn vm(&self, file: &str) -> Vm {
+        self.program("qemu-system-x86_64", &format!("exec 7<'{file}'; echo up; read gone"));
+        let mut child = Command::new(self.root.join("bin/qemu-system-x86_64")).args(["-m", "4G"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut [0u8; 3]).unwrap();
+        self.program("pgrep", &format!("echo {}", child.id()));
+        Vm(child)
+    }
+
+    /// `embraos-backup.sh` (or its Mac wrapper) on the stand-in disk: whether it ended well, what it said, what it asked for.
+    fn backup(&self, script: &str, command: &str) -> (bool, String, String) {
+        let _ = std::fs::remove_file(self.root.join("asked"));
+        let (disk, backups) = (self.path("disk.img"), self.path("backups"));
+        let line = format!("export EMBRAOS_BACKUP_DIR='{backups}'; unset SUDO_USER; echo y | bash '{}' --image '{disk}' {command}", repo().join("scripts").join(script).display());
+        let (ok, said) = self.bash(&["-c", &line]);
+        (ok, said, std::fs::read_to_string(self.root.join("asked")).unwrap_or_default())
+    }
+
+    /// The directories that backups made.
+    fn backups(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(self.root.join("backups")).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+}
+
+struct Vm(std::process::Child);
+
+impl Drop for Vm {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        let _ = self.0.wait();
     }
 }
 
@@ -208,10 +253,11 @@ fn nothing_is_wiped_before_everything_that_is_to_be_copied_was_looked_at() {
     assert_eq!((asked.as_str(), host.copied()), ("", vec![]));
     std::fs::remove_file(host.root.join("bin/du")).unwrap();
     // What a DATA that is not wiped has left is seen once it is mounted, and the run says what is wiped by then.
+    host.state_is_ext4();
     host.write("phase0/wardsondb/segment", &vec![1u8; 400 * 1024]);
     host.program("df", "printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\nstand-in 1000 990 10 99%% /\\n'");
     let (ok, said, asked) = host.seed(&["--wipe", "state", "--yes", "--phase0-data", &host.path("phase0")]);
-    assert!(!ok && said.contains("does not fit on DATA") && said.contains("what --wipe names (state) is wiped already") && asked.starts_with("mkfs.ext4"), "{said}\n{asked}");
+    assert!(!ok && said.contains("does not fit on DATA") && said.contains("what --wipe names (state) is wiped already") && asked.contains("\nmkfs.ext4"), "{said}\n{asked}");
     std::fs::remove_file(host.root.join("bin/df")).unwrap();
     host.empty_tmp();
     // An image one of whose partitions is encrypted.
@@ -226,9 +272,10 @@ fn nothing_is_wiped_before_everything_that_is_to_be_copied_was_looked_at() {
         }
     }
     host.write("disk.img", &vec![0u8; 64 * 1024]);
+    host.state_is_ext4();
     let (ok, said, asked) = host.seed(&["--wipe", "state", "--yes", "--update-key", &public]);
     assert!(ok, "{said}");
-    assert_eq!(asked.lines().map(|l| l.split(' ').next().unwrap()).collect::<Vec<_>>(), ["mkfs.ext4", "mount", "mount"], "{asked}");
+    assert_eq!(asked.lines().map(|l| l.split(' ').next().unwrap()).collect::<Vec<_>>(), ["mount", "mkfs.ext4", "mount", "mount"], "a look at STATE, the wipe, both partitions: {asked}");
     assert_eq!(host.copied(), ["update-signing.pub"]);
 }
 
@@ -648,13 +695,262 @@ fn a_look_at_an_image_writes_nothing_to_it_and_leaves_a_running_vms_alone() {
     assert!(mounts.iter().all(|m| has(m, "ro")), "never writable: {asked}");
     assert_eq!(said.matches("journal").count(), 2, "said of each of the two: {said}");
 
-    // A VM of this host runs: nothing is mounted, whatever is asked.
-    host.program("pgrep", "exit 0");
+    // A VM of this host has the image open, by whatever drive: nothing is mounted, whatever is asked.
+    let vm = host.vm(&disk);
     for command in ["verify", "backup", "restore"] {
         let (ok, said, asked) = run(command);
-        assert!(!ok && said.contains("QEMU appears to be running with this image"), "{command}: {said}");
+        assert!(!ok && said.contains("is running with this image") && said.contains("/reboot halt"), "{command}: {said}");
         assert_eq!(asked, "", "{command}: nothing is mounted");
     }
+    drop(vm);
+    // One that runs another image is no matter of this one's.
+    let other = host.write("embraos-of-another.img", b"x");
+    let _vm = host.vm(&other);
+    let (ok, said, asked) = run("verify");
+    assert!(ok && asked.starts_with("mount "), "{said}");
+}
+
+/// The Mac's wrapper asks the same on its own side, where the VM can be seen
+/// (the container that runs the script sees none), for the commands that
+/// touch the image.
+#[test]
+fn the_macs_wrapper_leaves_a_running_vms_image_alone_and_lists_beside_it() {
+    let host = Host::new("a-macs-wrapper");
+    host.program("docker", &format!("[ \"$1\" = info ] || {}", host.logged("docker", "\"$@\"")));
+    let vm = host.vm(&host.path("disk.img"));
+    for command in ["backup", "restore", "verify"] {
+        let (ok, said, asked) = host.backup("embraos-backup-mac.sh", command);
+        assert!(!ok && said.contains("is running with this image"), "{command}: {said}");
+        assert_eq!(asked, "", "{command}: no container is started");
+    }
+    for command in ["list", "self-test"] {
+        let (ok, said, asked) = host.backup("embraos-backup-mac.sh", command);
+        assert!(ok && asked.starts_with("docker run ") && asked.trim_end().ends_with(command), "{command}: {said}\n{asked}");
+    }
+    drop(vm);
+    let _vm = host.vm(&host.write("another.img", b"x"));
+    let (ok, said, asked) = host.backup("embraos-backup-mac.sh", "backup --label pre-rebuild");
+    assert!(ok && asked.trim_end().ends_with("backup --label pre-rebuild"), "{said}\n{asked}");
+}
+
+/// A backup is whole once it has its record, so the record gets its name
+/// last: behind the image's sum, and behind a sync of the files it speaks of.
+/// One that is cut before that has none, and a restore passes it over.
+#[test]
+fn a_backups_record_has_its_name_once_its_files_are_on_the_disk() {
+    let host = Host::new("a-backups-record");
+    host.program("id", "echo 0");
+    // What a backup's directory holds of the record at each of the two moments.
+    let held = |what: &str| format!("echo {what} $(cd '{}'/*/ && ls | grep backup.json) >> '{}'", host.path("backups"), host.path("asked"));
+    host.program("sha256sum", &format!("{}; echo \"0123  disk\"", held("sum")));
+    host.program("sync", &held("sync"));
+    let (ok, said, asked) = host.backup("embraos-backup.sh", "backup --label 'pre rebuild_1.2-x'");
+    assert!(ok, "{said}");
+    let order: Vec<&str> = asked.lines().filter(|l| l.starts_with("sum") || l.starts_with("sync")).collect();
+    assert_eq!(order, ["sum", "sync backup.json.part", "sync backup.json"], "{asked}");
+    let made = host.backups();
+    assert!(made.len() == 1 && made[0].ends_with("_pre rebuild_1.2-x"), "{made:?}");
+    let record = std::fs::read_to_string(host.root.join("backups").join(&made[0]).join("backup.json")).unwrap();
+    assert!(record.contains("\"label\": \"pre rebuild_1.2-x\"") && record.contains("\"image_sha256\": \"0123\""), "{record}");
+
+    // The end comes while the image is read.
+    std::fs::remove_dir_all(host.root.join("backups")).unwrap();
+    host.program("sha256sum", "exit 1");
+    let (ok, said, _) = host.backup("embraos-backup.sh", "backup");
+    assert!(!ok && !said.contains("Backup complete"), "{said}");
+    let (_, said, _) = host.backup("embraos-backup.sh", "list");
+    assert!(said.contains("not complete: no restore takes it"), "{said}");
+    let (ok, said, _) = host.backup("embraos-backup.sh", "restore");
+    assert!(!ok && said.contains("No complete backup found"), "{said}");
+}
+
+/// A label is part of a directory's name and of a JSON record. One that is
+/// neither is refused before anything is mounted: with a slash in it the
+/// backup would stand inside another directory, where no restore finds it.
+#[test]
+fn a_backups_label_is_a_name() {
+    let host = Host::new("a-backups-label");
+    host.program("id", "echo 0");
+    for label in ["pre/rebuild", "../up", "a\"b", "a\\b", "a\nb", "a$(b"] {
+        let (ok, said, asked) = host.backup("embraos-backup.sh", &format!("backup --label '{label}'"));
+        assert!(!ok && said.contains("A label is letters, digits"), "{label:?}: {said}");
+        assert_eq!((asked.as_str(), host.backups()), ("", vec![]), "{label:?}");
+    }
+    let (ok, said, _) = host.backup("embraos-backup.sh", "backup --label");
+    assert!(!ok && said.contains("--label requires a value"), "{said}");
+}
+
+/// A restore empties both partitions, so it asks first whether what it is to
+/// copy has the room: of a backup that is too large nothing is copied and
+/// nothing is removed. What a restore leaves where it is (a model, the OS's
+/// own snapshots) takes room on the partition and none of the backup's.
+#[test]
+fn a_backup_that_does_not_fit_is_restored_over_nothing() {
+    let host = Host::new("a-restore-that-does-not-fit");
+    host.program("id", "echo 0");
+    host.program("rsync", &host.logged("rsync", "\"$@\""));
+    host.program("find", &format!("{}; exec /usr/bin/find \"$@\"", host.logged("find", "\"$*\"")));
+    host.write("backups/2026-01-01_000000/state/soul.sha256", b"x");
+    host.write("backups/2026-01-01_000000/data/wardsondb/seg", &vec![1u8; 3 << 20]);
+    host.write("backups/2026-01-01_000000/backup.json", b"{}");
+    // KiB and inodes, as `df -Pk` and `df -Pi` have them.
+    let has = |kib: u32, inodes: u32| format!("case \"$1\" in -Pi) n={inodes} ;; *) n={kib} ;; esac; printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\nstand-in %s 10 10 1%% /\\n' $n");
+    let blocks = |kib: u32| has(kib, 1000);
+    host.program("df", &blocks(2048));
+    let (ok, said, asked) = host.backup("embraos-backup.sh", "restore");
+    assert!(!ok && said.contains("The backup's DATA does not fit") && said.contains("has 2 MiB for it") && said.contains("Nothing was changed"), "{said}");
+    assert!(!asked.contains("rsync") && !asked.contains("rm -rf"), "{asked}");
+    // Many small files take their places and hardly a byte: STATE's two here (its directory, the hash).
+    host.program("df", &has(4096, 17));
+    let (ok, said, asked) = host.backup("embraos-backup.sh", "restore");
+    assert!(!ok && said.contains("The backup's STATE does not fit: it has 2 files and directories") && said.contains("has places for 1 ") && said.contains("Nothing was changed"), "{said}");
+    assert!(!asked.contains("rsync") && !asked.contains("rm -rf"), "{asked}");
+    host.program("df", &blocks(4096));
+    let (ok, said, asked) = host.backup("embraos-backup.sh", "restore");
+    assert!(ok && said.contains("Restore complete"), "{said}");
+    assert_eq!(asked.lines().filter(|l| l.starts_with("rsync ")).count(), 2, "{asked}");
+
+    // The two sums: a name of the machine's own at the root is in neither the backup's nor the room.
+    host.write("backups/2026-01-01_000000/data/models/file", &vec![1u8; 2 << 20]);
+    host.write("mounted/models/file", &vec![1u8; 1 << 20]);
+    host.write("mounted/wardsondb/seg", &vec![1u8; 1 << 20]);
+    let script = repo().join("scripts/embraos-backup.sh");
+    let sums = format!(
+        "set -euo pipefail; eval \"$(sed -n '/^kib_without() {{/,/^}}/p;/^kib_after_clearing() {{/,/^}}/p' '{}')\"; kib_without '{}' models; kib_after_clearing '{}' models backups",
+        script.display(),
+        host.path("backups/2026-01-01_000000/data"),
+        host.path("mounted"),
+    );
+    let (ok, said) = host.bash(&["-c", &sums]);
+    let sums: Vec<u32> = said.lines().map(|l| l.parse().unwrap_or_else(|_| panic!("{said}"))).collect();
+    assert!(ok && sums.len() == 2, "{said}");
+    assert!((3072..3200).contains(&sums[0]), "the backup without its model: {said}");
+    assert!((2900..=3072).contains(&sums[1]), "the partition without its own: {said}");
+
+    // A copy that fails says what the image is then.
+    host.program("rsync", "echo 'rsync: write failed' >&2; exit 11");
+    let (ok, said, _) = host.backup("embraos-backup.sh", "restore");
+    assert!(!ok && said.contains("The restore did not finish") && said.contains("Run the restore again") && !said.contains("Restore complete"), "{said}");
+    // So does one that the operator ends.
+    host.program("rsync", "kill -TERM $PPID; sleep 0.2");
+    let (ok, said, _) = host.backup("embraos-backup.sh", "restore");
+    assert!(!ok && said.matches("The restore did not finish").count() == 1 && !said.contains("Restore complete"), "{said}");
+    // And one whose partitions are not let go: both are tried, and it is said all the same.
+    host.program("mountpoint", "exit 0");
+    host.program("umount", &format!("{}\necho 'umount: target is busy' >&2; exit 32", host.logged("umount", "\"$@\"")));
+    host.program("rsync", "echo 'rsync: write failed' >&2; exit 11");
+    let (ok, said, asked) = host.backup("embraos-backup.sh", "restore");
+    assert!(!ok && said.contains("The restore did not finish"), "{said}");
+    assert!(asked.lines().filter(|l| l.starts_with("umount ")).count() >= 2 && said.matches("it is still mounted").count() >= 2, "{said} {asked}");
+    // Where everything was copied the restore is whole: the mounts alone are left.
+    host.program("rsync", "exit 0");
+    let (ok, said, _) = host.backup("embraos-backup.sh", "restore");
+    assert!(!ok && said.contains("it is still mounted") && !said.contains("did not finish"), "{said}");
+}
+
+/// A wipe of STATE alone takes the hash of a sealed soul and leaves the soul
+/// on DATA: no boot passes after it. So it is refused with the hash to give
+/// back, before anything is written; the mark of a seal that is not finished
+/// counts as well, and so does a STATE that cannot be looked at or whose
+/// journal holds its last writes. Without a sealed soul it goes on, and so it
+/// does where the hash is given or DATA goes too. The last word before a wipe
+/// says what stays.
+#[test]
+fn state_is_not_wiped_away_from_under_a_sealed_soul() {
+    let host = Host::new("a-sealed-soul");
+    host.state_is_ext4();
+    let hash = "0123456789abcdef".repeat(4);
+    // STATE as the look finds it: a file of this name, or a partition that does not mount.
+    let state_has = |name: &str, text: &str| host.program("mount", &format!("{}\ncase \"$*\" in *,ro*) printf '%s\\n' '{text}' > \"${{@: -1}}/{name}\" ;; esac", host.logged("mount", "\"$@\"")));
+    let wiped = |asked: &str| asked.lines().any(|l| l.starts_with("mkfs.ext4"));
+
+    state_has("soul.sha256", &hash);
+    let (ok, said, asked) = host.seed(&["--wipe", "state", "--yes"]);
+    assert!(!ok && said.contains("this image's soul is sealed") && said.contains(&format!("--wipe state --soul-hash {hash}\n")) && said.contains("--wipe state,data") && said.contains("Nothing was changed"), "{said}");
+    assert!(!wiped(&asked) && asked.lines().count() == 1 && asked.contains(",ro "), "looked at, read-only, and no more: {asked}");
+    host.empty_tmp();
+    // What the refusal says is what goes on.
+    let (ok, said, asked) = host.seed(&["--wipe", "state", "--soul-hash", &hash.to_uppercase(), "--yes"]);
+    assert!(ok && wiped(&asked), "{said}");
+    assert!(host.copied().contains(&"soul.sha256".to_string()), "{:?}", host.copied());
+    // With the hash, and no database to hold the soul, no boot passes either.
+    assert!(said.contains("WARNING: DATA has no database, and so no soul, and STATE has a soul's hash: the next boot halts") && !said.contains("enters Learning Mode"), "{said}");
+    host.empty_tmp();
+    // Another one than STATE's halts the next boot as none does, and so does a text that is no hash.
+    let (ok, said, asked) = host.seed(&["--wipe", "state", "--soul-hash", &"f0".repeat(32), "--yes"]);
+    assert!(!ok && !wiped(&asked) && said.contains(&format!("the hash given is not the one on STATE, {hash}")), "{said}");
+    for none in ["0123", &format!("{hash}0"), &"xyz0".repeat(16)] {
+        let (ok, said, asked) = host.seed(&["--wipe", "state,data", "--soul-hash", none, "--yes"]);
+        assert!(!ok && asked.is_empty() && said.contains("64 hexadecimal digits"), "{none}: {said}");
+    }
+    host.empty_tmp();
+    let (ok, said, asked) = host.seed(&["--wipe", "state,data", "--yes"]);
+    assert!(ok && wiped(&asked) && !asked.contains(",ro"), "{said}");
+    assert!(!said.contains("DATA stays"), "{said}");
+    host.empty_tmp();
+
+    state_has("soul.sealing", &hash);
+    let (ok, said, asked) = host.seed(&["--wipe", "state", "--yes"]);
+    assert!(!ok && said.contains("is being sealed") && said.contains("Start the machine once") && !wiped(&asked), "{said}");
+    host.empty_tmp();
+    // A hash that was torn is no hash to give back, and it is a seal's all the same.
+    state_has("soul.sha256", "0123");
+    let (ok, said, asked) = host.seed(&["--wipe", "state", "--yes"]);
+    assert!(!ok && !wiped(&asked) && said.contains("its soul.sha256 holds no hash") && said.contains("--soul-hash <hash>"), "{said}");
+    host.empty_tmp();
+
+    state_has("timezone", "UTC");
+    let (ok, said, asked) = host.seed(&["--wipe", "state", "--yes"]);
+    assert!(ok && wiped(&asked), "{said}");
+    assert!(said.contains("DATA stays, and with it the configuration: the provider's key"), "{said}");
+    assert!(said.contains("STATE has none") && !said.contains("stays as it is") && said.contains("enters Learning Mode"), "{said}");
+    host.empty_tmp();
+
+    // A run that ends behind its wipe says what is missing: the hash that was to be given back above all.
+    host.program("mount", &format!("{}\ncase \"$*\" in */data*) echo 'no loop device' >&2; exit 32 ;; esac", host.logged("mount", "\"$@\"")));
+    let (ok, said, asked) = host.seed(&["--wipe", "state", "--soul-hash", &hash, "--yes"]);
+    assert!(!ok && wiped(&asked) && said.contains("this run did not finish. Wiped already: STATE.") && said.contains("the soul's hash among it") && said.contains("Run the same command again"), "{said}");
+    let (ok, said, _) = host.seed(&["--wipe", "state,data", "--yes"]);
+    assert!(!ok && said.contains("Wiped already: STATE and DATA.") && !said.contains("the soul's hash among it"), "{said}");
+    // A wipe that fails is not one that was made.
+    host.program("mkfs.ext4", "echo 'mkfs.ext4: no such device' >&2; exit 1");
+    let (ok, said, _) = host.seed(&["--wipe", "state,data", "--yes"]);
+    assert!(!ok && said.contains("The wipe of STATE ended in the error above.") && !said.contains("Wiped already"), "{said}");
+    host.program("mkfs.ext4", &host.logged("mkfs.ext4", "\"$@\""));
+    host.empty_tmp();
+
+    // A STATE that cannot be looked at says nothing of a soul, and its fault can be this host's: the mount's own words, and the ways on.
+    host.program("mount", &format!("{}\ncase \"$*\" in *,ro*) echo 'mount: failed to setup loop device' >&2; exit 32 ;; esac", host.logged("mount", "\"$@\"")));
+    let (ok, said, asked) = host.seed(&["--wipe", "state", "--yes"]);
+    assert!(!ok && !wiped(&asked) && said.contains("(mount: failed to setup loop device") && said.contains("--wipe state,data") && said.contains("--soul-hash <hash>"), "{said}");
+    let (ok, said, asked) = host.seed(&["--wipe", "state", "--soul-hash", &hash, "--yes"]);
+    assert!(ok && wiped(&asked), "{said}");
+    host.empty_tmp();
+    // One whose machine was ended and not stopped is looked at without its journal, and the seal can be in there.
+    host.program("mount", &format!("{}\ncase \"$*\" in *,ro,noload*) ;; *,ro*) exit 32 ;; esac", host.logged("mount", "\"$@\"")));
+    let (ok, said, asked) = host.seed(&["--wipe", "state", "--yes"]);
+    assert!(!ok && !wiped(&asked) && said.contains("was ended and not stopped") && said.contains("Start the machine once and stop it"), "{said}");
+    host.program("mount", &format!("{}\ncase \"$*\" in *,ro,noload*) echo {hash} > \"${{@: -1}}/soul.sha256\" ;; *,ro*) exit 32 ;; esac", host.logged("mount", "\"$@\"")));
+    let (ok, said, _) = host.seed(&["--wipe", "state", "--yes"]);
+    assert!(!ok && said.contains(&format!("--wipe state --soul-hash {hash}\n")), "{said}");
+    host.empty_tmp();
+
+    // One whose first bytes are not read is no empty one: the disk does not give them, or the image ends before them.
+    for unread in ["by the disk", "past the end"] {
+        if unread == "by the disk" {
+            host.program("dd", "echo 'dd: error reading' >&2; exit 1");
+        } else {
+            host.without_program("dd");
+            host.write("disk.img", &vec![0u8; 64 * 1024]);
+        }
+        let (ok, said, asked) = host.seed(&["--wipe", "state", "--yes"]);
+        assert!(!ok && !wiped(&asked) && said.contains("could not be read from the image"), "{unread}: {said}");
+    }
+    // A STATE with no filesystem on it is what a wipe is for: it is said, and the operator decides.
+    host.write("disk.img", &vec![0u8; 12288 * 512 + 4096]);
+    let (ok, said, asked) = host.seed(&["--wipe", "state", "--yes"]);
+    assert!(ok && wiped(&asked), "{said}");
+    assert!(said.contains("WARNING: STATE holds no filesystem") && said.find("WARNING").unwrap() < said.find("cannot be undone").unwrap(), "{said}");
 }
 
 /// What goes into an image is named by the repository: the program that packs

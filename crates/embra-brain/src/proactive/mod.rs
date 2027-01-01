@@ -414,11 +414,16 @@ async fn run_provider_probe(
     previous: Option<ProviderProbe>,
     tx: &mpsc::Sender<Notification>,
 ) -> Option<ProviderProbe> {
-    // A pre-wizard boot has no config yet → nothing to probe.
-    let target = config::load_config(db)
-        .await
-        .ok()
-        .and_then(|cfg| crate::grpc_service::provider_probe_target(&cfg, boot_key));
+    // A pre-wizard boot has no config yet → nothing to probe. One that could
+    // not be read says nothing of the provider: the last reading stands, and
+    // nobody is told that the provider is not configured.
+    let target = match config::config_if_set_up(db).await {
+        Ok(cfg) => cfg.and_then(|cfg| crate::grpc_service::provider_probe_target(&cfg, boot_key)),
+        Err(e) => {
+            tracing::warn!("the provider is not probed this time: the stored configuration could not be read ({e})");
+            return previous;
+        }
+    };
     let mut probe = health::probe(target.as_ref()).await;
     health::carry_context_window(previous.as_ref(), &mut probe);
     if probe.configured {
@@ -553,7 +558,8 @@ fn tell_datas_room(tx: &mpsc::Sender<Notification>, low: &mut bool, data: &std::
 }
 
 /// What the operator is told of DATA's room: once when less than
-/// `DATA_RESERVE_MIB` is free, before the database takes nothing new, and
+/// `DATA_RESERVE_MIB` is free, where the file tools stop
+/// (`file_copy::room_for`) and before the database takes nothing new, and
 /// once when twice that is free again. Between the two it says nothing: the
 /// database's own tidying moves the figure by some tens of MiB.
 fn room_notice(low: &mut bool, free_mib: Option<u64>) -> Option<Notification> {
@@ -565,7 +571,10 @@ fn room_notice(low: &mut bool, free_mib: Option<u64>) -> Option<Notification> {
     }
     *low = now_low;
     let message = if now_low {
-        format!("DATA has {free} MiB free. With less than {DATABASE_FLOOR_MIB} MiB the database takes nothing new: no memory, no new session, no reminder. {}.", crate::db::error::MAKES_ROOM)
+        format!(
+            "DATA has {free} MiB free. Under {DATA_RESERVE_MIB} MiB the file tools write nothing that grows, and with less than {DATABASE_FLOOR_MIB} MiB the database takes nothing new: no memory, no new session, no reminder. {}.",
+            crate::db::error::MAKES_ROOM
+        )
     } else {
         format!("DATA has room again: {free} MiB free.")
     };
@@ -584,7 +593,7 @@ mod tests {
         let mut at = |free| room_notice(&mut low, Some(free)).map(|notice| notice.message);
         assert_eq!(at(256), None);
         let told = at(255).expect("under the line");
-        for part in ["DATA has 255 MiB free", "less than 128 MiB", "/embra/workspace", "/backup delete", "/native remove"] {
+        for part in ["DATA has 255 MiB free", "Under 256 MiB the file tools write nothing that grows", "less than 128 MiB", "/embra/workspace", "/backup delete", "/native remove"] {
             assert!(told.contains(part), "{part}: {told}");
         }
         assert_eq!([at(90), at(256), at(511)], [None, None, None], "still low: told once");
@@ -839,6 +848,29 @@ mod tests {
         let (tx, _rx) = mpsc::channel(64);
         assert_eq!(reserve_slots(&tx, REMINDER_BATCH_MAX).unwrap().len(), REMINDER_BATCH_MAX);
         assert!(reserve_slots(&tx, 0).is_none());
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    /// A configuration that could not be read says nothing of the provider.
+    /// The last reading stands, and the operator is not told that nothing is
+    /// configured.
+    #[tokio::test]
+    async fn a_configuration_that_could_not_be_read_is_no_provider_that_is_not_configured() {
+        let (_server, mem, db) = crate::db::mem::MemDb::start().await;
+        let before = health::probe(None).await;
+        let mut reached = before.clone();
+        (reached.configured, reached.reachable, reached.model) = (true, true, "opus".to_string());
+        mem.fail("config.system", true);
+        let (tx, mut told) = mpsc::channel(8);
+
+        let now = run_provider_probe(&db, "", Some(reached), &tx).await.expect("the reading stands");
+
+        assert!(now.configured && now.model == "opus", "{now:?}");
+        assert!(told.try_recv().is_err(), "nothing is said");
     }
 }
 

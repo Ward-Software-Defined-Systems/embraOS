@@ -9,9 +9,10 @@
 # Two boot paths:
 #   EMBRA_BOOT=uefi (default)  The disk boots itself: the edk2/AAVMF firmware,
 #       then GRUB on the EFI System Partition with its menu (slot A or B,
-#       Diagnostics, Update, Backup and restore). The host-side knobs below
-#       reach the kernel line through one SMBIOS OEM string that grub.cfg
-#       appends — nothing is rebuilt, and nothing is typed in the menu.
+#       Diagnostics, Update, Backup and restore, Disk encryption, Reboot,
+#       Halt, Firmware setup). The host-side knobs below reach the kernel line
+#       through one SMBIOS OEM string that grub.cfg appends — nothing is
+#       rebuilt, and nothing is typed in the menu.
 #   EMBRA_BOOT=direct          QEMU loads the kernel and the initramfs from
 #       the host and the knobs go on -append: no firmware needed and no menu.
 #
