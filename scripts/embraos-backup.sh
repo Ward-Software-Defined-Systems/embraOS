@@ -815,12 +815,12 @@ do_restore() {
         log_warn "No DATA in backup — skipping"
     fi
 
-    # Sync to disk
+    # Sync to disk: with that the restore is whole, whatever becomes of the mounts
     sync
+    RESTORING=""
 
     # Unmount
     cleanup_mounts
-    RESTORING=""
 
     log_info ""
     log_info "═══════════════════════════════════════════════════"

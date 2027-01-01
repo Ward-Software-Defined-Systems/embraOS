@@ -842,6 +842,10 @@ fn a_backup_that_does_not_fit_is_restored_over_nothing() {
     let (ok, said, asked) = host.backup("embraos-backup.sh", "restore");
     assert!(!ok && said.contains("The restore did not finish"), "{said}");
     assert!(asked.lines().filter(|l| l.starts_with("umount ")).count() >= 2 && said.matches("it is still mounted").count() >= 2, "{said} {asked}");
+    // Where everything was copied the restore is whole: the mounts alone are left.
+    host.program("rsync", "exit 0");
+    let (ok, said, _) = host.backup("embraos-backup.sh", "restore");
+    assert!(!ok && said.contains("it is still mounted") && !said.contains("did not finish"), "{said}");
 }
 
 /// A wipe of STATE alone takes the hash of a sealed soul and leaves the soul
