@@ -1481,14 +1481,14 @@ async fn a_deletion_waits_for_its_reason_once_the_operator_was_asked_for_it() {
         let frames = rig.say("it is finished").await;
         assert!(!rig.meta.now()["deleted_at"].is_null(), "{how}: {frames:?}");
     }
-    // A turn with tools that ended without a word of the model's, and one the brain gave its last words at the cap on
-    // a turn's steps: nobody was asked.
-    for at_the_cap in [false, true] {
+    // A turn with tools that ended without a word of the model's, with one that says what it is about to do alone, and
+    // one the brain gave its last words at the cap on a turn's steps: nobody was asked.
+    for (before, at_the_cap) in [("", false), ("I will look at it first.", false), ("", true), ("I will look at it first.", true)] {
         let rig = Rig::new().await;
-        rig.then(calculates("", "2 ** 10"));
+        rig.then(calculates(before, "2 ** 10"));
         if at_the_cap {
             rig.config.0.lock().unwrap()["max_tool_iterations"] = json!(1);
-            rig.then(calculates("", "2 ** 11"));
+            rig.then(calculates(before, "2 ** 11"));
         }
         rig.then(ends("", "stop"));
         let frames = rig.command("/sessions", &format!("delete {SESSION}")).await;

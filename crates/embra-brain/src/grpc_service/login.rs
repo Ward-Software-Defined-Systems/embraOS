@@ -128,6 +128,11 @@ impl Over {
         let hash = if let Standing::Set { hash, .. } = standing { Some(hash.clone()) } else { None };
         Over::Passphrase { idle: standing.idle().unwrap_or(Idle::After(DEFAULT_IDLE_MINUTES)), hash }
     }
+
+    /// Whether that one stands still.
+    fn stands(&self, now: &Standing) -> bool {
+        matches!((self, now), (Over::Passphrase { hash: Some(was), .. }, Standing::Set { hash, .. }) if was == hash)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -248,6 +253,11 @@ async fn answer(step: Step, text: &str, login: &Login, tx: &Tx) -> Step {
             Step::Idle
         }
         Step::Current { then } => match current(text, login).await {
+            // Right a moment ago: another console set one, or turned the login off, while the hash was made.
+            (Checked::Right, over) if !over.stands(&login.standing()) => {
+                say(tx, KEPT.to_string(), SystemMessageType::Info).await;
+                Step::Idle
+            }
             (Checked::Right, over) => match then {
                 Then::Change => {
                     ask_secret(tx, NEW_PROMPT).await;

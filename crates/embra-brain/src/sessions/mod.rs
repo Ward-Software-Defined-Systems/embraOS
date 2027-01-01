@@ -797,8 +797,8 @@ impl SessionStore {
     /// `closes` names the record the turn left when it started
     /// (`open_turn`): the meta write removes it. Where that write fails the
     /// turn is on record as both until the next turn's does it: every record
-    /// goes whose turn the history holds. One that it does not hold, of a
-    /// turn that ended without its save, stays for the next boot.
+    /// goes whose turn the history holds. That of a turn which ended without
+    /// its save is written ahead of this one ([`Self::left_behind`]).
     ///
     /// `led_by` names the model that led the turn, as its provider is asked
     /// for it, and when this run of the turn began (a continued turn's own
@@ -844,6 +844,10 @@ impl SessionStore {
             return Err(SessionError::LegacyReadOnly(name.to_string()));
         }
 
+        if let Some(own) = closes {
+            let left = self.left_behind(name, own, &history.turns, messages).await;
+            history.turns.extend(left);
+        }
         history.turns.extend(messages.iter().cloned());
         let held = history.turns.len();
         write_history(&self.db, name, id.as_deref(), &history)
@@ -881,6 +885,24 @@ impl SessionStore {
         // The turn is saved once a power cut cannot take it (`durable`).
         crate::durable::sync_data().await;
         Ok(held)
+    }
+
+    /// What is on record of the turns that began before the turn `own` and
+    /// were not saved: one turn runs at a time, so they ended in a panic. They
+    /// are written as a start of the brain writes them, and at their place:
+    /// left to that start they stood behind all that was said since, and read
+    /// as the last thing that was asked for. One whose message `now` says
+    /// again was sent again.
+    async fn left_behind(&self, name: &str, own: &str, turns: &[Message], now: &[Message]) -> Vec<Message> {
+        let Ok(Some(meta)) = self.get_meta(name).await else { return Vec::new() };
+        let Some(began) = meta.open_turns.iter().find(|open| open.id == own).map(|open| open.started_at) else { return Vec::new() };
+        let sent_again = |open: &open_turn::OpenTurn| now.iter().any(|m| m.role == "user" && m.content == open.message.content);
+        let before = meta.open_turns.iter().filter(|open| open.started_at < began && !sent_again(open));
+        let unsaved = before.filter_map(|open| match open_turn::recover_record(turns, open) {
+            open_turn::Recovered::Turn(turn) => Some(*turn),
+            open_turn::Recovered::AlreadySaved => None,
+        });
+        unsaved.flatten().collect()
     }
 
     /// The provider and the model that lead a session from here on.
@@ -1786,8 +1808,8 @@ mod append_turn_tests {
     /// The mark of a turn that its own save could not take off goes with the
     /// next turn's: it stood until the brain started again, and a console that
     /// attached was told that a turn runs. One whose turn the history does not
-    /// hold, since it ended in a panic, stays: the next boot writes the
-    /// operator's message into the session by it, and it was lost.
+    /// hold, since it ended in a panic, goes too, and the operator's message
+    /// with what there was of a reply stands ahead of the next turn.
     #[tokio::test]
     async fn an_earlier_turns_mark_goes_with_the_next_turns_save() {
         let (_server, mem, db) = crate::db::mem::MemDb::start().await;
@@ -1800,11 +1822,15 @@ mod append_turn_tests {
         store.append_turn("s", &[Message::user("old"), Message::assistant("a")], None, Some(&stale), None).await.unwrap();
         mem.fail_writes("sessions.s.meta", false);
         assert_eq!(open(), ["old"], "the turn is saved, and on record as open");
-        store.open_turn("s", &Message::user("lost"), 2).await.unwrap();
+        for ended_in_a_panic in ["lost", "q"] {
+            store.open_turn("s", &Message::user(ended_in_a_panic), 2).await.unwrap();
+        }
         let own = store.open_turn("s", &Message::user("q"), 2).await.unwrap();
         store.open_turn("s", &Message::user("later"), 2).await.unwrap();
         store.append_turn("s", &[Message::user("q"), Message::assistant("a")], None, Some(&own), None).await.unwrap();
-        assert_eq!(open(), ["lost", "later"]);
+        assert_eq!(open(), ["later"], "what began since is another turn's own");
+        let held: Vec<String> = store.load_history("s").await.unwrap().into_iter().map(|turn| turn.content).collect();
+        assert_eq!(held, ["old", "a", "lost", open_turn::restart_reply("").as_str(), "q", "a"], "and one that was sent again stands there once");
     }
 
     /// The provider a session is led by goes onto its record as everything

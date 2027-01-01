@@ -1,8 +1,11 @@
+use std::borrow::Cow;
+
 use anyhow::Result;
 
 use crate::brain::prompts;
 use crate::config::SystemConfig;
 use crate::db::WardsonDbClient;
+use crate::identity_graph::transform;
 
 use super::{LearningPhase, LearningState};
 
@@ -231,20 +234,52 @@ pub enum NoDocument {
     Unwritten(&'static str),
     #[error("the newest version of {0} in this phase is not whole: it was cut, it is no JSON, or it stands in no code block of its own")]
     NotWhole(&'static str),
+    /// A change can be written as the part that changed.
+    #[error("the newest version of {0} in this phase lacks what the one before it had: {1}")]
+    Shortened(&'static str, String),
 }
 
 impl NoDocument {
     /// What the model reads in front of the operator's next message after it:
     /// the operator need not know the document's shape.
-    pub fn note(&self) -> &'static str {
-        match self {
-            NoDocument::Unwritten(_) => "[This phase is still open. You called it complete, and none of your replies in it holds its document. \
-Write the whole document in one ```json code block, in the shape your instructions give, and ask for confirmation. Only then call the phase complete.]",
-            NoDocument::NotWhole(_) => "[This phase is still open. You called it complete, and the newest version of its document is not whole: it was cut, it is no JSON, or it stands in no code block. \
-Write the whole document again in one ```json code block, in the shape your instructions give, and ask for confirmation. Only then call the phase complete.]",
-        }
+    pub fn note(&self) -> String {
+        let (why, what_to_do) = match self {
+            NoDocument::Unwritten(_) => ("none of your replies in it holds its document".to_string(), "Write the whole document"),
+            NoDocument::NotWhole(_) => ("the newest version of its document is not whole: it was cut, it is no JSON, or it stands in no code block".to_string(), "Write the whole document again"),
+            NoDocument::Shortened(_, parts) => (format!("the newest version of its document lacks what the one before it had: {parts}"), "Write the whole document again, a part that is to go as an empty one,"),
+        };
+        format!(
+            "[This phase is still open. You called it complete, and {why}. \
+{what_to_do} in one ```json code block, in the shape your instructions give, and ask for confirmation. Only then call the phase complete.]"
+        )
     }
 }
+
+/// The document a phase ends with.
+struct Kind {
+    /// How the operator is told of it.
+    what: &'static str,
+    /// Its parts, as the phase's instructions name them.
+    parts: &'static [&'static str],
+    /// What an object is known by as one.
+    is_one: fn(&serde_json::Value) -> bool,
+}
+
+const PROFILE: Kind = Kind {
+    what: "the operator's profile",
+    parts: &["name", "role", "background", "communication", "boundaries"],
+    is_one: |doc| doc.as_object().is_some_and(|doc| !doc.is_empty()),
+};
+const IDENTITY: Kind = Kind {
+    what: "the identity document",
+    parts: &["name", "personality", "traits", "voice", "values_in_practice"],
+    is_one: transform::holds_an_identity,
+};
+const SOUL: Kind = Kind {
+    what: "the soul document",
+    parts: &["purpose", "ethical_lines", "values", "surviving_constraints"],
+    is_one: transform::holds_a_soul,
+};
 
 /// Returns `Some(new_name)` when Phase 2's identity document carried a
 /// valid name differing from `config.name` and it was synced to the
@@ -259,13 +294,12 @@ pub async fn handle_phase_complete(
     db: &WardsonDbClient,
     config: &SystemConfig,
 ) -> Result<Option<String>> {
-    use crate::identity_graph::transform;
     let own = state.conversation_history.get(state.phase_began..).unwrap_or_default();
     let mut renamed_to: Option<String> = None;
 
     match state.phase {
         LearningPhase::UserConfiguration => {
-            let profile = last_document(own, "the operator's profile", |doc| doc.as_object().is_some_and(|doc| !doc.is_empty()))?;
+            let profile = last_document(own, &PROFILE)?;
             // Stored first, and into the state only then: a write that
             // fails leaves the phase and its state as they were.
             let kept = persist_or_adopt(db, "memory.user", &profile, "user", "User profile").await?;
@@ -273,14 +307,14 @@ pub async fn handle_phase_complete(
             state.phase = LearningPhase::IdentityFormation;
         }
         LearningPhase::IdentityFormation => {
-            let identity = last_document(own, "the identity document", transform::holds_an_identity)?;
+            let identity = last_document(own, &IDENTITY)?;
             let kept = persist_or_adopt(db, "memory.identity", &identity, "identity", "Identity").await?;
             renamed_to = sync_name_from_identity(db, config, &kept).await;
             state.identity = Some(kept);
             state.phase = LearningPhase::SoulDefinition;
         }
         LearningPhase::SoulDefinition => {
-            let soul = last_document(own, "the soul document", transform::holds_a_soul)?;
+            let soul = last_document(own, &SOUL)?;
             // Graph-era seal (kg-native-identity): the sealed inner
             // value is the deterministic star graph transformed from
             // the flat identity+soul documents. seal_soul hashes whatever
@@ -454,47 +488,64 @@ async fn persist_or_adopt(
     }
 }
 
-/// The newest document in the model's `messages` that is `wanted`, or why
-/// there is none. The operator's own messages are never read.
+/// The phase's newest document in the model's `messages`, or why there is
+/// none. The operator's own messages are never read.
 ///
 /// The newest is the one that was written last, behind another one in the
-/// same reply, in a fence without a label or under a key of its own. What the
-/// operator agreed to is that one, and the seal is for good: so there is none
-/// where that one is not whole, and never the one before it. Not whole is one
-/// that does not read, cut in its middle or no JSON; and, once the phase has a
-/// document in a fence, one that stands in a sentence. That can be the newest
-/// version, and as well a part the model offers to add to it.
-fn last_document(messages: &[crate::brain::Message], what: &'static str, wanted: impl Fn(&serde_json::Value) -> bool) -> Result<serde_json::Value, NoDocument> {
-    let mut newest = Err(NoDocument::Unwritten(what));
+/// same reply, in a fence without a label or under a key of its own. It is
+/// taken for the one the operator agreed to: what was said of it is not read
+/// here. The seal is for good, so there is none where that one is not whole,
+/// and never the one before it. Not whole is one that does not read, cut in
+/// its middle or no JSON; one that lacks a part the whole one before it had;
+/// and, once the phase has a document in a fence, one that stands in a
+/// sentence, which can be the newest version and as well a part the model
+/// offers to add to it.
+fn last_document(messages: &[crate::brain::Message], kind: &Kind) -> Result<serde_json::Value, NoDocument> {
+    let mut newest = Err(NoDocument::Unwritten(kind.what));
+    let mut whole: Option<serde_json::Value> = None;
     let mut fenced = false;
-    let mut left_open = false;
+    // Where the reply before this one ended inside a document: whether that
+    // one stood in a fence.
+    let mut cut: Option<bool> = None;
     for message in messages.iter().filter(|message| message.role == "assistant") {
-        // What a reply begins with while the one before it was cut inside a
-        // document is the rest of that document, and no document: the next
-        // one begins with its fence.
-        let text = match left_open {
-            true => message.content.find("```json").map_or("", |at| &message.content[at..]),
-            false => &message.content,
+        let text = match cut {
+            None => Cow::Borrowed(message.content.as_str()),
+            // Nothing but more of that document, and cut as well: it is open still.
+            Some(in_a_fence) => match behind_a_cut(&message.content, in_a_fence) {
+                Some(text) => text,
+                None => continue,
+            },
         };
-        if left_open && text.is_empty() {
-            left_open = !message.content.contains("```");
-            continue;
-        }
-        let (found, open) = documents_in(text);
-        left_open = open;
+        let (found, open) = documents_in(&text);
+        cut = open;
         for Found { document, in_a_fence } in found {
             let own = match document {
-                None => None,
-                Some(document) if wanted(&document) => Some(document),
-                // Another object than the phase's: an example, an aside.
-                Some(document) => match under_its_key(document).filter(&wanted) {
-                    Some(own) => Some(own),
-                    None => continue,
-                },
+                Some(document) if (kind.is_one)(&document) => Some(document),
+                Some(serde_json::Value::Object(fields)) => {
+                    let alone = fields.len() == 1;
+                    match fields.into_iter().map(|(_, held)| held).find(|held| held.is_object() && (kind.is_one)(held)) {
+                        // It stands under its name, `{"soul": {…}}`.
+                        Some(own) if alone => Some(own),
+                        // Beside something else: nobody can tell what the two are.
+                        Some(_) => None,
+                        // Another object than the phase's: an example, an aside.
+                        None => continue,
+                    }
+                }
+                // Cut, no JSON, or a list, which can be the part that changed.
+                _ => None,
             };
             newest = match own {
-                Some(own) if in_a_fence || !fenced || matches!(&newest, Ok(held) if *held == own) => Ok(own),
-                _ => Err(NoDocument::NotWhole(what)),
+                Some(own) if in_a_fence || !fenced || whole.as_ref() == Some(&own) => {
+                    let lacks: Vec<&str> = kind.parts.iter().copied().filter(|part| whole.as_ref().is_some_and(|whole| whole.get(part).is_some()) && own.get(part).is_none()).collect();
+                    if lacks.is_empty() {
+                        whole = Some(own.clone());
+                        Ok(own)
+                    } else {
+                        Err(NoDocument::Shortened(kind.what, lacks.join(", ")))
+                    }
+                }
+                _ => Err(NoDocument::NotWhole(kind.what)),
             };
             fenced = fenced || in_a_fence;
         }
@@ -502,13 +553,24 @@ fn last_document(messages: &[crate::brain::Message], what: &'static str, wanted:
     newest
 }
 
-/// The object that an object holds and nothing beside it: a document that
-/// stands under its name, `{"soul": {…}}`.
-fn under_its_key(document: serde_json::Value) -> Option<serde_json::Value> {
-    match document {
-        serde_json::Value::Object(fields) if fields.len() == 1 => fields.into_iter().next().map(|(_, held)| held).filter(serde_json::Value::is_object),
-        _ => None,
+/// What a reply has of its own where the one before it ended inside a
+/// document: it goes on with that one first, whose objects are parts of it, or
+/// it begins anew. `None` where it is nothing but more of it, and cut as well.
+fn behind_a_cut(text: &str, in_a_fence: bool) -> Option<Cow<'_, str>> {
+    let spans = object_spans(text);
+    let closes_nothing_here = |(at, _): &(usize, &str)| !spans.iter().any(|(start, end)| (start..end).contains(&at));
+    // Such a brace closes what was cut. The rest ends there, and the fence it
+    // stood in behind it.
+    if let Some((at, _)) = text.rmatch_indices('}').find(closes_nothing_here) {
+        let behind = &text[at + 1..];
+        return Some(Cow::Borrowed(behind.trim_start().strip_prefix("```").unwrap_or(behind)));
     }
+    // With a comma or a bracket behind it an object is a part of a larger one.
+    if spans.iter().any(|&(_, end)| text[end..].trim_start().starts_with([',', ']'])) {
+        return None;
+    }
+    // What the reply opens on stands in the fence that is open still.
+    Some(if in_a_fence && text.trim_start().starts_with('{') { Cow::Owned(format!("```\n{text}")) } else { Cow::Borrowed(text) })
 }
 
 /// A JSON document of a reply, or the place of one that does not read.
@@ -518,18 +580,18 @@ struct Found {
     in_a_fence: bool,
 }
 
-/// The JSON documents of one reply in the order they stand there, and whether
-/// the reply ends inside one. A document is what a ```json block holds, and
-/// every object elsewhere that reads, or that opens with a key and does not: a
-/// brace in a sentence opens none. This decides what `seal_soul` seals, so
-/// `extraction_tests` pins it.
-fn documents_in(text: &str) -> (Vec<Found>, bool) {
+/// The JSON documents of one reply in the order they stand there, and, where
+/// the reply ends inside one, whether that one stands in a fence. A document
+/// is what a ```json block holds, and every object elsewhere that reads, or
+/// that opens with a key and does not: a brace in a sentence opens none. This
+/// decides what `seal_soul` seals, so `extraction_tests` pins it.
+fn documents_in(text: &str) -> (Vec<Found>, Option<bool>) {
     let mut found = Vec::new();
     let mut rest = text;
     let mut open;
     loop {
         let Some((before, fence)) = rest.split_once("```") else {
-            open = objects_in(rest, false, &mut found);
+            open = objects_in(rest, false, &mut found).then_some(false);
             break;
         };
         objects_in(before, false, &mut found);
@@ -545,10 +607,10 @@ fn documents_in(text: &str) -> (Vec<Found>, bool) {
         }
         let (inside, behind) = body.split_once("```").map_or((body, None), |(inside, behind)| (inside, Some(behind)));
         let before_it = found.len();
-        open = objects_in(inside, true, &mut found);
+        open = objects_in(inside, true, &mut found).then_some(true);
         if labelled && found.len() == before_it {
             found.push(Found { document: None, in_a_fence: true });
-            open = true;
+            open = Some(true);
         }
         let Some(behind) = behind else { break };
         rest = behind;
@@ -711,9 +773,12 @@ mod extraction_tests {
     //! What becomes the sealed soul (#53 b5): the document that was written
     //! last, whole and string-aware, never a user turn's, and none where that
     //! one is not whole.
-    use super::{Found, NoDocument, documents_in, last_document};
+    use super::{Found, Kind, NoDocument, SOUL, documents_in, last_document};
     use crate::brain::Message;
     use serde_json::{Value, json};
+
+    /// Any object, as the document of a phase without parts.
+    const ANY: Kind = Kind { what: "it", parts: &[], is_one: |_| true };
 
     /// The reply's last document, where it reads.
     fn last(text: &str) -> Option<Value> {
@@ -723,8 +788,8 @@ mod extraction_tests {
     #[test]
     fn a_stray_brace_beside_a_fenced_block_is_no_document() {
         let text = "Here is the soul { not json. Then:\n```json\n{\"name\":\"Embra\",\"values\":[1,2]}\n```\nDone.";
-        assert_eq!(documents_in(text), (vec![Found { document: Some(json!({"name":"Embra","values":[1,2]})), in_a_fence: true }], false));
-        assert_eq!(documents_in("As in {this way}. Then { so."), (vec![], false));
+        assert_eq!(documents_in(text), (vec![Found { document: Some(json!({"name":"Embra","values":[1,2]})), in_a_fence: true }], None));
+        assert_eq!(documents_in("As in {this way}. Then { so."), (vec![], None));
     }
 
     #[test]
@@ -743,7 +808,7 @@ mod extraction_tests {
         assert_eq!(last(text), Some(json!({"q":"she said \"}\"","x":1})));
         // Nor do the marks of a fence end its block there.
         let text = "```json\n{\"q\":\"write ```code``` so\",\"x\":1}\n```\nDone.";
-        assert_eq!(documents_in(text), (vec![Found { document: Some(json!({"q":"write ```code``` so","x":1})), in_a_fence: true }], false));
+        assert_eq!(documents_in(text), (vec![Found { document: Some(json!({"q":"write ```code``` so","x":1})), in_a_fence: true }], None));
     }
 
     #[test]
@@ -760,15 +825,15 @@ mod extraction_tests {
             Message::assistant("```json\n{\"pick\":\"me\"}\n```"),
             Message::assistant("no json"),
         ];
-        assert_eq!(last_document(&history, "it", |_| true).unwrap(), json!({"pick":"me"}));
+        assert_eq!(last_document(&history, &ANY).unwrap(), json!({"pick":"me"}));
         let only_user = [Message::user("```json\n{\"from\":\"user\"}\n```")];
-        assert!(matches!(last_document(&only_user, "it", |_| true), Err(NoDocument::Unwritten("it"))));
+        assert!(matches!(last_document(&only_user, &ANY), Err(NoDocument::Unwritten("it"))));
         // One that is not wanted is passed over for an earlier one that is.
         let corrected = [Message::assistant("```json\n{\"pick\":\"me\"}\n```"), Message::assistant("{\"an\":\"aside\"}")];
-        assert_eq!(last_document(&corrected, "it", |doc| doc.get("pick").is_some()).unwrap(), json!({"pick":"me"}));
+        assert_eq!(last_document(&corrected, &Kind { is_one: |doc| doc.get("pick").is_some(), ..ANY }).unwrap(), json!({"pick":"me"}));
         // A model that writes none of them in a fence is taken at its last.
         let bare = [Message::assistant("{\"pick\":\"one\"}"), Message::assistant("Better {\"pick\":\"two\"} then.")];
-        assert_eq!(last_document(&bare, "it", |_| true).unwrap(), json!({"pick":"two"}));
+        assert_eq!(last_document(&bare, &ANY).unwrap(), json!({"pick":"two"}));
     }
 
     /// Of two in one reply the one that was written last, and where that one
@@ -776,8 +841,8 @@ mod extraction_tests {
     #[test]
     fn of_two_documents_in_one_reply_the_last_decides() {
         let old = "```json\n{\"draft\":1}\n```";
-        let wanted = |doc: &Value| doc.get("draft").or(doc.get("final")).is_some();
-        let of = |text: &str| last_document(&[Message::assistant(format!("{old}\ncorrected:\n{text}"))], "it", wanted);
+        let kind = Kind { is_one: |doc| doc.get("draft").or(doc.get("final")).is_some(), ..ANY };
+        let of = |text: &str| last_document(&[Message::assistant(format!("{old}\ncorrected:\n{text}"))], &kind);
         for new in [
             "```json\n{\"final\":2}\n```",
             "```\n{\"final\":2}\n```\nDoes that hold?",
@@ -797,6 +862,9 @@ mod extraction_tests {
             "{\"final\": \"and so",
             "```\n{\"final\":2,}\n```",
             "```json\n```",
+            // Beside something else, and a list, which can be what changed.
+            "```json\n{\"name\": \"Aster\", \"soul\": {\"final\":2}}\n```",
+            "```json\n[\"candor\", \"patience\"]\n```",
             // The newest version, or a part that is offered: nobody can tell.
             "{\"final\":2}",
             "Shall I add {\"final\":2} to it?",
@@ -817,12 +885,56 @@ mod extraction_tests {
         let begun = |cut: &str, rest: &[&str]| [Message::assistant(cut)].into_iter().chain(rest.iter().map(|text| Message::assistant(*text))).collect::<Vec<_>>();
         for cut in ["```json\n{\"a\": {\"b\": 1}, \"c\": ", "{\"a\": {\"b\": 1}, \"c\": ", "```json\n"] {
             for rest in [&["{\"d\": 2}}\n```\nDoes that hold?"][..], &["{\"d\": 2}}\nDoes that hold?"], &["{\"d\": 2}, \"e\": ", "{\"f\": 3}}\n```", "Settled."]] {
-                assert!(matches!(last_document(&begun(cut, rest), "it", |_| true), Err(NoDocument::NotWhole("it"))), "{cut} {rest:?}");
+                assert!(matches!(last_document(&begun(cut, rest), &ANY), Err(NoDocument::NotWhole("it"))), "{cut} {rest:?}");
                 let mut again = begun(cut, rest);
                 again.push(Message::assistant("Whole:\n```json\n{\"g\": 4}\n```"));
-                assert_eq!(last_document(&again, "it", |_| true).unwrap(), json!({"g": 4}), "{cut} {rest:?}");
+                assert_eq!(last_document(&again, &ANY).unwrap(), json!({"g": 4}), "{cut} {rest:?}");
             }
         }
+    }
+
+    /// A reply that begins the document anew behind a cut one holds it, in
+    /// whatever form the model writes it. With a label alone to know it by,
+    /// one without fences never ended its phase.
+    #[test]
+    fn a_document_that_is_begun_anew_behind_a_cut_is_read_in_any_form() {
+        for cut in ["```json\n{\"a\": \"and so", "{\"a\": \"and so", "```json\n"] {
+            let stood_in_a_fence = cut.starts_with("```");
+            for (anew, fenced) in [
+                ("Once more:\n```json\n{\"g\": 4}\n```\nDoes that hold?", true),
+                ("Once more:\n```\n{\"g\": 4}\n```", true),
+                ("```JSON\n{\"g\": 4}\n```", true),
+                ("{\"g\": 4}\n```\nDoes that hold?", stood_in_a_fence),
+                ("Once more: {\"g\": 4}", false),
+            ] {
+                let messages = [Message::assistant(cut), Message::user("go on"), Message::assistant(anew)];
+                let read = last_document(&messages, &ANY);
+                // In a sentence it counts where the phase had none in a fence.
+                if fenced || !stood_in_a_fence {
+                    assert_eq!(read.unwrap(), json!({"g": 4}), "{cut} {anew}");
+                } else {
+                    assert!(matches!(read, Err(NoDocument::NotWhole("it"))), "{cut} {anew}");
+                }
+            }
+        }
+    }
+
+    /// A change can come back as the part that changed. Sealed, it left the
+    /// soul without the others: a version that lacks a part the whole one
+    /// before it had is none, and the model is told which. What the
+    /// instructions do not name can go, and a named part goes as an empty one.
+    #[test]
+    fn a_version_that_lacks_a_part_of_the_one_before_it_is_not_the_document() {
+        let fenced = |doc: Value| Message::assistant(format!("```json\n{doc}\n```"));
+        let whole = json!({"purpose": "To keep the light on.", "values": ["candor"], "aside": "a note"});
+        let part = json!({"values": ["candor", "patience"]});
+        let Err(NoDocument::Shortened(_, lacks)) = last_document(&[fenced(whole.clone()), fenced(part.clone())], &SOUL) else { panic!("a part") };
+        assert_eq!(lacks, "purpose");
+        assert!(NoDocument::Shortened("the soul document", lacks).note().contains("lacks what the one before it had: purpose. Write the whole document again, a part that is to go as an empty one, in one"));
+        for next in [json!({"purpose": "To keep the light on.", "values": ["candor", "patience"]}), json!({"purpose": "", "values": ["patience"]}), whole.clone()] {
+            assert_eq!(last_document(&[fenced(whole.clone()), fenced(part.clone()), fenced(next.clone())], &SOUL).unwrap(), next);
+        }
+        assert_eq!(last_document(&[fenced(part.clone())], &SOUL).unwrap(), part, "nothing says that there was more");
     }
 }
 
@@ -998,13 +1110,13 @@ mod completion_tests {
             let mut messages = vec![whole(SOUL)];
             messages.extend(tried);
             messages.push(Message::assistant("Then it is settled."));
-            assert!(matches!(last_document(&messages, "it", holds_a_soul), Err(NoDocument::NotWhole("it"))), "{how}");
+            assert!(matches!(last_document(&messages, &super::SOUL), Err(NoDocument::NotWhole(_))), "{how}");
             messages.push(whole(&newer));
-            assert_eq!(last_document(&messages, "it", holds_a_soul).unwrap(), serde_json::from_str::<serde_json::Value>(&newer).unwrap(), "{how}");
+            assert_eq!(last_document(&messages, &super::SOUL).unwrap(), serde_json::from_str::<serde_json::Value>(&newer).unwrap(), "{how}");
         }
         // A brace or an object of another kind in a later reply takes nothing away.
         let messages = [whole(SOUL), Message::assistant("As in {this way}, or {\"a\": 1}. Settled.")];
-        assert!(last_document(&messages, "it", holds_a_soul).is_ok());
+        assert!(last_document(&messages, &super::SOUL).is_ok());
         // In one reply as in two: the operator said yes to the second, and the phase stays open and says why.
         let mut state = LearningState::new();
         state.phase = LearningPhase::SoulDefinition;

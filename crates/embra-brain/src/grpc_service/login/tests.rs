@@ -182,6 +182,30 @@ async fn a_passphrase_set_at_another_console_is_not_replaced_by_a_late_answer() 
     assert!(flow.take(&message("the one typed here"), &tx).await);
     assert_eq!(drain(&mut rx), [Seen::Said(KEPT.to_string())]);
     assert_eq!(login.check("the other console's").await, crate::login::Checked::Right);
+    // So is one that was set while the current one typed here was being looked at, whatever it was typed for.
+    for what in ["off", "passphrase"] {
+        let mut set_in_it = false;
+        for _ in 0..50 {
+            let (login, _root) = scratch("late-current");
+            login.set(PASS, Idle::After(30)).await.unwrap();
+            let flow = Flow::of(login.clone());
+            flow.command("/login", what, &tx).await;
+            let typed = message(PASS);
+            let mut taking = std::pin::pin!(flow.take(&typed, &tx));
+            let there_at_once = std::future::poll_fn(|cx| std::task::Poll::Ready(taking.as_mut().poll(cx).is_ready())).await;
+            if there_at_once {
+                continue;
+            }
+            login.set("the other console's", Idle::After(5)).await.unwrap();
+            let _ = drain(&mut rx);
+            assert!(taking.await);
+            assert_eq!(drain(&mut rx), [Seen::Said(KEPT.to_string())], "{what}");
+            assert_eq!(login.check("the other console's").await, crate::login::Checked::Right, "{what}");
+            set_in_it = true;
+            break;
+        }
+        assert!(set_in_it, "the look was over at once each time");
+    }
     // What stands is looked at behind the hash, which takes its time: what is settled while it is made is kept.
     let mut settled_in_it = false;
     for _ in 0..50 {

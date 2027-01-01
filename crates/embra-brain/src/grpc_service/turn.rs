@@ -2151,12 +2151,17 @@ async fn run_request(
                 }
             }
 
-            // A deletion is asked and decided by a turn that ended whole. It
-            // asked in any text of the model's, which can stand before a tool
-            // call; it decides in the model's last words, never in the brain's.
+            // A deletion is asked and decided by a turn that ended whole, in
+            // the model's last words and never in the brain's. Where the model
+            // had nothing to add behind a tool call it asked in a question
+            // ahead of it; what else stands there says what it was about to do.
             let whole = answered_whole(ended_as(current_turn.outcome, summary.as_ref().map(|(outcome, _)| *outcome)));
-            let the_model_asked = whole && !the_models_own.as_deref().unwrap_or(&persisted_segments.joined()).trim().is_empty();
             let in_its_own_words = whole && the_models_own.is_none();
+            let the_model_asked = if in_its_own_words && !last_response_text.trim().is_empty() {
+                true
+            } else {
+                whole && the_models_own.as_deref().unwrap_or(&persisted_segments.joined()).contains(['?', '？', '؟'])
+            };
 
             // A swarm turn says how it ended to the runner that started it:
             // what its answer is, and what the intelligence sent itself.
