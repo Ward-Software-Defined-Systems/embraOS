@@ -381,8 +381,38 @@ kib_after_clearing() {
     echo $((blocks - kept))
 }
 
+# <directory> <name>...: how many files and directories it has, without the
+# entries of those names at its root.
+entries_without() {
+    local dir="$1" name count part; shift
+    count=$(find "$dir" | wc -l)
+    for name in "$@"; do
+        if [ -e "$dir/$name" ]; then
+            part=$(find "$dir/$name" | wc -l)
+            count=$((count - part))
+        fi
+    done
+    echo "$count"
+}
+
+# <mounted partition> <name>...: how many it has places for, in the same way.
+places_after_clearing() {
+    local mounted="$1" places name part; shift
+    read -r _ places _ <<< "$(df -Pi -- "$mounted" | tail -1)"
+    # ext4 keeps its first few for itself.
+    places=$((places - 16))
+    for name in "$@"; do
+        if [ -e "$mounted/$name" ]; then
+            part=$(find "$mounted/$name" | wc -l)
+            places=$((places - part))
+        fi
+    done
+    echo "$places"
+}
+
 # <STATE or DATA> <a backup's directory of it> <mounted partition> <name>...:
-# refuses a backup that is larger than what the partition has for it.
+# refuses a backup that is larger than what the partition has for it, in
+# bytes or in files.
 refuse_what_does_not_fit() {
     local label="$1" from="$2" mounted="$3" need room; shift 3
     if [ ! -d "$from" ]; then return 0; fi
@@ -390,6 +420,11 @@ refuse_what_does_not_fit() {
     room=$(kib_after_clearing "$mounted" "$@")
     if [ "$need" -gt "$room" ]; then
         die "The backup's ${label} does not fit: it takes $(((need + 1023) / 1024)) MiB, and the image's ${label} has $((room / 1024)) MiB for it (its size is set in buildroot/board/embraos/layout.sh). Nothing was changed."
+    fi
+    need=$(entries_without "$from" "$@")
+    room=$(places_after_clearing "$mounted" "$@")
+    if [ "$need" -gt "$room" ]; then
+        die "The backup's ${label} does not fit: it has $need files and directories, and the image's ${label} has places for $room (a larger partition has more; its size is set in buildroot/board/embraos/layout.sh). Nothing was changed."
     fi
 }
 
@@ -470,8 +505,11 @@ cleanup_mounts() {
     done
 }
 
+RESTORING=""
+
 cleanup() {
     cleanup_mounts
+    if [ -n "$RESTORING" ]; then log_error "$RESTORE_CUT"; fi
     # Remove temp mount points
     rmdir "${MOUNT_STATE:-/nonexistent}" 2>/dev/null || true
     rmdir "${MOUNT_DATA:-/nonexistent}" 2>/dev/null || true
@@ -485,7 +523,14 @@ trap cleanup EXIT
 # <mounted STATE>: a machine whose restore did not finish is no machine to back up. STATE and DATA are partly replaced, and the
 # one whole copy is the OS's own backup on DATA, which a backup of this script leaves out.
 refuse_unfinished_restore() {
-    if grep -qx 'begun=1' "$1/$STATE_NEXT_BOOT" 2>/dev/null; then
+    local marker="$1/$STATE_NEXT_BOOT" text
+    if [ ! -e "$marker" ]; then return 0; fi
+    # One that cannot be read may be of such a restore. The boot halts at it.
+    if ! text=$(tr -d '\0' < "$marker" | iconv -f UTF-8 -t UTF-8 2>/dev/null); then
+        log_error "The marker of the next boot on STATE ($STATE_NEXT_BOOT) cannot be read, so it is not known whether a restore was under way. Start the image once: that boot halts at it and says what is to be done. Nothing was backed up."
+        exit 1
+    fi
+    if grep -qx 'begun=1' <<< "$text"; then
         log_error "A restore did not finish in this image: STATE and DATA are partly replaced. Start it once; that boot runs the restore again. Nothing was backed up."
         exit 1
     fi
@@ -641,9 +686,12 @@ EOF
 
 # --- Restore ---
 
-# A restore that ends between the first file it removes and the last it copies.
+# A restore that ends between the first file it removes and the last it
+# copies, by an error or by the operator: the end of the script says it
+# (RESTORING).
+RESTORE_CUT="The restore did not finish: the image's STATE and DATA hold part of the backup, and no machine starts from them as it was. Run the restore again; the backup itself is as it was."
 restore_was_cut() {
-    die "The restore did not finish (the line above): the image's STATE and DATA hold part of the backup, and no machine starts from them as it was. Run the restore again; the backup itself is as it was."
+    exit 1
 }
 
 do_restore() {
@@ -716,6 +764,8 @@ do_restore() {
     refuse_what_does_not_fit STATE "${backup_path}/state" "$MOUNT_STATE" "${STATE_MACHINE_OWN[@]}"
     refuse_what_does_not_fit DATA "${backup_path}/data" "$MOUNT_DATA" "${DATA_MACHINE_OWN[@]}"
 
+    RESTORING=1
+
     # --- Restore STATE ---
     if [ -d "${backup_path}/state" ]; then
         log_step "Restoring STATE partition..."
@@ -762,6 +812,7 @@ do_restore() {
 
     # Unmount
     cleanup_mounts
+    RESTORING=""
 
     log_info ""
     log_info "═══════════════════════════════════════════════════"

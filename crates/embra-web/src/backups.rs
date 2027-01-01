@@ -283,12 +283,12 @@ pub(crate) fn reason(stderr: &[u8]) -> String {
 /// whatever the updater says on the way: when it ends early (the file is not
 /// a backup) the rest is dropped, and the answer goes out after the last
 /// byte, where a browser that is still sending can read it.
-async fn receive(updater: &Path, root: &Path, name: &str, body: Body) -> Received {
+async fn receive(updater: &Path, root: &Path, name: &str, headers: &HeaderMap, body: Body) -> Received {
     let partial = root.join(format!("{name}{PARTIAL_SUFFIX}"));
     let mut child = match import_command(updater, name).spawn() {
         Ok(c) => c,
         Err(e) => {
-            drop_the_rest(body).await;
+            take_what_is_sent(headers, body).await;
             return Received::Failed(format!("{} could not be run: {e}", updater.display()));
         }
     };
@@ -353,7 +353,7 @@ pub async fn api_backup_put(State(st): State<AppState>, UrlPath(name): UrlPath<S
         return refuse(&headers, body, r.status, r.error).await;
     }
     tracing::info!(backup = %name, bytes = bytes.unwrap_or(0), "backup upload: receiving");
-    match receive(&st.updater, &st.backups_root, &name, body).await {
+    match receive(&st.updater, &st.backups_root, &name, &headers, body).await {
         Received::Imported(taken) => {
             let record = tokio::fs::read_to_string(st.backups_root.join(&name).join(RECORD)).await.ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
             tracing::info!(backup = %name, bytes = taken, "backup upload: checked and listed");
@@ -470,6 +470,16 @@ pub(crate) mod tests {
         h
     }
 
+    /// The same, of a client that waits for the go-ahead or of one that does not.
+    pub(crate) fn sized_by(len: u64, waits: bool) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(header::CONTENT_LENGTH, HeaderValue::from_str(&len.to_string()).unwrap());
+        if waits {
+            h.insert(header::EXPECT, HeaderValue::from_static("100-continue"));
+        }
+        h
+    }
+
     async fn answer(resp: Response) -> (StatusCode, Value) {
         let status = resp.status();
         let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
@@ -579,11 +589,13 @@ pub(crate) mod tests {
         assert!(body["error"].as_str().unwrap().contains("code 1") && body["error"].as_str().unwrap().contains("No space left on device"), "{body}");
         // And an updater that is not there says so, once the client has sent all of it.
         let st = state(&root, Path::new("/nonexistent/embra-update"));
-        let (sent, seen) = counted(64);
-        let (status, body) = answer(api_backup_put(State(st), UrlPath("mine".into()), sized(64 * 1024), sent).await).await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(body["error"].as_str().unwrap().contains("could not be run"), "{body}");
-        assert_eq!(seen.load(Ordering::SeqCst), 64, "an answer before the last byte is lost to a browser");
+        for (waits, read) in [(false, 64), (true, 0)] {
+            let (sent, seen) = counted(64);
+            let (status, body) = answer(api_backup_put(State(st.clone()), UrlPath("mine".into()), sized_by(64 * 1024, waits), sent).await).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(body["error"].as_str().unwrap().contains("could not be run"), "{body}");
+            assert_eq!(seen.load(Ordering::SeqCst), read, "an answer before the last byte is lost to a browser; a client that waits for the go-ahead is given none");
+        }
         std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 
@@ -632,8 +644,7 @@ pub(crate) mod tests {
         assert_eq!(polled.load(Ordering::SeqCst), 64, "a client that is sending is read to its end first");
         assert!(st.backup_upload.try_lock().is_ok(), "and the door was not held meanwhile");
         let polled = Arc::new(AtomicUsize::new(0));
-        let mut waits = sized(64 * 4096);
-        waits.insert(header::EXPECT, HeaderValue::from_static("100-continue"));
+        let waits = sized_by(64 * 4096, true);
         let (status, body) = answer(api_backup_put(State(st.clone()), UrlPath("taken".into()), waits, counted(&polled)).await).await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(polled.load(Ordering::SeqCst), 0, "a client that waits for the go-ahead is answered before it sends");

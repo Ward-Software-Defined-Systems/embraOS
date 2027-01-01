@@ -476,7 +476,8 @@ pub enum Kind {
 /// what. `Err` is the reason it cannot, a clause that completes "an upgrade
 /// in place is not offered: ". The checks are the OS update's (`update.rs`):
 /// the architecture, the engine of the data over the release's, the slot's
-/// size, the room for the trial's snapshot, the version; and one of the installer's own, since it replaces the
+/// size, the version, and last the room for the trial's snapshot, which the
+/// operator can make; and one of the installer's own, since it replaces the
 /// boot menu: the default slot, the fallback, holds every file the medium's
 /// menu reads from a slot.
 pub fn offer(inst: &Installed, m: &InstallManifest, allow_downgrade: bool) -> Result<Kind, String> {
@@ -511,9 +512,6 @@ pub fn offer(inst: &Installed, m: &InstallManifest, allow_downgrade: bool) -> Re
             up(target)
         ));
     }
-    if let Some(why) = &inst.no_room {
-        return Err(why.clone());
-    }
     match &inst.fallback_lacks {
         Err(why) => return Err(format!("the medium's boot menu cannot be read for the files it takes from a slot ({why})")),
         Ok(lacks) if !lacks.is_empty() => {
@@ -525,18 +523,24 @@ pub fn offer(inst: &Installed, m: &InstallManifest, allow_downgrade: bool) -> Re
         }
         Ok(_) => {}
     }
-    match manifest::version_verdict(&m.version, &m.build_id, &installed.version, &installed.build_id) {
-        Verdict::Newer => Ok(Kind::Newer),
-        Verdict::SameVersionOtherBuild => Ok(Kind::OtherBuild),
-        Verdict::Older if allow_downgrade => Ok(Kind::Downgrade),
-        Verdict::Older => Err(format!(
-            "the medium's {} is older than slot {}'s {}, and an older OS halts on a newer knowledge-graph schema (embra.downgrade=1 on the installer's kernel line allows it)",
-            m.version,
-            up(active),
-            installed.version
-        )),
-        Verdict::SameBuild => Err(format!("slot {} already holds this build ({}, {})", up(active), installed.version, installed.build_id)),
-        Verdict::Mismatch(why) => Err(why),
+    let kind = match manifest::version_verdict(&m.version, &m.build_id, &installed.version, &installed.build_id) {
+        Verdict::Newer => Kind::Newer,
+        Verdict::SameVersionOtherBuild => Kind::OtherBuild,
+        Verdict::Older if allow_downgrade => Kind::Downgrade,
+        Verdict::Older => {
+            return Err(format!(
+                "the medium's {} is older than slot {}'s {}, and an older OS halts on a newer knowledge-graph schema (embra.downgrade=1 on the installer's kernel line allows it)",
+                m.version,
+                up(active),
+                installed.version
+            ));
+        }
+        Verdict::SameBuild => return Err(format!("slot {} already holds this build ({}, {})", up(active), installed.version, installed.build_id)),
+        Verdict::Mismatch(why) => return Err(why),
+    };
+    match &inst.no_room {
+        Some(why) => Err(why.clone()),
+        None => Ok(kind),
     }
 }
 
@@ -779,7 +783,7 @@ fn probe(disk: &str, media: &Path) -> Found {
     let grows_by = disks::geometry_in(Path::new("/sys/block"), &layout::partition_dev(disk, 5))
         .ok()
         .and_then(|geometry| crate::grow::plan(&geometry, crate::grow::MIN_GAIN_BYTES))
-        .map_or(0, |growth| growth.gain_sectors * 512);
+        .map_or(0, |growth| growth.for_files());
     let (data_engine, no_room) = look_at_state_and_data(Path::new("/run/embra/probe"), &dev(4), &dev(5), grows_by);
     let encrypted = [4, 5].iter().all(|n| luks::first_bytes(&dev(*n)).is_ok_and(|b| luks::classify(&b) == luks::VolumeKind::Luks2));
     Found::Installed(Box::new(Installed { state, releases, slot_bytes, data_engine, fallback_lacks, encrypted, no_room }))
@@ -796,7 +800,7 @@ fn look_at_state_and_data(parent: &Path, state: &Path, data: &Path, grows_by: u6
     }
     let engine = std::fs::read_to_string(roots.data().join("wardsondb/.engine")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let no_room = if look(state, &roots.state()) {
-        let no_room = crate::snapshot::no_room_for_a_trial(&roots, grows_by);
+        let no_room = crate::snapshot::known_to_lack_room(&roots, grows_by);
         unmount(&roots.state());
         no_room
     } else {
@@ -1855,7 +1859,11 @@ mod tests {
         // DATA has no room for the snapshot of the new release's first boot, which would halt at each of its tries.
         let mut full = base();
         full.no_room = Some("the first boot of a new release takes a snapshot".into());
-        assert_eq!(refused(full, &medium(), false), "the first boot of a new release takes a snapshot");
+        assert_eq!(refused(full.clone(), &medium(), false), "the first boot of a new release takes a snapshot");
+        // Room is what an operator can make, so it is asked for last: a medium that would be refused with it as well says that.
+        full.releases[0] = Some(release("0.24.0", "newer000000"));
+        let why = refused(full, &medium(), false);
+        assert!(why.contains("is older than slot A's 0.24.0"), "{why}");
 
         // The default slot could not be booted by the menu the medium installs.
         let mut lacks = base();

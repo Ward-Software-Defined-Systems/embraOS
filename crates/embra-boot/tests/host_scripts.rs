@@ -97,6 +97,12 @@ impl Host {
         found
     }
 
+    /// Gives the disk's STATE the two bytes an ext4 filesystem is known by.
+    fn state_is_ext4(&self) {
+        use std::os::unix::fs::FileExt;
+        std::fs::OpenOptions::new().write(true).open(self.root.join("disk.img")).unwrap().write_all_at(&[0x53, 0xef], 12288 * 512 + 1080).unwrap();
+    }
+
     fn empty_tmp(&self) {
         let _ = std::fs::remove_dir_all(self.root.join("tmp"));
         std::fs::create_dir_all(self.root.join("tmp")).unwrap();
@@ -243,6 +249,7 @@ fn nothing_is_wiped_before_everything_that_is_to_be_copied_was_looked_at() {
     assert_eq!((asked.as_str(), host.copied()), ("", vec![]));
     std::fs::remove_file(host.root.join("bin/du")).unwrap();
     // What a DATA that is not wiped has left is seen once it is mounted, and the run says what is wiped by then.
+    host.state_is_ext4();
     host.write("phase0/wardsondb/segment", &vec![1u8; 400 * 1024]);
     host.program("df", "printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\nstand-in 1000 990 10 99%% /\\n'");
     let (ok, said, asked) = host.seed(&["--wipe", "state", "--yes", "--phase0-data", &host.path("phase0")]);
@@ -261,6 +268,7 @@ fn nothing_is_wiped_before_everything_that_is_to_be_copied_was_looked_at() {
         }
     }
     host.write("disk.img", &vec![0u8; 64 * 1024]);
+    host.state_is_ext4();
     let (ok, said, asked) = host.seed(&["--wipe", "state", "--yes", "--update-key", &public]);
     assert!(ok, "{said}");
     assert_eq!(asked.lines().map(|l| l.split(' ').next().unwrap()).collect::<Vec<_>>(), ["mount", "mkfs.ext4", "mount", "mount"], "a look at STATE, the wipe, both partitions: {asked}");
@@ -781,10 +789,17 @@ fn a_backup_that_does_not_fit_is_restored_over_nothing() {
     host.write("backups/2026-01-01_000000/state/soul.sha256", b"x");
     host.write("backups/2026-01-01_000000/data/wardsondb/seg", &vec![1u8; 3 << 20]);
     host.write("backups/2026-01-01_000000/backup.json", b"{}");
-    let blocks = |kib: u32| format!("printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\nstand-in {kib} 10 10 1%% /\\n'");
+    // KiB and inodes, as `df -Pk` and `df -Pi` have them.
+    let has = |kib: u32, inodes: u32| format!("case \"$1\" in -Pi) n={inodes} ;; *) n={kib} ;; esac; printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\nstand-in %s 10 10 1%% /\\n' $n");
+    let blocks = |kib: u32| has(kib, 1000);
     host.program("df", &blocks(2048));
     let (ok, said, asked) = host.backup("embraos-backup.sh", "restore");
     assert!(!ok && said.contains("The backup's DATA does not fit") && said.contains("has 2 MiB for it") && said.contains("Nothing was changed"), "{said}");
+    assert!(!asked.contains("rsync") && !asked.contains("rm -rf"), "{asked}");
+    // Many small files take their places and hardly a byte: STATE's three here (its directory, the hash).
+    host.program("df", &has(4096, 17));
+    let (ok, said, asked) = host.backup("embraos-backup.sh", "restore");
+    assert!(!ok && said.contains("The backup's STATE does not fit: it has 2 files and directories") && said.contains("has places for 1 ") && said.contains("Nothing was changed"), "{said}");
     assert!(!asked.contains("rsync") && !asked.contains("rm -rf"), "{asked}");
     host.program("df", &blocks(4096));
     let (ok, said, asked) = host.backup("embraos-backup.sh", "restore");
@@ -812,16 +827,23 @@ fn a_backup_that_does_not_fit_is_restored_over_nothing() {
     host.program("rsync", "echo 'rsync: write failed' >&2; exit 11");
     let (ok, said, _) = host.backup("embraos-backup.sh", "restore");
     assert!(!ok && said.contains("The restore did not finish") && said.contains("Run the restore again") && !said.contains("Restore complete"), "{said}");
+    // So does one that the operator ends.
+    host.program("rsync", "kill -TERM $PPID; sleep 0.2");
+    let (ok, said, _) = host.backup("embraos-backup.sh", "restore");
+    assert!(!ok && said.matches("The restore did not finish").count() == 1 && !said.contains("Restore complete"), "{said}");
 }
 
 /// A wipe of STATE alone takes the hash of a sealed soul and leaves the soul
 /// on DATA: no boot passes after it. So it is refused with the hash to give
 /// back, before anything is written; the mark of a seal that is not finished
-/// counts as well. Without a sealed soul it goes on, and so it does where the
-/// hash is given or DATA goes too. The last word before a wipe says what stays.
+/// counts as well, and so does a STATE that cannot be looked at or whose
+/// journal holds its last writes. Without a sealed soul it goes on, and so it
+/// does where the hash is given or DATA goes too. The last word before a wipe
+/// says what stays.
 #[test]
 fn state_is_not_wiped_away_from_under_a_sealed_soul() {
     let host = Host::new("a-sealed-soul");
+    host.state_is_ext4();
     let hash = "0123456789abcdef".repeat(4);
     // STATE as the look finds it: a file of this name, or a partition that does not mount.
     let state_has = |name: &str, text: &str| host.program("mount", &format!("{}\ncase \"$*\" in *,ro*) printf '%s\\n' '{text}' > \"${{@: -1}}/{name}\" ;; esac", host.logged("mount", "\"$@\"")));
@@ -833,9 +855,17 @@ fn state_is_not_wiped_away_from_under_a_sealed_soul() {
     assert!(!wiped(&asked) && asked.lines().count() == 1 && asked.contains(",ro "), "looked at, read-only, and no more: {asked}");
     host.empty_tmp();
     // What the refusal says is what goes on.
-    let (ok, said, asked) = host.seed(&["--wipe", "state", "--soul-hash", &hash, "--yes"]);
+    let (ok, said, asked) = host.seed(&["--wipe", "state", "--soul-hash", &hash.to_uppercase(), "--yes"]);
     assert!(ok && wiped(&asked), "{said}");
-    assert_eq!(host.copied(), ["soul.sha256"]);
+    assert!(host.copied().contains(&"soul.sha256".to_string()), "{:?}", host.copied());
+    host.empty_tmp();
+    // Another one than STATE's halts the next boot as none does, and so does a text that is no hash.
+    let (ok, said, asked) = host.seed(&["--wipe", "state", "--soul-hash", &"f0".repeat(32), "--yes"]);
+    assert!(!ok && !wiped(&asked) && said.contains(&format!("the hash given is not the one on STATE, {hash}")), "{said}");
+    for none in ["0123", &format!("{hash}0"), &"xyz0".repeat(16)] {
+        let (ok, said, asked) = host.seed(&["--wipe", "state,data", "--soul-hash", none, "--yes"]);
+        assert!(!ok && asked.is_empty() && said.contains("64 hexadecimal digits"), "{none}: {said}");
+    }
     host.empty_tmp();
     let (ok, said, asked) = host.seed(&["--wipe", "state,data", "--yes"]);
     assert!(ok && wiped(&asked) && !asked.contains(",ro"), "{said}");
@@ -845,6 +875,11 @@ fn state_is_not_wiped_away_from_under_a_sealed_soul() {
     state_has("soul.sealing", &hash);
     let (ok, said, asked) = host.seed(&["--wipe", "state", "--yes"]);
     assert!(!ok && said.contains("is being sealed") && said.contains("Start the machine once") && !wiped(&asked), "{said}");
+    host.empty_tmp();
+    // A hash that was torn is no hash to give back, and it is a seal's all the same.
+    state_has("soul.sha256", "0123");
+    let (ok, said, asked) = host.seed(&["--wipe", "state", "--yes"]);
+    assert!(!ok && !wiped(&asked) && said.contains("its soul.sha256 holds no hash") && said.contains("--soul-hash <hash>"), "{said}");
     host.empty_tmp();
 
     state_has("timezone", "UTC");
@@ -859,13 +894,34 @@ fn state_is_not_wiped_away_from_under_a_sealed_soul() {
     assert!(!ok && wiped(&asked) && said.contains("this run did not finish. Wiped already: STATE.") && said.contains("the soul's hash among it") && said.contains("Run the same command again"), "{said}");
     let (ok, said, _) = host.seed(&["--wipe", "state,data", "--yes"]);
     assert!(!ok && said.contains("Wiped already: STATE and DATA.") && !said.contains("the soul's hash among it"), "{said}");
+    // A wipe that fails is not one that was made.
+    host.program("mkfs.ext4", "echo 'mkfs.ext4: no such device' >&2; exit 1");
+    let (ok, said, _) = host.seed(&["--wipe", "state,data", "--yes"]);
+    assert!(!ok && said.contains("The wipe of STATE ended in the error above.") && !said.contains("Wiped already"), "{said}");
+    host.program("mkfs.ext4", &host.logged("mkfs.ext4", "\"$@\""));
     host.empty_tmp();
 
-    // A STATE that does not mount is what a wipe is for: it is said, and the operator decides.
-    host.program("mount", &format!("{}\ncase \"$*\" in *,ro*) exit 32 ;; esac", host.logged("mount", "\"$@\"")));
+    // A STATE that cannot be looked at says nothing of a soul, and its fault can be this host's: the mount's own words, and the ways on.
+    host.program("mount", &format!("{}\ncase \"$*\" in *,ro*) echo 'mount: failed to setup loop device' >&2; exit 32 ;; esac", host.logged("mount", "\"$@\"")));
+    let (ok, said, asked) = host.seed(&["--wipe", "state", "--yes"]);
+    assert!(!ok && !wiped(&asked) && said.contains("(mount: failed to setup loop device") && said.contains("--wipe state,data") && said.contains("--soul-hash <hash>"), "{said}");
+    let (ok, said, asked) = host.seed(&["--wipe", "state", "--soul-hash", &hash, "--yes"]);
+    assert!(ok && wiped(&asked), "{said}");
+    host.empty_tmp();
+    // One whose machine was ended and not stopped is looked at without its journal, and the seal can be in there.
+    host.program("mount", &format!("{}\ncase \"$*\" in *,ro,noload*) ;; *,ro*) exit 32 ;; esac", host.logged("mount", "\"$@\"")));
+    let (ok, said, asked) = host.seed(&["--wipe", "state", "--yes"]);
+    assert!(!ok && !wiped(&asked) && said.contains("was ended and not stopped") && said.contains("Start the machine once and stop it"), "{said}");
+    host.program("mount", &format!("{}\ncase \"$*\" in *,ro,noload*) echo {hash} > \"${{@: -1}}/soul.sha256\" ;; *,ro*) exit 32 ;; esac", host.logged("mount", "\"$@\"")));
+    let (ok, said, _) = host.seed(&["--wipe", "state", "--yes"]);
+    assert!(!ok && said.contains(&format!("--wipe state --soul-hash {hash}\n")), "{said}");
+    host.empty_tmp();
+
+    // A STATE with no filesystem on it is what a wipe is for: it is said, and the operator decides.
+    host.write("disk.img", &vec![0u8; 64 * 1024]);
     let (ok, said, asked) = host.seed(&["--wipe", "state", "--yes"]);
     assert!(ok && wiped(&asked), "{said}");
-    assert!(said.contains("WARNING: STATE does not mount") && said.find("WARNING").unwrap() < said.find("cannot be undone").unwrap(), "{said}");
+    assert!(said.contains("WARNING: STATE holds no filesystem") && said.find("WARNING").unwrap() < said.find("cannot be undone").unwrap(), "{said}");
 }
 
 /// What goes into an image is named by the repository: the program that packs

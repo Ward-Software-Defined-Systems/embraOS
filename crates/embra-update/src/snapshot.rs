@@ -440,7 +440,22 @@ fn short_of_room(roots: &Roots, needed: u64, free: u64) -> String {
 /// tries, until GRUB starts the release before it again. `grows_by` is what
 /// DATA gains at that same boot, before the snapshot (`grow-data`).
 pub fn no_room_for_a_trial(roots: &Roots, grows_by: u64) -> Option<String> {
-    trial_lacks(roots, plan(roots).and_then(|plan| Ok((plan.bytes, free_bytes(&roots.data())?.saturating_add(grows_by)))))
+    trial_lacks(roots, needed_and_free(roots, grows_by))
+}
+
+/// [`no_room_for_a_trial`] of partitions that are looked at without their
+/// journals, as the installer looks at a disk. A machine that was not shut
+/// down shows files there that cannot be read, whatever its room: what
+/// cannot be told is no reason.
+pub fn known_to_lack_room(roots: &Roots, grows_by: u64) -> Option<String> {
+    let looked = needed_and_free(roots, grows_by);
+    if looked.is_err() { None } else { trial_lacks(roots, looked) }
+}
+
+/// What the snapshot of a trial's first boot needs, and what DATA has free
+/// at it.
+fn needed_and_free(roots: &Roots, grows_by: u64) -> Result<(u64, u64)> {
+    Ok((plan(roots)?.bytes, free_bytes(&roots.data())?.saturating_add(grows_by)))
 }
 
 /// [`no_room_for_a_trial`], with what the snapshot needs and what DATA will
@@ -1280,6 +1295,7 @@ mod tests {
         assert_eq!(no_room_for_a_trial(&roots, u64::MAX), None, "what the disk gains is counted, and nothing overflows");
         fs::remove_dir_all(roots.state()).unwrap();
         assert!(no_room_for_a_trial(&roots, 0).is_some_and(|why| why.contains("could not be told")));
+        assert_eq!(known_to_lack_room(&roots, 0), None, "a look without the journal goes by what it could read");
         fs::remove_dir_all(&roots.parent).unwrap();
     }
 

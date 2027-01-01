@@ -78,7 +78,8 @@ the ledger's database (experimental). Both are irreversible.
 Wiping DATA alone also removes STATE/soul.sha256: a sealed hash with no soul
 document halts the next boot. A soul without its hash does as well: wiping
 STATE alone on an image whose soul is sealed is refused unless --soul-hash
-gives the hash again.
+gives the hash again, and so it is where that cannot be seen: a STATE that
+does not mount, or one whose VM was ended and not stopped.
 
 Environment:
   EMBRAOS_IMAGE   Disk image path (overridden by the argument/--image)

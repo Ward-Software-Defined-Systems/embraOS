@@ -60,7 +60,7 @@ embraos_arguments() {
 # embraos_started_in <pid>: the directory a process was started in, or
 # nothing when that cannot be told.
 embraos_started_in() {
-    readlink "/proc/$1/cwd" 2>/dev/null || lsof -a -p "$1" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p'
+    readlink "/proc/$1/cwd" 2>/dev/null || lsof -n -P -a -p "$1" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p'
 }
 
 # embraos_has_open <pid> <file>: whether a process has a file open, by
@@ -81,7 +81,7 @@ embraos_has_open() {
         if [ -z "$entry" ]; then continue; fi
         told=1
         if [ "$entry" -ef "$2" ]; then return 0; fi
-    done < <(lsof -a -p "$1" -Fn 2>/dev/null | sed -n 's/^n//p')
+    done < <(lsof -n -P -a -p "$1" -Fn 2>/dev/null | sed -n 's/^n//p')
     return "$told"
 }
 
@@ -152,20 +152,24 @@ embraos_refuse_running_vm() {
 }
 
 # check_no_vm_using_image: dies while a QEMU of this host runs $IMAGE, itself
-# or under an overlay, and while an embraOS VM runs whose drives cannot be
-# told.
+# or under an overlay, or a program of QEMU's serves it, and while an embraOS
+# VM runs whose drives cannot be told.
 check_no_vm_using_image() {
     local target pid arguments program started exact held kind value path under base told drives unknown=0
     target=$(embraos_resolve_path "$IMAGE")
 
-    for pid in $(pgrep -f qemu 2>/dev/null || true); do
+    for pid in $(pgrep -f 'qemu|kvm' 2>/dev/null || true); do
         arguments=$(embraos_arguments "$pid" || true)
         # What stands before the first option is the program: the pattern
         # matches any command line that holds the word, a shell that runs a
         # launcher and the seed script on an image in a directory called
-        # qemu among them.
+        # qemu among them. Proxmox calls its QEMU kvm, and two more programs
+        # of QEMU's serve an image to others.
         program="${arguments%%[[:space:]]-*}"
-        if [[ "$program" != *qemu-system* && "$program" != *qemu-kvm* ]]; then continue; fi
+        case "$program" in
+            *qemu-system*|*qemu-kvm*|*qemu-nbd*|*qemu-storage-daemon*|kvm|kvm\ *|*/kvm|*/kvm\ *) ;;
+            *) continue ;;
+        esac
         held=0
         embraos_has_open "$pid" "$target" || held=$?
         if [ "$held" -eq 0 ]; then

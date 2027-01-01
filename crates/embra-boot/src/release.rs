@@ -1720,6 +1720,10 @@ mod tests {
         let (ok, said) = run(&format!("mount_partition() {{ mkdir -p \"$2\"; printf '{begun}' > \"$2/{}\"; }}\n( do_backup half )", crate::next_boot::MARKER_NAME));
         assert!(!ok && said.contains("REFUSED A restore did not finish in this image"), "{said}");
         assert_eq!(held(), ["2026-01-01_000000", "2026-01-02_000000"], "{said}");
+        // And one whose marker cannot be read, which the boot halts at too.
+        let (ok, said) = run(&format!("mount_partition() {{ mkdir -p \"$2\"; printf 'mode=restore\\nname=\\377\\nbegun=1\\n' > \"$2/{}\"; }}\n( do_backup torn )", crate::next_boot::MARKER_NAME));
+        assert!(!ok && said.contains("REFUSED The marker of the next boot on STATE (next-boot) cannot be read"), "{said}");
+        assert_eq!(held(), ["2026-01-01_000000", "2026-01-02_000000"], "{said}");
         // Without a name a restore takes the newest backup that finished.
         let (ok, said) = run("( do_restore '' )");
         assert!(ok && said.contains("STEP Restoring from: 2026-01-01_000000"), "{said}");
@@ -2207,7 +2211,8 @@ mod tests {
         // so /proc says nothing of these.
         stand_in("pgrep", "#!/bin/sh\n[ -n \"$STANDIN_PIDS\" ] || exit 1\nfor p in $STANDIN_PIDS; do echo \"$p\"; done\n");
         stand_in("ps", "#!/bin/sh\n[ \"$1 $2 $3 $4\" = \"-ww -o args= -p\" ] || exit 2\ncat \"$STANDIN_DIR/args-$5\"\n");
-        stand_in("lsof", "#!/bin/sh\n[ \"$1 $2 $4 $5 $6\" = \"-a -p -d cwd -Fn\" ] || exit 2\nprintf 'p%s\\nfcwd\\nn%s\\n' \"$3\" \"$STANDIN_CWD\"\n");
+        // -n -P: no name is looked up for an address the process speaks to, which takes lsof its time.
+        stand_in("lsof", "#!/bin/sh\n[ \"$1 $2 $3 $4 $6 $7 $8\" = \"-n -P -a -p -d cwd -Fn\" ] || exit 2\nprintf 'p%s\\nfcwd\\nn%s\\n' \"$5\" \"$STANDIN_CWD\"\n");
         stand_in("qemu-img", "#!/bin/sh\n[ \"$1 $2 $3 $4\" = \"info -U --backing-chain --output=json\" ] || exit 2\ncat \"$5.chain\" 2>/dev/null\n");
         let image = root.join("output/images/embraos.img");
         std::fs::create_dir_all(image.parent().unwrap()).unwrap();
@@ -2282,6 +2287,16 @@ mod tests {
             refused(&[&line], "is running with this image");
             clear(&[&line.replace("output/images/embraos.img", "other.img")]);
         }
+        // QEMU under Proxmox's name for it, and the two programs of QEMU's that serve an image to others.
+        for line in [
+            format!("/usr/bin/kvm -id 100 -name embraos -drive file={},if=none,id=drive-virtio0,format=raw -m 4G", image.display()),
+            format!("qemu-storage-daemon --blockdev driver=file,node-name=disk,filename={} --export type=nbd,id=e,node-name=disk", image.display()),
+        ] {
+            refused(&[&line], "is running with this image");
+            clear(&[&line.replace("output/images/embraos.img", "other.img")]);
+        }
+        refused(&[&format!("qemu-nbd -c /dev/nbd0 {}", image.display())], "could not be determined");
+        clear(&["sh /srv/kvm/start.sh -image embraos.img"]);
         // Drives that cannot be told: an overlay whose chain is not had, no file= at all.
         refused(&[&format!("qemu-system-x86_64 {firmware} -drive file={},format=qcow2", unread.display())], "could not be determined");
         refused(&["qemu-system-x86_64 -nographic -kernel bzImage embraos"], "could not be determined");
@@ -2340,7 +2355,10 @@ mod tests {
         const WAITS: &str = "#!/bin/sh\necho up\nread gone\n";
         program("qemu-system-x86_64", "#!/bin/sh\nif [ -n \"$STANDIN_OPENS\" ]; then exec 7<\"$STANDIN_OPENS\"; fi\necho up\nread gone\n");
         program("run-qemu.sh", WAITS);
-        program("pgrep", "#!/bin/sh\necho \"$STANDIN_PID\"\n");
+        for name in ["kvm", "qemu-nbd", "qemu-storage-daemon"] {
+            program(name, WAITS);
+        }
+        program("pgrep", "#!/bin/sh\n[ \"$*\" = '-f qemu|kvm' ] || exit 2\necho \"$STANDIN_PID\"\n");
         program("qemu-img", "#!/bin/sh\ncat \"$5.chain\" 2>/dev/null\n");
         let raw = |path: &str| {
             let file = root.join(path);
@@ -2411,6 +2429,12 @@ mod tests {
         std::fs::hard_link(&named, root.join("another-name.img")).unwrap();
         assert_eq!(check(root.join("another-name.img").to_str().unwrap(), QEMU, &["-m", "4G"], &root), RUNS, "by what it is and not by its name");
         opens.borrow_mut().clear();
+        // Proxmox's name for QEMU, and QEMU's two programs that serve an image to others.
+        for (program, args) in [("kvm", vec!["-drive".to_string(), drive(&image)]), ("qemu-nbd", vec!["-c".into(), "/dev/nbd0".into(), image.clone()]), ("qemu-nbd", vec![image.clone()]), ("qemu-storage-daemon", vec!["--blockdev".into(), format!("driver=file,node-name=disk,filename={image}")])] {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            assert_eq!(check(&image, program, &args, &root), RUNS, "{program} {args:?}");
+            assert_eq!(check(&other, program, &args, &root), "clear", "{program} {args:?}");
+        }
         // No QEMU: the launcher's shell, whose line names an image.
         assert_eq!(check(&image, "run-qemu.sh", &[&other], &root), "clear");
         std::fs::remove_dir_all(&root).unwrap();

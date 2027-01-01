@@ -56,6 +56,15 @@ pub struct Plan {
     pub gain_sectors: u64,
 }
 
+impl Plan {
+    /// What DATA has free for files after it that it had not before. ext4
+    /// keeps the rest: a sixty-fourth for its inodes and a twentieth for
+    /// root, as `mke2fs` makes the filesystem and a growth goes on with it.
+    pub fn for_files(&self) -> u64 {
+        self.gain_sectors * 512 / 100 * 93
+    }
+}
+
 pub fn plan(g: &disks::Geometry, min_gain: u64) -> Option<Plan> {
     if !g.last {
         return None;
@@ -475,6 +484,15 @@ mod tests {
             gain_sectors: (new - old) / 512,
         };
         (p, Table { entry, usable: usable(new), moves: None, fails: None, written: Vec::new() })
+    }
+
+    /// What files get of a growth, measured with `mke2fs` and `resize2fs`
+    /// from 4 GiB to 24 and to 250: 93.4 in a hundred. Counted whole, an
+    /// upgrade was offered whose first boot had no room for its snapshot.
+    #[test]
+    fn a_growth_gives_files_less_than_it_adds() {
+        let (p, _) = enlarged(512);
+        assert_eq!((p.gain_sectors * 512, p.for_files()), (60 * GIB, 60 * GIB / 100 * 93));
     }
 
     /// The entry keeps its start whatever the disk's sectors are, and the
