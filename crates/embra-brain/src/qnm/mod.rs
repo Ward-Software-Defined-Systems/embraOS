@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use embra_boot::qnm::{Part, Settings, Status};
+use embra_boot::qnm::{Part, ServiceState, Settings, Status};
 use embra_common::proto::qnm::v1::qnm_service_client::QnmServiceClient;
 use embra_common::proto::qnm::v1::{
     CandidateAction, CognitiveFrameRequest, CognitiveFrameResponse, ConsolidationRequest,
@@ -102,11 +102,28 @@ impl Standing {
         self.status.as_ref().is_some_and(Status::admitted)
     }
 
-    /// Whether `part` may change a turn: the service is there, the operator switched the part
-    /// on, and a learned model is in use. The readout alone needs no admitted model: it names
-    /// the generation it was made under.
+    /// Whether the service runs and stands by: it answers, and has nothing to work from (a flat
+    /// soul, a graph no algebra is built from).
+    pub(crate) fn stands_by(&self) -> bool {
+        self.said().is_some_and(|said| said.standing == embra_boot::qnm::Standing::Standby)
+    }
+
+    /// Whether the service runs and computes: it answered embrad's look, and does not stand by.
+    pub(crate) fn works(&self) -> bool {
+        self.said().is_some_and(|said| said.standing != embra_boot::qnm::Standing::Standby)
+    }
+
+    /// What the service said of itself at embrad's last look, while it is switched on and runs.
+    fn said(&self) -> Option<&embra_boot::qnm::Said> {
+        let status = self.status.as_ref().filter(|status| self.settings.on && status.state == ServiceState::Running)?;
+        status.said.as_ref()
+    }
+
+    /// Whether `part` may change a turn: the operator switched the service and the part on, the
+    /// service runs and computes, and a learned model is in use. The readout alone needs no
+    /// admitted model: it names the generation it was made under.
     pub(crate) fn in_force(&self, part: Part) -> bool {
-        self.reachable() && self.settings.in_force(part) && (part == Part::Readout || self.admitted())
+        self.settings.in_force(part) && if part == Part::Readout { self.works() } else { self.works() && self.admitted() }
     }
 }
 
@@ -1251,15 +1268,20 @@ mod standing_tests {
         let no_record = with(every, None);
         assert!(!no_record.reachable() && in_force(&no_record).is_empty(), "a machine without embrad's record");
 
-        // Started, and it has not answered yet: there is something to dial, and the readout alone may act.
+        // Started, and it has not answered yet: there is something to dial, and nothing is in force.
         let starting = with(every, Some(Status::of(ServiceState::Starting)));
-        assert!(starting.reachable() && !starting.admitted());
-        assert_eq!(in_force(&starting), [Part::Readout]);
+        assert!(starting.reachable() && !starting.admitted() && !starting.works());
+        assert!(in_force(&starting).is_empty());
 
-        // Running without an admitted model, standing by, or on a new model after its stored ones did not read: the readout alone.
-        for standing in [SaidStanding::Unadmitted, SaidStanding::Standby, SaidStanding::Degraded] {
+        // Running and standing by (a flat soul): it computes nothing, and no part is in force.
+        let standby = with(every, Some(Status::running(said(SaidStanding::Standby, 0))));
+        assert!(standby.reachable() && standby.stands_by() && !standby.works());
+        assert!(in_force(&standby).is_empty());
+
+        // Running without an admitted model, or on a new model after its stored ones did not read: the readout alone.
+        for standing in [SaidStanding::Unadmitted, SaidStanding::Degraded] {
             let running = with(every, Some(Status::running(said(standing, 0))));
-            assert!(running.reachable() && !running.admitted(), "{standing:?}");
+            assert!(running.reachable() && running.works() && !running.admitted() && !running.stands_by(), "{standing:?}");
             assert_eq!(in_force(&running), [Part::Readout], "{standing:?}");
         }
 

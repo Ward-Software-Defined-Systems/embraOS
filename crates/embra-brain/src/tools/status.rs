@@ -401,7 +401,8 @@ pub struct QnmStatusReport {
     /// kernel line), `waiting` (for a soul), `starting`, `halted`,
     /// `unavailable`, and while the QNM service runs its own word:
     /// `standby`, `unadmitted` (no learned model in use yet), `admitted`,
-    /// `degraded`; `unknown` where embrad's record is not there.
+    /// `degraded`; `unavailable` too where the settings could not be read,
+    /// and `unknown` where embrad's record is not there.
     pub state: &'static str,
     /// Why, for a state that has a reason.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -431,7 +432,8 @@ pub(crate) fn build_qnm_status_report(standing: &crate::qnm::Standing, counters:
     let counters = counters.unwrap_or_default();
     let said = standing.status.as_ref().and_then(|status| status.said.as_ref());
     let (state, reason) = match (&standing.unread, standing.settings.on, &standing.status) {
-        (Some(why), _, _) => ("off", Some(format!("the settings could not be read ({why})"))),
+        // embrad's record says the same of settings it could not take.
+        (Some(why), _, _) => ("unavailable", Some(format!("the settings could not be read ({why})"))),
         (None, false, _) => ("off", None),
         (None, true, None) => ("unknown", None),
         (None, true, Some(status)) => match (status.state, said) {
@@ -1176,7 +1178,7 @@ fn get_memory_usage_mb() -> Option<u64> {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[embra_tool(
     name = "system_status",
-    description = "Report system status: version, the running kernel, uptime, soul status, memory usage (the brain's own), `machine_memory` (the machine's memory: in all, available and in use), a `search_window_saturated` flag, an `embedding` block (embedding failures since boot), a `wardsondb` section nesting health, collections, storage_poisoned, and lifetime counters (requests/inserts/queries/deletes — all wardsondb-scoped, NOT global OS counters), `console_login` (whether a console passphrase is set and when the consoles lock; never the passphrase's hash) and `disk_encryption` (whether STATE and DATA are encrypted). Also, each when the OS has it: `slot` (the two OS slots: the one booted, a staged update with its tries left, the booted build), `clock` (whether a time server set the clock this boot and whether it is known to be behind), `network` (the machine's name, each card with its link and address, the Wi-Fi network a card is on, the resolvers), `update` (the last update check: whether a newer release is published; update_check asks now), `provider` (the active LLM provider's last endpoint probe), `provider_gateway` (its URL and whether requests go through it), `native_model` (the native model kept loaded, its server and the GPU it runs on), `gpus` (each GPU whose driver gives figures: how busy it is and its memory), `display_console` (the card the display console is on, and whether it is drawn on the GPU or in software), `swarm` (embraOS-Epoch-Swarm, experimental: the swarm service, where this instance stands, its epoch and role, and `ledger`: the ledger's database, where the epoch's ledger stands, the members whose ledger databases are not reached or are behind) and `qnm` (embraOS-QNM, experimental: whether it is switched on and how the QNM service stands, which of its parts are switched on and in force, the generation of the learned model in use, and what its gate decided for tool calls). Read-only; the operator changes the network with /network."
+    description = "Report system status: version, the running kernel, uptime, soul status, memory usage (the brain's own), `machine_memory` (the machine's memory: in all, available and in use), a `search_window_saturated` flag, an `embedding` block (embedding failures since boot), a `wardsondb` section nesting health, collections, storage_poisoned, and lifetime counters (requests/inserts/queries/deletes — all wardsondb-scoped, NOT global OS counters), `console_login` (whether a console passphrase is set and when the consoles lock; never the passphrase's hash) and `disk_encryption` (whether STATE and DATA are encrypted). Also, each when the OS has it: `slot` (the two OS slots: the one booted, a staged update with its tries left, the booted build), `clock` (whether a time server set the clock this boot and whether it is known to be behind), `network` (the machine's name, each card with its link and address, the Wi-Fi network a card is on, the resolvers), `update` (the last update check: whether a newer release is published; update_check asks now), `provider` (the active LLM provider's last endpoint probe), `provider_gateway` (its URL and whether requests go through it), `native_model` (the native model kept loaded, its server and the GPU it runs on), `gpus` (each GPU whose driver gives figures: how busy it is and its memory), `display_console` (the card the display console is on, and whether it is drawn on the GPU or in software), `swarm` (embraOS-Epoch-Swarm, experimental: the swarm service, where this instance stands, its epoch and role, and `ledger`: the ledger's database, where the epoch's ledger stands, the members whose ledger databases are not reached or are behind) and `qnm` (embraOS-QNM, experimental: whether it is switched on and how the QNM service stands, which of its parts are switched on and in force, the generation of the learned model in use, how many tool calls it keeps to learn from and how many nodes its graph has, what its gate decided for tool calls, and what its upkeep wrote). Read-only; the operator changes the network with /network."
 )]
 pub struct SystemStatusArgs {}
 
@@ -2275,7 +2277,7 @@ mod slot_report_tests {
         assert_eq!((report.state, report.reason.as_deref()), ("standby", Some("the sealed soul is a flat document")));
         assert_eq!(build_qnm_status_report(&Standing { settings: on, unread: None, status: None }, None).unwrap().state, "unknown");
         let unread = build_qnm_status_report(&Standing { settings: Settings::default(), unread: Some("steer=on: not a setting this release knows".to_string()), status: None }, None).unwrap();
-        assert_eq!((unread.state, unread.reason.as_deref()), ("off", Some("the settings could not be read (steer=on: not a setting this release knows)")));
+        assert_eq!((unread.state, unread.reason.as_deref()), ("unavailable", Some("the settings could not be read (steer=on: not a setting this release knows)")));
     }
 
 }

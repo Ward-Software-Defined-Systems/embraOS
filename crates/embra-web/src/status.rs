@@ -200,9 +200,11 @@ fn qnm_pill(status: Option<&embra_boot::qnm::Status>) -> Option<Value> {
             Standing::Degraded => ("fault", format!("gRPC :{port} on loopback, on a new model: its stored ones could not be read")),
         },
     };
-    // The service's own reason while it runs, embrad's for every other state.
+    // The service's own reason while it runs, embrad's for every other state but the kernel
+    // line's, whose reason is the knob the pill names already.
     let reason = match status.said.as_ref().filter(|_| status.state == ServiceState::Running) {
         Some(said) => said.reason.as_deref(),
+        None if status.state == ServiceState::Disabled => None,
         None => status.reason.as_deref(),
     };
     let detail = match reason {
@@ -477,7 +479,7 @@ mod database_probe_tests {
         let of = |state: &str, detail: &str| (state.to_string(), detail.to_string());
 
         assert_eq!(pill(Status::of(ServiceState::Off)), of("off", "switched off (/qnm on)"));
-        assert_eq!(pill(Status::because(ServiceState::Disabled, "the kernel line says so")), of("off", "off for this boot (embra.qnm=0): the kernel line says so"));
+        assert_eq!(pill(Status::because(ServiceState::Disabled, "embraOS-QNM is switched off on the kernel line (embra.qnm=0)")), of("off", "off for this boot (embra.qnm=0)"));
         assert_eq!(pill(Status::because(ServiceState::Waiting, "no soul is sealed yet")), of("off", "waiting for a soul: no soul is sealed yet"));
         assert_eq!(pill(Status::of(ServiceState::Starting)), of("down", "starting"));
         assert_eq!(pill(Status::because(ServiceState::Halted, "it ended 3 times before it answered")), of("down", "halted: it ended 3 times before it answered"));

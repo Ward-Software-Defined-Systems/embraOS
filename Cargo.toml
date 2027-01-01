@@ -30,7 +30,7 @@ members = [
     "crates/embra-swarmd",
     # Portable Lie-Poisson algebra, symplectic midpoint integrator, and QNM model core (no OS I/O).
     "crates/embra-qnm",
-    # The QNM world-state service: loopback mTLS gRPC, /embra/state/qnm store, ArcSwap actor & SCHED_IDLE learner.
+    # The QNM service (embraOS-QNM, experimental): a loopback gRPC over TLS, its store at DATA's root (/embra/data/qnm), its actor and its learner.
     "crates/embra-qnmd",
 ]
 

@@ -30,7 +30,7 @@ pub(crate) const fn does(part: Part) -> &'static str {
 }
 
 /// What the service is and does while it is on, said where it is switched.
-const WHAT_IT_DOES: &str = "The QNM service works from the sealed soul: it is told of turns, memories and tool calls (never their text), learns from that while every session is idle, and scores tool calls. It changes nothing of a turn until one of its parts is switched on.";
+const WHAT_IT_DOES: &str = "The QNM service works from the sealed soul: it is told of turns, memories and tool calls (figures made from a text and a memory's tags, never the text), learns from that while every session is idle, and scores tool calls. It changes nothing of a turn until one of its parts is switched on.";
 
 /// How the service stands, in a sentence.
 fn service_says(standing: &Standing) -> String {
@@ -56,7 +56,7 @@ fn service_says(standing: &Standing) -> String {
         (ServiceState::Unavailable, _) => because("The QNM service cannot be started"),
         (ServiceState::Running, None) => "The QNM service runs and has not said yet how it stands.".to_string(),
         (ServiceState::Running, Some(said)) => {
-            let kept = format!("{} recorded tool calls kept to learn from, {} nodes in its picture", said.ring, said.nodes);
+            let kept = format!("{} recorded tool call{} kept to learn from, {} nodes in its graph", said.ring, if said.ring == 1 { "" } else { "s" }, said.nodes);
             match said.standing {
                 Said::Standby => format!("The QNM service runs and stands by: {}.", said.reason.as_deref().unwrap_or("it has nothing to work from")),
                 Said::Unadmitted => format!("The QNM service runs. No learned model is admitted yet (generation 0; {kept})."),
@@ -73,7 +73,9 @@ fn part_line(part: Part, standing: &Standing) -> String {
         (false, _) => "off",
         (true, true) => "on, in force",
         (true, false) if !standing.settings.on => "on, and does nothing while embraOS-QNM is off",
-        (true, false) if standing.reachable() && part != Part::Readout => "on, and waits for an admitted model",
+        (true, false) if standing.status.as_ref().is_some_and(|status| status.state == ServiceState::Disabled) => "on, and does nothing in a boot with embra.qnm=0",
+        (true, false) if standing.stands_by() => "on, and does nothing while the QNM service stands by",
+        (true, false) if standing.works() => "on, and waits for an admitted model",
         (true, false) => "on, and waits for the QNM service",
     };
     format!("  {:<9}  {stands}: {}", part.as_str(), does(part))
@@ -181,7 +183,9 @@ pub(crate) fn qnm_answer(args: &str, settings_path: &Path, status_path: &Path, c
                     ""
                 } else if !settings.on {
                     " It does nothing while embraOS-QNM is off: /qnm on."
-                } else if part == Part::Readout || !standing.reachable() {
+                } else if standing.stands_by() {
+                    " It does nothing while the QNM service stands by."
+                } else if !standing.works() {
                     " It takes effect once the QNM service runs."
                 } else {
                     " It takes effect once the QNM service has admitted a learned model."
@@ -284,7 +288,7 @@ mod tests {
 
         write(&Status::running(said_of(Said::Unadmitted, 0, None)));
         let text = said("", &paths);
-        assert!(text.contains("The QNM service runs. No learned model is admitted yet (generation 0; 14 recorded tool calls kept to learn from, 180 nodes in its picture)."), "{text}");
+        assert!(text.contains("The QNM service runs. No learned model is admitted yet (generation 0; 14 recorded tool calls kept to learn from, 180 nodes in its graph)."), "{text}");
         assert!(text.contains("  readout    on, in force: "), "the readout needs no admitted model: {text}");
         assert!(text.contains("  gate       on, and waits for an admitted model: "), "{text}");
         assert!(said("foresight on", &paths).contains("It takes effect once the QNM service has admitted a learned model."));
@@ -295,12 +299,19 @@ mod tests {
         assert!(text.contains("  gate       on, in force: ") && text.contains("  foresight  on, in force: ") && text.contains("  upkeep     off: "), "{text}");
 
         write(&Status::running(said_of(Said::Standby, 0, Some("the sealed soul is a flat document, and embraOS-QNM works from a graph soul"))));
-        assert!(said("", &paths).contains("The QNM service runs and stands by: the sealed soul is a flat document, and embraOS-QNM works from a graph soul."));
+        let text = said("", &paths);
+        assert!(text.contains("The QNM service runs and stands by: the sealed soul is a flat document, and embraOS-QNM works from a graph soul."), "{text}");
+        assert!(text.contains("  readout    on, and does nothing while the QNM service stands by: ") && text.contains("  gate       on, and does nothing while the QNM service stands by: "), "{text}");
+        assert!(said("upkeep on", &paths).contains("It does nothing while the QNM service stands by."));
+        assert!(said("upkeep off", &paths).starts_with("upkeep is switched off"));
         write(&Status::because(ServiceState::Halted, "its invariant check failed 3 times in a row"));
         assert!(said("", &paths).contains("The QNM service is stopped: its invariant check failed 3 times in a row."));
         write(&Status::because(ServiceState::Disabled, "embraOS-QNM is switched off on the kernel line (embra.qnm=0)"));
         let text = said("", &paths);
-        assert!(text.contains("off for this boot on the kernel line (embra.qnm=0)") && text.contains("  readout    on, and waits for the QNM service: "), "{text}");
+        assert!(text.contains("off for this boot on the kernel line (embra.qnm=0)") && text.contains("  readout    on, and does nothing in a boot with embra.qnm=0: "), "{text}");
+        // One recorded call is one call.
+        write(&Status::running(qnm::Said { standing: Said::Unadmitted, reason: None, generation: 0, ring: 1, nodes: 101 }));
+        assert!(said("", &paths).contains("(generation 0; 1 recorded tool call kept to learn from, 101 nodes in its graph)"));
     }
 
     /// What the gate decided is said once it decided anything, with whether
