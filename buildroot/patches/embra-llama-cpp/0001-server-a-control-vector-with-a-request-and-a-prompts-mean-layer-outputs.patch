@@ -10,8 +10,10 @@ Behind one start flag, --steer. Without it the two request fields are
 refused and no eval callback is installed. With it the target context has
 the callback for its life (a draft's context has none): the scheduler
 asks it at every node and synchronizes after every split, an MoE cache
-looks nothing up within a graph, and the callback wants a tensor only
-while a probing request's prompt is decoded.
+looks nothing up within a graph, and the callback wants a tensor while
+a probing request's prompt is decoded: whether it does is written in
+front of every decode of a request (the decodes of a load have none in
+front).
 
 The flag is taken with one slot, and not with --context-shift,
 --slot-save-path, --control-vector, --cache-reuse or --cache-disk: the
@@ -37,7 +39,8 @@ record.
   request is taken. For one from the last user message, the record moves
   where the state is cut to what the request reuses, not when the request
   is taken: one that ends before that leaves the state and its record as
-  they were. A request without a vector reuses no token decoded under
+  they were, unless it also probes (a probe drops the state when it is
+  taken). A request without a vector reuses no token decoded under
   one. With the flag no chunk is shifted into place behind the shared
   prefix (n_cache_reuse).
 - "steer_probe": the mean of each layer's output over a prompt of text,
