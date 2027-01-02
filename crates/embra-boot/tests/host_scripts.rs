@@ -116,7 +116,10 @@ impl Host {
     /// nothing of it, and `pgrep` names it. It ends with what is returned.
     fn vm(&self, file: &str) -> Vm {
         self.program("qemu-system-x86_64", &format!("exec 7<'{file}'; echo up; read gone"));
-        let mut child = Command::new(self.root.join("bin/qemu-system-x86_64")).args(["-m", "4G"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        // Started through its interpreter, as the kernel starts a script: the command line is the same, and a file
+        // that was written a moment ago is only read. Run by its own name it can be refused as busy, when another
+        // test's child was forked while this file was still open for writing (seen once, under load).
+        let mut child = Command::new("/bin/bash").arg(self.root.join("bin/qemu-system-x86_64")).args(["-m", "4G"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut [0u8; 3]).unwrap();
         self.program("pgrep", &format!("echo {}", child.id()));
         Vm(child)

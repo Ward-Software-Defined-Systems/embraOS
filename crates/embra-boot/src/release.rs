@@ -2373,7 +2373,9 @@ mod tests {
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
         let opens = std::cell::RefCell::new(String::new());
         let check = |image: &str, program: &str, args: &[&str], from: &Path| -> String {
-            let mut vm = Command::new(bin.join(program)).args(args).current_dir(from).env("STANDIN_OPENS", opens.borrow().as_str()).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            // Through its interpreter, as the kernel starts a script (the same command line): a file written a
+            // moment ago, run by its own name, can be refused as busy while another test's child is being started.
+            let mut vm = Command::new("/bin/sh").arg(bin.join(program)).args(args).current_dir(from).env("STANDIN_OPENS", opens.borrow().as_str()).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
             let mut up = [0u8; 3];
             std::io::Read::read_exact(vm.stdout.as_mut().unwrap(), &mut up).unwrap();
             let out = Command::new("bash")
