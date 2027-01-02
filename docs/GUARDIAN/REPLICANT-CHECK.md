@@ -167,7 +167,7 @@ The judge is the provider the instance's operator named with `/swarm judge`, whi
 
 The check is scoped to tool authoring (and to an epoch's charter): intelligence-proposed, soul-gated, operator-approved.
 
-- **Its verdicts are not signed or chained.** Each is stored with its tool; nothing makes the record of the soul's judgments tamper-evident.
-- **A tool's run is not judged.** The check runs where a tool is created; the dispatch of a tool that changes something is not put before the soul. There is one case in which it is: where the operator switched on the gate of embraOS-QNM (experimental) and the QNM service is unsure of a call, that call is judged against the soul before it runs, in the same isolated call and by the same model ([EMBRAOS-QNM.md](../OPERATIONS/EMBRAOS-QNM.md)).
+- **Its verdicts are not signed or chained.** A tool's verdict is stored with the tool; nothing makes the record of the soul's judgments tamper-evident.
+- **A tool's run is not judged.** The check runs where a tool is created; the dispatch of a tool that changes something is not put before the soul. There is one case in which it is: where the operator switched on the gate of embraOS-QNM (experimental) and the QNM service is unsure of a call, that call is judged against the soul before it runs, in the same kind of isolated call, by the active provider's model; its verdict is not stored, and a refusal is what the tool call answers ([EMBRAOS-QNM.md](../OPERATIONS/EMBRAOS-QNM.md)).
 
 See also: [Guardian Tool Examples](GUARDIAN-TOOL-EXAMPLES.md) · [Guardian Advanced Example](GUARDIAN-ADVANCED-EXAMPLE.md) · [Tool Reference](../OPERATIONS/TOOL-REFERENCE.md) · [System Design](../SYSTEM-DESIGN.md).

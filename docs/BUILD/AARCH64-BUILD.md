@@ -431,7 +431,7 @@ nothing is edited for either.
 |---|---|
 | `scripts/create_initramfs.sh` | Respects `RUST_TARGET` env var; defaults to `x86_64-unknown-linux-gnu` when unset |
 | `buildroot/external.mk` | Defines `EMBRAOS_RUST_TARGET = $(if $(BR2_aarch64),aarch64-…,x86_64-…)` |
-| `buildroot/package/*/*.mk` (9) | `_SITE` is `target/$(EMBRAOS_RUST_TARGET)/release` |
+| `buildroot/package/*/*.mk` (10) | `_SITE` is `target/$(EMBRAOS_RUST_TARGET)/release` |
 | `buildroot/board/embraos/post_image.sh` | Detects the kernel (`Image`/`bzImage`) in `BINARIES_DIR`, stages the ESP (GRUB's loader, the slot's `grub.cfg`, `grubenv`), renders `genimage.cfg.in` from `layout.sh`, runs genimage and checks the layout |
 | `buildroot/board/embraos/boot-menu.sh` | Renders `grub.cfg.in` with the kernel name and `console=ttyAMA0`; `post_build.sh` calls it for the slot's copy of the menu (`/usr/share/embra/grub.cfg`), the file `post_image.sh` gives the ESP |
 | `buildroot/board/embraos/genimage.cfg.in` | A template: the sizes from `layout.sh` (resolved per build); the kernel lives inside each slot's SquashFS, so the template names no kernel |

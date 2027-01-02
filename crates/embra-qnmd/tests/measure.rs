@@ -90,6 +90,7 @@ async fn measured(n: usize) {
     let policy = PreFlightPolicy::default();
     let mut scores = Vec::new();
     let transitions = 24;
+    let mut lengths = Vec::new();
     for call in 0..transitions {
         ingest.submit(told(100 + call)).await.expect("a step");
         let now = runtime.published.load_full();
@@ -106,11 +107,20 @@ async fn measured(n: usize) {
         runtime.actor_tx.send(ActorCmd::RecordOutcome { record, reply }).await.unwrap();
         let ack = answer.await.unwrap().expect("recorded");
         assert!(ack.recorded);
+        lengths.push(std::fs::metadata(dir.join("replay.ring")).map_or(0, |file| file.len()));
     }
-    let ring = std::fs::metadata(dir.join("replay.ring")).map_or(0, |file| file.len());
-    let each = ring / transitions as u64;
+    // A transition's size is what the file grew by when one was appended. Where the file shrank, the
+    // store had cut it back to what fits three quarters of its size: the file's length over the
+    // number recorded is then the size of no transition (this test once printed that).
+    let each = lengths.windows(2).filter(|pair| pair[1] > pair[0]).map(|pair| pair[1] - pair[0]).max().unwrap_or(lengths[0]).max(1);
+    let cuts = lengths.windows(2).filter(|pair| pair[1] < pair[0]).count();
+    let (holds, after_a_cut) = (MAX_REPLAY_RING_BYTES / each, (MAX_REPLAY_RING_BYTES * 3 / 4 / each).max(4));
     println!("   a score of one call: median {:.1} ms (slowest {:.1} ms); the brain waits 40 ms for one", median(scores.clone()), scores.iter().cloned().fold(0.0, f64::max));
-    println!("   {transitions} transitions recorded: {} KiB in the file, {} KiB each; the file's {} MiB hold {} of them, and the service keeps 64 at most", ring / 1024, each / 1024, MAX_REPLAY_RING_BYTES / (1024 * 1024), MAX_REPLAY_RING_BYTES.checked_div(each).unwrap_or(0));
+    println!(
+        "   a transition: {} KiB; the file's {} MiB hold {holds} of them and {after_a_cut} once the store has cut it back, which it did {cuts} times in these {transitions}; the service keeps 64 at most",
+        each / 1024,
+        MAX_REPLAY_RING_BYTES / (1024 * 1024)
+    );
 
     // The learner's passes, as the brain asks for them while every session is idle.
     for pass in 1..=6 {
