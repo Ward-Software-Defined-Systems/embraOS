@@ -54,7 +54,7 @@ const HOT_DIAL_TIMEOUT: Duration =
 /// full the request for a score took about 40 ms on the x86_64 processor it was measured on
 /// (`embra-qnmd`'s hand-run `the_whole_of_a_scored_request_is_timed_at_two_sizes_of_the_view`),
 /// its median at the 40 ms this wait was before, and a score that comes late leaves the call
-/// unscored and unrecorded. This is about six times that request, an estimate for slower
+/// unscored, with no transition made of it. This is about six times that request, an estimate for slower
 /// processors that nothing was measured on.
 const HOT_RPC_TIMEOUT: Duration =
     Duration::from_millis(if cfg!(debug_assertions) { 8000 } else { 250 });

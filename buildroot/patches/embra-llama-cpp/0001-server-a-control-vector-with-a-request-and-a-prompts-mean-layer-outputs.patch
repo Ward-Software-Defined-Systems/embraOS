@@ -7,17 +7,18 @@ embraOS-QNM, which is to send a vector made of the sealed soul's nodes;
 nothing in embraOS sends one yet.
 
 Behind one start flag, --steer. Without it the two request fields are
-refused and no eval callback is installed. With it the callback is there
-for the context's life: the scheduler asks it at every node and
-synchronizes after every split, and it wants a tensor only while a
-probing request's prompt is decoded.
+refused and no eval callback is installed. With it the target context has
+the callback for its life (a draft's context has none): the scheduler
+asks it at every node and synchronizes after every split, an MoE cache
+looks nothing up within a graph, and the callback wants a tensor only
+while a probing request's prompt is decoded.
 
 The flag is taken with one slot, and not with --context-shift,
---slot-save-path, --sleep-idle-seconds, --control-vector, --cache-reuse
-or --cache-disk: the server ends at its start and says which. The control
-vector is the context's, and what a kept state was decoded under is
-recorded with the slot's prompt; each of those moves a state, or the
-context, past that record.
+--slot-save-path, --control-vector, --cache-reuse or --cache-disk: the
+server ends at its start and says which. The control vector is the
+context's, and what a kept state was decoded under is recorded with the
+slot's prompt; each of those moves a state, or sets a vector, past that
+record.
 
 - "steer": rows of the model's width for a band of layers, set on the
   context (llama_set_adapter_cvec) only when it changes, and taken off
@@ -25,28 +26,35 @@ context, past that record.
   chunk's own decode, and of a speech or realtime step. "from" is "start"
   (every token, as --control-vector does) or "last_user" (the last
   message the chat parser marks as the user's, and what follows it; a
-  request in which it marks none is refused).
+  request in which it marks none is refused). The mark is the template's
+  own for a user's turn: where a template writes a tool's result under
+  it, that result is the last such message. A graph that calls no
+  build_cvec takes a vector and does nothing with it.
 - A kept state is reused only where it was decoded as the new request
   decodes it. The vectors a state's tokens were decoded under travel with
-  it (server_prompt) into the prompt cache and back, and the record moves
-  where the state is cut to what a request reuses, not when the request
+  it (server_prompt) into the prompt cache and back. For a vector from
+  the start, a state of another vector or of none is dropped when the
+  request is taken. For one from the last user message, the record moves
+  where the state is cut to what the request reuses, not when the request
   is taken: one that ends before that leaves the state and its record as
   they were. A request without a vector reuses no token decoded under
   one. With the flag no chunk is shifted into place behind the shared
   prefix (n_cache_reuse).
-- "steer_probe": the mean of each layer's output over the prompt, and
-  each layer's mean output length, with the answer of /completion (the
-  other forms of answer do not carry it, and the field is refused there).
-  The eval callback takes the tensor a graph names right behind its
-  control vector, by its whole name: l_out-<layer>, and l_last-<layer> in
-  qwen4exp. A mean is over rows: a token, a token's channel where the
-  residual is several channels wide, and for a graph that computes its
-  last layer for the positions with an output alone, those positions.
+- "steer_probe": the mean of each layer's output over a prompt of text,
+  and each layer's mean output length, with an answer in the server's own
+  form (/completion, /infill; the other forms do not carry it, and the
+  field is refused there). The eval callback takes a tensor by its whole
+  name, l_out-<layer> or l_last-<layer>: what the graphs it was tried on
+  name right behind their control vector (l_last in qwen4exp). A mean is
+  over rows: a token, a token's channel where the residual is several
+  channels wide, and for a graph that computes its last layer for the
+  positions with an output alone, those positions.
 - A slot with a vector, or one that is probed, shares no batch with
   another slot.
 - inkling2: the graph called no build_cvec, so a control vector did
   nothing on that architecture, the server's own --control-vector
-  included. It calls it as the other graphs do.
+  included. It calls it as the graphs of qwen35, muse-glimmer and
+  qwen4exp do.
 
 Held against the server's own flag, inside an image's root filesystem on
 a processor, with a model of each of qwen35, muse-glimmer, qwen4exp and
@@ -68,7 +76,7 @@ Signed-off-by: William Mangum <william@wsds.io>
      add_opt(common_arg(
 +        {"--steer"},
 +        "embraOS: take a control vector with a request (\"steer\") and return a prompt's mean layer outputs (\"steer_probe\"); "
-+        "with one slot, and not with --context-shift, --slot-save-path, --sleep-idle-seconds, --control-vector, --cache-reuse or --cache-disk",
++        "with one slot, and not with --context-shift, --slot-save-path, --control-vector, --cache-reuse or --cache-disk",
 +        [](common_params & params) {
 +            params.steer = true;
 +        }
@@ -156,7 +164,7 @@ Signed-off-by: William Mangum <william@wsds.io>
      }
  
      // returns -1 if the generation is limitless
-@@ -1172,6 +1192,29 @@
+@@ -1172,6 +1192,31 @@
      // note: keep these alive - they determine the lifetime of the model, context, etc.
      common_init_result_ptr llama_init;
  
@@ -167,11 +175,13 @@ Signed-off-by: William Mangum <william@wsds.io>
 +    // embraOS: the context's control vector becomes the one `slot` is decoded under, or none (no slot, a slot
 +    // without one, or tokens that stand before its vector begins). It is set only when it changes, since each
 +    // setting has the graph reserved again. The vector's width and layers were held against the model when the
-+    // request was taken: a context that refuses it then has no state this server could go on from.
-+    void steer_switch(const server_slot * slot, bool hold) {
++    // request was taken: a context that refuses it then has no state this server could go on from. Whether the
++    // probe's callback wants tensors is said anew in front of every decode, so that it is never left wanting them.
++    void steer_switch(const server_slot * slot, bool hold, bool probing) {
 +        if (!params_base.steer) {
 +            return;
 +        }
++        steer_probe.active = probing;
 +        const server_steer * want = slot && !hold ? slot->steer.get() : nullptr;
 +        const uint64_t want_id = want ? want->id : 0;
 +        if (want_id == steer_applied_id) {
@@ -186,7 +196,7 @@ Signed-off-by: William Mangum <william@wsds.io>
      llama_context * ctx_tgt = nullptr;
  
      server_batch batch;
-@@ -1331,6 +1374,32 @@
+@@ -1331,6 +1376,30 @@
          const bool is_resume = sleeping;
  
          params_base = params;
@@ -202,8 +212,6 @@ Signed-off-by: William Mangum <william@wsds.io>
 +                with = "--context-shift";
 +            } else if (!params_base.slot_save_path.empty()) {
 +                with = "--slot-save-path";
-+            } else if (params_base.sleep_idle_seconds > 0) {
-+                with = "--sleep-idle-seconds";
 +            } else if (!params_base.control_vectors.empty()) {
 +                with = "--control-vector";
 +            } else if (params_base.n_cache_reuse > 0) {
@@ -219,11 +227,13 @@ Signed-off-by: William Mangum <william@wsds.io>
          const auto output_limits = server_output_limits(params_base);
          params_base.n_outputs_max = output_limits.total;
          params_base.n_outputs_max_per_seq = output_limits.per_seq;
-@@ -1428,6 +1497,13 @@
+@@ -1428,8 +1497,20 @@
              params_base.load_progress_callback_user_data = &load_progress_text;
          }
  
-+        // embraOS: the eval callback is there with the start flag alone; it wants a layer's output while a probe runs
++        // embraOS: the eval callback is there with the start flag alone, and on the target context alone: it is
++        // taken out of the parameters again before a draft's context is made of them. A context made here holds
++        // no control vector (also after the server slept).
 +        steer_applied_id = 0;
 +        if (params_base.steer) {
 +            params_base.cb_eval = server_steer_probe::cb_eval;
@@ -232,8 +242,13 @@ Signed-off-by: William Mangum <william@wsds.io>
 +
          llama_init = common_init_from_params(params_base);
  
++        params_base.cb_eval = nullptr;
++        params_base.cb_eval_user_data = nullptr;
++
          model_tgt = llama_init->model();
-@@ -2264,6 +2340,60 @@
+         ctx_tgt   = llama_init->context();
+ 
+@@ -2264,6 +2345,63 @@
  
          slot.prompt.lora = slot.lora;
  
@@ -258,14 +273,17 @@ Signed-off-by: William Mangum <william@wsds.io>
 +                return false;
 +            }
 +        }
-+        if (task.params.steer_probe && task.params.res_type != TASK_RESPONSE_TYPE_NONE) {
-+            send_error(task, "'steer_probe' is answered by /completion alone", ERROR_TYPE_INVALID_REQUEST);
++        if (task.params.steer_probe && (task.params.res_type != TASK_RESPONSE_TYPE_NONE || task.tokens.has_mtmd)) {
++            send_error(task, task.tokens.has_mtmd
++                    ? "'steer_probe' takes a prompt of text"
++                    : "'steer_probe' is answered in the server's own form alone (/completion, /infill)", ERROR_TYPE_INVALID_REQUEST);
 +            slot.steer.reset();
 +            return false;
 +        }
 +        {
 +            // a state whose every token was decoded under another vector than this request puts on every token
-+            // is dropped, and so is any state before a probe, which adds up the whole prompt
++            // is dropped here, where the request is taken, and so is any state before a probe, which adds up the
++            // whole prompt: a request that ends behind this leaves an empty state
 +            const uint64_t all = slot.steer && slot.steer->from == server_steer::FROM_START ? slot.steer->id : 0;
 +            if (slot.prompt.steer_all != all || task.params.steer_probe) {
 +                SLT_INF(slot, "steer: the kept state (%d tokens) is dropped: %s\n", slot.prompt.n_tokens(),
@@ -294,7 +312,7 @@ Signed-off-by: William Mangum <william@wsds.io>
          slot.prompt.n_system = -1;
          slot.prompt.last_user_pos = task.params.message_spans.last_user_message_pos();
          for (const auto & span : task.params.message_spans.spans) {
-@@ -2693,6 +2823,37 @@
+@@ -2693,6 +2831,37 @@
          res->prompt          = slot.task->tokens.detokenize(ctx_tgt, true);
          res->response_fields = std::move(slot.task->params.response_fields);
  
@@ -332,35 +350,35 @@ Signed-off-by: William Mangum <william@wsds.io>
          res->truncated             = slot.truncated;
          res->n_decoded             = slot.stats.n_gen;
          res->n_prompt_tokens       = slot.task->n_tokens();
-@@ -3915,6 +4076,11 @@
+@@ -3915,6 +4084,11 @@
              // apply lora, only need to do it once per batch
              common_set_adapter_lora(ctx_tgt, slot_batched->lora);
  
-+            // embraOS: the control vector of the slot this batch is of, none for the tokens that stand before it
-+            steer_switch(slot_batched, batch.steer_hold);
-+            steer_probe.active = params_base.steer && slot_batched->task && slot_batched->task->params.steer_probe
-+                && batch.size() > 0 && batch.tokens[0].is_prompt;
++            // embraOS: the control vector of the slot this batch is of, none for the tokens that stand before it;
++            // and the probe's callback wants tensors for a probing request's prompt tokens alone
++            steer_switch(slot_batched, batch.steer_hold,
++                    slot_batched->task && slot_batched->task->params.steer_probe && batch.size() > 0 && batch.tokens[0].is_prompt);
 +
              // if the lora is temporarily disabled for an alora, re-enable it
              // for next time
              if (alora_scale > 0.0f) {
-@@ -3972,6 +4138,7 @@
+@@ -3972,6 +4146,7 @@
              if (!slot.is_processing() || !slot.rt) {
                  return;
              }
-+            steer_switch(nullptr, false); // embraOS: such a step is decoded without a control vector
++            steer_switch(nullptr, false, false); // embraOS: such a step is decoded without a control vector
              if (!slot.rt->update()) {
                  send_error(slot, slot.rt->error, slot.rt->error_type);
                  slot.release();
-@@ -3986,6 +4153,7 @@
+@@ -3986,6 +4161,7 @@
              if (!slot.is_processing() || slot.task->type != SERVER_TASK_TYPE_TTS) {
                  return;
              }
-+            steer_switch(nullptr, false); // embraOS: such a step is decoded without a control vector
++            steer_switch(nullptr, false, false); // embraOS: such a step is decoded without a control vector
  
              llama_set_embeddings(ctx_tgt, true);
  
-@@ -4459,13 +4627,22 @@
+@@ -4459,13 +4635,22 @@
                                      n_past = std::min(n_past, slot.alora_invocation_start - 1);
                                  }
  
@@ -384,7 +402,7 @@ Signed-off-by: William Mangum <william@wsds.io>
  
                                  if (!can_cache_reuse && n_cache_reuse > 0) {
                                      SLT_WRN(slot, "cache reuse is not supported%s - ignoring n_cache_reuse = %d\n",
-@@ -4643,6 +4820,11 @@
+@@ -4643,6 +4828,11 @@
  
                          slot.prompt.tokens.keep_first(n_past);
  
@@ -396,16 +414,16 @@ Signed-off-by: William Mangum <william@wsds.io>
                          // this is to signal the client that the request has started processing
                          if (slot.task->params.stream) {
                              if (slot.task->params.return_progress) {
-@@ -4754,6 +4936,8 @@
+@@ -4754,6 +4944,8 @@
                          // encode on the worker thread, so we can still handle metrics tasks
                          size_t n_tokens_out = 0;
                          int32_t res = 0;
 +                        // embraOS: the chunk is decoded by a call of its own, under the vector its place in the prompt has
-+                        steer_switch(&slot, slot.prompt.n_tokens() < slot.steer_begin);
++                        steer_switch(&slot, slot.prompt.n_tokens() < slot.steer_begin, false);
                          queue_tasks.yield_to_queue([&]() {
                              res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
                          });
-@@ -4810,6 +4994,15 @@
+@@ -4810,6 +5002,15 @@
                          // if this is an alora request with pre-invocation
                          // tokens that are not cached, we need to stop filling
                          // this batch at those pre-invocation tokens.
@@ -473,7 +491,7 @@ Signed-off-by: William Mangum <william@wsds.io>
 +        }));
 +
 +    add((new field_json("steer_probe"))
-+        ->set_desc("embraOS: Return the mean of each layer's output over the prompt (with the answer of /completion)")
++        ->set_desc("embraOS: Return the mean of each layer's output over a prompt of text (with an answer in the server's own form: /completion, /infill)")
 +        ->set_handler([&](field_eval_context & ctx, const json & data) {
 +            if (!json_value(data, "steer_probe", false)) {
 +                return;
@@ -522,29 +540,33 @@ Signed-off-by: William Mangum <william@wsds.io>
  
 --- /dev/null
 +++ b/tools/server/server-steer.h
-@@ -0,0 +1,181 @@
+@@ -0,0 +1,193 @@
 +#pragma once
 +
 +// embraOS's addition to the server (buildroot/patches/embra-llama-cpp), behind the start flag --steer. Without the
-+// flag the two request fields are refused and no eval callback is installed. With it the callback is there for the
-+// context's life: the scheduler asks it at every node and synchronizes after every split, and it wants a tensor
-+// only while a probing request's prompt is decoded.
++// flag the two request fields are refused and no eval callback is installed. With it the target context has the
++// callback for its life (a draft's context has none): the scheduler asks it at every node and synchronizes after
++// every split, an MoE cache looks nothing up within a graph, and the callback wants a tensor only while a probing
++// request's prompt is decoded.
 +//
-+// The flag is taken with one slot alone, and not with --context-shift, --slot-save-path, --sleep-idle-seconds,
-+// --control-vector, --cache-reuse or --cache-disk: the control vector is the context's, and what a kept state was
-+// decoded under is recorded with the slot's prompt and nowhere those would carry it.
++// The flag is taken with one slot alone, and not with --context-shift, --slot-save-path, --control-vector,
++// --cache-reuse or --cache-disk: the control vector is the context's, and what a kept state was decoded under is
++// recorded with the slot's prompt and nowhere those would carry it.
 +//
 +//  - "steer": a control vector for one request. It is set on the context before tokens of the request are
 +//    decoded and taken off before tokens of a request without one. A vector is rows of n_embd figures for the
-+//    layers il_start..il_end, added to each of those layers' outputs at every position decoded under it. "from"
-+//    says which tokens of the request are decoded under it:
++//    layers il_start..il_end, added to each of those layers' outputs at every position decoded under it, in a
++//    graph that calls build_cvec (one that does not takes the vector and does nothing with it). "from" says
++//    which tokens of the request are decoded under it:
 +//      "start"      every token the request decodes, as the server's own --control-vector does for every
-+//                   request (a state kept of another vector, or of none, is dropped)
++//                   request (a state kept of another vector, or of none, is dropped when the request is taken)
 +//      "last_user"  the last message the server's chat parser marks as the user's, and what follows it; what
 +//                   stands before it is decoded without a vector, and a kept state is reused up to where it was
-+//                   decoded that way. A request in which the parser marks no such message is refused.
-+//  - "steer_probe": the mean of each layer's output over the prompt, returned with the answer of /completion
-+//    (no other form of answer carries it, and the field is refused there).
++//                   decoded that way. A request in which the parser marks no such message is refused. The mark
++//                   is the template's own for a user's turn: where a template writes a tool's result under it,
++//                   that result is the last such message.
++//  - "steer_probe": the mean of each layer's output over a prompt of text, returned with an answer in the
++//    server's own form (/completion, /infill; the other forms do not carry it, and the field is refused there).
 +//
 +// A vector that began at the prompt's last token was tried and not taken: it decodes that token in a batch of
 +// its own, which changes a greedy reply by itself.
@@ -564,11 +586,12 @@ Signed-off-by: William Mangum <william@wsds.io>
 +struct server_steer {
 +    enum from_t { FROM_START = 0, FROM_LAST_USER = 1 };
 +
-+    // a band past this layer is of no model: the rows are made before the model is known
-+    static constexpr int32_t IL_END_MAX = 4096;
++    // a band past this layer is of no model (llama.cpp's LLAMA_MAX_LAYERS)
++    static constexpr int32_t IL_END_MAX = 512;
 +
-+    // the layout llama_set_adapter_cvec wants: a row a layer from layer 1 on, up to il_end
-+    std::vector<float> data;
++    // the band's rows as the request gave them: (il_end - il_start + 1) rows of n_embd figures. Nothing larger is
++    // made of them before the request is held against the model (the server does that where it takes the request).
++    std::vector<float> band;
 +    int32_t  n_embd   = 0;
 +    int32_t  il_start = 0;
 +    int32_t  il_end   = 0;
@@ -588,8 +611,11 @@ Signed-off-by: William Mangum <william@wsds.io>
 +
 +    // rows: (il_end - il_start + 1) rows of n_embd figures, the band alone
 +    static std::shared_ptr<const server_steer> make(const std::vector<float> & rows, int32_t il_start, int32_t il_end, from_t from) {
-+        const int32_t n_rows = il_end - il_start + 1;
-+        if (il_start < 1 || il_end > IL_END_MAX || n_rows < 1 || rows.empty() || rows.size() % (size_t) n_rows != 0) {
++        if (il_start < 1 || il_end < il_start || il_end > IL_END_MAX || rows.empty()) {
++            return nullptr;
++        }
++        const size_t n_rows = (size_t) (il_end - il_start) + 1;
++        if (rows.size() % n_rows != 0) {
 +            return nullptr;
 +        }
 +        for (const float v : rows) {
@@ -598,12 +624,11 @@ Signed-off-by: William Mangum <william@wsds.io>
 +            }
 +        }
 +        auto s = std::make_shared<server_steer>();
-+        s->n_embd   = (int32_t) (rows.size() / (size_t) n_rows);
++        s->n_embd   = (int32_t) (rows.size() / n_rows);
 +        s->il_start = il_start;
 +        s->il_end   = il_end;
 +        s->from     = from;
-+        s->data.assign((size_t) s->n_embd * (size_t) il_end, 0.0f);
-+        std::memcpy(s->data.data() + (size_t) s->n_embd * (size_t) (il_start - 1), rows.data(), rows.size() * sizeof(float));
++        s->band     = rows;
 +        uint64_t h = 14695981039346656037ull;
 +        h = hash(rows.data(), rows.size() * sizeof(float), h);
 +        h = hash(&il_start, sizeof(il_start), h);
@@ -615,12 +640,16 @@ Signed-off-by: William Mangum <william@wsds.io>
 +
 +using server_steer_ptr = std::shared_ptr<const server_steer>;
 +
-+// the context's control vector becomes s, or none
++// The context's control vector becomes s, or none. s was held against the model before this (its width, its
++// layers), so the layout llama_set_adapter_cvec wants, a row a layer from layer 1 on up to il_end, is no larger
++// than the model's own layers.
 +inline bool server_steer_apply(llama_context * ctx, const server_steer * s) {
 +    if (s == nullptr) {
 +        return llama_set_adapter_cvec(ctx, nullptr, 0, 0, 0, 0) == 0;
 +    }
-+    return llama_set_adapter_cvec(ctx, s->data.data(), s->data.size(), s->n_embd, s->il_start, s->il_end) == 0;
++    std::vector<float> data((size_t) s->n_embd * (size_t) s->il_end, 0.0f);
++    std::memcpy(data.data() + (size_t) s->n_embd * (size_t) (s->il_start - 1), s->band.data(), s->band.size() * sizeof(float));
++    return llama_set_adapter_cvec(ctx, data.data(), data.size(), s->n_embd, s->il_start, s->il_end) == 0;
 +}
 +
 +// what the eval callback adds up while a probing request's prompt is decoded
@@ -638,9 +667,10 @@ Signed-off-by: William Mangum <william@wsds.io>
 +        n_rows.clear();
 +    }
 +
-+    // The tensor a graph names right behind its control vector, by its whole name: l_out-<layer> in most graphs,
-+    // l_last-<layer> where the residual is several channels wide (qwen4exp: n_embd x channels x tokens, the vector
-+    // is added to every channel). A reshape of one has more behind the number ("l_out-3 (reshaped)") and is none.
++    // A tensor by its whole name, l_out-<layer> or l_last-<layer>: what the graphs of the models this was tried
++    // on name right behind their control vector (l_last in qwen4exp, whose residual is several channels wide:
++    // n_embd x channels x tokens, the vector is added to every channel). A reshape of one has more behind the
++    // number ("l_out-3 (reshaped)") and is none. Another graph may give these names to another tensor.
 +    static bool layer_of(const char * name, size_t & il) {
 +        const char * p = nullptr;
 +        if (std::strncmp(name, "l_out-", 6) == 0) {
