@@ -30,7 +30,7 @@ pub(crate) const fn does(part: Part) -> &'static str {
 }
 
 /// What the service is and does while it is on, said where it is switched.
-const WHAT_IT_DOES: &str = "The QNM service works from the sealed soul: it is told of turns, memories and tool calls (figures made from a text, never the text), scores each tool call that changes or sends something, and learns from the calls it scored while every session is idle. It changes nothing of what a turn is sent or does until one of its parts is switched on; a call it scores waits for the score first (40 ms, and up to half a second more at a first connection).";
+const WHAT_IT_DOES: &str = "The QNM service works from the sealed soul: it is told of turns, memories and tool calls (figures made from a text, never the text), scores each tool call that changes or sends something, and learns from the calls it scored while every session is idle. It changes nothing of what a turn is sent or does until one of its parts is switched on; a call it scores waits for the score first (up to 250 ms, and up to half a second more at a first connection).";
 
 /// How the service stands, in a sentence.
 fn service_says(standing: &Standing) -> String {

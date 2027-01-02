@@ -115,7 +115,7 @@ async fn measured(n: usize) {
     let each = lengths.windows(2).filter(|pair| pair[1] > pair[0]).map(|pair| pair[1] - pair[0]).max().unwrap_or(lengths[0]).max(1);
     let cuts = lengths.windows(2).filter(|pair| pair[1] < pair[0]).count();
     let (holds, after_a_cut) = (MAX_REPLAY_RING_BYTES / each, (MAX_REPLAY_RING_BYTES * 3 / 4 / each).max(4));
-    println!("   a score of one call: median {:.1} ms (slowest {:.1} ms); the brain waits 40 ms for one", median(scores.clone()), scores.iter().cloned().fold(0.0, f64::max));
+    println!("   a score of one call, the computing alone: median {:.1} ms (slowest {:.1} ms); the brain waits 250 ms for the whole request", median(scores.clone()), scores.iter().cloned().fold(0.0, f64::max));
     println!(
         "   a transition: {} KiB; the file's {} MiB hold {holds} of them and {after_a_cut} once the store has cut it back, which it did {cuts} times in these {transitions}; the service keeps 64 at most",
         each / 1024,

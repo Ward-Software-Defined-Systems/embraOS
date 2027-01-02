@@ -1117,3 +1117,92 @@ async fn every_call_is_answered_while_several_clients_ask_and_the_learner_trains
     daemon.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A made-up soul of `n` nodes as the trust service hands one over, each node linked to three
+/// others: the soul and its hash.
+fn made_up_soul(n: usize) -> (String, String) {
+    let nodes: Vec<Value> = (0..n)
+        .map(|i| json!({ "id": format!("n{i:03}"), "type": if i == 0 { "self" } else { "value" }, "text": format!("node {i}") }))
+        .collect();
+    let mut edges = Vec::new();
+    for i in 0..n {
+        for step in [1, 7, 31] {
+            edges.push(json!({ "src": format!("n{i:03}"), "dst": format!("n{:03}", (i + step) % n), "relation": "related_to" }));
+        }
+    }
+    let soul = json!({ "name": format!("Made{n}"), "format": "graph.v1", "nodes": nodes, "edges": edges });
+    let canonical = serde_json::to_string_pretty(&soul).unwrap();
+    let sha = hex::encode(Sha256::digest(canonical.as_bytes()));
+    (canonical, sha)
+}
+
+/// Run by hand: how long a caller waits for a score and for a frame through the port itself (the
+/// request over TLS, the hand-off, the computing, the answer), at a small view and at a full one.
+/// The brain's wait for both is `HOT_RPC_TIMEOUT` (`crates/embra-brain/src/qnm/mod.rs`); the
+/// library call alone is timed by `tests/measure.rs`. It prints, and asserts nothing of a time:
+///
+/// `cargo test -p embra-qnmd --release --test mtls_load_decoupling -- --ignored --nocapture the_whole_of`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement, run by hand: it prints, and asserts nothing of a time"]
+async fn the_whole_of_a_scored_request_is_timed_at_two_sizes_of_the_view() {
+    let median = |mut ms: Vec<f64>| {
+        ms.sort_by(|a, b| a.total_cmp(b));
+        ms[ms.len() / 2]
+    };
+    for n in [100_usize, 480] {
+        let root = scratch_dir(&format!("whole_request_{n}"));
+        let tokens_dir = root.join("trust");
+        let (soul_json, soul_sha) = made_up_soul(n);
+        let ca = Arc::new(TestCa::new());
+        let trust_addr = start_hash_aware_trust(ca.clone(), &tokens_dir, sealed(&soul_json, &soul_sha)).await;
+        let cfg = Config {
+            grpc: "127.0.0.1:0".parse().unwrap(),
+            trust_addr,
+            tokens_dir,
+            store_dir: root.join("qnm_store"),
+            roll_back: false,
+            weights: None,
+            replay_capacity: 64,
+        };
+        let daemon = start_on_listener(cfg, TcpListener::bind("127.0.0.1:0").await.unwrap()).await.unwrap();
+        let mut client = qnm_client(&ca, Some("embra-brain"), daemon.listen_addr);
+        // What a session tells: a turn and a memory it cites, forty times.
+        for turn in 0..40_u64 {
+            let figures = |seed: u64| (0..16).map(|k| ((seed * 31 + k * 17) % 97) as f32 / 97.0).collect::<Vec<f32>>();
+            client
+                .push_world_deltas(PushWorldDeltasRequest {
+                    emitter_service: "embra-brain".to_string(),
+                    nodes: vec![
+                        NodeDelta { node_id: format!("turn:main:{turn}"), stratum: Stratum::Cognitive as i32, node_kind: "SessionTurn".to_string(), removed: false, feature_vec: figures(turn), attrs: HashMap::new(), timestamp_ms: 1_000 + turn * 20 },
+                        NodeDelta { node_id: format!("memory.semantic:m{turn}"), stratum: Stratum::Cognitive as i32, node_kind: "KgSemantic".to_string(), removed: false, feature_vec: figures(turn + 500), attrs: HashMap::new(), timestamp_ms: 1_005 + turn * 20 },
+                    ],
+                    edges: vec![EdgeDelta { src_id: format!("turn:main:{turn}"), dst_id: format!("memory.semantic:m{turn}"), relation: "cites_memory".to_string(), removed: false, weight: 1.0, timestamp_ms: 1_006 + turn * 20 }],
+                })
+                .await
+                .expect("told");
+        }
+        let (mut scores, mut frames) = (Vec::new(), Vec::new());
+        for call in 0..25 {
+            let began = Instant::now();
+            client.evaluate_pre_flight(scored_call("main", &format!("timed-{call}"))).await.expect("a score");
+            scores.push(began.elapsed().as_secs_f64() * 1000.0);
+            let began = Instant::now();
+            client
+                .query_cognitive_frame(CognitiveFrameRequest { session_id: "main".to_string(), turn_embedding: vec![0.05; 384], seed_kg_node_ids: Vec::new(), max_foresight_nodes: 4 })
+                .await
+                .expect("a frame");
+            frames.push(began.elapsed().as_secs_f64() * 1000.0);
+        }
+        let (first_score, first_frame) = (scores.remove(0), frames.remove(0));
+        println!(
+            "== a soul of {n} nodes, through the port: a score median {:.1} ms (slowest {:.1} ms, the first with its connection {:.1} ms); a frame median {:.1} ms (slowest {:.1} ms, the first {:.1} ms)",
+            median(scores.clone()),
+            scores.iter().cloned().fold(0.0, f64::max),
+            first_score,
+            median(frames.clone()),
+            frames.iter().cloned().fold(0.0, f64::max),
+            first_frame
+        );
+        drop(daemon);
+    }
+}
