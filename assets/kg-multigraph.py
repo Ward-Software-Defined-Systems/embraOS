@@ -213,10 +213,10 @@ def draw(ctx):
     # Title bar.
     gradient_text(ctx, 40, 52, "embraOS Knowledge Graph", 28, 1.4)
     text(ctx, 40, 73,
-         "One multigraph in WardSONDB — coupled on phase2-qnm to embra-qnmd (:50004), "
-         "the 3-stratum temporal multigraph & Lie–Poisson g(G)* co-processor",
-         11.0, DIM)
-    badge = "PHASE 2 · EMBRAOS-QNM PROTOTYPE"
+         "One multigraph in WardSONDB: the sealed identity graph, episodic entries and promoted knowledge "
+         "— retrieval by tags, text, in-OS vectors and structure",
+         11.5, DIM)
+    badge = "PHASE 1 · STABLE · PHASE 2 · IN PROGRESS"
     bw = text_width(ctx, badge, 9.5, True, 1.0) + 24
     rounded_rect(ctx, W - 40 - bw, 30, bw, 22, 11)
     ctx.set_source_rgba(*ORANGE, 0.10)
@@ -367,7 +367,7 @@ def draw(ctx):
         text(ctx, PX + 16, y, k, 8.5, GREY)
         text(ctx, PX + PW - 16, y, v, 8.5, TEXT, True, align="right")
 
-    # Phase 2 QNM co-processor lane (embra-qnmd :50004, phase2-qnm experimental).
+    # The lane of embraOS-QNM (experimental): the QNM service, embra-qnmd :50004, while switched on.
     QY, QH = 522, 152
     rounded_rect(ctx, LX, QY, LW, QH, 12)
     rgba(ctx, LANE)
@@ -377,18 +377,18 @@ def draw(ctx):
     ctx.set_dash([5, 3])
     ctx.stroke()
     ctx.set_dash([])
-    text(ctx, LX + 16, QY + 20, "EMBRA-QNMD (:50004)  ·  3-STRATUM MULTIGRAPH", 9.5, QNM_COPPER, True, 1.15)
+    text(ctx, LX + 16, QY + 20, "EMBRAOS-QNM  ·  EXPERIMENTAL", 9.5, QNM_COPPER, True, 1.15)
 
     qy = QY + 34
     q_lp = node(ctx, 46, qy, 184, 46, "LIE-POISSON g(G)*", "ṗ = J(w)∇Hθ · ẇ = 0", LAVENDER)
-    q_ego = node(ctx, 254, qy, 188, 46, "3-STRATUM EGO", "2-hop |V_act| ≤ 512", TEAL)
-    q_jepa = node(ctx, 466, qy, 178, 46, "GRAPH-JEPA", "Hθ + pre-flight gate", QNM_COPPER)
-    q_rrf = node(ctx, 668, qy, 176, 46, "FORESIGHT RRF", "k = 60 + readout v1", BLUE)
+    q_ego = node(ctx, 254, qy, 188, 46, "WORLD GRAPH", "a view of ≤ 512 nodes", TEAL)
+    q_jepa = node(ctx, 466, qy, 178, 46, "GRAPH-JEPA", "Hθ · scores tool calls", QNM_COPPER)
+    q_rrf = node(ctx, 668, qy, 176, 46, "READOUT · FORESIGHT", "off until switched on", BLUE)
 
     text(ctx, 46, qy + 59, "p ∈ ℝⁿ, charges w ∈ ℝᵐ sealed", 7.5, LAVENDER, False, 0.1)
-    text(ctx, 254, qy + 59, "Cognitive · Somatic · Collective", 7.5, TEAL, False, 0.1)
-    text(ctx, 466, qy + 59, "SCHED_IDLE · QNR2 replay.ring", 7.5, QNM_COPPER, False, 0.1)
-    text(ctx, 668, qy + 59, "semantic, procedural & entries", 7.5, BLUE, False, 0.1)
+    text(ctx, 254, qy + 59, "what it is told, as figures", 7.5, TEAL, False, 0.1)
+    text(ctx, 466, qy + 59, "learns from scored calls, at idle", 7.5, QNM_COPPER, False, 0.1)
+    text(ctx, 668, qy + 59, "rank fusion, k = 60", 7.5, BLUE, False, 0.1)
 
     edge(ctx, q_lp["right"], q_ego["left"], LAVENDER, 1.4, None, True, bend=0, head=6)
     edge(ctx, q_ego["right"], q_jepa["left"], TEAL, 1.4, None, True, bend=0, head=6)
@@ -407,30 +407,30 @@ def draw(ctx):
     ctx.stroke()
     ctx.set_dash([])
     arrow_head(ctx, q_lp["left"], (1, 0), 6, (*LAVENDER, 0.85))
-    text(ctx, 48, py + 30, "identity.graph → seals n generators & m charges w", 7.5, LAVENDER, False, 0.15)
+    text(ctx, 48, py + 30, "the sealed soul, handed over by trustd → n generators & m charges w", 7.5, LAVENDER, False, 0.15)
 
     # 2) KG + SessionTurn / ToolCall deltas stream down into the 3-stratum ego-subgraph.
     edge(ctx, (424, 508), (424, qy), QNM_COPPER, 1.4, [4, 3], True, head=6)
-    text(ctx, 432, QY + 18, "KG + turn/tool deltas", 7.5, QNM_COPPER, False, 0.15)
+    text(ctx, 432, QY + 18, "told of memories, turns, tool calls", 7.5, QNM_COPPER, False, 0.15)
 
     # 3) QueryCognitiveFrame returns foresight nodes (incl. promoted_to) into RRF retrieval.
     edge(ctx, (786, qy), (786, 508), QNM_COPPER, 1.4, [4, 3], True, head=6)
-    text(ctx, 778, QY + 18, "RRF foresight + readout", 7.5, QNM_COPPER, False, 0.15, align="right")
+    text(ctx, 778, QY + 18, "predicted memories + readout", 7.5, QNM_COPPER, False, 0.15, align="right")
 
     text(ctx, 46, QY + 114,
-         "Strata: Cognitive (WardSONDB KG, SessionTurn, ToolCall, GuardianCap) · "
-         "Somatic (embrad services, GPUs, NICs, slots) · Collective (swarmd peers, ledger)",
+         "Told by the brain: turns, memories, links, tool calls, a Guardian tool's capabilities · "
+         "by the swarm service: an epoch's members, frame and ledger · of the machine: by nobody",
          7.5, GREY, False, 0.1)
     text(ctx, 46, QY + 127,
-         "Admission & safety: Gen 0 observe-only until ≥ 8 real transitions pass holdout & InvariantGate "
-         "(Picard k=16, |ΔC| < 1e-9) · rollback on ψ > 1e-7",
+         "A model is admitted after ≥ 8 scored calls, a 64-step rollout and a held-out loss ≤ 1.02× · "
+         "all parts but the readout wait for one · given up on ψ drift > 1e-7",
          7.5, QNM_COPPER, False, 0.1)
     text(ctx, 46, QY + 140,
-         "Epoch hygiene: quiescent variance gate suggests KG promotions & Supersedes · "
-         "phase2-qnm experimental · /embra/state/qnm",
+         "Four parts, each a switch of /qnm: readout · foresight · gate · upkeep · "
+         "what it learned stays on the machine: /embra/data/qnm/<soul>",
          7.5, DIM, False, 0.1)
 
-    # Right panel 2: live phase2-qnm seat telemetry & configured bounds.
+    # Right panel 2: the four parts of embraOS-QNM.
     QPY, QPH = 522, 152
     rounded_rect(ctx, PX, QPY, PW, QPH, 12)
     rgba(ctx, PANEL)
@@ -440,15 +440,15 @@ def draw(ctx):
     ctx.set_dash([5, 3])
     ctx.stroke()
     ctx.set_dash([])
-    text(ctx, PX + 16, QPY + 20, "QNM CO-PROCESSOR · LIVE SEAT", 9.5, QNM_COPPER, True, 1.3)
-    text(ctx, PX + 16, QPY + 33, "seat OP-0X13 (phase2-qnm) · CPU-only VM", 8, DIM)
+    text(ctx, PX + 16, QPY + 20, "EMBRAOS-QNM · THE FOUR PARTS", 9.5, QNM_COPPER, True, 1.3)
+    text(ctx, PX + 16, QPY + 33, "experimental · each off until switched on", 8, DIM)
     qnm_metrics = [
-        ("Dani–Mainkar g(G)*", "480 gen · 1,569 w"),
-        ("active ego cap |V_act|", "512 nodes (2-hop)"),
-        ("EvaluatePreFlight (CPU)", "6.4 – 9.3 ms"),
-        ("QNR2 slim ring frame", "~700 KiB · cap 64"),
-        ("idle consolidation", "1.5 s / window"),
-        ("Casimir drift ceiling", "ψ ≤ 1e-7"),
+        ("readout", "a block ahead of a message"),
+        ("foresight", "predicted memories join"),
+        ("gate", "a hold, or the soul's judgment"),
+        ("upkeep", "nodes of memories, told"),
+        ("all but the readout", "wait for an admitted model"),
+        ("what its figures say", "not established"),
     ]
     for i, (k, v) in enumerate(qnm_metrics):
         y = QPY + 54 + i * 15.5
@@ -478,12 +478,12 @@ def draw(ctx):
          "(cosine ≥ 0.75) for the intelligence to link.",
          8.5, DIM)
     text(ctx, 40, ly + 32,
-         "Retrieval (messages ≥ 15 chars): tag, IDF text, vector cosine, session adjacency + QNM foresight RRF "
-         "(k = 60, incl. promoted_to) — at most five nodes injected.",
+         "Retrieval (messages ≥ 15 chars): tag, IDF text, vector cosine, session adjacency — at most five nodes injected; "
+         "with foresight switched on, predicted memories join by rank.",
          8.5, DIM)
     text(ctx, 40, ly + 45,
-         "QNM loop (:50004): PushWorldDeltas streams turn/tool/somatic/collective events; QueryCognitiveFrame injects "
-         "readout v1 + foresight; EvaluatePreFlight scores mutating tools.",
+         "embraOS-QNM (:50004, off until switched on): told of turns, memories and tool calls as figures, never as text; "
+         "scores calls that change or send something; learns while idle.",
          8.5, DIM)
 
     # Bottom bar.

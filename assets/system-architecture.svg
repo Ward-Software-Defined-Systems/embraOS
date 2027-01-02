@@ -3,7 +3,7 @@
 <rect width="1200" height="1574" fill="#0a0a0f"/>
 <rect width="1200" height="1574" fill="url(#glow)"/>
 <text x="40" y="32" font-family="DejaVu Sans, sans-serif" font-size="15" font-weight="bold" fill="#d4a056" text-anchor="start" letter-spacing="0.5">embraOS — system architecture</text>
-<text x="356" y="32" font-family="DejaVu Sans, sans-serif" font-size="10.5" font-weight="normal" fill="#6a6a7a" text-anchor="start">Phase 2 (phase2-qnm) · Buildroot builds x86_64 and aarch64</text>
+<text x="356" y="32" font-family="DejaVu Sans, sans-serif" font-size="10.5" font-weight="normal" fill="#6a6a7a" text-anchor="start">Phase 2 · one Buildroot tree builds x86_64 and aarch64</text>
 <line x1="714" y1="28" x2="740" y2="28" stroke="#8d8a96" stroke-width="1.3" marker-end="url(#head)"/>
 <text x="746" y="32" font-family="DejaVu Sans, sans-serif" font-size="9.4" font-weight="normal" fill="#6a6a7a" text-anchor="start">gRPC · REST · PTY inside the OS</text>
 <line x1="916" y1="28" x2="942" y2="28" stroke="#8d8a96" stroke-width="1.3" stroke-dasharray="2 3" marker-end="url(#head)"/>
@@ -79,7 +79,7 @@
 <text x="72" y="484.6" font-family="DejaVu Sans, sans-serif" font-size="9.9" font-weight="normal" fill="#aaa8b3" text-anchor="start">tools write under /embra/workspace only · read everything</text>
 <text x="72" y="497.0" font-family="DejaVu Sans, sans-serif" font-size="9.9" font-weight="normal" fill="#aaa8b3" text-anchor="start">but the operator's secrets · a stored secret never leaves</text>
 <text x="72" y="509.4" font-family="DejaVu Sans, sans-serif" font-size="9.9" font-weight="normal" fill="#aaa8b3" text-anchor="start">SSH to private only · prompt and manifest fixed between turns</text>
-<text x="72" y="521.8" font-family="DejaVu Sans, sans-serif" font-size="9.9" font-weight="normal" fill="#aaa8b3" text-anchor="start">QNM (:50004): world deltas, cognitive frame + RRF foresight, pre-flight gate, outcomes, idle consolidation</text>
+<text x="72" y="521.8" font-family="DejaVu Sans, sans-serif" font-size="9.9" font-weight="normal" fill="#aaa8b3" text-anchor="start">QNM service (:50004, while switched on): told of turns, memories and tool calls · scores calls · four parts, each off until switched on</text>
 <rect x="420" y="428" width="308" height="84" rx="8" fill="#14131a" stroke="#c2410c" stroke-width="1.2"/>
 <text x="432" y="447" font-family="DejaVu Sans, sans-serif" font-size="12.5" font-weight="bold" fill="#e6e4df" text-anchor="start">embra-guardian · in-process</text>
 <text x="432" y="463.0" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">syn validator · wasmtime sandbox, a fresh instance per call</text>
@@ -127,8 +127,8 @@
 <text x="892" y="245.2" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">embedded in embra-web, runs in the browser</text>
 <text x="892" y="255.4" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">embra-common · proto/ codegen · the services' TLS</text>
 <text x="892" y="265.6" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">embra-tools-core · embra-tool-macro (the registry)</text>
-<text x="892" y="275.8" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">embra-qnm · Lie–Poisson g(G)*, GNN &amp; Graph-JEPA</text>
-<text x="892" y="286.0" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">embra-qnmd · QNM co-processor daemon (:50004)</text>
+<text x="892" y="275.8" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">embra-qnm · embraOS-QNM's mathematics (no I/O)</text>
+<text x="892" y="286.0" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">embra-qnmd · the QNM service (:50004)</text>
 <text x="892" y="296.2" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">embra-swarm · the swarm's protocol (experimental)</text>
 <text x="892" y="306.4" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">embra-init · the initramfs /init (below)</text>
 <text x="892" y="316.6" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">embra-boot · the boot contract: the kernel line,</text>
@@ -146,13 +146,13 @@
 <text x="892" y="674.2" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">/embra/state ← STATE: soul.sha256, keys (0600),</text>
 <text x="892" y="685.4" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">pki/ (the CA and its key), CA drop-ins, timezone,</text>
 <text x="892" y="696.6" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">imported-intelligence/, update-source, network/,</text>
-<text x="892" y="707.8" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">native-model/, swarm/, qnm/ (checkpoints,</text>
-<text x="892" y="719.0" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">state.cbor, QNR2 replay.ring), web-console/,</text>
-<text x="892" y="730.2" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">console-login/ (the passphrase's hash), theme,</text>
-<text x="892" y="741.4" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">font, last-known-time, license-acceptance</text>
+<text x="892" y="707.8" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">native-model/, swarm/, qnm/ (the switches),</text>
+<text x="892" y="719.0" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">web-console/, console-login/ (the passphrase's</text>
+<text x="892" y="730.2" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">hash), theme, font, last-known-time,</text>
+<text x="892" y="741.4" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">license-acceptance</text>
 <text x="892" y="752.6" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">/embra/data ← DATA: WardSONDB, backups, models,</text>
 <text x="892" y="763.8" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">native-model-cache/ (a GPU's shaders), swarm/,</text>
-<text x="892" y="775.0" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">ledger/ (the swarm ledger's database)</text>
+<text x="892" y="775.0" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">ledger/, qnm/ (what the QNM service learned)</text>
 <text x="892" y="786.2" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#aaa8b3" text-anchor="start">/embra/workspace: the one place the tools write</text>
 <polyline points="150,142 150,199" fill="none" stroke="#8d8a96" stroke-width="1.3" marker-end="url(#head)"/>
 <text x="158" y="156" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#bdbac4" text-anchor="start">HTTPS + WS :3345 · the access token</text>
@@ -202,10 +202,10 @@
 <rect x="60" y="890" width="580" height="76" rx="8" fill="#14131a" stroke="#d97736" stroke-width="1.2" stroke-dasharray="5 3"/>
 <text x="72" y="909" font-family="DejaVu Sans, sans-serif" font-size="12.5" font-weight="bold" fill="#e6e4df" text-anchor="start">embra-qnmd</text>
 <text x="628" y="909" font-family="DejaVu Sans Mono, monospace" font-size="10.4" font-weight="normal" fill="#d97736" text-anchor="end">gRPC TLS :50004</text>
-<text x="72" y="925.0" font-family="DejaVu Sans, sans-serif" font-size="9.4" font-weight="normal" fill="#aaa8b3" text-anchor="start">embraOS-QNM world-state co-processor (experimental, phase2-qnm) · kept by embrad after VerifySoul</text>
-<text x="72" y="936.0" font-family="DejaVu Sans, sans-serif" font-size="9.4" font-weight="normal" fill="#aaa8b3" text-anchor="start">Dani–Mainkar g(G)* Lie–Poisson arena (ṗ = J(w)∇H, ẇ = 0) · 3-stratum multigraph (Cognitive, Somatic, Collective)</text>
-<text x="72" y="947.0" font-family="DejaVu Sans, sans-serif" font-size="9.4" font-weight="normal" fill="#aaa8b3" text-anchor="start">SCHED_IDLE Graph-JEPA shadow learner · /embra/state/qnm (checkpoints, state.cbor, QNR2 replay.ring)</text>
-<text x="72" y="958.0" font-family="DejaVu Sans, sans-serif" font-size="9.4" font-weight="normal" fill="#aaa8b3" text-anchor="start">reads identity.graph on :8090 · cert from :50001 · asked by brain, swarmd, embrad &amp; web's status pill</text>
+<text x="72" y="925.0" font-family="DejaVu Sans, sans-serif" font-size="9.4" font-weight="normal" fill="#aaa8b3" text-anchor="start">the QNM service of embraOS-QNM (experimental) · kept by embrad while /qnm is on and a soul is sealed · its own user</text>
+<text x="72" y="936.0" font-family="DejaVu Sans, sans-serif" font-size="9.4" font-weight="normal" fill="#aaa8b3" text-anchor="start">an arena over the sealed soul's graph · a world graph of what it is told (cognitive and collective strata)</text>
+<text x="72" y="947.0" font-family="DejaVu Sans, sans-serif" font-size="9.4" font-weight="normal" fill="#aaa8b3" text-anchor="start">a learner at idle priority on the calls it scored · /embra/data/qnm/&lt;soul&gt; (models, transitions, the arena)</text>
+<text x="72" y="958.0" font-family="DejaVu Sans, sans-serif" font-size="9.4" font-weight="normal" fill="#aaa8b3" text-anchor="start">handed the sealed soul by trustd (:50001) · told by the brain and the swarm service · embrad asks its health</text>
 <rect x="60" y="1006" width="1100" height="185" rx="8" fill="#14131a" stroke="#9a7a5a" stroke-width="1.2"/>
 <text x="72" y="1025" font-family="DejaVu Sans, sans-serif" font-size="12.5" font-weight="bold" fill="#e6e4df" text-anchor="start">embrad · PID 1 · init and service supervisor</text>
 <text x="72" y="1041.0" font-family="DejaVu Sans, sans-serif" font-size="10" font-weight="normal" fill="#aaa8b3" text-anchor="start">starts the services in order ① → ⑤, then ⑥ ⑦ where a card has a display connector (a boot goes on without them) · soul gate: VerifySoul through trustd — a mismatch halts, no soul and no hash is a first run</text>
@@ -217,7 +217,7 @@
 <text x="72" y="1116.6" font-family="DejaVu Sans, sans-serif" font-size="10" font-weight="normal" fill="#aaa8b3" text-anchor="start">GPUs: embrad loads a card's module (xe, vmwgfx, NVIDIA's, amdgpu on aarch64; embra.gpu=0: none) · the display console on the card's GL, a VM's too, or in software · a native model on a GPU or the processor</text>
 <text x="72" y="1129.2" font-family="DejaVu Sans, sans-serif" font-size="10" font-weight="normal" fill="#aaa8b3" text-anchor="start">native models (experimental): one llama-server on a socket of root's while a model is kept loaded, for one model's checked files · never awaited, started again when it ends, the first the kernel ends for memory</text>
 <text x="72" y="1141.8" font-family="DejaVu Sans, sans-serif" font-size="10" font-weight="normal" fill="#aaa8b3" text-anchor="start">the swarm service (experimental) under its own user, kept while the swarm or mDNS is on · while the swarm is on, the ledger's database too: a second wardsondb, started before it as the same user</text>
-<text x="72" y="1154.4" font-family="DejaVu Sans, sans-serif" font-size="10" font-weight="normal" fill="#aaa8b3" text-anchor="start">the QNM co-processor (experimental, phase2-qnm): embra-qnmd (:50004) after VerifySoul · 5 s GetHealthAndInvariants + Somatic deltas · rolls active checkpoint back to previous (or pure H₀) on ψ drift</text>
+<text x="72" y="1154.4" font-family="DejaVu Sans, sans-serif" font-size="10" font-weight="normal" fill="#aaa8b3" text-anchor="start">the QNM service (experimental): embra-qnmd (:50004) while /qnm is on and a soul is sealed · its health asked at each look · started without its model when the arena's invariants drift</text>
 <text x="72" y="1167.0" font-family="DejaVu Sans, sans-serif" font-size="10" font-weight="normal" fill="#aaa8b3" text-anchor="start">before any service: a token for each, made at every boot · the database's and the backups' directories root's alone · the ledger's database ended if it answers a request without its key</text>
 <text x="72" y="1179.6" font-family="DejaVu Sans, sans-serif" font-size="10" font-weight="normal" fill="#aaa8b3" text-anchor="start">a stop — SIGTERM (/reboot now) or SIGINT (Ctrl+Alt+Del while no display console draws) restarts, SIGUSR2 (/reboot halt) powers off: services stopped in reverse order, the rest ended, the disk unmounted</text>
 <rect x="60" y="1215" width="1100" height="95" rx="8" fill="#14131a" stroke="#6a6a7a" stroke-width="1.2"/>
@@ -251,5 +251,5 @@
 <polyline points="1120,1440 1120,1417" fill="none" stroke="#8d8a96" stroke-width="1.3" marker-end="url(#head)"/>
 <text x="1108" y="1433" font-family="DejaVu Sans, sans-serif" font-size="9.6" font-weight="normal" fill="#bdbac4" text-anchor="end">the firmware · the disk</text>
 <text x="60" y="1562" font-family="DejaVu Sans, sans-serif" font-size="9.4" font-weight="normal" fill="#6a6a7a" text-anchor="start">Every port, path and flag is the one the code binds or the scripts pass · detail: docs/SYSTEM-DESIGN.md</text>
-<text x="1160" y="1562" font-family="DejaVu Sans, sans-serif" font-size="9.4" font-weight="normal" fill="#6a6a7a" text-anchor="end">2026-12</text>
+<text x="1160" y="1562" font-family="DejaVu Sans, sans-serif" font-size="9.4" font-weight="normal" fill="#6a6a7a" text-anchor="end">2027-01</text>
 </svg>

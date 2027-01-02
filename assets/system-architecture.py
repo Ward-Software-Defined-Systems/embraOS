@@ -87,7 +87,7 @@ emit(f'<rect width="{W}" height="{H}" fill="url(#glow)"/>')
 
 # ------------------------------------------------------------------- title --
 text(40, 32, "embraOS — system architecture", size=15, fill="#d4a056", weight="bold", spacing=0.5)
-text(356, 32, "Phase 2 (phase2-qnm) · Buildroot builds x86_64 and aarch64", size=10.5, fill=DIM)
+text(356, 32, "Phase 2 · one Buildroot tree builds x86_64 and aarch64", size=10.5, fill=DIM)
 # legend
 lx = 714
 emit(f'<line x1="{lx}" y1="28" x2="{lx+26}" y2="28" stroke="{ARROW}" stroke-width="1.3" marker-end="url(#head)"/>')
@@ -148,7 +148,7 @@ box(60, 400, 680, 136, "embra-brain", [
     "tools write under /embra/workspace only · read everything",
     "but the operator's secrets · a stored secret never leaves",
     "SSH to private only · prompt and manifest fixed between turns",
-    "QNM (:50004): world deltas, cognitive frame + RRF foresight, pre-flight gate, outcomes, idle consolidation",
+    "QNM service (:50004, while switched on): told of turns, memories and tool calls · scores calls · four parts, each off until switched on",
 ], BRAIN, order=4, port="gRPC TLS :50002", size=9.9, lead=12.4)
 box(420, 428, 308, 84, "embra-guardian · in-process", [
     "syn validator · wasmtime sandbox, a fresh instance per call",
@@ -192,8 +192,8 @@ box(880, 200, 280, 209, "Also in the workspace", [
     "embedded in embra-web, runs in the browser",
     "embra-common · proto/ codegen · the services' TLS",
     "embra-tools-core · embra-tool-macro (the registry)",
-    "embra-qnm · Lie–Poisson g(G)*, GNN & Graph-JEPA",
-    "embra-qnmd · QNM co-processor daemon (:50004)",
+    "embra-qnm · embraOS-QNM's mathematics (no I/O)",
+    "embra-qnmd · the QNM service (:50004)",
     "embra-swarm · the swarm's protocol (experimental)",
     "embra-init · the initramfs /init (below)",
     "embra-boot · the boot contract: the kernel line,",
@@ -211,13 +211,13 @@ box(880, 628, 280, 168, "Writable mounts on the disk", [
     "/embra/state ← STATE: soul.sha256, keys (0600),",
     "pki/ (the CA and its key), CA drop-ins, timezone,",
     "imported-intelligence/, update-source, network/,",
-    "native-model/, swarm/, qnm/ (checkpoints,",
-    "state.cbor, QNR2 replay.ring), web-console/,",
-    "console-login/ (the passphrase's hash), theme,",
-    "font, last-known-time, license-acceptance",
+    "native-model/, swarm/, qnm/ (the switches),",
+    "web-console/, console-login/ (the passphrase's",
+    "hash), theme, font, last-known-time,",
+    "license-acceptance",
     "/embra/data ← DATA: WardSONDB, backups, models,",
     "native-model-cache/ (a GPU's shaders), swarm/,",
-    "ledger/ (the swarm ledger's database)",
+    "ledger/, qnm/ (what the QNM service learned)",
     "/embra/workspace: the one place the tools write",
 ], SLAB, size=9.6, lead=11.2)
 
@@ -265,13 +265,13 @@ box(60, 806, 580, 64, "wardsondb-ledger", [
     "/embra/data/ledger · the swarm service's user · a key and two certificates from embrad at each start",
 ], DB, port="HTTPS :8092 · TLS :3348", dash="5 3", size=9.4, lead=11.0)
 arrow([(350, 770), (350, 805)], "HTTPS :8092 · the records, freeze, seal, the peers", (362, 791))
-# the QNM world-state co-processor: kept by embrad after VerifySoul on loopback
-# mTLS :50004 (experimental, phase2-qnm); its callers are written in, not drawn
+# the QNM service: kept by embrad while the operator's switch is on and a soul is
+# sealed, on loopback TLS :50004 (experimental); its callers are written in, not drawn
 box(60, 890, 580, 76, "embra-qnmd", [
-    "embraOS-QNM world-state co-processor (experimental, phase2-qnm) · kept by embrad after VerifySoul",
-    "Dani–Mainkar g(G)* Lie–Poisson arena (ṗ = J(w)∇H, ẇ = 0) · 3-stratum multigraph (Cognitive, Somatic, Collective)",
-    "SCHED_IDLE Graph-JEPA shadow learner · /embra/state/qnm (checkpoints, state.cbor, QNR2 replay.ring)",
-    "reads identity.graph on :8090 · cert from :50001 · asked by brain, swarmd, embrad & web's status pill",
+    "the QNM service of embraOS-QNM (experimental) · kept by embrad while /qnm is on and a soul is sealed · its own user",
+    "an arena over the sealed soul's graph · a world graph of what it is told (cognitive and collective strata)",
+    "a learner at idle priority on the calls it scored · /embra/data/qnm/<soul> (models, transitions, the arena)",
+    "handed the sealed soul by trustd (:50001) · told by the brain and the swarm service · embrad asks its health",
 ], QNM, port="gRPC TLS :50004", dash="5 3", size=9.4, lead=11.0)
 
 # ------------------------------------------------------------------ slabs --
@@ -299,7 +299,7 @@ slab(Y_EMBRAD, H_EMBRAD, "embrad · PID 1 · init and service supervisor", SLAB,
     "GPUs: embrad loads a card's module (xe, vmwgfx, NVIDIA's, amdgpu on aarch64; embra.gpu=0: none) · the display console on the card's GL, a VM's too, or in software · a native model on a GPU or the processor",
     "native models (experimental): one llama-server on a socket of root's while a model is kept loaded, for one model's checked files · never awaited, started again when it ends, the first the kernel ends for memory",
     "the swarm service (experimental) under its own user, kept while the swarm or mDNS is on · while the swarm is on, the ledger's database too: a second wardsondb, started before it as the same user",
-    "the QNM co-processor (experimental, phase2-qnm): embra-qnmd (:50004) after VerifySoul · 5 s GetHealthAndInvariants + Somatic deltas · rolls active checkpoint back to previous (or pure H₀) on ψ drift",
+    "the QNM service (experimental): embra-qnmd (:50004) while /qnm is on and a soul is sealed · its health asked at each look · started without its model when the arena's invariants drift",
     "before any service: a token for each, made at every boot · the database's and the backups' directories root's alone · the ledger's database ended if it answers a request without its key",
     "a stop — SIGTERM (/reboot now) or SIGINT (Ctrl+Alt+Del while no display console draws) restarts, SIGUSR2 (/reboot halt) powers off: services stopped in reverse order, the rest ended, the disk unmounted",
 ])
@@ -333,7 +333,7 @@ arrow([(1120, Y_HOST), (1120, Y_GRUB + H_GRUB + 1)], "the firmware · the disk",
 
 # ------------------------------------------------------------------ footer --
 text(60, H - 12, "Every port, path and flag is the one the code binds or the scripts pass · detail: docs/SYSTEM-DESIGN.md", size=9.4, fill=DIM)
-text(1160, H - 12, "2026-12", size=9.4, fill=DIM, anchor="end")
+text(1160, H - 12, "2027-01", size=9.4, fill=DIM, anchor="end")
 emit('</svg>')
 
 svg_path = os.path.join(OUT, "system-architecture.svg")
