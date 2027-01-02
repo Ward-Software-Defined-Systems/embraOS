@@ -1,0 +1,573 @@
+From: William Mangum <william@wsds.io>
+Subject: [PATCH] server: a control vector with a request, and a prompt's mean layer outputs
+
+llama.cpp takes a control vector at the server's start alone, for every
+request. embraOS-QNM's part `steer` sets one for a single request: a
+vector made of the sealed soul's nodes, which changes from turn to turn.
+
+Behind one start flag, --steer. Without it the two request fields are
+refused and no eval callback is installed.
+
+- "steer": rows of the model's width for a band of layers, set on the
+  context (llama_set_adapter_cvec) where the server sets a request's LoRA
+  adapters, only when it changes, and taken off for a request without
+  one. "from" is "start" (every token, as --control-vector does) or
+  "last_user" (the last user message and what follows it).
+- A kept state is reused only where it was decoded as the new request
+  decodes it: the vectors a state's tokens were decoded under travel with
+  it (server_prompt) into the prompt cache and back. A request without a
+  vector never reuses a steered token. With a disk cache of prompts the
+  field is refused: a state written there does not keep them.
+- "steer_probe": the mean of each layer's output over a prompt's tokens
+  and each layer's mean output length, returned with the answer (the
+  eval callback, as tools/cvector-generator takes them). It reads the
+  tensor a graph names behind its control vector: l_out, and l_last in
+  qwen4exp.
+- A slot with a vector, or one that is probed, shares no batch with
+  another slot.
+- inkling2: the graph called no build_cvec, so a control vector did
+  nothing on that architecture, the server's own --control-vector
+  included. It calls it as the other graphs do.
+
+Held against the server's own flag: with the same vector as a file given
+to --control-vector and as the field with "from": "start", the replies
+are the same on qwen35, muse-glimmer and qwen4exp, and on inkling2_loop
+with this patch's flag. The patched server without a vector answers as
+the unpatched one.
+
+Upstream: not submitted (embraOS carries this; the inkling2 line could go upstream by itself).
+Signed-off-by: William Mangum <william@wsds.io>
+---
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -3073,6 +3073,13 @@
+         }
+     ));
+     add_opt(common_arg(
++        {"--steer"},
++        "embraOS: take a control vector with a request (\"steer\") and return a prompt's mean layer outputs (\"steer_probe\")",
++        [](common_params & params) {
++            params.steer = true;
++        }
++    ).set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
+         {"-a", "--alias"}, "STRING",
+         "set model name aliases, comma-separated (to be used by API)",
+         [](common_params & params, const std::string & value) {
+--- a/common/common.h
++++ b/common/common.h
+@@ -572,6 +572,7 @@
+     int32_t verbosity                  = 3;  // LOG_LEVEL_INFO
+     int32_t control_vector_layer_start = -1; // layer range for control vector
+     int32_t control_vector_layer_end   = -1; // layer range for control vector
++    bool    steer                      = false; // embraOS: a control vector a request, and a prompt's mean layer outputs
+     bool    offline                    = false;
+ 
+     int32_t ppl_stride      = 0;     // stride for perplexity calculations. If left at 0, the pre-existing approach will be used.
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -447,6 +447,7 @@
+     cb(cur, "ffn_out", il);
+ 
+     cur = ggml_add(ctx0, ffn_inp, cur);
++    cur = build_cvec(cur, il);
+     ggml_build_forward_expand(gf, cur);
+     cb(cur, "l_out", il);
+ 
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -178,6 +178,9 @@
+     float  alora_scale       = -1.0f;
+     size_t alora_disabled_id = 0;
+ 
++    // embraOS: this batch holds tokens that stand before the slot's control vector begins: it is decoded without it
++    bool   steer_hold        = false;
++
+     void init(llama_context * ctx, int32_t n_tokens_alloc, int32_t n_embd) {
+         this->n_tokens_alloc = n_tokens_alloc;
+         this->n_embd = n_embd;
+@@ -215,6 +218,7 @@
+         slot_batched      = nullptr;
+         alora_scale       = -1.0f;
+         alora_disabled_id = 0;
++        steer_hold        = false;
+     }
+ 
+     int32_t size() const {
+@@ -434,6 +438,12 @@
+     std::vector<common_adapter_lora_info> lora;
+     int32_t alora_invocation_start = -1;
+ 
++    // embraOS: the request's control vector, its first token in the prompt, and how many tokens of the kept state
++    // this request may reuse (those that were decoded as this request decodes them)
++    server_steer_ptr steer;
++    int32_t steer_begin = 0;
++    int32_t steer_keep = INT32_MAX;
++
+     // sampling
+     json json_schema;
+ 
+@@ -609,7 +619,9 @@
+ 
+         return task->type == other_slot.task->type
+             && inp_embd.size() == other_slot.inp_embd.size()
+-            && are_lora_equal(lora, other_slot.lora);
++            && are_lora_equal(lora, other_slot.lora)
++            // embraOS: the control vector is the context's: a slot with one, or one that is probed, shares no batch
++            && !steer && !other_slot.steer && !task->params.steer_probe && !other_slot.task->params.steer_probe;
+     }
+ 
+     // returns -1 if the generation is limitless
+@@ -1172,6 +1184,10 @@
+     // note: keep these alive - they determine the lifetime of the model, context, etc.
+     common_init_result_ptr llama_init;
+ 
++    // embraOS: the vector the context holds now (0: none), and what a probe adds up
++    uint64_t steer_applied_id = 0;
++    server_steer_probe steer_probe;
++
+     llama_context * ctx_tgt = nullptr;
+ 
+     server_batch batch;
+@@ -1428,6 +1444,12 @@
+             params_base.load_progress_callback_user_data = &load_progress_text;
+         }
+ 
++        // embraOS: the eval callback is there with the start flag alone; it asks for a layer's output while a probe runs
++        if (params_base.steer) {
++            params_base.cb_eval = server_steer_probe::cb_eval;
++            params_base.cb_eval_user_data = &steer_probe;
++        }
++
+         llama_init = common_init_from_params(params_base);
+ 
+         model_tgt = llama_init->model();
+@@ -2264,6 +2286,40 @@
+ 
+         slot.prompt.lora = slot.lora;
+ 
++        // embraOS: the request's control vector. A kept state is of the vectors its tokens were decoded under, which
++        // travel with it (server_prompt): every token (steer_all), or the tokens from one on (steer_tail).
++        slot.steer = task.params.steer;
++        if (slot.steer && slot.steer->n_embd != llama_model_n_embd(model_tgt)) {
++            send_error(task, "'steer' has rows of another width than the model's layers", ERROR_TYPE_INVALID_REQUEST);
++            slot.steer.reset();
++            return false;
++        }
++        {
++            // a state whose every token was decoded under another vector than this request puts on every token is dropped
++            const uint64_t all = slot.steer && slot.steer->from == server_steer::FROM_START ? slot.steer->id : 0;
++            if (slot.prompt.steer_all != all || task.params.steer_probe) {
++                SLT_INF(slot, "steer: the kept state (%d tokens) was decoded under another vector on every token, it is dropped\n", slot.prompt.n_tokens());
++                slot.prompt_clear();
++            }
++            slot.prompt.steer_all = all;
++            // a vector that begins at the last user message: the kept tokens are reused up to
++            // where the kept state and this request are both without a vector, or wholly where the same vector
++            // begins at the same token (a further call of the same turn)
++            const uint64_t tail = slot.steer && slot.steer->from != server_steer::FROM_START ? slot.steer->id : 0;
++            int32_t begin = INT32_MAX;
++            if (tail) {
++                begin = std::max<int32_t>(0, (int32_t) task.params.message_spans.last_user_message_pos());
++            }
++            const int32_t kept_begin = slot.prompt.steer_tail ? slot.prompt.steer_tail_begin : INT32_MAX;
++            slot.steer_keep  = slot.prompt.steer_tail == tail && kept_begin == begin ? INT32_MAX : std::min(kept_begin, begin);
++            slot.steer_begin = begin;
++            slot.prompt.steer_tail       = tail;
++            slot.prompt.steer_tail_begin = tail ? begin : 0;
++        }
++        if (task.params.steer_probe) {
++            steer_probe.reset();
++        }
++
+         slot.prompt.n_system = -1;
+         slot.prompt.last_user_pos = task.params.message_spans.last_user_message_pos();
+         for (const auto & span : task.params.message_spans.spans) {
+@@ -2693,6 +2749,35 @@
+         res->prompt          = slot.task->tokens.detokenize(ctx_tgt, true);
+         res->response_fields = std::move(slot.task->params.response_fields);
+ 
++        // embraOS: the prompt's mean layer outputs
++        if (slot.task->params.steer_probe) {
++            steer_probe.active = false;
++            const size_t n_layer = steer_probe.sum.size();
++            size_t n_embd = 0;
++            for (const auto & row : steer_probe.sum) {
++                n_embd = std::max(n_embd, row.size());
++            }
++            std::vector<float> mean(n_layer * n_embd, 0.0f);
++            json norms = json::array();
++            json counts = json::array();
++            for (size_t il = 0; il < n_layer; il++) {
++                const double n = (double) std::max<int64_t>(1, steer_probe.n_tokens[il]);
++                for (size_t e = 0; e < steer_probe.sum[il].size(); e++) {
++                    mean[il * n_embd + e] = (float) (steer_probe.sum[il][e] / n);
++                }
++                norms.push_back(steer_probe.norm_sum[il] / n);
++                counts.push_back(steer_probe.n_tokens[il]);
++            }
++            res->steer_probe = json {
++                {"n_layer",  n_layer},
++                {"n_embd",   n_embd},
++                {"n_tokens", counts},
++                {"norm",     norms},
++                {"mean",     base64::encode((const char *) mean.data(), mean.size() * sizeof(float))},
++            };
++            steer_probe.reset();
++        }
++
+         res->truncated             = slot.truncated;
+         res->n_decoded             = slot.stats.n_gen;
+         res->n_prompt_tokens       = slot.task->n_tokens();
+@@ -3915,6 +4000,23 @@
+             // apply lora, only need to do it once per batch
+             common_set_adapter_lora(ctx_tgt, slot_batched->lora);
+ 
++            // embraOS: the control vector of the slot this batch is of, none for the tokens that stand before it;
++            // set only when it changes, since each setting has the graph reserved again
++            if (params_base.steer) {
++                const server_steer * want = batch.steer_hold ? nullptr : slot_batched->steer.get();
++                const uint64_t want_id = want ? want->id : 0;
++                if (want_id != steer_applied_id) {
++                    if (!server_steer_apply(ctx_tgt, want)) {
++                        SRV_ERR("%s", "steer: the context refused the control vector\n");
++                        server_steer_apply(ctx_tgt, nullptr);
++                        want = nullptr;
++                    }
++                    steer_applied_id = want ? want->id : 0;
++                }
++                steer_probe.active = slot_batched->task && slot_batched->task->params.steer_probe
++                    && batch.size() > 0 && batch.tokens[0].is_prompt;
++            }
++
+             // if the lora is temporarily disabled for an alora, re-enable it
+             // for next time
+             if (alora_scale > 0.0f) {
+@@ -4459,6 +4561,12 @@
+                                     n_past = std::min(n_past, slot.alora_invocation_start - 1);
+                                 }
+ 
++                                // embraOS: nor the tokens that were decoded under another control vector than this request's
++                                if (params_base.steer && n_past > slot.steer_keep) {
++                                    SLT_INF(slot, "steer: %d of %d kept tokens are reused, the rest was decoded under another vector\n", slot.steer_keep, n_past);
++                                    n_past = slot.steer_keep;
++                                }
++
+                                 const auto n_cache_reuse = slot.task->params.n_cache_reuse;
+ 
+                                 // a shared cell cannot be shifted, it would move for the other slot too
+@@ -4810,6 +4918,15 @@
+                         // if this is an alora request with pre-invocation
+                         // tokens that are not cached, we need to stop filling
+                         // this batch at those pre-invocation tokens.
++                        // embraOS: the tokens before the control vector begins are decoded without it, in batches of their own
++                        if (slot.steer && slot.steer->from != server_steer::FROM_START) {
++                            if (slot.prompt.n_tokens() < slot.steer_begin) {
++                                batch.steer_hold = true;
++                            } else if (batch.steer_hold) {
++                                break;
++                            }
++                        }
++
+                         if (alora_scale > 0 && slot.prompt.n_tokens() == slot.alora_invocation_start - 1) {
+                             SLT_DBG(slot, "stop prompt batch filling at (n_tokens = %d, alora_invocation_start = %d)\n", slot.prompt.n_tokens(), slot.alora_invocation_start);
+                             break;
+--- a/tools/server/server-schema.cpp
++++ b/tools/server/server-schema.cpp
+@@ -1,6 +1,9 @@
+ #include "server-schema.h"
+ 
+ #include "json-schema-to-grammar.h"
++#include "base64.hpp"
++
++#include <cstring>
+ 
+ #include <unordered_set>
+ 
+@@ -239,6 +242,57 @@
+             ctx.params.lora = parse_lora_request(lora);
+         }));
+ 
++    // embraOS: a control vector for this request: {"il_start", "il_end", "from", "data": base64 of the band's rows, f32 little-endian}
++    add((new field_json("steer"))
++        ->set_desc("embraOS: A control vector for this request: il_start, il_end, from (start, last_user), data")
++        ->set_handler([&](field_eval_context & ctx, const json & data) {
++            const auto & steer = data.at("steer");
++            if (steer.is_null()) {
++                return;
++            }
++            if (!params_base.steer) {
++                throw std::runtime_error("Error: 'steer' is taken by a server started with --steer alone");
++            }
++            if (!params_base.cache_disk_path.empty()) {
++                // a state written to the disk cache does not keep the vector it was decoded under
++                throw std::runtime_error("Error: 'steer' is not taken by a server with a disk cache of prompts");
++            }
++            if (!steer.is_object() || !steer.contains("data") || !steer.at("data").is_string()) {
++                throw std::runtime_error("Error: 'steer' must be an object with 'il_start', 'il_end' and 'data'");
++            }
++            const std::string from = json_value(steer, "from", std::string("start"));
++            server_steer::from_t from_t;
++            if (from == "start") {
++                from_t = server_steer::FROM_START;
++            } else if (from == "last_user") {
++                from_t = server_steer::FROM_LAST_USER;
++            } else {
++                throw std::runtime_error("Error: 'steer.from' must be start or last_user");
++            }
++            const std::string raw = base64::decode(steer.at("data").get<std::string>());
++            if (raw.empty() || raw.size() % sizeof(float) != 0) {
++                throw std::runtime_error("Error: 'steer.data' must be base64 of 32-bit figures");
++            }
++            std::vector<float> rows(raw.size() / sizeof(float));
++            std::memcpy(rows.data(), raw.data(), raw.size());
++            ctx.params.steer = server_steer::make(rows, json_value(steer, "il_start", 0), json_value(steer, "il_end", 0), from_t);
++            if (!ctx.params.steer) {
++                throw std::runtime_error("Error: 'steer' needs 1 <= il_start <= il_end, whole rows and figures that are numbers");
++            }
++        }));
++
++    add((new field_json("steer_probe"))
++        ->set_desc("embraOS: Return the mean of each layer's output over the prompt's tokens")
++        ->set_handler([&](field_eval_context & ctx, const json & data) {
++            if (!json_value(data, "steer_probe", false)) {
++                return;
++            }
++            if (!params_base.steer) {
++                throw std::runtime_error("Error: 'steer_probe' is taken by a server started with --steer alone");
++            }
++            ctx.params.steer_probe = true;
++        }));
++
+     // sequence breakers for DRY
+     // Currently, this is not compatible with TextGen WebUI, Koboldcpp and SillyTavern format
+     // Ref: https://github.com/oobabooga/text-generation-webui/blob/d1af7a41ade7bd3c3a463bfa640725edb818ebaf/extensions/openai/typing.py#L39
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -36,11 +36,20 @@
+     int32_t n_system = -1;
+     int32_t last_user_pos = -1;
+ 
++    // embraOS: the control vectors the tokens were decoded under, they follow the state to the prompt cache and back:
++    // every token under steer_all, or the tokens from steer_tail_begin on under steer_tail (0: none)
++    uint64_t steer_all = 0;
++    uint64_t steer_tail = 0;
++    int32_t  steer_tail_begin = 0;
++
+     void clear() {
+         tokens.clear();
+         checkpoints.clear();
+         n_system = -1;
+         last_user_pos = -1;
++        steer_all = 0;
++        steer_tail = 0;
++        steer_tail_begin = 0;
+     }
+ 
+     int n_tokens() const {
+@@ -54,6 +63,9 @@
+             lora,
+             n_system,
+             last_user_pos,
++            steer_all,
++            steer_tail,
++            steer_tail_begin,
+         };
+     }
+ 
+--- /dev/null
++++ b/tools/server/server-steer.h
+@@ -0,0 +1,152 @@
++#pragma once
++
++// embraOS's addition to the server (buildroot/patches/embra-llama-cpp), behind the start flag --steer; without the
++// flag the two request fields are refused and no eval callback is installed.
++//
++//  - "steer": a control vector for one request. It is set on the context before the request's tokens are
++//    decoded (llama_set_adapter_cvec) and taken off again for the next request without one. A vector is rows of
++//    n_embd figures for the layers il_start..il_end, added to each of those layers' outputs at every position
++//    decoded under it. "from" says which tokens of the request are decoded under it:
++//      "start"      every token the request decodes, as the server's own --control-vector does for every
++//                   request (a state kept of another vector, or of none, is dropped)
++//      "last_user"  the last user message and what follows it; what stands before it is decoded without a
++//                   vector, and a kept state is reused up to where it was decoded that way
++//  - "steer_probe": the mean of each layer's output over the prompt's tokens, returned with the answer.
++//
++// A vector that began at the prompt's last token was tried and not taken: it decodes that token in a batch of
++// its own, which changes a greedy reply by itself.
++
++#include "llama.h"
++#include "ggml.h"
++#include "ggml-backend.h"
++
++#include <cmath>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <memory>
++#include <string>
++#include <vector>
++
++struct server_steer {
++    enum from_t { FROM_START = 0, FROM_LAST_USER = 1 };
++
++    // the layout llama_set_adapter_cvec wants: a row a layer from layer 1 on, up to il_end
++    std::vector<float> data;
++    int32_t  n_embd   = 0;
++    int32_t  il_start = 0;
++    int32_t  il_end   = 0;
++    from_t   from     = FROM_START;
++
++    // of the rows and the band: what a kept state was computed under (never 0)
++    uint64_t id       = 0;
++
++    static uint64_t hash(const void * p, size_t n, uint64_t h) {
++        const auto * b = (const uint8_t *) p;
++        for (size_t i = 0; i < n; i++) {
++            h ^= b[i];
++            h *= 1099511628211ull; // FNV-1a
++        }
++        return h;
++    }
++
++    // rows: (il_end - il_start + 1) rows of n_embd figures, the band alone
++    static std::shared_ptr<const server_steer> make(const std::vector<float> & rows, int32_t il_start, int32_t il_end, from_t from) {
++        const int32_t n_rows = il_end - il_start + 1;
++        if (il_start < 1 || n_rows < 1 || rows.empty() || rows.size() % (size_t) n_rows != 0) {
++            return nullptr;
++        }
++        for (const float v : rows) {
++            if (!std::isfinite(v)) {
++                return nullptr;
++            }
++        }
++        auto s = std::make_shared<server_steer>();
++        s->n_embd   = (int32_t) (rows.size() / (size_t) n_rows);
++        s->il_start = il_start;
++        s->il_end   = il_end;
++        s->from     = from;
++        s->data.assign((size_t) s->n_embd * (size_t) il_end, 0.0f);
++        std::memcpy(s->data.data() + (size_t) s->n_embd * (size_t) (il_start - 1), rows.data(), rows.size() * sizeof(float));
++        uint64_t h = 14695981039346656037ull;
++        h = hash(rows.data(), rows.size() * sizeof(float), h);
++        h = hash(&il_start, sizeof(il_start), h);
++        h = hash(&il_end,   sizeof(il_end),   h);
++        s->id = h == 0 ? 1 : h;
++        return s;
++    }
++};
++
++using server_steer_ptr = std::shared_ptr<const server_steer>;
++
++// the context's control vector becomes s, or none
++inline bool server_steer_apply(llama_context * ctx, const server_steer * s) {
++    if (s == nullptr) {
++        return llama_set_adapter_cvec(ctx, nullptr, 0, 0, 0, 0) == 0;
++    }
++    return llama_set_adapter_cvec(ctx, s->data.data(), s->data.size(), s->n_embd, s->il_start, s->il_end) == 0;
++}
++
++// what the eval callback adds up while a probing request's prompt is decoded
++struct server_steer_probe {
++    bool active = false;
++
++    std::vector<std::vector<double>> sum;      // a layer: the sum of its output over the tokens
++    std::vector<double>              norm_sum; // a layer: the sum of its output's length over the tokens
++    std::vector<int64_t>             n_tokens; // a layer: the tokens added up
++    std::vector<float>               buf;
++
++    void reset() {
++        sum.clear();
++        norm_sum.clear();
++        n_tokens.clear();
++    }
++
++    static bool cb_eval(ggml_tensor * t, bool ask, void * user_data) {
++        auto * p = (server_steer_probe *) user_data;
++        // the tensor a graph names right behind its control vector: l_out in most, l_last where the residual is
++        // several channels wide (qwen4exp: n_embd x channels x tokens, the vector is added to every channel)
++        size_t at = 0;
++        if (std::strncmp(t->name, "l_out-", 6) == 0) {
++            at = 6;
++        } else if (std::strncmp(t->name, "l_last-", 7) == 0) {
++            at = 7;
++        }
++        if (!p->active || at == 0) {
++            // not wanted: the graph is computed as without a callback
++            return ask ? false : true;
++        }
++        if (ask) {
++            return true;
++        }
++        if (t->type != GGML_TYPE_F32 || t->ne[0] <= 0) {
++            return true;
++        }
++        const size_t il     = (size_t) std::atoi(t->name + at);
++        const size_t n_embd = (size_t) t->ne[0];
++        const size_t n_rows = (size_t) ggml_nelements(t) / n_embd;
++        p->buf.resize(n_embd * n_rows);
++        ggml_backend_tensor_get(t, p->buf.data(), 0, n_embd * n_rows * sizeof(float));
++        if (il >= p->sum.size()) {
++            p->sum.resize(il + 1);
++            p->norm_sum.resize(il + 1, 0.0);
++            p->n_tokens.resize(il + 1, 0);
++        }
++        if (p->sum[il].size() != n_embd) {
++            p->sum[il].assign(n_embd, 0.0);
++            p->norm_sum[il] = 0.0;
++            p->n_tokens[il] = 0;
++        }
++        for (size_t r = 0; r < n_rows; r++) {
++            const float * row = p->buf.data() + r * n_embd;
++            double sq = 0.0;
++            for (size_t e = 0; e < n_embd; e++) {
++                p->sum[il][e] += row[e];
++                sq += (double) row[e] * (double) row[e];
++            }
++            p->norm_sum[il] += std::sqrt(sq);
++        }
++        p->n_tokens[il] += (int64_t) n_rows;
++        return true;
++    }
++};
+--- a/tools/server/server-task.cpp
++++ b/tools/server/server-task.cpp
+@@ -361,6 +361,9 @@
+     if (!stream && !probs_output.empty()) {
+         res["completion_probabilities"] = completion_token_output::probs_vector_to_json(probs_output, post_sampling_probs);
+     }
++    if (!steer_probe.is_null()) {
++        res["steer_probe"] = steer_probe;
++    }
+     return response_fields.empty() ? res : json_get_nested_values(response_fields, res);
+ }
+ 
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -10,6 +10,7 @@
+ 
+ // TODO: prevent including the whole server-common.h as we only use server_tokens
+ #include "server-common.h"
++#include "server-steer.h"
+ #include "mtmd-helper.h"
+ 
+ 
+@@ -99,6 +100,9 @@
+ 
+     std::map<int, float> lora; // mapping adapter ID -> scale
+ 
++    server_steer_ptr steer;       // embraOS: the request's control vector, or none
++    bool steer_probe = false;     // embraOS: the prompt's mean layer outputs go back with the answer
++
+     std::vector<std::string> antiprompt;
+     std::vector<std::string> response_fields;
+ 
+@@ -439,6 +443,8 @@
+ 
+     task_params generation_params;
+ 
++    json steer_probe; // embraOS: null, or the prompt's mean layer outputs
++
+     // response formatting
+     bool               verbose  = false;
+     task_response_type res_type = TASK_RESPONSE_TYPE_NONE;

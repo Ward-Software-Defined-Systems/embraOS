@@ -1486,7 +1486,8 @@ assert_model_server_gpu_backends() {
 # libraries and the two backends below AVX use no AVX register (a processor
 # without AVX stops on the first such instruction); the library that loads a
 # backend still writes the line embrad reads the backend's name from; the
-# licence texts are the build's own.
+# server knows the flag of this tree's patch, which embrad passes while
+# embraOS-QNM's steer is switched on; the licence texts are the build's own.
 assert_native_model_runtime() {
     local tgt="$1" triple="${2:-}" version src bin readelf objdump f name dyn n want have baseline lic count gpu
     local -a files plain
@@ -1563,6 +1564,18 @@ NEEDED
     done
     [ "$n" = 1 ] \
         || reject_image "libggml.so in the rootfs does not carry the loader's line 'loaded %s backend from %s': embrad reads the CPU backend's name from it (crates/embra-boot/src/native_model.rs, backend_of_answer)"
+
+    # embrad starts the server with --steer while embraOS-QNM's part of that
+    # name is switched on (server_args, crates/embrad/src/native_model.rs). The
+    # flag is this tree's patch to the server (buildroot/patches/embra-llama-cpp):
+    # a server built without it ends at its start on the flag, and the native
+    # model with it, on the machine whose operator switched the part on.
+    n=0
+    for f in "$tgt"/usr/lib/libllama-common.so.*; do
+        if [ -f "$f" ] && [ ! -L "$f" ] && grep -a -q -e '--steer' "$f"; then n=$((n + 1)); fi
+    done
+    [ "$n" = 1 ] \
+        || reject_image "libllama-common.so in the rootfs does not know the flag --steer: the model server was built without this tree's patch (buildroot/patches/embra-llama-cpp), and embrad passes the flag while embraOS-QNM's steer is switched on"
 
     case "$triple" in
         x86_64-*)
