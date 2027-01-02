@@ -618,8 +618,8 @@ mod tests {
 
     impl Rig {
         /// A stand-in for the service's program, which writes its arguments
-        /// down and then does what `behaviour` says; no soul sealed and no
-        /// setting written.
+        /// and then its process down and then does what `behaviour` says; no
+        /// soul sealed and no setting written.
         fn new(tag: &str, behaviour: &str) -> Rig {
             let dir = std::env::temp_dir().join(format!("embrad-qnm-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
@@ -648,7 +648,7 @@ mod tests {
         fn service_does(&self, behaviour: &str) {
             let (traps, rest): (Vec<&str>, Vec<&str>) = behaviour.lines().partition(|line| line.starts_with("trap "));
             let script = format!(
-                "#!/bin/sh\n{}\nprintf '%s\\n' \"$@\" > '{dir}/args'\nenv > '{dir}/env'\nprintf '%s\\n' \"$*\" >> '{dir}/starts'\n{}\n",
+                "#!/bin/sh\n{}\nprintf '%s\\n' \"$@\" > '{dir}/args'\nenv > '{dir}/env'\nprintf '%s\\n' \"$*\" >> '{dir}/starts'\necho $$ >> '{dir}/pids'\n{}\n",
                 traps.join("\n"),
                 rest.join("\n"),
                 dir = self.dir.display()
@@ -687,10 +687,27 @@ mod tests {
             }
         }
 
-        /// Ticks until `done`, which a look or two after a start is.
+        /// Waits until every process the keeper holds has written its start
+        /// down. A spawn returns before the program has run a line, and a
+        /// keeper that stops a stand-in before that line leaves a start that
+        /// `starts` never shows: seen once, on a loaded machine.
+        async fn written_down(&self, keeper: &Keeper) {
+            loop {
+                let written = std::fs::read_to_string(self.dir.join("pids")).unwrap_or_default();
+                if keeper.pids().iter().all(|pid| written.lines().any(|line| line == pid.to_string())) {
+                    return;
+                }
+                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        /// Ticks until `done`, which a look or two after a start is. Between
+        /// two looks a stand-in that was started gets to write its start down.
         async fn ticked_until(&self, keeper: &mut Keeper, what: &str, done: impl Fn(&Rig, &Keeper) -> bool) {
             for _ in 0..400 {
                 keeper.tick().await;
+                self.written_down(keeper).await;
                 if done(self, keeper) {
                     return;
                 }
