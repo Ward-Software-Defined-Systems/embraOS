@@ -26,14 +26,14 @@
 # build directory is Buildroot's own, so both are handed to it.
 #
 # One patch of this tree's is applied to the archive
-# (buildroot/patches/embra-llama-cpp): the server takes a control vector with
-# a request and returns a prompt's mean layer outputs, behind its start flag
-# --steer, which embrad passes while embraOS-QNM's part `steer` is switched
-# on. It touches the files of the server that move most from build to build.
-# When the pin moves, the patch is read again against the new source, applied
-# with no fuzz, and held against the server's own --control-vector as its
-# description tells. The build stops at an image whose server does not know
-# the flag (assert_native_model_runtime).
+# (buildroot/patches/embra-llama-cpp): behind its start flag --steer the
+# server takes a control vector with a request and returns a prompt's mean
+# layer outputs. It is there for embraOS-QNM, and nothing passes the flag
+# yet. It changes six files of the server, two of the argument parser and
+# one model's graph: when the pin moves, the patch is read again against the
+# new source, applied with no fuzz, and held against the server's own
+# --control-vector as its description tells. The build stops at an image
+# whose argument parser does not know the flag (assert_native_model_runtime).
 #
 # scripts/lib/image-common.sh reads the version from the line below
 # (llama_cpp_version) for the checks of the root filesystem

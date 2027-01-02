@@ -52,9 +52,9 @@ const HOT_DIAL_TIMEOUT: Duration =
     Duration::from_millis(if cfg!(debug_assertions) { 8000 } else { 250 });
 /// How long a score and a turn's block are waited for, the whole request. With the model's view
 /// full the request for a score took about 40 ms on the x86_64 processor it was measured on
-/// (`embra-qnmd`'s hand-run `the_whole_of_a_scored_request_is_timed_at_two_sizes_of_the_view`):
-/// at the 40 ms this was before, about every second score came late there, and a late one leaves
-/// the call unscored and unrecorded. This is about six times that request, an estimate for slower
+/// (`embra-qnmd`'s hand-run `the_whole_of_a_scored_request_is_timed_at_two_sizes_of_the_view`),
+/// its median at the 40 ms this wait was before, and a score that comes late leaves the call
+/// unscored and unrecorded. This is about six times that request, an estimate for slower
 /// processors that nothing was measured on.
 const HOT_RPC_TIMEOUT: Duration =
     Duration::from_millis(if cfg!(debug_assertions) { 8000 } else { 250 });

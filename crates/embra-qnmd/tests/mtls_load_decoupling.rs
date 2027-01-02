@@ -1137,7 +1137,8 @@ fn made_up_soul(n: usize) -> (String, String) {
 }
 
 /// Run by hand: how long a caller waits for a score and for a frame through the port itself (the
-/// request over TLS, the hand-off, the computing, the answer), at a small view and at a full one.
+/// request over TLS on a connection that stands, the hand-off, the computing, the answer), at a
+/// view of 132 nodes (the soul's 100 and the 32 told last) and at a full one of 512.
 /// The brain's wait for both is `HOT_RPC_TIMEOUT` (`crates/embra-brain/src/qnm/mod.rs`); the
 /// library call alone is timed by `tests/measure.rs`. It prints, and asserts nothing of a time:
 ///
@@ -1195,7 +1196,7 @@ async fn the_whole_of_a_scored_request_is_timed_at_two_sizes_of_the_view() {
         }
         let (first_score, first_frame) = (scores.remove(0), frames.remove(0));
         println!(
-            "== a soul of {n} nodes, through the port: a score median {:.1} ms (slowest {:.1} ms, the first with its connection {:.1} ms); a frame median {:.1} ms (slowest {:.1} ms, the first {:.1} ms)",
+            "== a soul of {n} nodes, through the port: a score median {:.1} ms (slowest {:.1} ms, the first {:.1} ms); a frame median {:.1} ms (slowest {:.1} ms, the first {:.1} ms)",
             median(scores.clone()),
             scores.iter().cloned().fold(0.0, f64::max),
             first_score,
